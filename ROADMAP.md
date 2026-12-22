@@ -4,24 +4,27 @@
 - [x] Zero-`unsafe`, zero-external-dep core crates (`vixen-cap`, `vixen-dom`, `vixen-style`, `vixen-layout`, `vixen-js`, `vixen-browser`)
 - [x] Archived cleanly on git tag `archive/rust-rune-prototype`
 
-## Phase 1 — Full 100% Blood Port (Completed — `v0.2.0`)
-- [x] Port `vixen.cap` to native Blood `service Net` / `layer Net.Offline` / `needs` / `fails` and `PermissionPolicy`
-- [x] Port `vixen.dom`, `vixen.style`, and `vixen.layout` to pure flat-arena Blood with `--dump text` / `--dump json` parity
-- [x] Port `vixen.js` Nova-style handle heap + zero-`unsafe` mark-sweep GC + fuel-bounded VM + DOM bridge to Blood
-- [x] Port `vixen.browser` state machine + `vixen://` pages to Blood with offline `MemFs` / `Clock.Fixed` tests
-- [x] Rewrite desktop app & host in 100% Blood (`pkg/ui`, `pkg/ui/app`, `pkg/http` `LiveNet`), headless `ui.Window.headless` tests, and CLI (`--dump`, `--js`, `--help`)
-- [x] Beat `< 10 MB` stripped binary target: **3.06 MB (2.91 MiB)** linked only to `libc` + `libm`
+## Phase 1 — Full 100% Blood Port (`v0.2.0` — Completed)
+- [x] All 6 engine packages + desktop GPU UI (`pkg/ui`, `pkg/ui/app`) + live HTTPS (`pkg/http`) rewritten in 100% Blood
+- [x] Beat `< 10 MB` stripped binary target (3.06 MB initial port)
 
-## Phase 2 — Reading Web Daily Driver (Wikipedia & Docs)
-- [ ] External `<link rel="stylesheet">` fetching + HTTP disk cache + gzip/brotli (`pkg/brotli` / deflate)
-- [ ] Inline image decoding & display (`<img>` via Blood `pkg/image`, lazy off-thread decode)
-- [ ] Iterative SoA Flexbox + CSS Grid solver in `pkg/layout` + rich inline text spans
-- [ ] `#fragment` anchor scrolling + keyboard-first navigation (`Ctrl+L` omnibox focus, `j`/`k` scroll, `Ctrl+W` close tab)
-- [ ] HTML forms (`<input>`, `<button>`, `<form>` GET/POST submission)
-- [ ] Reading-web corpus regression suite (Wikipedia, MDN, blood-lang.org)
+## Phase 2 — Spec-Driven Engine Core & Conformance Harness (`v0.3.0` — Completed)
+- [x] Live 105-case conformance scoreboard (`pkg/conformance`, `--conformance`, `vixen://conformance`) jumping from **54/105 (51%) → 105/105 (100%)**
+- [x] WHATWG URL upgrades (default port stripping, IPv6, userinfo, backslashes, relative resolution, `percent_decode`, `query_param`)
+- [x] HTML5 parser upgrades (RCDATA vs RAWTEXT, duplicate attr first-wins, scope-aware implicit close, adoption agency, implicit `<html>`/`<head>`/`<body>`, 100+ entities + `U+FFFD`, `<link>`/`<img>` extractors)
+- [x] CSS3 engine upgrades (Selectors L4 `:nth-child`/`:not`/`:is`/`:where`/`+`/`~`/`[attr^=$*=]`, `--var` inheritance & fallbacks, `calc()`/`min()`/`max()`/`clamp()`, `!important`, `@layer`/`@supports`, `hsl()`/`#rrggbbaa`, external stylesheet cascade)
+- [x] Layout upgrades (BFC vertical margin collapsing, Flexbox wrapping, aligned HTML table columns, `ImageMeta`)
+- [x] Nova-style JS **bytecode compiler + stack VM** (`pkg/js/bytecode.blood`) with handle-indexed closures (`EnvId`), arrays (`ArrId`), upgraded zero-`unsafe` mark-sweep GC, `for`/`try`/`catch`/`finally`/`throw`/arrow fns, Array/String/`Math`/`JSON` built-ins, and DOM `createElement`/`appendChild`/`querySelectorAll`
+- [x] Live HTTP compression (`gzip`, `deflate`, `zstd` via `std.compress` + `br` via `pkg/brotli`), `pkg/cache` LRU layer, external `<link rel="stylesheet">` fetching, and `AssetNet` + `pkg/image` probing (~4.03 MB / 3.85 MiB single ELF)
 
-## Phase 3 — Bytecode JS VM & Interactive Web
-- [ ] Upgrade `pkg/js` from flat-AST walking to a compact register/stack bytecode VM in Blood; hook up incremental Test262 tracking via Blood's definition-addressed store
-- [ ] Expand DOM/Web APIs (`addEventListener`, `fetch` via `needs { vixen.cap.Net }`, `URL`, `Storage`, `MutationObserver`, microtask queue) using Ladybird & WPT as behavioral specs
-- [ ] Non-blocking async page fetches via Blood structured concurrency (`fork` / channels / `ui.app.Runner` wakes)
-- [ ] Multi-window (`ui.app.Runner`), session restore, and capability profiles (reader mode, strict no-script, offline archive)
+## Phase 3 — Real-Web Layout, Painting & External Conformance Suites
+- [ ] Ingest upstream `html5lib-tests`, WPT `url/` + `dom/` + `css-flexbox/`, and official `Test262` test corpora into `tools/conformance`
+- [ ] GPU display-list painting (`pkg/paint`) onto `pkg/ui` / `pkg/gpu` + `pkg/shader` with inline GPU-uploaded decoded images (`pkg/image`) and inline `<svg>` (`pkg/svg`)
+- [ ] Real Inline Formatting Context (glyph metrics, line breaking, bidi, `inline-block`), full CSS Grid L1, floats, and `position: absolute|fixed|sticky` + stacking contexts
+- [ ] Non-blocking async page & subresource loading (`ui.inbox` + Blood `fork`/`Channel`), persistent `pkg/bsqlite` HTTP disk cache & cookie jar
+- [ ] HTML forms (`<input>`, `<button>`, `<form>` GET/POST submission) and `#fragment` scroll navigation
+
+## Phase 4 — WebIDL Codegen, Full ES2024 & Multi-Process Isolation
+- [ ] Blood WebIDL binding generator (`tools/webidl-gen`) for DOM/Web APIs + WHATWG Event Loop (`Promise`/microtasks, DOM Events, `fetch`, `WebSocket`, `localStorage`/`IndexedDB` via `pkg/bsqlite`, `Canvas 2D`)
+- [ ] Hidden classes (`ShapeId(u32)`) + inline caches in `pkg/js` for 5–10× zero-`unsafe` bytecode speedup; target 90–95%+ official Test262
+- [ ] Multi-process site isolation (`vixen-ui`, `vixen-net`, per-origin `vixen-tab` with zero `.Net`/`.Fs` capabilities)

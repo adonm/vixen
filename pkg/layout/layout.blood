@@ -50,6 +50,14 @@ pub struct AnchorEntry {
     pub block: BlockId
 }
 
+@derive(Eq, Show)
+pub struct ImageMeta {
+    pub src: str
+    pub alt: str
+    pub width: f32
+    pub height: f32
+}
+
 pub enum BlockKind {
     Paragraph {
         text: str
@@ -70,6 +78,7 @@ pub struct BlockNode {
     pub element_id: Option<str>
     pub style: vixen.style.ComputedStyle
     pub rect: Rect = Rect {}
+    pub image: Option<ImageMeta> = .None
     pub kind: BlockKind
 }
 
@@ -83,7 +92,16 @@ pub struct DisplayDoc {
     pub blocks: Vec<BlockNode>
     pub links: Vec<LinkSummary>
     pub anchors: Vec<AnchorEntry>
+    pub images: Vec<ImageMeta> = []
     pub dom_nodes: u64
+}
+
+pub fn DisplayDoc.image_urls(doc: DisplayDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for img in doc.images {
+        out.push(img.src.clone())
+    }
+    out
 }
 
 pub fn DisplayDoc.anchor_y(doc: DisplayDoc, fragment: str) -> Option<f32> {
@@ -305,6 +323,21 @@ pub fn DisplayDoc.dump_json(doc: DisplayDoc) -> str {
         if i + 1 < doc.links.len() { out.push_byte(',') }
         out.push_byte('\n')
     }
+    out.push_str("  ],\n  \"images\": [\n")
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
+        out.push_str("    {\"src\": ")
+        push_json_str(mut out, img.src)
+        out.push_str(", \"alt\": ")
+        push_json_str(mut out, img.alt)
+        out.push_str(", \"width\": ")
+        push_f32_1dp(mut out, img.width)
+        out.push_str(", \"height\": ")
+        push_f32_1dp(mut out, img.height)
+        out.push_byte('}')
+        if i + 1 < doc.images.len() { out.push_byte(',') }
+        out.push_byte('\n')
+    }
     out.push_str("  ]\n}\n")
     out.to_str() ?? "{}"
 }
@@ -317,9 +350,11 @@ priv enum ListKind {
 
 priv struct BuilderState {
     base_url: vixen.cap.Url
+    viewport_width: f32
     blocks: Vec<BlockNode> = []
     links: Vec<LinkSummary> = []
     anchors: Vec<AnchorEntry> = []
+    images: Vec<ImageMeta> = []
 }
 
 priv fn alloc_block(mut st: BuilderState, move node: BlockNode) -> BlockId {
@@ -348,25 +383,24 @@ pub fn build_display_doc(
         _ => url.to_string()
     }
 
-    let b = BuilderState { base_url }
+    let b = BuilderState { base_url, viewport_width }
     let body = dom.body_or_root()
-    let root_blocks = build_children(dom, styles, mut b, body, .None)
+    let root_blocks = build_children(dom, styles, mut b, body, .None, false)
 
     let blocks = move b.blocks
-    let y: f32 = 0.0
-    for bid in root_blocks {
-        y = solve_block_geometry(mut blocks, bid, 0.0, y, viewport_width)
-    }
+    let end_y = solve_vertical_stack(mut blocks, root_blocks, 0.0, 0.0, viewport_width)
+    let content_height = f32_max(end_y, 0.0)
 
     DisplayDoc {
         url: url.clone()
         title
         viewport_width
-        content_height: y
+        content_height
         root_blocks
         blocks
         links: move b.links
         anchors: move b.anchors
+        images: move b.images
         dom_nodes: dom.len()
     }
 }
@@ -377,6 +411,7 @@ priv fn build_children(
     mut b: BuilderState,
     parent: vixen.dom.NodeId,
     list_kind: Option<ListKind>,
+    group_items: bool,
 ) -> Vec<BlockId> {
     let out: Vec<BlockId> = []
     let pending: Vec<vixen.dom.NodeId> = []
@@ -387,7 +422,7 @@ priv fn build_children(
         let st = styles.get(child)
         if st.display == .None { continue }
         let is_block = match dom.nodes[child.index()].kind {
-            .Element(_) => st.display == .Block || st.display == .Flex
+            .Element(el) => st.display == .Block || st.display == .Flex || el.tag == "img"
             .Text(_) | .Document => false
         }
         if is_block {
@@ -413,7 +448,21 @@ priv fn build_children(
                 .None => .None
             }
             let built = build_block(dom, styles, mut b, child, move marker)
-            out.append_move(move built)
+            if group_items && built.len() > 1 {
+                let tag = dom.tag_of(child) ?? "div"
+                let element_id = dom.get_element_attr(child, "id")
+                let wrapper = alloc_block(mut b, BlockNode {
+                    id: BlockId { raw: 0 }
+                    dom_id: child
+                    tag
+                    element_id
+                    style: st
+                    kind: .Container { children: move built }
+                })
+                out.push(wrapper)
+            } else {
+                out.append_move(move built)
+            }
         } else {
             pending.push(child)
         }
@@ -425,6 +474,316 @@ priv fn build_children(
         }
     }
     out
+}
+
+priv fn has_standalone_img(
+    dom: vixen.dom.Arena,
+    styles: vixen.style.Tree,
+    kids: Vec<vixen.dom.NodeId>,
+) -> bool {
+    let saw_img = false
+    for c in kids {
+        if styles.get(c).display == .None { continue }
+        match dom.nodes[c.index()].kind {
+            .Element(el) => {
+                if el.tag == "img" {
+                    saw_img = true
+                } else {
+                    return false
+                }
+            }
+            .Text(t) => {
+                if !t.trim().is_empty() { return false }
+            }
+            .Document => {}
+        }
+    }
+    saw_img
+}
+
+priv fn parse_img_len(raw: str) -> Option<f32> {
+    let s = vixen.cap.to_ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s.ends_with("px") {
+        let nv: view str = s[0..s.len() - 2]
+        s = nv.to_owned().trim()
+    }
+    let parsed = (try std.num.parse_f64(s)).ok()
+    match parsed {
+        .Some(v) if v > 0.0 && v < 100000.0 => .Some(v.to_f32())
+        _ => .None
+    }
+}
+
+priv fn resolve_image_src(base_url: vixen.cap.Url, raw_src: str) -> Option<str> {
+    let trimmed = raw_src.trim()
+    if trimmed.is_empty() { return .None }
+    if vixen.cap.to_ascii_lower(trimmed).starts_with("data:") {
+        return .Some(move trimmed)
+    }
+    match (try base_url.resolve(trimmed)).ok() {
+        .Some(u) => .Some(u.to_string())
+        .None => .Some(move trimmed)
+    }
+}
+
+priv fn build_image_meta(
+    base_url: vixen.cap.Url,
+    el: vixen.dom.ElementData,
+    st: vixen.style.ComputedStyle,
+    viewport_width: f32,
+) -> Option<ImageMeta> {
+    let .Some(raw_src) = el.attr("src") else { return .None }
+    let .Some(src) = resolve_image_src(base_url, raw_src) else { return .None }
+    let alt = (el.attr("alt") ?? "").trim()
+
+    let attr_w: Option<f32> = match el.attr("width") {
+        .Some(raw_w) => parse_img_len(raw_w)
+        .None => .None
+    }
+    let wanted_w: Option<f32> = match attr_w {
+        .Some(w) => .Some(w)
+        .None => match st.width {
+            .Some(sw) if sw > 0.0 => .Some(sw)
+            _ => .None
+        }
+    }
+    let wanted_h: Option<f32> = match el.attr("height") {
+        .Some(raw_h) => parse_img_len(raw_h)
+        .None => .None
+    }
+
+    let max_w = f32_max(viewport_width, 40.0)
+    if st.max_width is .Some(mw) {
+        if mw > 0.0 {
+            max_w = f32_min(max_w, mw)
+        }
+    }
+
+    let width: f32 = 0.0
+    let height: f32 = 0.0
+    if wanted_w is .Some(w) {
+        if wanted_h is .Some(h) {
+            if w > max_w {
+                width = max_w
+                height = h * (max_w / w)
+            } else {
+                width = w
+                height = h
+            }
+        } else {
+            width = f32_min(w, max_w)
+            height = width * 9.0 / 16.0
+        }
+    } else if wanted_h is .Some(h) {
+        let inferred_w = h * 16.0 / 9.0
+        if inferred_w > max_w {
+            width = max_w
+            height = h * (max_w / inferred_w)
+        } else {
+            width = inferred_w
+            height = h
+        }
+    } else {
+        width = f32_min(320.0, max_w)
+        height = width * 9.0 / 16.0
+    }
+
+    .Some(ImageMeta { src, alt, width, height })
+}
+
+priv fn build_image_block(
+    mut b: BuilderState,
+    id: vixen.dom.NodeId,
+    el: vixen.dom.ElementData,
+    move st: vixen.style.ComputedStyle,
+    move list_marker: Option<str>,
+) -> Vec<BlockId> {
+    let element_id = el.id()
+    let alt = (el.attr("alt") ?? "").trim()
+    let meta_opt = build_image_meta(b.base_url, el, st, b.viewport_width)
+    let label = if !alt.is_empty() {
+        "[image: $alt]"
+    } else if meta_opt.is_some() {
+        "[image]"
+    } else {
+        return []
+    }
+    if meta_opt is .Some(meta) {
+        b.images.push(meta.clone())
+    }
+    let runs: Vec<TextRun> = [
+        TextRun {
+            start: 0
+            end: label.len()
+            color: st.color
+            bold: false
+            italic: true
+            underline: false
+            monospace: false
+            background: .None
+        }
+    ]
+    let bid = alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }
+        dom_id: id
+        tag: "img"
+        element_id
+        style: st
+        image: move meta_opt
+        kind: .Paragraph {
+            text: move label
+            runs: move runs
+            links: []
+            list_marker: move list_marker
+        }
+    })
+    [bid]
+}
+
+priv fn build_table_cell(
+    dom: vixen.dom.Arena,
+    styles: vixen.style.Tree,
+    mut b: BuilderState,
+    id: vixen.dom.NodeId,
+) -> BlockId {
+    let st = styles.get(id)
+    let .Element(el) = dom.nodes[id.index()].kind else {
+        return alloc_block(mut b, BlockNode {
+            id: BlockId { raw: 0 }
+            dom_id: id
+            tag: "td"
+            element_id: .None
+            style: st
+            kind: .Paragraph { text: "", runs: [], links: [], list_marker: .None }
+        })
+    }
+    let tag = el.tag.clone()
+    let element_id = el.id()
+    let dom_kids = dom.children_ids(id)
+    let has_block_child = for c in dom_kids {
+        if dom.nodes[c.index()].kind is .Element(_) {
+            let cs = styles.get(c)
+            if cs.display == .Block || cs.display == .Flex {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if has_block_child || has_standalone_img(dom, styles, dom_kids) {
+        let kids = build_children(dom, styles, mut b, id, .None, false)
+        if !kids.is_empty() {
+            return alloc_block(mut b, BlockNode {
+                id: BlockId { raw: 0 }
+                dom_id: id
+                tag
+                element_id
+                style: st
+                kind: .Container { children: move kids }
+            })
+        }
+    }
+    match flush_inline_for_block(dom, styles, mut b, id, tag, element_id, st, dom_kids, .None) {
+        .Some(bid) => bid
+        .None => alloc_block(mut b, BlockNode {
+            id: BlockId { raw: 0 }
+            dom_id: id
+            tag
+            element_id
+            style: st
+            kind: .Paragraph { text: "", runs: [], links: [], list_marker: .None }
+        })
+    }
+}
+
+priv fn build_table_row(
+    dom: vixen.dom.Arena,
+    styles: vixen.style.Tree,
+    mut b: BuilderState,
+    id: vixen.dom.NodeId,
+) -> Option<BlockId> {
+    let st = styles.get(id)
+    if st.display == .None { return .None }
+    let .Element(el) = dom.nodes[id.index()].kind else { return .None }
+    let cells: Vec<BlockId> = []
+    let dom_kids = dom.children_ids(id)
+    for c in dom_kids {
+        let cs = styles.get(c)
+        if cs.display == .None { continue }
+        if dom.nodes[c.index()].kind is .Element(cel) {
+            if cel.tag == "td" || cel.tag == "th" {
+                cells.push(build_table_cell(dom, styles, mut b, c))
+            } else if cs.display == .Block || cs.display == .Flex || cel.tag == "img" {
+                let built = build_block(dom, styles, mut b, c, .None)
+                cells.append_move(move built)
+            }
+        }
+    }
+    if cells.is_empty() { return .None }
+    let bid = alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }
+        dom_id: id
+        tag: "tr"
+        element_id: el.id()
+        style: st
+        kind: .FlexRow { children: move cells }
+    })
+    .Some(bid)
+}
+
+priv fn build_table(
+    dom: vixen.dom.Arena,
+    styles: vixen.style.Tree,
+    mut b: BuilderState,
+    id: vixen.dom.NodeId,
+    move element_id: Option<str>,
+    move st: vixen.style.ComputedStyle,
+) -> Vec<BlockId> {
+    let table_kids: Vec<BlockId> = []
+    let direct = dom.children_ids(id)
+    for c in direct {
+        let cs = styles.get(c)
+        if cs.display == .None { continue }
+        if dom.nodes[c.index()].kind is .Element(cel) {
+            if cel.tag == "tr" {
+                if build_table_row(dom, styles, mut b, c) is .Some(rbid) {
+                    table_kids.push(rbid)
+                }
+            } else if cel.tag == "thead" || cel.tag == "tbody" || cel.tag == "tfoot" {
+                let sec_id = cel.id()
+                let anchored = false
+                let sec_kids = dom.children_ids(c)
+                for r in sec_kids {
+                    if styles.get(r).display == .None { continue }
+                    if dom.tag_of(r) == .Some("tr") {
+                        if build_table_row(dom, styles, mut b, r) is .Some(rbid) {
+                            if !anchored {
+                                if sec_id is .Some(sid) {
+                                    b.anchors.push(AnchorEntry { name: sid.clone(), block: rbid })
+                                }
+                                anchored = true
+                            }
+                            table_kids.push(rbid)
+                        }
+                    }
+                }
+            } else if cel.tag == "caption" || cs.display == .Block || cs.display == .Flex || cel.tag == "img" {
+                let built = build_block(dom, styles, mut b, c, .None)
+                table_kids.append_move(move built)
+            }
+        }
+    }
+    if table_kids.is_empty() { return [] }
+    let bid = alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }
+        dom_id: id
+        tag: "table"
+        element_id
+        style: st
+        kind: .Container { children: move table_kids }
+    })
+    [bid]
 }
 
 priv fn build_block(
@@ -439,6 +798,14 @@ priv fn build_block(
     let .Element(el) = dom.nodes[id.index()].kind else { return [] }
     let tag = el.tag.clone()
     let element_id = el.id()
+
+    if tag == "img" {
+        return build_image_block(mut b, id, el, move st, move list_marker)
+    }
+
+    if tag == "table" {
+        return build_table(dom, styles, mut b, id, move element_id, move st)
+    }
 
     if tag == "hr" {
         let bid = alloc_block(mut b, BlockNode {
@@ -468,7 +835,7 @@ priv fn build_block(
     }
 
     if st.display == .Flex && st.flex_direction == .Row {
-        let kids = build_children(dom, styles, mut b, id, .None)
+        let kids = build_children(dom, styles, mut b, id, .None, true)
         if kids.is_empty() { return [] }
         let bid = alloc_block(mut b, BlockNode {
             id: BlockId { raw: 0 }
@@ -501,18 +868,24 @@ priv fn build_block(
         .None
     }
 
-    if has_block_child || list_kind.is_some() {
-        let kids = build_children(dom, styles, mut b, id, list_kind)
+    if has_block_child || list_kind.is_some() || has_standalone_img(dom, styles, dom_kids) {
+        let kids = build_children(dom, styles, mut b, id, list_kind, false)
         if kids.is_empty() { return [] }
         let needs_box = st.background.is_some()
             || st.border_width > 0.0
             || st.border_left_width > 0.0
             || st.padding.left > 0.0
+            || st.padding.right > 0.0
             || st.padding.top > 0.0
+            || st.padding.bottom > 0.0
             || st.margin.top > 0.0
             || st.margin.bottom > 0.0
+            || st.margin.left > 0.0
+            || st.margin.right > 0.0
+            || st.width.is_some()
+            || st.max_width.is_some()
             || element_id.is_some()
-            || tag == "blockquote" || tag == "table" || tag == "ul" || tag == "ol"
+            || tag == "blockquote" || tag == "table" || tag == "ul" || tag == "ol" || tag == "figure"
         if needs_box {
             let bid = alloc_block(mut b, BlockNode {
                 id: BlockId { raw: 0 }
@@ -570,7 +943,7 @@ priv fn flush_inline_for_block(
     let links: Vec<InlineLink> = []
 
     for nid in nodes {
-        collect_inline(dom, styles, b.base_url, nid, .None, mut text_buf, mut runs, mut links)
+        collect_inline(dom, styles, b.base_url, b.viewport_width, nid, .None, mut text_buf, mut runs, mut links, mut b.images)
     }
 
     let raw_text = text_buf.to_str() ?? ""
@@ -647,11 +1020,13 @@ priv fn collect_inline(
     dom: vixen.dom.Arena,
     styles: vixen.style.Tree,
     base_url: vixen.cap.Url,
+    viewport_width: f32,
     id: vixen.dom.NodeId,
     active_href: Option<str>,
     mut out_text: std.bytes.Bytes,
     mut runs: Vec<TextRun>,
     mut links: Vec<InlineLink>,
+    mut images: Vec<ImageMeta>,
 ) {
     let st = styles.get(id)
     if st.display == .None { return }
@@ -683,6 +1058,9 @@ priv fn collect_inline(
                 return
             }
             if el.tag == "img" {
+                if build_image_meta(base_url, el, st, viewport_width) is .Some(meta) {
+                    images.push(move meta)
+                }
                 if el.attr("alt") is .Some(raw_alt) {
                     let alt = raw_alt.trim()
                     if !alt.is_empty() {
@@ -699,6 +1077,9 @@ priv fn collect_inline(
                             monospace: false
                             background: .None
                         })
+                        if active_href is .Some(href) {
+                            links.push(InlineLink { start, end, href: href.clone() })
+                        }
                     }
                 }
                 return
@@ -716,7 +1097,7 @@ priv fn collect_inline(
             }
             let kids = dom.children_ids(id)
             for child in kids {
-                collect_inline(dom, styles, base_url, child, next_href, mut out_text, mut runs, mut links)
+                collect_inline(dom, styles, base_url, viewport_width, child, next_href, mut out_text, mut runs, mut links, mut images)
             }
         }
         .Document => {}
@@ -750,59 +1131,402 @@ priv fn f32_min(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
 }
 
-priv fn solve_block_geometry(
+priv fn collapse_margins(prev_bottom: f32, next_top: f32) -> f32 {
+    if prev_bottom >= 0.0 && next_top >= 0.0 {
+        f32_max(prev_bottom, next_top)
+    } else if prev_bottom < 0.0 && next_top < 0.0 {
+        f32_min(prev_bottom, next_top)
+    } else {
+        prev_bottom + next_top
+    }
+}
+
+priv fn solve_vertical_stack(
+    mut blocks: Vec<BlockNode>,
+    children: Vec<BlockId>,
+    x: f32,
+    start_y: f32,
+    avail_width: f32,
+) -> f32 {
+    if children.is_empty() { return start_y }
+    let cursor_y = start_y
+    let prev_mb: f32 = 0.0
+    let has_prev = false
+    for child in children {
+        let cidx = child.index()
+        let child_mt = blocks[cidx].style.margin.top
+        let child_mb = blocks[cidx].style.margin.bottom
+        let gap = if has_prev {
+            collapse_margins(prev_mb, child_mt)
+        } else {
+            child_mt
+        }
+        let child_y = cursor_y + gap
+        cursor_y = solve_block_at(mut blocks, child, x, child_y, avail_width)
+        prev_mb = child_mb
+        has_prev = true
+    }
+    cursor_y + prev_mb
+}
+
+@derive(Copy, Eq)
+priv struct FlexItemSpec {
+    bid: BlockId
+    has_fixed: bool
+    fixed_w: f32
+    min_w: f32
+    max_w: Option<f32>
+}
+
+priv fn solve_flex_row(
+    mut blocks: Vec<BlockNode>,
+    kids: Vec<BlockId>,
+    start_x: f32,
+    start_y: f32,
+    inner_w: f32,
+    raw_gap: f32,
+) -> f32 {
+    if kids.is_empty() { return 0.0 }
+    let gap = f32_max(raw_gap, 0.0)
+    let specs: Vec<FlexItemSpec> = Vec.with_capacity(kids.len())
+
+    for child in kids {
+        let cidx = child.index()
+        let cst = blocks[cidx].style.clone()
+        let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+        let max_cap: Option<f32> = match cst.max_width {
+            .Some(mw) if mw > 0.0 => .Some(f32_min(mw + hm, inner_w))
+            _ => .None
+        }
+        if cst.width is .Some(w) {
+            if w > 0.0 {
+                let eff = match cst.max_width {
+                    .Some(mw) if mw > 0.0 => f32_min(w, mw)
+                    _ => w
+                }
+                let fw = f32_min(eff + hm, inner_w)
+                specs.push(FlexItemSpec { bid: child, has_fixed: true, fixed_w: fw, min_w: fw, max_w: .Some(fw) })
+                continue
+            }
+        }
+        if blocks[cidx].image is .Some(img) {
+            if img.width > 0.0 {
+                let img_box = img.width + cst.padding.left + cst.padding.right
+                let eff = match cst.max_width {
+                    .Some(mw) if mw > 0.0 => f32_min(img_box, mw)
+                    _ => img_box
+                }
+                let fw = f32_min(eff + hm, inner_w)
+                specs.push(FlexItemSpec { bid: child, has_fixed: true, fixed_w: fw, min_w: fw, max_w: .Some(fw) })
+                continue
+            }
+        }
+        let base_min = f32_min(80.0 + hm, inner_w)
+        let min_w = match max_cap {
+            .Some(mc) => f32_min(base_min, mc)
+            .None => base_min
+        }
+        specs.push(FlexItemSpec { bid: child, has_fixed: false, fixed_w: 0.0, min_w, max_w: max_cap })
+    }
+
+    let cy = start_y
+    let row_start: u64 = 0
+    let n = specs.len()
+    while row_start < n {
+        let row_end = row_start + 1
+        let used = specs[row_start].min_w
+        while row_end < n {
+            let next_needed = used + gap + specs[row_end].min_w
+            if next_needed > inner_w + 0.001 {
+                break
+            }
+            used = next_needed
+            row_end += 1
+        }
+
+        let row_count = row_end - row_start
+        let total_gap = gap * (row_count - 1).to_f32()
+        let avail_items = f32_max(inner_w - total_gap, 0.0)
+
+        let widths: Vec<f32> = Vec.with_capacity(row_count)
+        let locked: Vec<bool> = Vec.with_capacity(row_count)
+        for j in 0..row_count {
+            let sp = specs[row_start + j]
+            if sp.has_fixed {
+                widths.push(sp.fixed_w)
+                locked.push(true)
+            } else {
+                widths.push(0.0)
+                locked.push(false)
+            }
+        }
+
+        loop {
+            let fixed_sum: f32 = 0.0
+            let flex_cnt: u64 = 0
+            for j in 0..row_count {
+                if locked[j] {
+                    fixed_sum += widths[j]
+                } else {
+                    flex_cnt += 1
+                }
+            }
+            if flex_cnt == 0 { break }
+            let rem = f32_max(avail_items - fixed_sum, 0.0)
+            let share = rem / flex_cnt.to_f32()
+            let any_capped = false
+            for j in 0..row_count {
+                if !locked[j] {
+                    if specs[row_start + j].max_w is .Some(mc) {
+                        if mc < share {
+                            widths[j] = mc
+                            locked[j] = true
+                            any_capped = true
+                        }
+                    }
+                }
+            }
+            if !any_capped {
+                for j in 0..row_count {
+                    if !locked[j] {
+                        widths[j] = share
+                    }
+                }
+                break
+            }
+        }
+
+        let cx = start_x
+        let row_max_h: f32 = 0.0
+        for j in 0..row_count {
+            let cid = specs[row_start + j].bid
+            let cidx = cid.index()
+            let child_mt = blocks[cidx].style.margin.top
+            let child_mb = blocks[cidx].style.margin.bottom
+            let slot_w = widths[j]
+            let child_y = cy + child_mt
+            let border_bottom = solve_block_at(mut blocks, cid, cx, child_y, slot_w)
+            let child_outer_h = (border_bottom + child_mb) - cy
+            row_max_h = f32_max(row_max_h, child_outer_h)
+            cx += slot_w + gap
+        }
+
+        cy += row_max_h
+        if row_end < n {
+            cy += gap
+        }
+        row_start = row_end
+    }
+
+    f32_max(cy - start_y, 0.0)
+}
+
+priv fn solve_table_children(
+    mut blocks: Vec<BlockNode>,
+    kids: Vec<BlockId>,
+    start_x: f32,
+    start_y: f32,
+    inner_w: f32,
+) -> f32 {
+    let max_cols: u64 = 0
+    let table_gap: f32 = 0.0
+    for child in kids {
+        let cidx = child.index()
+        if blocks[cidx].kind is .FlexRow { children } {
+            if children.len() > max_cols {
+                max_cols = children.len()
+            }
+            if blocks[cidx].style.gap > table_gap {
+                table_gap = blocks[cidx].style.gap
+            }
+        }
+    }
+    if max_cols == 0 {
+        let end_y = solve_vertical_stack(mut blocks, kids, start_x, start_y, inner_w)
+        return f32_max(end_y - start_y, 0.0)
+    }
+
+    let col_fixed: Vec<bool> = Vec.with_capacity(max_cols)
+    let col_widths: Vec<f32> = Vec.with_capacity(max_cols)
+    for _ in 0..max_cols {
+        col_fixed.push(false)
+        col_widths.push(0.0)
+    }
+
+    for child in kids {
+        if blocks[child.index()].kind is .FlexRow { children } {
+            for ci in 0..children.len() {
+                let cell_idx = children[ci].index()
+                if blocks[cell_idx].style.width is .Some(w) {
+                    if w > 0.0 {
+                        let hm = f32_max(blocks[cell_idx].style.margin.left, 0.0)
+                            + f32_max(blocks[cell_idx].style.margin.right, 0.0)
+                        let wanted = w + hm
+                        col_fixed[ci] = true
+                        if wanted > col_widths[ci] {
+                            col_widths[ci] = wanted
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_gap = table_gap * (max_cols - 1).to_f32()
+    let avail = f32_max(inner_w - total_gap, max_cols.to_f32() * 20.0)
+    let fixed_sum: f32 = 0.0
+    let flex_cnt: u64 = 0
+    for ci in 0..max_cols {
+        if col_fixed[ci] {
+            fixed_sum += col_widths[ci]
+        } else {
+            flex_cnt += 1
+        }
+    }
+
+    if flex_cnt == 0 {
+        if fixed_sum > avail && fixed_sum > 0.0 {
+            let scale = avail / fixed_sum
+            for ci in 0..max_cols {
+                col_widths[ci] = col_widths[ci] * scale
+            }
+        }
+    } else if fixed_sum + flex_cnt.to_f32() * 20.0 > avail {
+        let raw_total = fixed_sum + flex_cnt.to_f32() * 80.0
+        let scale = if raw_total > 0.0 { avail / raw_total } else { 1.0 }
+        for ci in 0..max_cols {
+            let base = if col_fixed[ci] { col_widths[ci] } else { 80.0 }
+            col_widths[ci] = base * scale
+        }
+    } else {
+        let share = (avail - fixed_sum) / flex_cnt.to_f32()
+        for ci in 0..max_cols {
+            if !col_fixed[ci] {
+                col_widths[ci] = share
+            }
+        }
+    }
+
+    let cursor_y = start_y
+    let prev_mb: f32 = 0.0
+    let has_prev = false
+    for child in kids {
+        let cidx = child.index()
+        let row_st = blocks[cidx].style.clone()
+        let gap_y = if has_prev {
+            collapse_margins(prev_mb, row_st.margin.top)
+        } else {
+            row_st.margin.top
+        }
+        let child_y = cursor_y + gap_y
+
+        let row_kids_opt: Option<Vec<BlockId>> = match blocks[cidx].kind {
+            .FlexRow { children } => .Some(children.clone())
+            _ => .None
+        }
+        if row_kids_opt is .Some(row_kids) {
+            let row_box_w = f32_max(inner_w - row_st.margin.left - row_st.margin.right, 1.0)
+            let row_x = start_x + row_st.margin.left
+            let row_inner_x = row_x + row_st.padding.left
+            let row_inner_y = child_y + row_st.padding.top
+            let row_inner_w = f32_max(row_box_w - row_st.padding.left - row_st.padding.right, 1.0)
+            let w_scale = if inner_w > 0.0 && row_inner_w < inner_w { row_inner_w / inner_w } else { 1.0 }
+
+            let cx = row_inner_x
+            let row_max_h: f32 = 0.0
+            for ci in 0..row_kids.len() {
+                let cell_id = row_kids[ci]
+                let cell_idx = cell_id.index()
+                let cell_mt = blocks[cell_idx].style.margin.top
+                let cell_mb = blocks[cell_idx].style.margin.bottom
+                let cw = col_widths[ci] * w_scale
+                let cell_y = row_inner_y + cell_mt
+                let cell_bottom = solve_block_at(mut blocks, cell_id, cx, cell_y, cw)
+                let cell_outer_h = (cell_bottom + cell_mb) - row_inner_y
+                row_max_h = f32_max(row_max_h, cell_outer_h)
+                cx += cw + table_gap * w_scale
+            }
+            for ci in 0..row_kids.len() {
+                let cell_idx = row_kids[ci].index()
+                let cell_mt = blocks[cell_idx].style.margin.top
+                let cell_mb = blocks[cell_idx].style.margin.bottom
+                let target_h = f32_max(row_max_h - cell_mt - cell_mb, blocks[cell_idx].rect.height)
+                blocks[cell_idx].rect.height = target_h
+            }
+            let row_box_h = row_st.padding.top + row_max_h + row_st.padding.bottom
+            blocks[cidx].rect = Rect { x: row_x, y: child_y, width: row_box_w, height: row_box_h }
+            cursor_y = child_y + row_box_h
+        } else {
+            cursor_y = solve_block_at(mut blocks, child, start_x, child_y, inner_w)
+        }
+        prev_mb = row_st.margin.bottom
+        has_prev = true
+    }
+
+    let end_y = if has_prev { cursor_y + prev_mb } else { start_y }
+    f32_max(end_y - start_y, 0.0)
+}
+
+priv fn solve_block_at(
     mut blocks: Vec<BlockNode>,
     bid: BlockId,
     x: f32,
-    y: f32,
+    box_y: f32,
     avail_width: f32,
 ) -> f32 {
     let idx = bid.index()
     let st = blocks[idx].style.clone()
-    let box_w = f32_max(avail_width - st.margin.left - st.margin.right, 40.0)
+    let max_box_w = f32_max(avail_width - st.margin.left - st.margin.right, 1.0)
+    let box_w = max_box_w
     if st.width is .Some(w) { box_w = f32_min(box_w, w) }
     if st.max_width is .Some(mw) { box_w = f32_min(box_w, mw) }
-    let inner_w = f32_max(box_w - st.padding.left - st.padding.right, 20.0)
+    let inner_w = f32_max(box_w - st.padding.left - st.padding.right, 1.0)
     let box_x = x + st.margin.left
-    let box_y = y + st.margin.top
 
-    let content_h: f32 = match blocks[idx].kind {
-        .Paragraph { text, .. } => estimate_wrapped_height(text, inner_w, st.font_size, st.line_height)
-        .CodeBlock { text } => {
-            let ls = text.lines()
-            let count = if ls.is_empty() { 1 } else { ls.len() }
-            count.to_f32() * st.font_size * st.line_height
+    let img_opt = blocks[idx].image.clone()
+    let content_h: f32 = if img_opt is .Some(img) {
+        let draw_w = img.width
+        let draw_h = img.height
+        if draw_w > inner_w && draw_w > 0.0 {
+            draw_h = draw_h * (inner_w / draw_w)
+            draw_w = inner_w
         }
-        .Rule => 1.0
-        .Container { children } => {
-            let kids = children.clone()
-            let cy = box_y + st.padding.top
-            let cx = box_x + st.padding.left
-            for child in kids {
-                cy = solve_block_geometry(mut blocks, child, cx, cy, inner_w)
-            }
-            f32_max(cy - (box_y + st.padding.top), 0.0)
+        if st.width.is_none() {
+            box_w = f32_min(max_box_w, draw_w + st.padding.left + st.padding.right)
         }
-        .FlexRow { children } => {
-            let kids = children.clone()
-            let count = if kids.is_empty() { 1.0 } else { kids.len().to_f32() }
-            let total_gap = st.gap * (count - 1.0)
-            let cell_w = f32_max((inner_w - total_gap) / count, 40.0)
-            let cx = box_x + st.padding.left
-            let cy = box_y + st.padding.top
-            let max_bottom = cy
-            for child in kids {
-                let bottom = solve_block_geometry(mut blocks, child, cx, cy, cell_w)
-                max_bottom = f32_max(max_bottom, bottom)
-                cx += cell_w + st.gap
+        f32_max(draw_h, 1.0)
+    } else {
+        match blocks[idx].kind {
+            .Paragraph { text, .. } => estimate_wrapped_height(text, inner_w, st.font_size, st.line_height)
+            .CodeBlock { text } => {
+                let ls = text.lines()
+                let count = if ls.is_empty() { 1 } else { ls.len() }
+                count.to_f32() * st.font_size * st.line_height
             }
-            f32_max(max_bottom - cy, 0.0)
+            .Rule => 1.0
+            .Container { children } => {
+                let kids = children.clone()
+                let inner_top = box_y + st.padding.top
+                let cx = box_x + st.padding.left
+                if blocks[idx].tag == "table" {
+                    solve_table_children(mut blocks, kids, cx, inner_top, inner_w)
+                } else {
+                    let end_y = solve_vertical_stack(mut blocks, kids, cx, inner_top, inner_w)
+                    f32_max(end_y - inner_top, 0.0)
+                }
+            }
+            .FlexRow { children } => {
+                let kids = children.clone()
+                let inner_top = box_y + st.padding.top
+                let cx = box_x + st.padding.left
+                solve_flex_row(mut blocks, kids, cx, inner_top, inner_w, st.gap)
+            }
         }
     }
 
     let box_h = st.padding.top + content_h + st.padding.bottom
     blocks[idx].rect = Rect { x: box_x, y: box_y, width: box_w, height: box_h }
-    box_y + box_h + st.margin.bottom
+    box_y + box_h
 }
 
 priv fn estimate_wrapped_height(text: str, width: f32, font_size: f32, line_height: f32) -> f32 {

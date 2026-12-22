@@ -2,7 +2,7 @@
 
 Vixen is a **100% Blood, arena-oriented web browser** designed around two constraints:
 
-1. **Smallest practical self-contained native binary** (~3.06 MB stripped on Linux `x86_64`, linked only against `libc` and `libm`) with fast startup and low RAM on the reading web.
+1. **Smallest practical self-contained native binary** (~4.03 MB / 3.85 MiB on Linux `x86_64`, linked only against `libc` and `libm`) with fast startup and low RAM.
 2. **Pure, value-oriented, capability-typed design** leveraging Blood's zero-`unsafe` core, lexical ownership, `service`/`layer`/`needs`/`fails` effects, and content-addressed compilation store.
 
 ---
@@ -65,7 +65,7 @@ All six engine packages (`pkg/cap`, `pkg/dom`, `pkg/style`, `pkg/layout`, `pkg/j
 - `PermissionPolicy` gates every origin capability request (`Net`, `Fs`, `Script`, `Storage`, `Clipboard`) and logs the last 64 decisions to the live **Inspect** sidebar.
 
 ### Invariant D — Zero External Dependencies in `pkg/*`
-All six packages under `pkg/` depend solely on Blood's `std` and each other. External Blood packages (`ui`, `ui.app`, `http`) are isolated in `app/` and declared with explicit capability grants in `workspace.blood` and `app/package.blood`.
+All seven packages under `pkg/` (`cap`, `dom`, `style`, `layout`, `js`, `conformance`, `browser`) depend solely on Blood's `std` and each other. External Blood packages (`ui`, `ui.app`, `http`, `brotli`, `image`, `cache`) are isolated in `app/` and declared with explicit capability grants in `workspace.blood` and `app/package.blood`.
 
 ---
 

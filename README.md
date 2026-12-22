@@ -2,7 +2,7 @@
 
 A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood](https://github.com/anomalyco/blood)** — from HTML5 parsing, CSS cascade, flat-arena layout, and a Nova-style handle-indexed JS VM all the way up to live HTTPS (`pkg/http`) and a native GPU desktop UI (`pkg/ui` + `pkg/ui/app`).
 
-> **Status (`0.2.0`):** Full Blood port complete. Compiles to a **3.06 MB (2.91 MiB)** stripped native binary on Linux `x86_64`, linked solely against `libc` and `libm` — an ~8× size reduction from the earlier Rust + Rune prototype (preserved on git tag `archive/rust-rune-prototype`).
+> **Status (`0.3.0`):** 100% Blood engine + conformance harness (**105/105 = 100%** across WHATWG URL, HTML5, CSS3, and JS/DOM; **111/111** workspace tests; **0** lint findings). Compiles to a **4.03 MB (3.85 MiB)** native binary on Linux `x86_64`, linked solely against `libc` and `libm` (~6× smaller than the archived Rust + Rune prototype at `archive/rust-rune-prototype`).
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `pkg/tls` / `pkg/http` stack is unaudited. Treat Vixen as an experimental reading-web browser, not a hardened daily driver for sensitive accounts.
 
@@ -68,8 +68,12 @@ mise run build
 .tmp/vixen --dump json corpus/article.html
 .tmp/vixen --dump text vixen://script-demo
 
-# Run Vixen's zero-unsafe, handle-indexed Blood JS VM directly
-.tmp/vixen --js 'function f(n) { return n * 2; } f(21)'
+# Run the live WHATWG URL / HTML5 / CSS3 / Test262 conformance scoreboard
+.tmp/vixen --conformance
+.tmp/vixen --conformance json
+
+# Run Vixen's zero-unsafe, handle-indexed Blood bytecode JS VM directly
+.tmp/vixen --js 'const a = [1,2,3,4]; a.map(x => x * x).reduce((s, v) => s + v, 0)'
 
 # Full local verification gate
 mise run verify
@@ -82,19 +86,21 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 | Build | Stripped binary size | Dynamic libraries (`ldd`) |
 |---|---|---|
 | Earlier Rust + Rune prototype (`archive/rust-rune-prototype`) | ~25 MB | `libc`, `libm`, `libgcc_s` |
-| **100% Blood port (`vixen.main`, current `main`)** | **3.06 MB (2.91 MiB)** | **`libc.so.6`, `libm.so.6` only** |
+| Blood `v0.2.0` initial full port | 3.06 MB (2.91 MiB) | `libc.so.6`, `libm.so.6` only |
+| **Blood `v0.3.0` (bytecode JS + HTML5 + CSS3 + brotli + image + cache + conformance)** | **4.03 MB (3.85 MiB)** | **`libc.so.6`, `libm.so.6` only** |
 
 ## Workspace layout
 
 | Path | Namespace | Role | External deps |
 |---|---|---|---|
-| `pkg/cap` | `vixen.cap` | `Url`, `Error`, `HttpResponse`, `service Net`, `layer Net.Offline`, `PermissionPolicy` + audit log | None (`std` only) |
-| `pkg/dom` | `vixen.dom` | Flat `Arena` (`NodeId(u32)`), HTML5-aware tokenizer & tree builder, entity decoder | None (`std` only) |
-| `pkg/style` | `vixen.style` | Pure CSS parser, selector specificity cascade, `Tree`, dark/light `Palette` | None (`std` only) |
-| `pkg/layout` | `vixen.layout` | Pure `DisplayDoc` (`BlockId(u32)`), block/flex geometry, find-in-page, `--dump text\|json` | None (`std` only) |
-| `pkg/js` | `vixen.js` | Nova-style `Heap` (`StrId`/`ObjId`/`FnId`), `AstArena`, zero-`unsafe` mark-sweep GC, fuel-bounded `Vm` + DOM bridge | None (`std` only) |
-| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, bookmarks, zoom, theme, find, built-in `vixen://` pages), `fetch_url` (`needs { Net, Fs, Clock }`) | None (`std` only) |
-| `app/` | `vixen` | `LiveNet` (`pkg/http`), `draw_document` + desktop chrome (`pkg/ui`, `pkg/ui/app`), CLI (`--dump`, `--js`), headless UI & HTTP stub tests | `ui`, `ui.app`, `http` |
+| `pkg/cap` | `vixen.cap` | WHATWG `Url`, `Error`, `service Net` & `AssetNet`, `std.compress` gzip/deflate/zstd decompression, `PermissionPolicy` + audit log | None (`std` only) |
+| `pkg/dom` | `vixen.dom` | Flat `Arena` (`NodeId(u32)`), HTML5 RCDATA/RAWTEXT tokenizer, implicit closing, adoption agency, 100+ entities + `U+FFFD`, DOM mutations & `query_selector_all` | None (`std` only) |
+| `pkg/style` | `vixen.style` | CSS3 Selectors L4 (`:nth-child`, `:not`, `:is`, `:where`, `+`/`~`), `--var` inheritance, `calc()`/`clamp()`, `!important`, external sheets, `hsl()`/`#rrggbbaa`, flex/grid | None (`std` only) |
+| `pkg/layout` | `vixen.layout` | Pure `DisplayDoc` (`BlockId(u32)`), BFC vertical margin collapsing, Flexbox wrapping, aligned HTML tables, `ImageMeta`, find-in-page, `--dump text\|json` | None (`std` only) |
+| `pkg/js` | `vixen.js` | Bytecode compiler + stack VM, handle `Heap` (`ObjId`/`ArrId`/`EnvId`/`FnId`), lexical closures, zero-`unsafe` mark-sweep GC, ES arrays/strings/`Math`/`JSON`, DOM bridge | None (`std` only) |
+| `pkg/conformance` | `vixen.conformance` | 105-case spec scoreboard across WHATWG URL, HTML5, CSS3, and Test262/DOM (`--conformance`, `vixen://conformance`) | None (`std` only) |
+| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, external CSS loader, bookmarks, zoom, theme, find, `vixen://` pages), `fetch_url` (`needs { Net, Fs, Clock }`) | None (`std` only) |
+| `app/` | `vixen` | `LiveNet` (`pkg/http` + `pkg/brotli` + `pkg/cache` LRU), `LiveAssetNet` + `pkg/image` probing, `pkg/ui` GPU chrome, CLI (`--dump`, `--conformance`, `--js`), headless UI & stub HTTP tests | `ui`, `ui.app`, `http`, `brotli`, `image`, `cache` |
 
 ## Documentation
 

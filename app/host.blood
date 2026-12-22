@@ -7,15 +7,102 @@ priv fn format_http_error(err: http.ClientError) -> str {
     }
 }
 
-/// Live `vixen.cap.Net` layer backed by Blood's native `pkg/http` client.
-pub layer LiveNet: vixen.cap.Net needs { http.Client } {
-    fn get(url: vixen.cap.Url) -> vixen.cap.HttpResponse fails { vixen.cap.Error } {
-        let raw_url = url.to_string()
-        let base_req = http.ClientRequest.get(raw_url)
-            .with_max_response_bytes(8 * 1024 * 1024)
-        let req = (try base_req.with_header("User-Agent", "Vixen/0.2 (Blood; reading-first)")).ok()
-            ?? http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+/// Decompress HTTP response bytes supporting `br`, `gzip`, `x-gzip`, `deflate`, `zstd`, and `identity`.
+pub fn decode_http_body(
+    raw: [u8],
+    encoding: str,
+    max_out: u64,
+) -> Vec<u8> fails { vixen.cap.Error } {
+    let enc = vixen.cap.to_ascii_lower(encoding.trim())
+    if enc == "br" {
+        return try { brotli.decompress(raw, max_out)? } catch {
+            e => fail vixen.cap.Error.Network("brotli decode failed: ${std.text.show(e)}")
+        }
+    }
+    vixen.cap.decompress_body(raw, enc, max_out)?
+}
 
+/// Probe image header dimensions and format using Blood's pure `pkg/image`.
+pub fn probe_image_summary(raw: [u8]) -> Option<str> {
+    if image.probe(raw, image.Caps.default()) is .Some(hdr) {
+        return .Some("${std.text.show(hdr.format)} ${hdr.w}x${hdr.h}")
+    }
+    .None
+}
+
+priv fn build_get_request(raw_url: str, accept_encoding: bool) -> http.ClientRequest {
+    let base = http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+    let with_ua = (try base.with_header("User-Agent", "Vixen/0.3 (Blood; reading-first)")).ok()
+        ?? http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+    if !accept_encoding { return with_ua }
+    (try with_ua.with_header("Accept-Encoding", "gzip, deflate, br, zstd")).ok()
+        ?? http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+}
+
+priv struct HttpCacheState {
+    lru: cache.Lru<str, vixen.cap.HttpResponse>
+}
+
+priv fn make_cache_state(max_entries: u64) -> Option<HttpCacheState> {
+    let cap = if max_entries == 0 { 64 } else { max_entries }
+    match (try cache.Lru.new<str, vixen.cap.HttpResponse>(cap)).ok() {
+        .Some(lru) => .Some(HttpCacheState { lru })
+        .None => .None
+    }
+}
+
+priv fn cache_lookup(
+    store: std.sync.Shared<std.sync.Mutex<Option<HttpCacheState>>>,
+    key: str,
+) -> Option<vixen.cap.HttpResponse> {
+    std.sync.Shared.with_mutex<Option<HttpCacheState>, Option<vixen.cap.HttpResponse>>(
+        store,
+        { mut opt => {
+            let cur = std.mem.replace(mut opt, .None)
+            if move cur is .Some(st) {
+                let found = st.lru.get(key)
+                opt = .Some(move st)
+                found
+            } else {
+                .None
+            }
+        } },
+    )
+}
+
+priv fn cache_store(
+    store: std.sync.Shared<std.sync.Mutex<Option<HttpCacheState>>>,
+    key: str,
+    resp: vixen.cap.HttpResponse,
+) {
+    let _ = std.sync.Shared.with_mutex<Option<HttpCacheState>, bool>(
+        store,
+        { mut opt => {
+            let cur = std.mem.replace(mut opt, .None)
+            if move cur is .Some(st) {
+                let _ = st.lru.put(key.clone(), resp.clone())
+                opt = .Some(move st)
+                true
+            } else {
+                false
+            }
+        } },
+    )
+}
+
+/// Live `vixen.cap.Net` layer backed by `pkg/http`, `std.compress`, `pkg/brotli`, and `pkg/cache` LRU.
+pub layer LiveNet: vixen.cap.Net needs { http.Client } {
+    let store: std.sync.Shared<std.sync.Mutex<Option<HttpCacheState>>> =
+        std.sync.Shared.new_mutex<Option<HttpCacheState>>(make_cache_state(128))
+
+    fn get(url: vixen.cap.Url) -> vixen.cap.HttpResponse fails { vixen.cap.Error } {
+        let key = url.without_fragment()
+        if cache_lookup(store, key) is .Some(cached) {
+            return cached
+        }
+
+        let raw_url = url.to_string()
+        let req = build_get_request(raw_url, true)
         let redirects = http.RedirectConfig {
             max_redirects: 10u32
             strip_sensitive_cross_origin: true
@@ -31,13 +118,55 @@ pub layer LiveNet: vixen.cap.Net needs { http.Client } {
             (try vixen.cap.Url.parse(resp.url)).ok() ?? url.clone()
         }
         let content_type = resp.headers.get("content-type") ?? "text/html; charset=utf-8"
-        let body = std.text.from_utf8_lossy(resp.body.view_of())
+        let content_encoding = resp.headers.get("content-encoding") ?? ""
+        let cache_control = resp.headers.get("cache-control") ?? ""
+        let etag = resp.headers.get("etag") ?? ""
+        let decoded = decode_http_body(resp.body.view_of(), content_encoding, 16 * 1024 * 1024)?
+        let body = std.text.from_utf8_lossy(decoded.view_of())
 
-        vixen.cap.HttpResponse {
+        let result = vixen.cap.HttpResponse {
             final_url
             status: resp.status
             content_type
             body
+            content_encoding
+            cache_control
+            etag
+        }
+        let cc = vixen.cap.to_ascii_lower(result.cache_control)
+        if result.status >= 200 && result.status < 300 && !cc.contains("no-store") {
+            cache_store(store, key, result)
+        }
+        result
+    }
+}
+
+/// Live `vixen.cap.AssetNet` layer for binary resources (`<img>`, fonts, media).
+pub layer LiveAssetNet: vixen.cap.AssetNet needs { http.Client } {
+    fn get_bytes(url: vixen.cap.Url) -> vixen.cap.RawResponse fails { vixen.cap.Error } {
+        let raw_url = url.to_string()
+        let req = build_get_request(raw_url, false)
+        let redirects = http.RedirectConfig {
+            max_redirects: 10u32
+            strip_sensitive_cross_origin: true
+            allow_https_downgrade: false
+        }
+        let resp = try { http.execute_with_redirects(req, redirects)? } catch {
+            e => fail vixen.cap.Error.Network(format_http_error(e))
+        }
+        let final_url = if resp.url.is_empty() {
+            url.clone()
+        } else {
+            (try vixen.cap.Url.parse(resp.url)).ok() ?? url.clone()
+        }
+        let content_type = resp.headers.get("content-type") ?? "application/octet-stream"
+        let cache_control = resp.headers.get("cache-control") ?? ""
+        vixen.cap.RawResponse {
+            final_url
+            status: resp.status
+            content_type
+            body: move resp.body
+            cache_control
         }
     }
 }

@@ -9,6 +9,8 @@ pub struct PageMetrics {
     pub dom_nodes: u64 = 0
     pub layout_blocks: u64 = 0
     pub links: u64 = 0
+    pub stylesheets_loaded: u64 = 0
+    pub images_found: u64 = 0
     pub js_instructions: u64 = 0
     pub js_live_objects: u64 = 0
     pub js_reclaimed_objects: u64 = 0
@@ -22,6 +24,7 @@ pub struct TabState {
     pub url: vixen.cap.Url
     pub title: str
     pub raw_html: str
+    pub external_sheets: Vec<str> = []
     pub doc: vixen.layout.DisplayDoc
     pub metrics: PageMetrics
     pub history: Vec<vixen.cap.Url>
@@ -67,6 +70,7 @@ pub struct State {
 pub fn default_bookmarks() -> Vec<Bookmark> {
     [
         Bookmark { title: "Welcome", url: "vixen://welcome" }
+        Bookmark { title: "Conformance", url: "vixen://conformance" }
         Bookmark { title: "Blood Arch", url: "vixen://blood" }
         Bookmark { title: "JS Demo", url: "vixen://script-demo" }
         Bookmark { title: "About", url: "vixen://about" }
@@ -171,8 +175,9 @@ pub fn State.relayout_active(mut s: State) {
     let idx = s.active_tab
     let url = s.tabs[idx].url.clone()
     let html = s.tabs[idx].raw_html.clone()
+    let sheets = s.tabs[idx].external_sheets.clone()
     let load_ms = s.tabs[idx].metrics.load_ms
-    let built = run_pipeline(url, html, s.viewport_width, s.dark_mode, mut s.policy, load_ms)
+    let built = run_pipeline_with_sheets(url, html, sheets, s.viewport_width, s.dark_mode, mut s.policy, load_ms)
     s.tabs[idx].title = built.doc.title.clone()
     s.tabs[idx].doc = move built.doc
     s.tabs[idx].metrics = move built.metrics
@@ -185,11 +190,23 @@ pub fn State.commit_page(
     push_history: bool,
     load_ms: u64,
 ) {
-    let built = run_pipeline(url, html, s.viewport_width, s.dark_mode, mut s.policy, load_ms)
+    s.commit_page_with_sheets(url, move html, [], push_history, load_ms)
+}
+
+pub fn State.commit_page_with_sheets(
+    mut s: State,
+    url: vixen.cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    push_history: bool,
+    load_ms: u64,
+) {
+    let built = run_pipeline_with_sheets(url, html, external_sheets, s.viewport_width, s.dark_mode, mut s.policy, load_ms)
     let idx = s.active_tab
     s.tabs[idx].title = built.doc.title.clone()
     s.tabs[idx].url = url.clone()
     s.tabs[idx].raw_html = move html
+    s.tabs[idx].external_sheets = move external_sheets
     s.tabs[idx].doc = move built.doc
     s.tabs[idx].metrics = move built.metrics
     s.tabs[idx].loading = false
@@ -316,6 +333,30 @@ pub fn fetch_url(
     fail vixen.cap.Error.UnsupportedScheme(url.scheme.clone())
 }
 
+/// Fetch up to 8 external `<link rel="stylesheet">` stylesheets referenced by `html`.
+priv fn fetch_external_stylesheets(
+    base_url: vixen.cap.Url,
+    html: str,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> Vec<str> needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    let probe = vixen.dom.parse_html(html)
+    let hrefs = probe.stylesheet_links()
+    let sheets: Vec<str> = []
+    let limit = std.num.min(hrefs.len(), 8)
+    for i in 0..limit {
+        let raw_href = hrefs[i]
+        if (try base_url.resolve(raw_href)).ok() is .Some(css_url) {
+            let fetched = try fetch_url(css_url, mut policy)
+            if move fetched is .Ok(css_resp) {
+                if css_resp.status >= 200 && css_resp.status < 300 && !css_resp.body.is_empty() {
+                    sheets.push(move css_resp.body)
+                }
+            }
+        }
+    }
+    sheets
+}
+
 /// Navigate the active tab end-to-end using explicit Blood capabilities.
 pub fn State.navigate(
     mut s: State,
@@ -325,15 +366,29 @@ pub fn State.navigate(
     let url = resolve_omnibox(input)?
     let start_ms = std.sys.Clock.now() / 1_000_000
     let resp = fetch_url(url, mut s.policy)?
+    let external_sheets = fetch_external_stylesheets(resp.final_url, resp.body, mut s.policy)
     let end_ms = std.sys.Clock.now() / 1_000_000
     let elapsed = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
-    s.commit_page(resp.final_url, move resp.body, push_history, elapsed)
+    s.commit_page_with_sheets(resp.final_url, move resp.body, move external_sheets, push_history, elapsed)
 }
 
 /// Execute the full pure page pipeline: `HTML -> Arena -> Vm -> Tree -> DisplayDoc`.
 pub fn run_pipeline(
     url: vixen.cap.Url,
     html: str,
+    viewport_width: f32,
+    dark_mode: bool,
+    mut policy: vixen.cap.PermissionPolicy,
+    load_ms: u64,
+) -> PipelineResult {
+    run_pipeline_with_sheets(url, html, [], viewport_width, dark_mode, mut policy, load_ms)
+}
+
+/// Execute the full pure page pipeline with fetched external CSS stylesheets.
+pub fn run_pipeline_with_sheets(
+    url: vixen.cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
     viewport_width: f32,
     dark_mode: bool,
     mut policy: vixen.cap.PermissionPolicy,
@@ -351,13 +406,15 @@ pub fn run_pipeline(
     }
 
     let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
-    let styles = vixen.style.resolve_styles(dom, palette)
+    let styles = vixen.style.resolve_styles_with_sheets(dom, external_sheets, palette)
     let doc = vixen.layout.build_display_doc(dom, styles, url, viewport_width)
 
     let metrics = PageMetrics {
         dom_nodes: doc.dom_nodes
         layout_blocks: doc.blocks.len()
         links: doc.links.len()
+        stylesheets_loaded: external_sheets.len()
+        images_found: doc.images.len()
         js_instructions: js_report.instructions
         js_live_objects: js_report.gc_stats.live_objects
         js_reclaimed_objects: js_report.gc_stats.reclaimed_objects

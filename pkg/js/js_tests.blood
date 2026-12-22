@@ -1,5 +1,14 @@
 namespace vixen.js
 
+priv fn eval_display(source: str) -> str {
+    let vm = Vm.new()
+    let res = try vm.eval_standalone(source)
+    match move res {
+        .Ok(val) => val.to_display(vm.heap)
+        .Err(e) => "ERROR: ${e.message()}"
+    }
+}
+
 test "mutates arena dom and collects unreachable handle objects" {
     let html = """
         <html><head><title>Before</title></head><body>
@@ -28,4 +37,860 @@ test "mutates arena dom and collects unreachable handle objects" {
     assert report.console_logs.len() == 1
     assert report.console_logs[0] == "done Updated #42"
     assert report.gc_stats.reclaimed_objects == 1
+}
+
+test "bytecode compiler emits chunks and enforces fuel budget" {
+    let vm = Vm.new()
+    let res = try vm.eval_standalone("let a = 6; let b = 7; a * b;")
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "42"
+    assert vm.chunks.len() == 1
+    assert !vm.chunks[0].ops.is_empty()
+    assert vm.instructions > 0
+
+    let vm2 = Vm.new()
+    vm2.max_instructions = 200
+    let loop_res = try vm2.eval_standalone("try { while (true) {} } catch (e) { 99; }")
+    assert loop_res == .Err(.FuelExhausted)
+}
+
+test "closures capture and mutate outer lexical bindings" {
+    let src = """
+        function makeCounter(start) {
+            let n = start;
+            return function() {
+                n += 1;
+                return n;
+            };
+        }
+        let c1 = makeCounter(10);
+        let c2 = makeCounter(100);
+        let r1 = c1();
+        let r2 = c1();
+        let r3 = c2();
+        let r4 = c1();
+        "" + r1 + "," + r2 + "," + r3 + "," + r4;
+        """
+    assert eval_display(src) == "11,12,101,13"
+
+    let nested = """
+        function outer(a) {
+            let b = a * 2;
+            return function(c) {
+                return () => {
+                    b += c;
+                    return a + b;
+                };
+            };
+        }
+        let f = outer(5)(3);
+        let x = f();
+        let y = f();
+        "" + x + ":" + y;
+        """
+    assert eval_display(nested) == "18:21"
+}
+
+test "function expressions, named recursion, arrows, and hoisting" {
+    let src = """
+        let hoisted = add(10, 5);
+        function add(a, b) { return a + b; }
+
+        let dbl = function(x) { return x * 2; };
+        let fact = function f(n) { return n <= 1 ? 1 : n * f(n - 1); };
+        let fref = fact;
+        fact = null;
+
+        let inc = (x) => x + 1;
+        let mul2 = x => x * 2;
+        let sumBlock = (a, b) => { let s = a + b; return s; };
+        let zeroArg = () => 7;
+        let curried = a => b => a * 10 + b;
+
+        [hoisted, dbl(4), fref(5), inc(9), mul2(6), sumBlock(3, 4), zeroArg(), curried(4)(2)].join(",");
+        """
+    assert eval_display(src) == "15,8,120,10,12,7,7,42"
+}
+
+test "recursion and mutual recursion" {
+    let src = """
+        function fib(n) {
+            if (n <= 1) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        function isEven(n) {
+            if (n === 0) return true;
+            return isOdd(n - 1);
+        }
+        function isOdd(n) {
+            if (n === 0) return false;
+            return isEven(n - 1);
+        }
+        "" + fib(12) + ":" + isEven(10) + ":" + isOdd(9) + ":" + isEven(7);
+        """
+    assert eval_display(src) == "144:true:true:false"
+}
+
+test "for loop per-iteration let closure capture vs var" {
+    let src = """
+        let letFns = [];
+        for (let i = 0; i < 4; i++) {
+            letFns.push(() => i);
+        }
+        let varFns = [];
+        for (var j = 0; j < 4; j++) {
+            varFns.push(() => j);
+        }
+        let a = letFns.map(f => f()).join(",");
+        let b = varFns.map(f => f()).join(",");
+        a + "|" + b;
+        """
+    assert eval_display(src) == "0,1,2,3|4,4,4,4"
+}
+
+test "for loop break, continue, empty clauses, and block unwinding" {
+    let src = """
+        let outer = 99;
+        let kept = [];
+        for (let i = 0; i < 10; i++) {
+            let outer = i * 10;
+            if (i % 2 === 0) {
+                let inner = 1;
+                continue;
+            }
+            if (i > 7) {
+                let inner = 2;
+                break;
+            }
+            kept.push(outer);
+        }
+        let k = 0;
+        for (;;) {
+            k++;
+            if (k === 5) break;
+        }
+        kept.join(",") + "|" + outer + "|" + k;
+        """
+    assert eval_display(src) == "10,30,50,70|99|5"
+}
+
+test "while and do-while loops with break and continue" {
+    let src = """
+        let ran = 0;
+        do {
+            ran += 1;
+        } while (false);
+
+        let sum = 0;
+        let i = 0;
+        do {
+            i++;
+            if (i === 3) continue;
+            if (i === 6) break;
+            sum += i;
+        } while (i < 10);
+
+        let pairs = 0;
+        let x = 0;
+        while (x < 3) {
+            let y = 0;
+            while (y < 5) {
+                if (y === 2) break;
+                pairs++;
+                y++;
+            }
+            x++;
+        }
+        "" + ran + ":" + sum + ":" + pairs;
+        """
+    assert eval_display(src) == "1:12:6"
+}
+
+test "try, catch, finally, and throw across call frames" {
+    let src = """
+        let trace = [];
+        function explode(msg) {
+            throw msg;
+        }
+        try {
+            trace.push("a");
+            explode("boom");
+            trace.push("unreachable");
+        } catch (e) {
+            trace.push("caught:" + e);
+        } finally {
+            trace.push("fin1");
+        }
+
+        try {
+            [1, 2, 3].map(x => {
+                if (x === 2) throw x * 10;
+                return x;
+            });
+        } catch (e) {
+            trace.push("map:" + e);
+        }
+
+        try {
+            try {
+                throw "inner";
+            } finally {
+                trace.push("fin2");
+            }
+        } catch (e) {
+            trace.push("re:" + e);
+        }
+
+        trace.join("|");
+        """
+    assert eval_display(src) == "a|caught:boom|fin1|map:20|fin2|re:inner"
+}
+
+test "break and continue unwind active try blocks inside loops" {
+    let src = """
+        let sum = 0;
+        for (let i = 0; i < 6; i++) {
+            try {
+                if (i === 2) continue;
+                if (i === 5) break;
+                sum += i;
+            } catch (e) {
+                sum += 1000;
+            }
+        }
+        let uncaught = false;
+        try {
+            throw "after";
+        } catch (e) {
+            uncaught = e === "after";
+        }
+        "" + sum + ":" + uncaught;
+        """
+    assert eval_display(src) == "8:true"
+}
+
+test "uncaught throw surfaces as Runtime error" {
+    let vm = Vm.new()
+    let res = try vm.eval_standalone("throw 'kaboom';")
+    assert res is .Err(.Runtime(_))
+}
+
+test "ternary operator and short-circuit logical operators" {
+    let src = """
+        let calls = 0;
+        function bump(v) { calls++; return v; }
+        let a = false && bump(1);
+        let b = true || bump(2);
+        let c = 0 || "fallback";
+        let d = "ok" && 42;
+        let score = 75;
+        let grade = score >= 90 ? "A" : score >= 70 ? "B" : "C";
+        let side = 0;
+        true ? (side = 10) : (side = 20);
+        "" + a + "|" + b + "|" + c + "|" + d + "|" + grade + "|" + side + "|" + calls;
+        """
+    assert eval_display(src) == "false|true|fallback|42|B|10|0"
+}
+
+test "strict equality === and !== vs loose equality == and !=" {
+    let src = """
+        let o = { a: 1 };
+        let checks = [
+            1 === 1,
+            1 === "1",
+            1 == "1",
+            1 !== "1",
+            1 != "1",
+            null === undefined,
+            null == undefined,
+            0 === false,
+            0 == false,
+            "" == 0,
+            null == 0,
+            NaN === NaN,
+            NaN !== NaN,
+            o === o,
+            {} === {},
+            [1] === [1]
+        ];
+        checks.join(",");
+        """
+    assert eval_display(src) == "true,false,true,true,false,false,true,false,true,true,false,false,true,true,false,false"
+}
+
+test "typeof operator across all value types" {
+    let src = """
+        let f = () => 1;
+        [
+            typeof undefined,
+            typeof neverDeclaredVar,
+            typeof null,
+            typeof true,
+            typeof 42,
+            typeof "abc",
+            typeof {},
+            typeof [1, 2],
+            typeof f,
+            typeof Math.floor,
+            typeof parseInt
+        ].join(",");
+        """
+    assert eval_display(src) == "undefined,undefined,object,boolean,number,string,object,object,function,function,function"
+}
+
+test "compound assignments and prefix/postfix updates" {
+    let src = """
+        let x = 10;
+        x += 5;
+        x -= 3;
+        x *= 2;
+        x /= 4;
+        x %= 4;
+
+        let a = 5;
+        let preInc = ++a;
+        let postInc = a++;
+        let preDec = --a;
+        let postDec = a--;
+
+        let obj = { n: 10 };
+        obj.n += 5;
+        let opost = obj.n++;
+        let opre = ++obj.n;
+
+        let idxCalls = 0;
+        function idx() { idxCalls++; return 1; }
+        let arr = [10, 20, 30];
+        arr[idx()] += 7;
+        let apost = arr[1]++;
+        let apre = --arr[0];
+
+        [x, preInc, postInc, preDec, postDec, a, opost, opre, obj.n, idxCalls, apost, arr[1], apre].join(",");
+        """
+    assert eval_display(src) == "2,6,6,6,6,5,15,17,17,1,27,28,9"
+}
+
+test "array literals, indexing, growth, push, pop, and Array.isArray" {
+    let src = """
+        let a = [10, 20, 30];
+        let pLen = a.push(40, 50);
+        let popped = a.pop();
+        a[6] = 99;
+        let hole = typeof a[5];
+        let lenAfterGrow = a.length;
+        a.length = 2;
+        let emptyPop = [].pop();
+        [
+            pLen,
+            popped,
+            hole,
+            lenAfterGrow,
+            a.join("-"),
+            typeof emptyPop,
+            Array.isArray(a),
+            Array.isArray({}),
+            Array.isArray("abc")
+        ].join("|");
+        """
+    assert eval_display(src) == "5|50|undefined|7|10-20|undefined|true|false|false"
+}
+
+test "array join, slice, indexOf, and includes" {
+    let src = """
+        let a = [10, 20, 30, 40, 50];
+        let s1 = a.slice(1, 4).join(",");
+        let s2 = a.slice(-2).join(",");
+        let s3 = a.slice(1, -1).join(",");
+        let sparse = [1, null, undefined, 2].join(",");
+        let mixed = [1, "2", NaN, 2];
+        [
+            s1,
+            s2,
+            s3,
+            sparse,
+            mixed.indexOf("2"),
+            mixed.indexOf(2),
+            mixed.indexOf(NaN),
+            mixed.includes(NaN),
+            mixed.includes(99)
+        ].join("|");
+        """
+    assert eval_display(src) == "20,30,40|40,50|20,30,40|1,,,2|1|3|-1|true|false"
+}
+
+test "array map, filter, reduce, forEach, and native callbacks" {
+    let src = """
+        let nums = [1, 2, 3, 4, 5];
+        let pipeline = nums
+            .filter(x => x % 2 === 1)
+            .map((x, idx) => x * x + idx)
+            .reduce((acc, x) => acc + x, 0);
+        let noInit = [10, 20, 30].reduce((a, b) => a + b);
+        let side = 0;
+        nums.forEach((v, i) => { side += v * i; });
+
+        let absMapped = [-1, 2, -3].map(Math.abs).join(",");
+        let truthy = [0, 1, "", "hi", null, false, true].filter(Boolean).join(",");
+
+        let emptyReduceThrew = false;
+        try {
+            [].reduce((a, b) => a + b);
+        } catch (e) {
+            emptyReduceThrew = true;
+        }
+        [pipeline, noInit, side, absMapped, truthy, emptyReduceThrew].join("|");
+        """
+    assert eval_display(src) == "38|60|40|1,2,3|1,hi,true|true"
+}
+
+test "string length, indexing, slice, and substring" {
+    let src = """
+        let s = "JavaScript";
+        [
+            s.length,
+            s[0],
+            s[4],
+            typeof s[99],
+            s.slice(0, 4),
+            s.slice(-6),
+            s.slice(4, -2),
+            s.slice(5, 2),
+            s.substring(0, 4),
+            s.substring(4, 0),
+            s.substring(-3, 4)
+        ].join("|");
+        """
+    assert eval_display(src) == "10|J|S|undefined|Java|Script|Scri||Java|Java|Java"
+}
+
+test "string indexOf, includes, startsWith, endsWith" {
+    let src = """
+        let s = "hello world hello";
+        [
+            s.indexOf("world"),
+            s.indexOf("hello", 1),
+            s.indexOf("missing"),
+            s.indexOf("", 5),
+            s.includes("world"),
+            s.includes("world", 7),
+            s.startsWith("hello"),
+            s.startsWith("world", 6),
+            s.endsWith("hello"),
+            s.endsWith("world", 11)
+        ].join(",");
+        """
+    assert eval_display(src) == "6,12,-1,5,true,false,true,true,true,true"
+}
+
+test "string split, trim, toLowerCase, toUpperCase, replace" {
+    let src = """
+        let parts = "a,b,c".split(",");
+        let chars = "xy".split("");
+        let lim = "1:2:3:4".split(":", 2);
+        let noSep = "abc".split();
+        [
+            parts.join("-"),
+            chars.join("+"),
+            lim.join("/"),
+            noSep.length,
+            "  hello \\t\\n ".trim(),
+            "AbCd".toLowerCase(),
+            "AbCd".toUpperCase(),
+            "foo bar foo".replace("foo", "baz"),
+            "foo bar foo".replaceAll("foo", "baz")
+        ].join("|");
+        """
+    assert eval_display(src) == "a-b-c|x+y|1/2|1|hello|abcd|ABCD|baz bar foo|baz bar baz"
+}
+
+test "object methods with this, computed keys, and Object.keys" {
+    let src = """
+        let x = 10;
+        let obj = {
+            x,
+            y: 20,
+            sum() { return this.x + this.y; },
+            makeAdder() { return (d) => this.x + d; }
+        };
+        let key = "dyn";
+        obj[key] = 5;
+        let keys = Object.keys({ z: 1, a: 2, m: 3 }).join(",");
+        let arrKeys = Object.keys(["p", "q"]).join(",");
+        [obj.sum(), obj.makeAdder()(7), obj["dyn"], keys, arrKeys].join("|");
+        """
+    assert eval_display(src) == "30|17|5|z,a,m|0,1"
+}
+
+test "Math constants and functions" {
+    let src = """
+        let piOk = Math.PI > 3.14159 && Math.PI < 3.1416;
+        [
+            piOk,
+            Math.floor(3.9),
+            Math.floor(-1.2),
+            Math.ceil(3.1),
+            Math.ceil(-1.8),
+            Math.round(2.5),
+            Math.round(2.4),
+            Math.round(-0.5) === 0,
+            Math.abs(-7.5),
+            Math.min(3, -2, 5),
+            Math.max(3, -2, 5),
+            Math.min() === Infinity,
+            Math.max() === -Infinity,
+            Math.sqrt(81),
+            Math.pow(2, 10),
+            Math.pow(NaN, 0)
+        ].join(",");
+        """
+    assert eval_display(src) == "true,3,-2,4,-1,3,2,true,7.5,-2,5,true,true,9,1024,1"
+}
+
+test "JSON.stringify handles nested structures, omissions, and cycles" {
+    let src = """
+        let obj = {
+            n: 42,
+            ok: true,
+            nil: null,
+            skip: undefined,
+            fn: () => 1,
+            arr: [1, undefined, NaN, "a\\n\\"b\\""]
+        };
+        let s = JSON.stringify(obj);
+        let topUndef = typeof JSON.stringify(undefined);
+        let cyc = {};
+        cyc.self = cyc;
+        let cycThrew = false;
+        try {
+            JSON.stringify(cyc);
+        } catch (e) {
+            cycThrew = e.name === "TypeError";
+        }
+        s + "|" + topUndef + "|" + cycThrew;
+        """
+    assert eval_display(src) == "{\"n\":42,\"ok\":true,\"nil\":null,\"arr\":[1,null,null,\"a\\n\\\"b\\\"\"]}|undefined|true"
+}
+
+test "JSON.parse parses valid JSON and throws SyntaxError on invalid input" {
+    let src = """
+        let parsed = JSON.parse("{\\"name\\":\\"vixen\\",\\"nums\\":[1,-2.5,1e2],\\"ok\\":true,\\"nil\\":null,\\"u\\":\\"\\\\u0041\\"}");
+        let summary = [parsed.name, parsed.nums.length, parsed.nums[1], parsed.nums[2], parsed.ok, parsed.nil === null, parsed.u].join(",");
+        let bad = ["{bad}", "[1,]", "01", "1 2", "\\"unterminated"];
+        let errs = 0;
+        for (let i = 0; i < bad.length; i++) {
+            try {
+                JSON.parse(bad[i]);
+            } catch (e) {
+                if (e.name === "SyntaxError") errs++;
+            }
+        }
+        summary + "|" + errs;
+        """
+    assert eval_display(src) == "vixen,3,-2.5,100,true,true,A|5"
+}
+
+test "global parseInt, parseFloat, Number, String, Boolean" {
+    let src = """
+        [
+            parseInt("42px"),
+            parseInt("  -0x1f"),
+            parseInt("ff", 16),
+            parseInt("1010", 2),
+            isNaN(parseInt("10", 1)),
+            isNaN(parseInt("abc")),
+            parseFloat("3.14em"),
+            parseFloat(" -2.5e2foo"),
+            parseFloat("Infinity") === Infinity,
+            isNaN(parseFloat("nope")),
+            Number(""),
+            Number("0x10"),
+            Number(true),
+            Number(null),
+            isNaN(Number(undefined)),
+            String(123),
+            String(null),
+            Boolean(0),
+            Boolean(""),
+            Boolean(NaN),
+            Boolean([]),
+            Boolean("0")
+        ].join(",");
+        """
+    assert eval_display(src) == "42,-31,255,10,true,true,3.14,-250,true,true,0,16,1,0,true,123,null,false,false,false,true,true"
+}
+
+test "DOM bridge: querySelectorAll, createElement, appendChild, tagName, id" {
+    let html = """
+        <html><head><title>List</title></head><body>
+            <ul id="items">
+                <li class="item">One</li>
+                <li class="item">Two</li>
+            </ul>
+            <script>
+                let before = document.querySelectorAll("li.item");
+                let list = document.getElementById("items");
+                let li = document.createElement("li");
+                li.id = "third";
+                li.setAttribute("class", "item");
+                li.textContent = "Three";
+                let appended = list.appendChild(li);
+                let after = document.querySelectorAll("li.item");
+                let texts = after.map(el => el.textContent).join(",");
+                console.log(
+                    Array.isArray(before),
+                    before.length,
+                    after.length,
+                    appended.tagName,
+                    appended.id,
+                    list.tagName,
+                    texts
+                );
+            </script>
+        </body></html>
+        """
+    let dom = vixen.dom.parse_html(html)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true 2 3 LI third UL One,Two,Three"
+    let .Some(third) = dom.get_element_by_id("third") else {
+        assert false
+        return
+    }
+    assert dom.text_content(third) == "Three"
+    assert dom.get_element_attr(third, "class") == .Some("item")
+}
+
+test "DOM bridge: querySelector, getAttribute, setAttribute, document.title" {
+    let html = """
+        <html><head><title>Old</title></head><body>
+            <div id="box" data-role="card">Hi</div>
+            <script>
+                let box = document.querySelector("#box");
+                let r1 = box.getAttribute("data-role");
+                let r2 = box.getAttribute("missing");
+                box.setAttribute("data-state", "active");
+                let r3 = box.getAttribute("data-state");
+                let t0 = document.title;
+                document.title = "New";
+                console.log(r1, r2 === null, r3, t0, document.title, box.tagName, box.id);
+            </script>
+        </body></html>
+        """
+    let dom = vixen.dom.parse_html(html)
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "card true active Old New DIV box"
+}
+
+test "GC reclaims unreachable cyclic objects and arrays while keeping live graphs" {
+    let vm = Vm.new()
+    let _ = try { vm.eval_standalone("""
+        let live = { tag: "keep", list: [10, 20, 30] };
+        let a = { name: "deadA" };
+        let b = { name: "deadB", ref: a };
+        a.ref = b;
+        let deadArr = [a, b];
+        a = null;
+        b = null;
+        deadArr = null;
+    """)? } catch {
+        _ => {
+            assert false
+            Value.Undefined
+        }
+    }
+    let stats = vm.collect_garbage()
+    assert stats.reclaimed_objects == 3
+    assert stats.reclaimed_arrays == 1
+    assert stats.live_arrays == 1
+
+    let check = try vm.eval_standalone("live.tag + ':' + live.list.join(',')")
+    let .Ok(val) = move check else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "keep:10,20,30"
+}
+
+test "GC traces closure envs and reclaims dead closures and their captured heaps" {
+    let vm = Vm.new()
+    let _ = try { vm.eval_standalone("""
+        function makeKeeper(label) {
+            let box = { label: label, nums: [1, 2] };
+            return () => {
+                box.nums.push(box.nums.length + 1);
+                return box.label + ":" + box.nums.join(",");
+            };
+        }
+        let liveFn = makeKeeper("ok");
+        let deadFn = makeKeeper("gone");
+        deadFn = null;
+    """)? } catch {
+        _ => {
+            assert false
+            Value.Undefined
+        }
+    }
+    let stats = vm.collect_garbage()
+    assert stats.reclaimed_objects == 2
+    assert stats.reclaimed_arrays == 1
+    assert stats.reclaimed_envs >= 1
+    assert stats.live_arrays == 1
+
+    let after = try vm.eval_standalone("liveFn()")
+    let .Ok(val) = move after else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "ok:1,2,3"
+}
+
+test "Heap.collect_garbage directly traces Function -> Env parent chain -> Object and Array" {
+    let h = Heap.new()
+    let parent_env = h.alloc_env(.None)
+    let child_env = h.alloc_env(.Some(parent_env))
+    let live_obj = h.alloc_object()
+    let live_arr = h.alloc_array_with([.Number(7.0)])
+    h.set_prop(live_obj, "arr", .Array(live_arr))
+    h.env_define(parent_env, "kept", .Object(live_obj))
+
+    let dead_env = h.alloc_env(.None)
+    let dead_obj = h.alloc_object()
+    let dead_arr = h.alloc_array_with([.Number(9.0)])
+    h.env_define(dead_env, "drop", .Object(dead_obj))
+    h.env_define(dead_env, "dropArr", .Array(dead_arr))
+
+    let live_fn = h.alloc_closure([], 0, .Some(child_env), "live")
+    let _ = h.alloc_closure([], 0, .Some(dead_env), "dead")
+
+    let stats = h.collect_garbage([.Function(live_fn)])
+    assert stats.live_objects == 2
+    assert stats.reclaimed_objects == 2
+    assert stats.live_arrays == 1
+    assert stats.reclaimed_arrays == 1
+    assert stats.live_envs == 2
+    assert stats.reclaimed_envs == 1
+    assert stats.functions == 1
+}
+
+test "GC reuses reclaimed handle slots without unbounded growth" {
+    let vm = Vm.new()
+    for _ in 0..4 {
+        let _ = try { vm.eval_standalone("let tmp = { a: [1, 2, 3] }; tmp = null;")? } catch {
+            _ => {
+                assert false
+                Value.Undefined
+            }
+        }
+        let s = vm.collect_garbage()
+        assert s.reclaimed_objects == 2
+        assert s.reclaimed_arrays == 1
+    }
+    assert vm.heap.arrays.len() == 1
+}
+
+test "template literals and string escapes" {
+    let src = """
+        let a = 6;
+        let b = 7;
+        let msg = `ans=$${a * b}, hex=\\u0041, ok=$${a < b}`;
+        msg;
+        """
+    assert eval_display(src) == "ans=42, hex=A, ok=true"
+}
+
+test "infinite recursion throws catchable RangeError" {
+    let src = """
+        function dive(n) { return dive(n + 1); }
+        let caught = "";
+        try {
+            dive(0);
+        } catch (e) {
+            caught = e.name;
+        }
+        caught;
+        """
+    assert eval_display(src) == "RangeError"
+}
+
+test "syntax errors reject malformed programs" {
+    let cases = [
+        "let = 5;",
+        "break;",
+        "continue;",
+        "\"unterminated",
+        "try { 1; }",
+    ]
+    for src in cases {
+        let vm = Vm.new()
+        let res = try vm.eval_standalone(src)
+        assert res is .Err(.Syntax(_))
+    }
+}
+
+test "multiple eval calls share global environment across GC" {
+    let vm = Vm.new()
+    let r1 = try vm.eval_standalone("let base = 10; function bump(x) { return base + x; }")
+    assert r1.is_ok()
+    let _ = vm.collect_garbage()
+    let r2 = try vm.eval_standalone("base = 20; bump(22);")
+    let .Ok(val) = move r2 else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.heap) == "42"
+}
+
+test "string comparison, NaN ordering, and unary plus coercion" {
+    let src = """
+        [
+            "apple" < "banana",
+            "b" > "a",
+            "a" <= "a",
+            NaN < 1,
+            NaN > 1,
+            NaN <= NaN,
+            +"42.5",
+            +"",
+            +true,
+            +false,
+            -false === 0
+        ].join(",");
+        """
+    assert eval_display(src) == "true,true,true,false,false,false,42.5,0,1,0,true"
+}
+
+test "leading-dot decimals, Number static helpers, and for-let body mutation" {
+    let src = """
+        let half = .5;
+        let p = parseFloat(".25");
+        let n = Number(".75");
+        let oct = parseInt("08");
+        let visited = [];
+        for (let i = 0; i < 6; i++) {
+            visited.push(i);
+            if (i === 1) i = 3;
+        }
+        [
+            half,
+            p,
+            n,
+            oct,
+            Number.isNaN(NaN),
+            Number.isNaN("NaN"),
+            Number.isFinite(42),
+            Number.isFinite(Infinity),
+            Number.isInteger(5),
+            Number.isInteger(5.5),
+            visited.join(",")
+        ].join("|");
+        """
+    assert eval_display(src) == "0.5|0.25|0.75|8|true|false|true|false|true|false|0,1,4,5"
 }
