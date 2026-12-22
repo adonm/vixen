@@ -1,96 +1,70 @@
-# Porting Target: Rust (Rune) → Blood
+# Rust (Rune) → 100% Blood Migration Record
 
-This document defines the exact target architecture and migration plan for porting Vixen completely into **[Blood](https://github.com/anomalyco/blood)** (`blood-lang.org`) once the Blood compiler and standard library ship.
+This document records the completed translation of Vixen from the initial Rust + Rune prototype (preserved at git tag `archive/rust-rune-prototype`) to a **100% native [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) workspace** with zero Rust remaining on `main`.
 
 ---
 
-## 1. Why Blood Is an Ideal Browser Language
+## 1. Completed Package-by-Package Translation
 
-Browsers suffer from four chronic engineering problems that Blood directly addresses:
-
-| Browser pain point | Blood primitive | How Vixen uses it |
+| Earlier Rust crate (`archive/rust-rune-prototype`) | Blood package (`main`) | Blood mechanisms used |
 |---|---|---|
-| Memory corruption in parsers & DOM | **Zero `unsafe`**, value semantics, lexical ownership | Flat arenas + `u32` handles eliminate pointer graphs and UAF bugs |
-| Ambient authority / sandbox escapes | **Typed effects (`needs` / `fails`)** | Network, disk, storage, clipboard, and scripting become explicit capabilities; site permission prompts are effect handlers |
-| Slow incremental rebuilds & WPT loops | **Definition-addressed SQLite store** | Changing one CSS rule or DOM parser function re-checks and re-runs only affected WPT definitions in milliseconds |
-| GC pauses & bloated runtimes | **No GC, predictable native binaries** | DOM/layout run in scoped `Arena`s; only page JS uses a bounded, safe handle-table collector |
+| `crates/vixen-cap` | `pkg/cap` (`vixen.cap`) | `pub service Net`, `pub layer Net.Offline`, `fails { Error }`, `PermissionPolicy` + bounded audit log |
+| `crates/vixen-dom` | `pkg/dom` (`vixen.dom`) | Flat `Arena { nodes: Vec<Node> }`, `@derive(Copy)` `NodeId(u32)`, zero RC, zero cycles |
+| `crates/vixen-style` | `pkg/style` (`vixen.style`) | Pure CSS parser + specificity cascade returning parallel `Tree { styles: Vec<ComputedStyle> }` |
+| `crates/vixen-layout` | `pkg/layout` (`vixen.layout`) | Pure `DisplayDoc` (`BlockId(u32)`), block/flex geometry, `--dump text` & `--dump json` |
+| `crates/vixen-js` | `pkg/js` (`vixen.js`) | Flat `Heap` (`StrId`/`ObjId`/`FnId`), flat `AstArena` (`ExprId`/`StmtId`), `@derive(Copy)` `Value`, zero-`unsafe` mark-sweep GC |
+| `crates/vixen-browser` | `pkg/browser` (`vixen.browser`) | Pure `State` + `fetch_url(...) needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error }`; offline tests via `provide { Net.Offline, std.sys.MemFs, std.sys.Clock.Fixed }` |
+| `apps/vixen` (Rune + `ureq`) | `app/` (`vixen`) | Native Blood `pkg/ui` + `pkg/ui/app` (`ui.app.run`) GPU desktop shell, `LiveNet` over Blood `pkg/http` (`http.ClientFetch` + `http.DnsLookup`), headless `ui.Window.headless` & `http.Client.Stub` tests |
 
 ---
 
-## 2. Crate-by-Crate Translation Map
+## 2. Measured Outcomes (Rust+Rune vs. 100% Blood)
 
-Because all six core Vixen crates have **zero external dependencies**, `#![forbid(unsafe_code)]`, and no cyclic pointers, each Rust crate maps directly to a Blood module namespace:
+Measured on Linux `x86_64` (Fedora Bluefin, Blood `v0.0.19`, Clang/LLD `23.1.8`):
 
-| Rust crate (today) | Blood module target | Data & effect mapping |
+| Metric | Rust + Rune prototype | 100% Blood port |
 |---|---|---|
-| `vixen-cap` | `vixen::cap` | `NetCap` → `effect Net`, `FsCap` → `effect Fs`, `ClockCap` → `effect Clock`, `StorageCap` → `effect Storage`, `CapError` → `fails CapError`. `PermissionPolicy` becomes a composable effect handler wrapping tab execution. |
-| `vixen-dom` | `vixen::dom` | `DomArena` → value struct backed by `needs Arena`; `NodeId(u32)` stays a 32-bit value handle; `parse_html(bytes) -> DomArena needs Arena`. |
-| `vixen-style` | `vixen::style` | `parse_stylesheet` and `resolve_styles` are pure functions returning a flat `StyleTree` array parallel to `DomArena`. |
-| `vixen-layout` | `vixen::layout` | Pure `build_display_doc(dom, styles, url, width) -> DisplayDoc needs Arena`. Replace/extend `solve_block_geometry` with a Blood port of iterative SoA Flex/Grid layout (modeled on `rune-layout` / `taffy`). |
-| `vixen-js` | `vixen::js` | Nova-style `JsHeap` (flat typed arrays of strings/objects/functions indexed by `u32` handles) + bytecode VM + safe index mark-sweep GC. Zero raw pointers, zero `unsafe`. |
-| `vixen-browser` | `vixen::browser` | Pure `BrowserState` transitions (`step(state, event) -> (state, effects)`), using Blood `needs` effects for navigation, storage, and permissions. |
-| `apps/vixen` | `vixen::host` | **Stage 1:** Keep thin Rune GPU shell calling into Blood staticlib over a flat command buffer. **Stage 2:** Pure Blood GPU/window capability shell emitting Metal/Vulkan/DX12 draw lists directly. |
+| Stripped binary size | ~25 MB | **3.06 MB (2.91 MiB / 3,055,904 B)** |
+| Dynamic libraries (`ldd`) | `libc`, `libm`, `libgcc_s` | **`libc.so.6`, `libm.so.6` only** |
+| Engine external dependencies | 0 (`crates/*`) | **0 (`pkg/*`)** |
+| Engine `unsafe` / FFI | 0 (`forbid(unsafe_code)`) | **0 (`pkg/*`; FFI isolated to `app/` UI host)** |
+| Lint status | `clippy -D warnings` clean | **`blood lint pkg app`: 0 findings** |
+| Test suite | Offline + headless Rune tests | **12/12 native Blood tests** (engine + offline `http.Client.Stub` + headless `ui.Window.headless`) |
 
 ---
 
-## 3. Target Blood Idioms (Conceptual Translation)
+## 3. Verified Effect Signatures in Practice
 
-### Explicit Capabilities & Permission Handlers (`vixen-cap`)
+What was sketched conceptually in the prototype became exact compiled Blood code in `pkg/browser/browser.blood`:
 
-Rust prototype (`crates/vixen-cap/src/lib.rs`):
-```rust
-pub fn fetch_with_caps(
-    url: &Url,
-    policy: &mut PermissionPolicy,
-    net: &dyn NetCap,
-    fs: &dyn FsCap,
-    clock: &dyn ClockCap,
-) -> Result<HttpResponse, CapError>
+```blood
+pub fn fetch_url(
+    url: vixen.cap.Url,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> vixen.cap.HttpResponse needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error }
 ```
 
-Target Blood equivalent:
-```text
-fn fetch(url: Url) -> HttpResponse
-  needs Net, Fs, Clock, Policy
-  fails CapError
-```
-Private browsing, offline mode, site permission prompts, and deterministic WPT fixtures simply install different effect handlers around `fetch` and `run_tab`—with compile-time proof that a pure parser (`parse_html`, `parse_stylesheet`, `build_display_doc`) cannot touch `Net` or `Fs`.
+- **Production host (`app/main.blood`):**
+  ```blood
+  provide {
+      std.sys.Host,
+      http.DnsLookup,
+      http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+      LiveNet,
+  } { ... }
+  ```
+- **Offline tests (`pkg/browser/browser_tests.blood` / `app/ui_tests.blood`):**
+  ```blood
+  provide { vixen.cap.Net.Offline, std.sys.MemFs, std.sys.Clock.Fixed } { ... }
+  ```
 
-### Arena DOM & Handle JS Heap (`vixen-dom`, `vixen-js`)
-
-- **DOM:** `DomArena` stays an append-only / generational slab indexed by `NodeId(u32)`. Dropping a tab drops its `Arena` in O(1) without traversing pointer graphs.
-- **JS Heap:** Keep `JsValue` as a tagged value enum holding `StrId(u32)`, `ObjId(u32)`, `FnId(u32)`, `DomNode(NodeId)`. Compaction and mark-sweep operate solely on handle arrays, preserving zero `unsafe` and lexical ownership.
-
----
-
-## 4. Phased Porting Plan & Exit Gates
-
-### Gate 0 — Prototype Baseline (Current Repo, Rust + Rune)
-- [x] `#![forbid(unsafe_code)]` across all crates
-- [x] Zero external deps in all 6 engine crates
-- [x] Flat handle arenas for DOM, layout, and JS heap
-- [x] Headless `--dump text|json`, `--js`, and Rune `--snap` verified in CI
-
-### Gate 1 — Pure Engine Core in Blood (`cap` + `dom` + `style` + `layout`)
-- Port `vixen-cap`, `vixen-dom`, `vixen-style`, and `vixen-layout` directly into Blood once the compiler drops.
-- Keep identical `--dump json` output against `corpus/*.html` (byte-for-byte parity test between Rust prototype and Blood port).
-- **Exit criteria:** Pure Blood CLI passes all unit tests + `corpus/` golden JSON diffs with zero `unsafe`.
-
-### Gate 2 — Nova-Style JS VM & DOM Bindings in Blood (`vixen-js`)
-- Port `vixen-js` to Blood, upgrading AST walking to a compact register/stack bytecode VM.
-- Expand Test262 coverage incrementally using Blood's content-addressed incremental test runner.
-- Add `vixen::dom` event dispatch, `fetch` (via `needs Net`), and origin-scoped `localStorage` (via `needs Storage`).
-- **Exit criteria:** `corpus/script.html` + targeted Test262 + DOM mutation suite pass with bounded instruction fuel and zero memory leaks.
-
-### Gate 3 — Native Windowing & GPU Presentation
-- **Interim (fast path):** Link Blood core into the thin Rune shell (Rune renders `DisplayDoc` command buffers on Metal/Vulkan/DX12).
-- **Final (100% Blood):** Emit GPU display lists through Blood's native graphics/window capability layer with Windfoil-style vector text rendering.
-- **Target binary size:** `< 10 MB` stripped self-contained binary for the full reading-web browser (no Chromium, Qt, or Skia).
+Pure engine stages (`vixen.dom.parse_html`, `vixen.style.resolve_styles`, `vixen.layout.build_display_doc`, `vixen.js.Vm.eval`) declare **empty `needs`**, giving a compile-time proof that parsers, layout, and the JS VM cannot perform ambient network or filesystem I/O.
 
 ---
 
-## 5. Known Hard Edges (Plan Ahead)
+## 4. Lessons from the Blood Port
 
-1. **JS JIT vs. Bytecode:** Zero-`unsafe` forbids raw `mmap(PROT_EXEC)` code emission inside user code. Plan on a fast AOT-compiled bytecode VM first; if JIT is ever needed for heavy SPAs, treat it as an isolated runtime/compiler capability rather than ad-hoc unsafe code.
-2. **Real-Web Spec Edge Cases:** Use [Ladybird](https://github.com/LadybirdBrowser/ladybird)'s spec-verbatim `LibWeb` / `LibURL` / `LibHTTP` implementations and WPT (Web Platform Tests) as behavioral reference specs—not as C++ code to port line-for-line.
-3. **TLS, Compression & Images:** Pure-language implementations (mirroring Anomaly's zero-dep `rune-http`, `rune-deflate`, `rune-brotli`, `rune-jpeg`, `rune-webp` crates) keep the final Blood binary self-contained and tiny.
+1. **Flat arenas paid off immediately:** Porting `DomArena`, `StyleTree`, `DisplayDoc`, and `JsHeap` was nearly mechanical because there were zero `Rc`/`RefCell`/pointer graphs to untangle.
+2. **AST arenas beat recursive enums for ownership clarity:** Storing JS expressions/statements in `AstArena { exprs: Vec<Expr>, stmts: Vec<Stmt> }` addressed by `ExprId`/`StmtId` (`Copy`) kept tree walking simple and avoided boxing overhead.
+3. **Blood's `blood lint` kept value sizes lean:** Enforcing the 64-byte `@derive(Copy)` cap (moving `ComputedStyle` to borrow-by-default instead of implicit `Copy`), `for ... else`, and zero namespace stutter (`vixen.cap.Error` instead of `CapError`) produced cleaner code than the prototype.
+4. **Capability grants make trust boundaries visible:** Every OS capability used by `pkg/http` (`Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`) and every FFI entry point (`pkg/ui`) is explicitly audited in `workspace.blood` and `app/package.blood`.

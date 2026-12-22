@@ -1,0 +1,414 @@
+namespace vixen.dom
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == ':' || b == '_'
+}
+
+priv fn is_void_element(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
+        || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn current_raw_text_tag(arena: Arena, open_stack: Vec<NodeId>) -> Option<str> {
+    if open_stack.is_empty() { return .None }
+    let top = open_stack[open_stack.len() - 1]
+    let .Some(tag) = arena.tag_of(top) else { return .None }
+    if tag == "script" || tag == "style" || tag == "title" || tag == "textarea" || tag == "noscript" {
+        .Some(tag)
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower_b(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_at(input: str, offset: u64, needle: str) -> bool {
+    if offset + needle.len() > input.len() { return false }
+    for j in 0..needle.len() {
+        if input.byte(offset + j) != needle.byte(j) { return false }
+    }
+    true
+}
+
+priv fn find_substr_from(input: str, start: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > input.len() { return .None }
+    let limit = input.len() - needle.len()
+    for i in start..=limit {
+        if starts_at(input, i, needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_ci_from(input: str, start: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > input.len() { return .None }
+    let limit = input.len() - needle.len()
+    for i in start..=limit {
+        let matched = for j in 0..needle.len() {
+            if ascii_lower_b(input.byte(i + j)) != ascii_lower_b(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn append_text(mut arena: Arena, parent: NodeId, text: str) {
+    if text.is_empty() { return }
+    if arena.nodes[parent.index()].last_child is .Some(last) {
+        let idx = last.index()
+        if arena.nodes[idx].kind is .Text(existing) {
+            let combined = "${existing}${text}"
+            arena.nodes[idx].kind = .Text(move combined)
+            return
+        }
+    }
+    let tid = arena.alloc(.Text(text.clone()))
+    arena.append_child(parent, tid)
+}
+
+priv struct ParsedTag {
+    tag: str
+    attrs: Vec<Attr>
+    self_closing: bool
+    next_i: u64
+}
+
+priv fn parse_start_tag(input: str, start: u64) -> ParsedTag {
+    let n = input.len()
+    let i = start
+    while i < n && is_tag_name_byte(input.byte(i)) {
+        i += 1
+    }
+    let tag_v: view str = input[start..i]
+    let tag = vixen.cap.to_ascii_lower(tag_v.to_owned())
+    let attrs: Vec<Attr> = []
+    let self_closing = false
+
+    while i < n {
+        while i < n && is_ascii_ws(input.byte(i)) { i += 1 }
+        if i >= n { break }
+        let ch = input.byte(i)
+        if ch == '>' {
+            i += 1
+            break
+        }
+        if ch == '/' {
+            self_closing = true
+            i += 1
+            if i < n && input.byte(i) == '>' {
+                i += 1
+                break
+            }
+            continue
+        }
+        let name_start = i
+        while i < n && !is_ascii_ws(input.byte(i)) && input.byte(i) != '=' && input.byte(i) != '>' && input.byte(i) != '/' {
+            i += 1
+        }
+        let nv: view str = input[name_start..i]
+        let name = vixen.cap.to_ascii_lower(nv.to_owned())
+        while i < n && is_ascii_ws(input.byte(i)) { i += 1 }
+        let value = ""
+        if i < n && input.byte(i) == '=' {
+            i += 1
+            while i < n && is_ascii_ws(input.byte(i)) { i += 1 }
+            if i < n && (input.byte(i) == '"' || input.byte(i) == '\'') {
+                let quote = input.byte(i)
+                i += 1
+                let v_start = i
+                while i < n && input.byte(i) != quote { i += 1 }
+                let vv: view str = input[v_start..i]
+                value = decode_entities(vv.to_owned())
+                if i < n { i += 1 }
+            } else {
+                let v_start = i
+                while i < n && !is_ascii_ws(input.byte(i)) && input.byte(i) != '>' { i += 1 }
+                let vv: view str = input[v_start..i]
+                value = decode_entities(vv.to_owned())
+            }
+        }
+        if !name.is_empty() {
+            attrs.push(Attr { name: move name, value: move value })
+        }
+    }
+
+    ParsedTag { tag, attrs, self_closing, next_i: i }
+}
+
+priv fn pop_matching(arena: Arena, mut open_stack: Vec<NodeId>, closing: str) {
+    loop (k: u64 = open_stack.len()) {
+        if k <= 1 { break }
+        let idx = k - 1
+        if arena.tag_of(open_stack[idx]) is .Some(t) {
+            if t == closing {
+                open_stack.truncate(idx)
+                break
+            }
+        }
+        continue(idx)
+    }
+}
+
+priv fn is_p_closing_tag(tag: str) -> bool {
+    tag == "p" || tag == "div" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4"
+        || tag == "h5" || tag == "h6" || tag == "ul" || tag == "ol" || tag == "li"
+        || tag == "pre" || tag == "blockquote" || tag == "table" || tag == "hr"
+        || tag == "section" || tag == "article" || tag == "header" || tag == "footer"
+        || tag == "nav" || tag == "main"
+}
+
+priv fn close_implicit_parents(arena: Arena, mut open_stack: Vec<NodeId>, incoming: str) {
+    if open_stack.len() <= 1 { return }
+    let top = open_stack[open_stack.len() - 1]
+    let .Some(top_tag) = arena.tag_of(top) else { return }
+    let should_close = if top_tag == "p" {
+        is_p_closing_tag(incoming)
+    } else if top_tag == "li" {
+        incoming == "li"
+    } else if top_tag == "dt" || top_tag == "dd" {
+        incoming == "dt" || incoming == "dd"
+    } else if top_tag == "td" || top_tag == "th" {
+        incoming == "td" || incoming == "th" || incoming == "tr"
+    } else if top_tag == "tr" {
+        incoming == "tr"
+    } else if top_tag == "head" {
+        incoming == "body"
+    } else {
+        false
+    }
+    if should_close {
+        open_stack.truncate(open_stack.len() - 1)
+    }
+}
+
+/// Parse an HTML document into a flat `Arena`.
+pub fn parse_html(input: str) -> Arena {
+    let arena = Arena.new()
+    let open_stack: Vec<NodeId> = [ROOT_NODE]
+    let n = input.len()
+    let i: u64 = 0
+
+    while i < n {
+        if current_raw_text_tag(arena, open_stack) is .Some(raw_tag) {
+            let needle = "</${raw_tag}"
+            if find_ci_from(input, i, needle) is .Some(pos) {
+                if pos > i {
+                    let chunk_v: view str = input[i..pos]
+                    let chunk = if raw_tag == "title" || raw_tag == "textarea" {
+                        decode_entities(chunk_v.to_owned())
+                    } else {
+                        chunk_v.to_owned()
+                    }
+                    let parent = open_stack[open_stack.len() - 1]
+                    let tid = arena.alloc(.Text(move chunk))
+                    arena.append_child(parent, tid)
+                }
+                i = pos + needle.len()
+                while i < n && input.byte(i) != '>' { i += 1 }
+                if i < n { i += 1 }
+                if open_stack.len() > 1 {
+                    open_stack.truncate(open_stack.len() - 1)
+                }
+                continue
+            } else {
+                let rest_v: view str = input[i..n]
+                if !rest_v.is_empty() {
+                    let parent = open_stack[open_stack.len() - 1]
+                    let tid = arena.alloc(.Text(rest_v.to_owned()))
+                    arena.append_child(parent, tid)
+                }
+                break
+            }
+        }
+
+        if input.byte(i) == '<' {
+            if starts_at(input, i, "<!--") {
+                if find_substr_from(input, i + 4, "-->") is .Some(end) {
+                    i = end + 3
+                } else {
+                    break
+                }
+                continue
+            }
+            if starts_at(input, i, "<!") || starts_at(input, i, "<?") {
+                if find_substr_from(input, i + 2, ">") is .Some(end) {
+                    i = end + 1
+                } else {
+                    break
+                }
+                continue
+            }
+            if starts_at(input, i, "</") {
+                i += 2
+                let ts = i
+                while i < n && is_tag_name_byte(input.byte(i)) { i += 1 }
+                let tv: view str = input[ts..i]
+                let tag = vixen.cap.to_ascii_lower(tv.to_owned())
+                while i < n && input.byte(i) != '>' { i += 1 }
+                if i < n { i += 1 }
+                if !tag.is_empty() {
+                    pop_matching(arena, mut open_stack, tag)
+                }
+                continue
+            }
+            if i + 1 < n && is_ascii_alpha(input.byte(i + 1)) {
+                let parsed = parse_start_tag(input, i + 1)
+                i = parsed.next_i
+                close_implicit_parents(arena, mut open_stack, parsed.tag)
+                let parent = open_stack[open_stack.len() - 1]
+                let tag_name = parsed.tag.clone()
+                let self_close = parsed.self_closing
+                let nid = arena.alloc(.Element(ElementData { tag: move parsed.tag, attrs: move parsed.attrs }))
+                arena.append_child(parent, nid)
+                if !self_close && !is_void_element(tag_name) {
+                    open_stack.push(nid)
+                }
+                continue
+            }
+            let parent = open_stack[open_stack.len() - 1]
+            append_text(mut arena, parent, "<")
+            i += 1
+        } else {
+            let start = i
+            while i < n && input.byte(i) != '<' { i += 1 }
+            let raw_v: view str = input[start..i]
+            let decoded = decode_entities(raw_v.to_owned())
+            if !decoded.is_empty() {
+                let parent = open_stack[open_stack.len() - 1]
+                append_text(mut arena, parent, decoded)
+            }
+        }
+    }
+
+    arena
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp > 0x10_FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return false }
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+    true
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (10 + (b - 'a')).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (10 + (b - 'A')).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn decode_entity_into(entity: str, mut out: std.bytes.Bytes) -> bool {
+    if entity.starts_with("#x") || entity.starts_with("#X") {
+        let hv: view str = entity[2..]
+        if parse_hex_u32(hv.to_owned()) is .Some(cp) {
+            return push_utf8_codepoint(mut out, cp)
+        }
+        return false
+    }
+    if entity.starts_with("#") {
+        let dv: view str = entity[1..]
+        let parsed = try { std.num.parse_u64(dv.to_owned())? } catch {
+            std.Malformed { .. } => return false
+            std.Overflow { .. } => return false
+        }
+        if parsed <= 0x10_FFFF {
+            return push_utf8_codepoint(mut out, parsed.to_u32())
+        }
+        return false
+    }
+    if entity == "amp" { out.push_str("&"); return true }
+    if entity == "lt" { out.push_str("<"); return true }
+    if entity == "gt" { out.push_str(">"); return true }
+    if entity == "quot" { out.push_str("\""); return true }
+    if entity == "apos" { out.push_str("'"); return true }
+    if entity == "nbsp" { return push_utf8_codepoint(mut out, 0x00A0) }
+    if entity == "mdash" { return push_utf8_codepoint(mut out, 0x2014) }
+    if entity == "ndash" { return push_utf8_codepoint(mut out, 0x2013) }
+    if entity == "hellip" { return push_utf8_codepoint(mut out, 0x2026) }
+    if entity == "copy" { return push_utf8_codepoint(mut out, 0x00A9) }
+    if entity == "reg" { return push_utf8_codepoint(mut out, 0x00AE) }
+    if entity == "trade" { return push_utf8_codepoint(mut out, 0x2122) }
+    if entity == "rarr" { return push_utf8_codepoint(mut out, 0x2192) }
+    if entity == "larr" { return push_utf8_codepoint(mut out, 0x2190) }
+    if entity == "times" { return push_utf8_codepoint(mut out, 0x00D7) }
+    if entity == "middot" { return push_utf8_codepoint(mut out, 0x00B7) }
+    if entity == "bull" { return push_utf8_codepoint(mut out, 0x2022) }
+    if entity == "lsquo" { return push_utf8_codepoint(mut out, 0x2018) }
+    if entity == "rsquo" { return push_utf8_codepoint(mut out, 0x2019) }
+    if entity == "ldquo" { return push_utf8_codepoint(mut out, 0x201C) }
+    if entity == "rdquo" { return push_utf8_codepoint(mut out, 0x201D) }
+    false
+}
+
+/// Decode common named and numeric HTML character references.
+pub fn decode_entities(input: str) -> str {
+    if !input.contains("&") { return input.clone() }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        if input.byte(i) == '&' {
+            let semi: Option<u64> = .None
+            let limit = std.num.min(n, i + 14)
+            for j in (i + 1)..limit {
+                if input.byte(j) == ';' {
+                    semi = .Some(j)
+                    break
+                }
+            }
+            if semi is .Some(s_idx) {
+                let ev: view str = input[(i + 1)..s_idx]
+                if decode_entity_into(ev.to_owned(), mut out) {
+                    i = s_idx + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.to_str() ?? input.clone()
+}

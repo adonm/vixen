@@ -1,0 +1,974 @@
+namespace vixen.js
+
+@derive(Eq, Show)
+pub enum Error {
+    Syntax(str)
+    Runtime(str)
+    FuelExhausted
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Syntax(s) => "SyntaxError: $s"
+        .Runtime(s) => "RuntimeError: $s"
+        .FuelExhausted => "RangeError: script exceeded instruction budget"
+    }
+}
+
+pub struct Report {
+    pub last_value: str = "undefined"
+    pub console_logs: Vec<str> = []
+    pub instructions: u64 = 0
+    pub gc_stats: GcStats = GcStats {}
+    pub errors: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+priv enum UnaryOp { Neg, Not }
+
+@derive(Copy, Eq)
+priv enum BinaryOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or }
+
+priv struct ObjEntry {
+    key: str
+    val: ExprId
+}
+
+priv enum Expr {
+    Number(f64)
+    Str(str)
+    Bool(bool)
+    Null
+    Undefined
+    Ident(str)
+    ObjectLit(Vec<ObjEntry>)
+    Unary { op: UnaryOp, rhs: ExprId }
+    Binary { op: BinaryOp, lhs: ExprId, rhs: ExprId }
+    Assign { name: str, value: ExprId }
+    Member { object: ExprId, property: str }
+    SetMember { object: ExprId, property: str, value: ExprId }
+    Call { callee: ExprId, args: Vec<ExprId> }
+}
+
+priv enum Stmt {
+    VarDecl { name: str, init: Option<ExprId> }
+    FnDecl { name: str, params: Vec<str>, body: Vec<StmtId> }
+    Return(Option<ExprId>)
+    Block(Vec<StmtId>)
+    If { cond: ExprId, then_branch: StmtId, else_branch: Option<StmtId> }
+    While { cond: ExprId, body: StmtId }
+    Expr(ExprId)
+}
+
+/// Flat AST arena (zero recursive pointers or Box allocations).
+pub struct AstArena {
+    priv exprs: Vec<Expr> = []
+    priv stmts: Vec<Stmt> = []
+}
+
+priv fn AstArena.add_expr(mut a: AstArena, move e: Expr) -> ExprId {
+    let id = ExprId { raw: a.exprs.len().to_u32() }
+    a.exprs.push(move e)
+    id
+}
+
+priv fn AstArena.add_stmt(mut a: AstArena, move s: Stmt) -> StmtId {
+    let id = StmtId { raw: a.stmts.len().to_u32() }
+    a.stmts.push(move s)
+    id
+}
+
+/// Self-contained handle-based JS VM instance.
+pub struct Vm {
+    pub heap: Heap
+    priv ast: AstArena
+    priv scopes: Vec<Map<str, Value>>
+    pub console_logs: Vec<str> = []
+    pub instructions: u64 = 0
+    pub max_instructions: u64 = 100_000
+    priv document_obj: ObjId
+    priv console_obj: ObjId
+}
+
+pub fn Vm.new() -> Vm {
+    let heap = Heap.new()
+    let document_obj = heap.alloc_object()
+    let console_obj = heap.alloc_object()
+    let globals: Map<str, Value> = Map.new()
+    globals.insert("document", .Object(document_obj))
+    globals.insert("console", .Object(console_obj))
+    Vm {
+        heap
+        ast: AstArena {}
+        scopes: [move globals]
+        document_obj
+        console_obj
+    }
+}
+
+@derive(Copy)
+priv enum Flow {
+    Value(Value)
+    Return(Value)
+}
+
+/// Evaluate standalone JS (no DOM attached).
+pub fn Vm.eval_standalone(mut vm: Vm, source: str) -> Value fails { Error } {
+    let dummy = vixen.dom.Arena.new()
+    vm.eval_with_dom(source, mut dummy, false)?
+}
+
+/// Evaluate JS against a live `vixen.dom.Arena`.
+pub fn Vm.eval(mut vm: Vm, source: str, mut dom: vixen.dom.Arena) -> Value fails { Error } {
+    vm.eval_with_dom(source, mut dom, true)?
+}
+
+priv fn Vm.eval_with_dom(
+    mut vm: Vm,
+    source: str,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value fails { Error } {
+    let tokens = tokenize(source)?
+    let p = Parser { tokens, pos: 0 }
+    let roots = parse_program(mut p, mut vm.ast)?
+    let last: Value = .Undefined
+    for sid in roots {
+        match exec_stmt(mut vm, sid, mut dom, has_dom)? {
+            .Value(v) => last = v
+            .Return(v) => return v
+        }
+    }
+    last
+}
+
+/// Execute all inline `<script>` tags on a `vixen.dom.Arena` and run a mark-sweep GC pass.
+pub fn Vm.run_document_scripts(mut vm: Vm, mut dom: vixen.dom.Arena) -> Report {
+    let scripts = dom.inline_scripts()
+    let last: Value = .Undefined
+    let errors: Vec<str> = []
+    for src in scripts {
+        let res = try { vm.eval(src, mut dom)? } catch {
+            e => {
+                errors.push(e.message())
+                Value.Undefined
+            }
+        }
+        last = res
+    }
+
+    let roots: Vec<Value> = [.Object(vm.document_obj), .Object(vm.console_obj)]
+    for scope in vm.scopes {
+        scope.for_each { _, val => roots.push(val) }
+    }
+    let gc_stats = vm.heap.collect_garbage(roots)
+    Report {
+        last_value: last.to_display(vm.heap)
+        console_logs: vm.console_logs.clone()
+        instructions: vm.instructions
+        gc_stats
+        errors
+    }
+}
+
+priv fn tick(mut vm: Vm) -> () fails { Error } {
+    vm.instructions += 1
+    if vm.instructions > vm.max_instructions {
+        fail .FuelExhausted
+    }
+}
+
+priv fn get_var(vm: Vm, name: str) -> Value {
+    loop (i: u64 = vm.scopes.len()) {
+        if i == 0 { break .Undefined }
+        let idx = i - 1
+        if vm.scopes[idx].get_cloned(name) is .Some(v) { break v }
+        continue(idx)
+    }
+}
+
+priv fn set_var(mut vm: Vm, name: str, val: Value) {
+    loop (i: u64 = vm.scopes.len()) {
+        if i == 0 { break }
+        let idx = i - 1
+        if vm.scopes[idx].contains(name) {
+            vm.scopes[idx].insert(name.clone(), val)
+            return
+        }
+        continue(idx)
+    }
+    if !vm.scopes.is_empty() {
+        let top = vm.scopes.len() - 1
+        vm.scopes[top].insert(name.clone(), val)
+    }
+}
+
+priv fn define_var(mut vm: Vm, name: str, val: Value) {
+    if !vm.scopes.is_empty() {
+        let top = vm.scopes.len() - 1
+        vm.scopes[top].insert(name.clone(), val)
+    }
+}
+
+priv fn exec_stmt(
+    mut vm: Vm,
+    sid: StmtId,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Flow fails { Error } {
+    tick(mut vm)?
+    let stmt = vm.ast.stmts[sid.raw.to_u64()].clone()
+    match stmt {
+        .VarDecl { name, init } => {
+            let val: Value = match init {
+                .Some(eid) => eval_expr(mut vm, eid, mut dom, has_dom)?
+                .None => .Undefined
+            }
+            define_var(mut vm, name, val)
+            .Value(.Undefined)
+        }
+        .FnDecl { name, params, body } => {
+            let fid = vm.heap.alloc_fn(move params, move body)
+            define_var(mut vm, name, .Function(fid))
+            .Value(.Undefined)
+        }
+        .Return(opt_e) => {
+            let val: Value = match opt_e {
+                .Some(eid) => eval_expr(mut vm, eid, mut dom, has_dom)?
+                .None => .Undefined
+            }
+            .Return(val)
+        }
+        .Block(stmts) => {
+            vm.scopes.push(Map.new())
+            let res: Flow = .Value(.Undefined)
+            for s in stmts {
+                res = exec_stmt(mut vm, s, mut dom, has_dom)?
+                if res is .Return(_) { break }
+            }
+            vm.scopes.truncate(vm.scopes.len() - 1)
+            res
+        }
+        .If { cond, then_branch, else_branch } => {
+            let c = eval_expr(mut vm, cond, mut dom, has_dom)?
+            if c.is_truthy(vm.heap) {
+                exec_stmt(mut vm, then_branch, mut dom, has_dom)?
+            } else if else_branch is .Some(eb) {
+                exec_stmt(mut vm, eb, mut dom, has_dom)?
+            } else {
+                .Value(.Undefined)
+            }
+        }
+        .While { cond, body } => {
+            let last: Value = .Undefined
+            while eval_expr(mut vm, cond, mut dom, has_dom)?.is_truthy(vm.heap) {
+                match exec_stmt(mut vm, body, mut dom, has_dom)? {
+                    .Value(v) => last = v
+                    .Return(v) => return .Return(v)
+                }
+            }
+            .Value(last)
+        }
+        .Expr(eid) => .Value(eval_expr(mut vm, eid, mut dom, has_dom)?)
+    }
+}
+
+priv fn eval_expr(
+    mut vm: Vm,
+    eid: ExprId,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value fails { Error } {
+    tick(mut vm)?
+    let expr = vm.ast.exprs[eid.raw.to_u64()].clone()
+    match expr {
+        .Number(n) => .Number(n)
+        .Str(s) => .Str(vm.heap.alloc_str(s))
+        .Bool(b) => .Bool(b)
+        .Null => .Null
+        .Undefined => .Undefined
+        .Ident(name) => get_var(vm, name)
+        .ObjectLit(entries) => {
+            let oid = vm.heap.alloc_object()
+            for e in entries {
+                let v = eval_expr(mut vm, e.val, mut dom, has_dom)?
+                vm.heap.set_prop(oid, e.key, v)
+            }
+            .Object(oid)
+        }
+        .Unary { op, rhs } => {
+            let v = eval_expr(mut vm, rhs, mut dom, has_dom)?
+            match op {
+                .Neg => .Number(0.0 - v.to_number(vm.heap))
+                .Not => .Bool(!v.is_truthy(vm.heap))
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == .And {
+                let lv = eval_expr(mut vm, lhs, mut dom, has_dom)?
+                if !lv.is_truthy(vm.heap) { return lv }
+                return eval_expr(mut vm, rhs, mut dom, has_dom)?
+            }
+            if op == .Or {
+                let lv = eval_expr(mut vm, lhs, mut dom, has_dom)?
+                if lv.is_truthy(vm.heap) { return lv }
+                return eval_expr(mut vm, rhs, mut dom, has_dom)?
+            }
+            let l = eval_expr(mut vm, lhs, mut dom, has_dom)?
+            let r = eval_expr(mut vm, rhs, mut dom, has_dom)?
+            eval_binary(mut vm, op, l, r)
+        }
+        .Assign { name, value } => {
+            let val = eval_expr(mut vm, value, mut dom, has_dom)?
+            set_var(mut vm, name, val)
+            val
+        }
+        .Member { object, property } => {
+            let target = eval_expr(mut vm, object, mut dom, has_dom)?
+            get_member(mut vm, target, property, dom, has_dom)
+        }
+        .SetMember { object, property, value } => {
+            let target = eval_expr(mut vm, object, mut dom, has_dom)?
+            let val = eval_expr(mut vm, value, mut dom, has_dom)?
+            set_member(mut vm, target, property, val, mut dom, has_dom)
+            val
+        }
+        .Call { callee, args } => {
+            let eval_args: Vec<Value> = []
+            for a in args {
+                eval_args.push(eval_expr(mut vm, a, mut dom, has_dom)?)
+            }
+            let callee_expr = vm.ast.exprs[callee.raw.to_u64()].clone()
+            if callee_expr is .Member { object, property } {
+                let target = eval_expr(mut vm, object, mut dom, has_dom)?
+                return call_method(mut vm, target, property, eval_args, mut dom, has_dom)?
+            }
+            let func = eval_expr(mut vm, callee, mut dom, has_dom)?
+            match func {
+                .Function(fid) => call_fn(mut vm, fid, eval_args, mut dom, has_dom)?
+                _ => fail Error.Runtime("${func.to_display(vm.heap)} is not a function")
+            }
+        }
+    }
+}
+
+priv fn values_equal(heap: Heap, l: Value, r: Value) -> bool {
+    match l {
+        .Str(a) => match r {
+            .Str(b) => heap.get_str(a) == heap.get_str(b)
+            _ => false
+        }
+        _ => l == r
+    }
+}
+
+priv fn eval_binary(mut vm: Vm, op: BinaryOp, l: Value, r: Value) -> Value {
+    match op {
+        .Add => {
+            if l is .Str(_) || r is .Str(_) {
+                let s = "${l.to_display(vm.heap)}${r.to_display(vm.heap)}"
+                .Str(vm.heap.alloc_str(s))
+            } else {
+                .Number(l.to_number(vm.heap) + r.to_number(vm.heap))
+            }
+        }
+        .Sub => .Number(l.to_number(vm.heap) - r.to_number(vm.heap))
+        .Mul => .Number(l.to_number(vm.heap) * r.to_number(vm.heap))
+        .Div => .Number(l.to_number(vm.heap) / r.to_number(vm.heap))
+        .Rem => .Number(l.to_number(vm.heap) % r.to_number(vm.heap))
+        .Eq => .Bool(values_equal(vm.heap, l, r))
+        .Ne => .Bool(!values_equal(vm.heap, l, r))
+        .Lt => .Bool(l.to_number(vm.heap) < r.to_number(vm.heap))
+        .Le => .Bool(l.to_number(vm.heap) <= r.to_number(vm.heap))
+        .Gt => .Bool(l.to_number(vm.heap) > r.to_number(vm.heap))
+        .Ge => .Bool(l.to_number(vm.heap) >= r.to_number(vm.heap))
+        .And | .Or => .Undefined
+    }
+}
+
+priv fn get_member(
+    mut vm: Vm,
+    obj: Value,
+    prop: str,
+    dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value {
+    match obj {
+        .Object(id) => {
+            if id == vm.document_obj && prop == "title" && has_dom {
+                if dom.title() is .Some(t) {
+                    return .Str(vm.heap.alloc_str(t))
+                }
+            }
+            vm.heap.get_prop(id, prop)
+        }
+        .DomNode(nid) => {
+            if !has_dom { return .Undefined }
+            if prop == "textContent" || prop == "innerText" {
+                return .Str(vm.heap.alloc_str(dom.text_content(nid)))
+            }
+            if prop == "id" {
+                let val = dom.get_element_attr(nid, "id") ?? ""
+                return .Str(vm.heap.alloc_str(val))
+            }
+            .Undefined
+        }
+        .Str(sid) => {
+            if prop == "length" {
+                .Number(vm.heap.get_str(sid).len().to_f64())
+            } else {
+                .Undefined
+            }
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn set_member(
+    mut vm: Vm,
+    obj: Value,
+    prop: str,
+    val: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) {
+    match obj {
+        .Object(id) => {
+            if id == vm.document_obj && prop == "title" && has_dom {
+                if dom.find_first_tag("title") is .Some(tid) {
+                    dom.set_text_content(tid, val.to_display(vm.heap))
+                    return
+                }
+            }
+            vm.heap.set_prop(id, prop, val)
+        }
+        .DomNode(nid) => {
+            if has_dom && (prop == "textContent" || prop == "innerText") {
+                dom.set_text_content(nid, val.to_display(vm.heap))
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn call_method(
+    mut vm: Vm,
+    target: Value,
+    method: str,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value fails { Error } {
+    match target {
+        .Object(id) => {
+            if id == vm.console_obj && method == "log" {
+                let parts: Vec<str> = []
+                for a in args { parts.push(a.to_display(vm.heap)) }
+                vm.console_logs.push(std.text.join(parts, " "))
+                return .Undefined
+            }
+            if id == vm.document_obj {
+                if !has_dom { return .Null }
+                let query = if args.is_empty() { "" } else { args[0].to_display(vm.heap) }
+                let found: Option<vixen.dom.NodeId> = if method == "getElementById" {
+                    dom.get_element_by_id(query)
+                } else if method == "querySelector" {
+                    dom.query_selector(query)
+                } else {
+                    .None
+                }
+                return match found {
+                    .Some(nid) => .DomNode(nid)
+                    .None => .Null
+                }
+            }
+            if vm.heap.get_prop(id, method) is .Function(fid) {
+                return call_fn(mut vm, fid, args, mut dom, has_dom)?
+            }
+            fail Error.Runtime("method `$method` not found")
+        }
+        .DomNode(nid) => {
+            if !has_dom { return .Undefined }
+            if method == "setAttribute" && args.len() >= 2 {
+                let k = args[0].to_display(vm.heap)
+                let v = args[1].to_display(vm.heap)
+                dom.set_element_attr(nid, k, v)
+                return .Undefined
+            }
+            if method == "getAttribute" && !args.is_empty() {
+                let k = args[0].to_display(vm.heap)
+                return match dom.get_element_attr(nid, k) {
+                    .Some(v) => .Str(vm.heap.alloc_str(v))
+                    .None => .Null
+                }
+            }
+            .Undefined
+        }
+        _ => fail Error.Runtime("cannot call `$method` on value")
+    }
+}
+
+priv fn call_fn(
+    mut vm: Vm,
+    fid: FnId,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value fails { Error } {
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() {
+        fail Error.Runtime("invalid function handle")
+    }
+    let func = vm.heap.functions[idx].clone()
+    let frame: Map<str, Value> = Map.new()
+    for i in 0..func.params.len() {
+        let arg_val = if i < args.len() { args[i] } else { Value.Undefined }
+        frame.insert(func.params[i].clone(), arg_val)
+    }
+    vm.scopes.push(move frame)
+    let ret: Value = .Undefined
+    for sid in func.body {
+        if exec_stmt(mut vm, sid, mut dom, has_dom)? is .Return(v) {
+            ret = v
+            break
+        }
+    }
+    vm.scopes.truncate(vm.scopes.len() - 1)
+    ret
+}
+
+// --- Lexer & Parser ---
+
+@derive(Eq)
+priv enum Token {
+    Number(f64)
+    Str(str)
+    Ident(str)
+    LParen
+    RParen
+    LBrace
+    RBrace
+    Comma
+    Dot
+    Colon
+    Semi
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Bang
+    Assign
+    EqEq
+    BangEq
+    Lt
+    Le
+    Gt
+    Ge
+    AndAnd
+    OrOr
+    Eof
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn tokenize(src: str) -> Vec<Token> fails { Error } {
+    let tokens: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+
+    while i < n {
+        let b = src.byte(i)
+        if is_ws(b) { i += 1; continue }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            i = std.num.min(n, i + 2)
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            while i < n && src.byte(i) != q {
+                if src.byte(i) == '\\' && i + 1 < n {
+                    i += 1
+                    let esc = src.byte(i)
+                    if esc == 'n' { buf.push_byte('\n') }
+                    else if esc == 't' { buf.push_byte('\t') }
+                    else if esc == 'r' { buf.push_byte('\r') }
+                    else { buf.push_byte(esc) }
+                    i += 1
+                } else {
+                    buf.push_byte(src.byte(i))
+                    i += 1
+                }
+            }
+            if i >= n { fail Error.Syntax("unterminated string") }
+            i += 1
+            tokens.push(.Str(buf.to_str() ?? ""))
+            continue
+        }
+        if is_digit(b) {
+            let s = i
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            let nv: view str = src[s..i]
+            let raw = nv.to_owned()
+            let num = try { std.num.parse_f64(raw)? } catch {
+                std.Malformed { .. } => fail Error.Syntax("invalid number `$raw`")
+            }
+            tokens.push(.Number(num))
+            continue
+        }
+        if is_ident_start(b) {
+            let s = i
+            while i < n && is_ident_cont(src.byte(i)) { i += 1 }
+            let iv: view str = src[s..i]
+            tokens.push(.Ident(iv.to_owned()))
+            continue
+        }
+
+        if i + 2 < n && src.byte(i) == '=' && src.byte(i + 1) == '=' && src.byte(i + 2) == '=' {
+            tokens.push(.EqEq); i += 3; continue
+        }
+        if i + 2 < n && src.byte(i) == '!' && src.byte(i + 1) == '=' && src.byte(i + 2) == '=' {
+            tokens.push(.BangEq); i += 3; continue
+        }
+        if i + 1 < n {
+            let b2 = src.byte(i + 1)
+            if b == '=' && b2 == '=' { tokens.push(.EqEq); i += 2; continue }
+            if b == '!' && b2 == '=' { tokens.push(.BangEq); i += 2; continue }
+            if b == '<' && b2 == '=' { tokens.push(.Le); i += 2; continue }
+            if b == '>' && b2 == '=' { tokens.push(.Ge); i += 2; continue }
+            if b == '&' && b2 == '&' { tokens.push(.AndAnd); i += 2; continue }
+            if b == '|' && b2 == '|' { tokens.push(.OrOr); i += 2; continue }
+        }
+
+        if b == '(' { tokens.push(.LParen) }
+        else if b == ')' { tokens.push(.RParen) }
+        else if b == '{' { tokens.push(.LBrace) }
+        else if b == '}' { tokens.push(.RBrace) }
+        else if b == ',' { tokens.push(.Comma) }
+        else if b == '.' { tokens.push(.Dot) }
+        else if b == ':' { tokens.push(.Colon) }
+        else if b == ';' { tokens.push(.Semi) }
+        else if b == '+' { tokens.push(.Plus) }
+        else if b == '-' { tokens.push(.Minus) }
+        else if b == '*' { tokens.push(.Star) }
+        else if b == '/' { tokens.push(.Slash) }
+        else if b == '%' { tokens.push(.Percent) }
+        else if b == '!' { tokens.push(.Bang) }
+        else if b == '=' { tokens.push(.Assign) }
+        else if b == '<' { tokens.push(.Lt) }
+        else if b == '>' { tokens.push(.Gt) }
+        else { fail Error.Syntax("unexpected character") }
+        i += 1
+    }
+
+    tokens.push(.Eof)
+    tokens
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+priv fn peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { .Eof }
+}
+
+priv fn bump(mut p: Parser) -> Token {
+    let t = peek(p)
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    t
+}
+
+priv fn eat_semi(mut p: Parser) {
+    if peek(p) == .Semi { let _ = bump(mut p) }
+}
+
+priv fn expect(mut p: Parser, wanted: Token) -> () fails { Error } {
+    let got = bump(mut p)
+    if got != wanted { fail Error.Syntax("unexpected token") }
+}
+
+priv fn parse_program(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { Error } {
+    let out: Vec<StmtId> = []
+    while peek(p) != .Eof {
+        if peek(p) == .Semi { let _ = bump(mut p); continue }
+        out.push(parse_stmt(mut p, mut ast)?)
+    }
+    out
+}
+
+priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
+    let tok = peek(p)
+    if tok is .Ident(kw) {
+        if kw == "let" || kw == "const" || kw == "var" {
+            let _ = bump(mut p)
+            let .Ident(name) = bump(mut p) else { fail Error.Syntax("expected variable name") }
+            let init: Option<ExprId> = if peek(p) == .Assign {
+                let _ = bump(mut p)
+                .Some(parse_expr(mut p, mut ast)?)
+            } else {
+                .None
+            }
+            eat_semi(mut p)
+            return ast.add_stmt(.VarDecl { name, init })
+        }
+        if kw == "function" {
+            let _ = bump(mut p)
+            let .Ident(name) = bump(mut p) else { fail Error.Syntax("expected function name") }
+            expect(mut p, .LParen)?
+            let params: Vec<str> = []
+            while peek(p) != .RParen && peek(p) != .Eof {
+                let .Ident(param) = bump(mut p) else { fail Error.Syntax("expected parameter name") }
+                params.push(move param)
+                if peek(p) == .Comma { let _ = bump(mut p) }
+            }
+            expect(mut p, .RParen)?
+            let body = parse_block_stmts(mut p, mut ast)?
+            return ast.add_stmt(.FnDecl { name, params, body })
+        }
+        if kw == "return" {
+            let _ = bump(mut p)
+            let nxt = peek(p)
+            let expr: Option<ExprId> = if nxt == .Semi || nxt == .RBrace || nxt == .Eof {
+                .None
+            } else {
+                .Some(parse_expr(mut p, mut ast)?)
+            }
+            eat_semi(mut p)
+            return ast.add_stmt(.Return(expr))
+        }
+        if kw == "if" {
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let cond = parse_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            let then_branch = parse_stmt(mut p, mut ast)?
+            let else_branch: Option<StmtId> = if peek(p) == .Ident("else") {
+                let _ = bump(mut p)
+                .Some(parse_stmt(mut p, mut ast)?)
+            } else {
+                .None
+            }
+            return ast.add_stmt(.If { cond, then_branch, else_branch })
+        }
+        if kw == "while" {
+            let _ = bump(mut p)
+            expect(mut p, .LParen)?
+            let cond = parse_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            let body = parse_stmt(mut p, mut ast)?
+            return ast.add_stmt(.While { cond, body })
+        }
+    }
+    if tok == .LBrace {
+        let stmts = parse_block_stmts(mut p, mut ast)?
+        return ast.add_stmt(.Block(move stmts))
+    }
+    let expr = parse_expr(mut p, mut ast)?
+    eat_semi(mut p)
+    ast.add_stmt(.Expr(expr))
+}
+
+priv fn parse_block_stmts(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { Error } {
+    expect(mut p, .LBrace)?
+    let stmts: Vec<StmtId> = []
+    while peek(p) != .RBrace && peek(p) != .Eof {
+        if peek(p) == .Semi { let _ = bump(mut p); continue }
+        stmts.push(parse_stmt(mut p, mut ast)?)
+    }
+    expect(mut p, .RBrace)?
+    stmts
+}
+
+priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_or(mut p, mut ast)?
+    if peek(p) == .Assign {
+        let _ = bump(mut p)
+        let val = parse_expr(mut p, mut ast)?
+        let lhs_expr = ast.exprs[lhs.raw.to_u64()].clone()
+        return match lhs_expr {
+            .Ident(name) => ast.add_expr(.Assign { name, value: val })
+            .Member { object, property } => ast.add_expr(.SetMember { object, property, value: val })
+            _ => fail Error.Syntax("invalid assignment target")
+        }
+    }
+    lhs
+}
+
+priv fn parse_or(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_and(mut p, mut ast)?
+    while peek(p) == .OrOr {
+        let _ = bump(mut p)
+        let rhs = parse_and(mut p, mut ast)?
+        lhs = ast.add_expr(.Binary { op: .Or, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_and(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_eq(mut p, mut ast)?
+    while peek(p) == .AndAnd {
+        let _ = bump(mut p)
+        let rhs = parse_eq(mut p, mut ast)?
+        lhs = ast.add_expr(.Binary { op: .And, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_eq(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_cmp(mut p, mut ast)?
+    loop {
+        let op = match peek(p) {
+            .EqEq => BinaryOp.Eq
+            .BangEq => BinaryOp.Ne
+            _ => break
+        }
+        let _ = bump(mut p)
+        let rhs = parse_cmp(mut p, mut ast)?
+        lhs = ast.add_expr(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_cmp(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_add(mut p, mut ast)?
+    loop {
+        let op = match peek(p) {
+            .Lt => BinaryOp.Lt
+            .Le => BinaryOp.Le
+            .Gt => BinaryOp.Gt
+            .Ge => BinaryOp.Ge
+            _ => break
+        }
+        let _ = bump(mut p)
+        let rhs = parse_add(mut p, mut ast)?
+        lhs = ast.add_expr(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_mul(mut p, mut ast)?
+    loop {
+        let op = match peek(p) {
+            .Plus => BinaryOp.Add
+            .Minus => BinaryOp.Sub
+            _ => break
+        }
+        let _ = bump(mut p)
+        let rhs = parse_mul(mut p, mut ast)?
+        lhs = ast.add_expr(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let lhs = parse_unary(mut p, mut ast)?
+    loop {
+        let op = match peek(p) {
+            .Star => BinaryOp.Mul
+            .Slash => BinaryOp.Div
+            .Percent => BinaryOp.Rem
+            _ => break
+        }
+        let _ = bump(mut p)
+        let rhs = parse_unary(mut p, mut ast)?
+        lhs = ast.add_expr(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    if peek(p) == .Minus {
+        let _ = bump(mut p)
+        let rhs = parse_unary(mut p, mut ast)?
+        return ast.add_expr(.Unary { op: .Neg, rhs })
+    }
+    if peek(p) == .Bang {
+        let _ = bump(mut p)
+        let rhs = parse_unary(mut p, mut ast)?
+        return ast.add_expr(.Unary { op: .Not, rhs })
+    }
+    parse_postfix(mut p, mut ast)?
+}
+
+priv fn parse_postfix(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    let expr = parse_primary(mut p, mut ast)?
+    loop {
+        if peek(p) == .Dot {
+            let _ = bump(mut p)
+            let .Ident(property) = bump(mut p) else { fail Error.Syntax("expected property name") }
+            expr = ast.add_expr(.Member { object: expr, property })
+        } else if peek(p) == .LParen {
+            let _ = bump(mut p)
+            let args: Vec<ExprId> = []
+            while peek(p) != .RParen && peek(p) != .Eof {
+                args.push(parse_expr(mut p, mut ast)?)
+                if peek(p) == .Comma { let _ = bump(mut p) }
+            }
+            expect(mut p, .RParen)?
+            expr = ast.add_expr(.Call { callee: expr, args })
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
+    match bump(mut p) {
+        .Number(n) => ast.add_expr(.Number(n))
+        .Str(s) => ast.add_expr(.Str(move s))
+        .Ident(s) => {
+            if s == "true" { ast.add_expr(.Bool(true)) }
+            else if s == "false" { ast.add_expr(.Bool(false)) }
+            else if s == "null" { ast.add_expr(.Null) }
+            else if s == "undefined" { ast.add_expr(.Undefined) }
+            else { ast.add_expr(.Ident(move s)) }
+        }
+        .LParen => {
+            let inner = parse_expr(mut p, mut ast)?
+            expect(mut p, .RParen)?
+            inner
+        }
+        .LBrace => {
+            let entries: Vec<ObjEntry> = []
+            while peek(p) != .RBrace && peek(p) != .Eof {
+                let key = match bump(mut p) {
+                    .Ident(k) | .Str(k) => k
+                    _ => fail Error.Syntax("expected object key")
+                }
+                expect(mut p, .Colon)?
+                let val = parse_expr(mut p, mut ast)?
+                entries.push(ObjEntry { key: move key, val })
+                if peek(p) == .Comma { let _ = bump(mut p) }
+            }
+            expect(mut p, .RBrace)?
+            ast.add_expr(.ObjectLit(move entries))
+        }
+        _ => fail Error.Syntax("unexpected token")
+    }
+}

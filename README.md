@@ -1,107 +1,106 @@
 # Vixen
 
-A minimal, zero-`unsafe`, GPU-rendered reading browser built on [Rune](https://github.com/anomalyco/rune), engineered from day one to **port cleanly and completely into [Blood](https://github.com/anomalyco/blood)**.
+A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood](https://github.com/anomalyco/blood)** — from HTML5 parsing, CSS cascade, flat-arena layout, and a Nova-style handle-indexed JS VM all the way up to live HTTPS (`pkg/http`) and a native GPU desktop UI (`pkg/ui` + `pkg/ui/app`).
 
-> **Status:** Working prototype (`0.1.0`). Renders built-in `vixen://` pages, local HTML corpus fixtures, and live HTTPS reading-web pages (Wikipedia, docs) with a flat-arena DOM, pure CSS cascade, Nova-style handle-based JS VM, flowing rich text + clickable inline links, and a native Rune GPU UI.
+> **Status (`0.2.0`):** Full Blood port complete. Compiles to a **3.06 MB (2.91 MiB)** stripped native binary on Linux `x86_64`, linked solely against `libc` and `libm` — an ~8× size reduction from the earlier Rust + Rune prototype (preserved on git tag `archive/rust-rune-prototype`).
 
-## Why this architecture?
+> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `pkg/tls` / `pkg/http` stack is unaudited. Treat Vixen as an experimental reading-web browser, not a hardened daily driver for sensitive accounts.
 
-Porting a monolithic C++ engine (Chromium, WebKit, Gecko) or GC-coupled Rust engine (Servo + SpiderMonkey) into a zero-`unsafe`, value-semantics, content-addressed language like Blood is a dead end.
+## Architecture
 
-Vixen takes a **Blitz + Taffy + Nova + Rune** approach instead:
+Every component in `pkg/*` is pure, zero-`unsafe`, flat-arena Blood with zero third-party dependencies. Side effects flow explicitly through Blood `service` / `layer` / `needs` / `fails`:
 
 ```text
-  Net / Fs (explicit capabilities -> Blood `needs` / `fails`)
+  vixen.cap.Net / std.sys.Fs / std.sys.Clock (typed Blood `needs` / `fails`)
        │
        ▼
-  vixen-dom    Flat `DomArena` (`Vec<Node>`, `NodeId(u32)` — zero Rc, zero cycles)
+  pkg/dom      Flat `Arena` (`Vec<Node>`, `NodeId(u32)` — zero RC, zero cycles)
        │
        ▼
-  vixen-js     Nova-style handle JS VM (`ObjId(u32)`, zero-`unsafe` mark-sweep GC)
+  pkg/js       Nova-style handle JS VM (`ObjId(u32)`, zero-`unsafe` mark-sweep GC)
        │
        ▼
-  vixen-style  Pure CSS parser + specificity cascade (`Vec<ComputedStyle>`)
+  pkg/style    Pure CSS parser + specificity cascade (`Tree` parallel to DOM)
        │
        ▼
-  vixen-layout Pure value-in / value-out `DisplayDoc` (`BlockId(u32)`) + text/JSON dump
+  pkg/layout   Pure `DisplayDoc` (`BlockId(u32)`) + `--dump text` / `--dump json`
        │
        ▼
-  apps/vixen   Thin native Rune GPU chrome + viewport (headless `--snap` via `--features snap`)
+  pkg/browser  Pure multi-tab state machine + `vixen://` pages + capability audit log
+       │
+       ▼
+  app/         Native `pkg/ui` GPU chrome + `pkg/http` `LiveNet` layer + CLI
 ```
 
-Every crate in the workspace enforces `#![forbid(unsafe_code)]`, avoids `Rc`/`RefCell`/pointer cycles, and passes side effects through explicit capability traits.
+## Prerequisites & Toolchain
 
-## Toolchain (`mise` + `hk` + `mr-boxington`)
-
-Tool versions, shared Cargo compilation caching, and git hooks are managed declaratively in [`mise.toml`](mise.toml) and [`hk.pkl`](hk.pkl):
-
-- **[mise](https://mise.jdx.dev)** (`>= 2026.9.2`): pins Rust `1.100.1` (`rustfmt`, `clippy`) with native `mr_boxington = true` wrapping.
-- **[mr-boxington](https://mr-boxington.jdx.dev)** (`mbx`): shares Cargo compilation outputs across worktrees and CI automatically when running `cargo` through `mise`.
-- **[hk](https://hk.jdx.dev)**: runs `rustfmt` and `clippy -D warnings` on `pre-commit`, `hk check`, and `hk fix`.
-
-### First-time setup
+- **[Blood](https://github.com/anomalyco/blood)** `0.0.19+` (`blood` on `PATH`)
+- **Clang 16+** and **LLD** (`clang`, `ld.lld` on `PATH`)
+- **[mise](https://mise.jdx.dev)** + **[hk](https://hk.jdx.dev)** (managed via [`mise.toml`](mise.toml) and [`hk.pkl`](hk.pkl))
 
 ```sh
 mise trust
 mise install
-mise run hooks   # installs hk pre-commit hook
+mise run hooks   # installs hk pre-commit hook (blood check -> lint -> test)
 ```
 
 ## Quickstart
 
 ```sh
-# Open the native Rune desktop browser (starts on vixen://welcome)
-mise exec -- cargo run -p vixen
+# Fetch locked Blood packages (pkg/ui, pkg/ui/app, pkg/http, pkg/tls)
+blood pkg fetch
 
-# Open a local HTML fixture or live HTTPS page
-mise exec -- cargo run -p vixen -- corpus/article.html
-mise exec -- cargo run -p vixen -- https://en.wikipedia.org/wiki/Rust_(programming_language)
+# Type-check, lint (0 findings), and run unit + offline HTTP + headless UI tests
+blood check --all-errors
+blood lint pkg app
+blood test
+
+# Build the self-contained native binary (.tmp/vixen, ~3.0 MB)
+mise run build
+
+# Launch the native GPU browser window (starts on vixen://welcome)
+.tmp/vixen
+.tmp/vixen corpus/article.html
+.tmp/vixen https://example.com
 
 # Headless deterministic layout dumps (no display server required)
-mise run dump
-mise exec -- cargo run -p vixen -- --dump text corpus/article.html
+.tmp/vixen --dump text corpus/article.html
+.tmp/vixen --dump json corpus/article.html
+.tmp/vixen --dump text vixen://script-demo
 
-# Run the zero-unsafe, handle-indexed JS VM directly
-mise exec -- cargo run -p vixen -- --js 'function f(n) { return n * 2; } f(21)'
+# Run Vixen's zero-unsafe, handle-indexed Blood JS VM directly
+.tmp/vixen --js 'function f(n) { return n * 2; } f(21)'
 
-# Headless GPU/CPU PNG snapshots via Rune (no display server required)
-mise run snap
-
-# Full local verification gate (hk lint + workspace tests + dump + JS VM)
-mise run check
-
-# Size-optimized release binary
-mise run release
+# Full local verification gate
+mise run verify
 ```
-
-On Linux for native windows, Rune loads `libxkbcommon.so.0` and `libwayland-client.so.0` at runtime via `dlopen` (no `-dev` packages required; headless `--snap` and `--dump` need no display server).
 
 ## Binary footprint
 
-The workspace `[profile.release]` uses `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, and `strip = true`, and keeps Rune's `--snap` agent tooling behind an opt-in `snap` feature (`apps/vixen/Cargo.toml`) to drop ~3.5 MiB from release binaries:
+Measured on Linux `x86_64` with Blood `0.0.19`:
 
-- **Prototype release binary (`target/release/vixen`, Linux `x86_64`):** ~25 MB single stripped ELF executable, dynamically linked only against `libc`, `libm`, and `libgcc_s` (no Chromium, Qt, Skia, or OpenSSL shared libs).
-- **Blood port target:** `< 10 MB` self-contained binary once the engine and GPU command emitter move natively to Blood (see [`BLOOD_PORT.md`](BLOOD_PORT.md)).
+| Build | Stripped binary size | Dynamic libraries (`ldd`) |
+|---|---|---|
+| Earlier Rust + Rune prototype (`archive/rust-rune-prototype`) | ~25 MB | `libc`, `libm`, `libgcc_s` |
+| **100% Blood port (`vixen.main`, current `main`)** | **3.06 MB (2.91 MiB)** | **`libc.so.6`, `libm.so.6` only** |
 
 ## Workspace layout
 
-| Path | Role | External deps | Blood port target |
+| Path | Namespace | Role | External deps |
 |---|---|---|---|
-| `crates/vixen-cap` | Explicit capability traits (`NetCap`, `FsCap`, `ClockCap`, `StorageCap`), `Url`, `PermissionPolicy` | None | `needs` / `fails` effects + effect handlers |
-| `crates/vixen-dom` | Flat arena DOM (`NodeId(u32)`) + HTML5-aware tokenizer & tree builder | None | Pure Blood + `needs Arena` |
-| `crates/vixen-style` | Pure CSS parser, selector matcher, specificity cascade (`StyleTree`) | None | Pure definition-addressed functions |
-| `crates/vixen-layout` | Pure staged layout -> `DisplayDoc` (`BlockId(u32)`) + `--dump text\|json` | None | Pure Blood + `needs Arena` |
-| `crates/vixen-js` | Nova-inspired handle-indexed JS VM (`ObjId(u32)`) + safe index GC + DOM bridge | None | Value-typed handle heap + bytecode VM |
-| `crates/vixen-browser` | Pure browser state machine (tabs, history, bookmarks, find, zoom, `vixen://` pages) | None | Pure state machine + `needs` effects |
-| `apps/vixen` | Thin Rune GPU browser UI, `ureq` HTTPS adapter, headless CLI | `rune`, `ureq` | Blood GPU/Window capability shell |
-
-All six crates under `crates/` have **zero third-party dependencies**—everything below `apps/vixen` is self-contained, `#![forbid(unsafe_code)]` Rust ready for mechanical porting into Blood.
+| `pkg/cap` | `vixen.cap` | `Url`, `Error`, `HttpResponse`, `service Net`, `layer Net.Offline`, `PermissionPolicy` + audit log | None (`std` only) |
+| `pkg/dom` | `vixen.dom` | Flat `Arena` (`NodeId(u32)`), HTML5-aware tokenizer & tree builder, entity decoder | None (`std` only) |
+| `pkg/style` | `vixen.style` | Pure CSS parser, selector specificity cascade, `Tree`, dark/light `Palette` | None (`std` only) |
+| `pkg/layout` | `vixen.layout` | Pure `DisplayDoc` (`BlockId(u32)`), block/flex geometry, find-in-page, `--dump text\|json` | None (`std` only) |
+| `pkg/js` | `vixen.js` | Nova-style `Heap` (`StrId`/`ObjId`/`FnId`), `AstArena`, zero-`unsafe` mark-sweep GC, fuel-bounded `Vm` + DOM bridge | None (`std` only) |
+| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, bookmarks, zoom, theme, find, built-in `vixen://` pages), `fetch_url` (`needs { Net, Fs, Clock }`) | None (`std` only) |
+| `app/` | `vixen` | `LiveNet` (`pkg/http`), `draw_document` + desktop chrome (`pkg/ui`, `pkg/ui/app`), CLI (`--dump`, `--js`), headless UI & HTTP stub tests | `ui`, `ui.app`, `http` |
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — staged pipeline, invariants, data structures, and capability boundaries.
-- [`BLOOD_PORT.md`](BLOOD_PORT.md) — crate-by-crate Rust → Blood translation guide, Blood sketches, and exit gates.
-- [`ROADMAP.md`](ROADMAP.md) — phased milestones from prototype to full Blood browser.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — staged pipeline, Blood invariants, typed capability layers, and package breakdown.
+- [`BLOOD_PORT.md`](BLOOD_PORT.md) — completed Rust → Blood migration ledger, verified mappings, and measurements.
+- [`ROADMAP.md`](ROADMAP.md) — next milestones now that the full Blood port is live.
 
 ## License
 
