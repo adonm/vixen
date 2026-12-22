@@ -16,6 +16,7 @@ pub enum Msg {
     CloseTab(u64)
     ToggleFind
     FindChanged(str)
+    ToggleRenderMode
     ToggleScripting
     ToggleTheme
     ToggleInspector
@@ -38,6 +39,8 @@ pub struct AppModel {
     pub browser: vixen.browser.State
     pub omnibox_text: str
     pub status_notice: str = ""
+    pub render_compositor: bool = true
+    pub host_font_summary: str = "Not probed (headless)"
     pub image_info: Map<str, str> = Map.new()
     pub svg_info: Map<u64, str> = Map.new()
     pub gpu_images: Map<str, UploadedImage> = Map.new()
@@ -168,6 +171,463 @@ priv fn clamp_font_pt(pt: f32) -> f32 {
 
 priv fn nonneg_f32(v: f32) -> f32 {
     if v < 0.0 { 0.0 } else { v }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn find_svg_upload_for_op(
+    doc: vixen.layout.DisplayDoc,
+    markup: str,
+    gpu_images: Map<str, UploadedImage>,
+    mut drawn_svg_blocks: Set<u64>,
+) -> Option<UploadedImage> {
+    for bi in 0..doc.blocks.len() {
+        if drawn_svg_blocks.contains(bi) { continue }
+        if doc.blocks[bi].svg_markup is .Some(block_svg) {
+            if block_svg == markup {
+                let _ = drawn_svg_blocks.insert(bi)
+                if gpu_images.lookup("svg:$bi") is .Some(up) {
+                    if !up.id.is_none() {
+                        return .Some(up)
+                    }
+                }
+                return .None
+            }
+        }
+    }
+    if gpu_images.lookup(markup) is .Some(up) {
+        if !up.id.is_none() {
+            return .Some(up)
+        }
+    }
+    .None
+}
+
+priv fn block_contains_descendant(
+    doc: vixen.layout.DisplayDoc,
+    root_idx: u64,
+    target_idx: u64,
+) -> bool {
+    let stack: Vec<u64> = [root_idx]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur == target_idx { return true }
+        if cur >= doc.blocks.len() { continue }
+        match doc.blocks[cur].kind {
+            .Container { children } | .FlexRow { children } => {
+                for cid in children {
+                    stack.push(cid.index())
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn find_form_index_in_doc(doc: vixen.layout.DisplayDoc, block_idx: u64) -> u64 {
+    let form_ix: u64 = 0
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].tag == "form" {
+            if block_contains_descendant(doc, i, block_idx) {
+                return form_ix
+            }
+            form_ix += 1
+        }
+    }
+    0
+}
+
+priv fn draw_positioned_form_control(
+    doc: vixen.layout.DisplayDoc,
+    node: vixen.layout.BlockNode,
+    fc: vixen.layout.FormControlMeta,
+    block_idx: u64,
+    palette: vixen.style.Palette,
+    zoom: f32,
+    form_inputs: Map<str, str>,
+    mut v: ui.View<Msg>,
+) {
+    let x = nonneg_f32(node.rect.x * zoom)
+    let y = nonneg_f32(node.rect.y * zoom)
+    let w = max_f32(node.rect.width * zoom, 48.0)
+    let h = max_f32(node.rect.height * zoom, 28.0)
+    let form_idx = find_form_index_in_doc(doc, block_idx)
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+
+    let is_button = fc.tag == "button"
+        || (fc.tag == "input"
+            && (fc.input_type == "submit" || fc.input_type == "button" || fc.input_type == "reset"))
+    if is_button {
+        let btn_label = if !fc.value.is_empty() {
+            fc.value.clone()
+        } else if fc.input_type == "reset" {
+            "Reset"
+        } else {
+            "Submit"
+        }
+        let submit_st = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 4.0)
+            radius: 6.0
+            border_w: 1.5
+            bg: .Some(to_ui_color(palette.surface))
+            hover_bg: .Some(to_ui_color(palette.code_bg))
+            border: .Some(to_ui_color(palette.accent))
+            color: .Some(to_ui_color(palette.accent))
+            font: ui.Font.sized(clamp_font_pt(13.0 * zoom), ui.FACE_BOLD)
+        })
+        v.col_at("dl-form", block_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+            v.button_box("submit", btn_label, .Fixed(w), .Fixed(h), submit_st, Msg.SubmitForm(form_idx))
+        })
+        return
+    }
+
+    let key = if !fc.name.is_empty() { fc.name.clone() } else { "input-$block_idx" }
+    if fc.tag == "input" && fc.input_type == "checkbox" {
+        let checked = match form_inputs.lookup(key) {
+            .Some(ov) => ov == "true" || ov == "1" || ov == "on"
+            .None => fc.value == "true" || fc.value == "1" || fc.value == "on"
+        }
+        let next_val = if checked { "false" } else { "true" }
+        let box_label = if checked { "[x]" } else { "[ ]" }
+        let chk_st = v.style(ui.Style {
+            pad: ui.Insets.xy(4.0, 2.0)
+            radius: 4.0
+            border_w: 1.0
+            bg: .Some(to_ui_color(palette.surface))
+            hover_bg: .Some(to_ui_color_alpha(palette.accent, 0.18))
+            border: .Some(to_ui_color(palette.border))
+            color: .Some(to_ui_color(palette.text))
+            font: ui.Font.sized(clamp_font_pt(12.0 * zoom), ui.FACE_MONO)
+        })
+        let chk_w = max_f32(w, 32.0)
+        let chk_h = max_f32(h, 24.0)
+        v.col_at("dl-form", block_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+            v.button_box(
+                "chk",
+                box_label,
+                .Fixed(chk_w),
+                .Fixed(chk_h),
+                chk_st,
+                Msg.FormInputChanged { key: key.clone(), value: next_val },
+            )
+        })
+        return
+    }
+
+    let is_editable = fc.tag == "textarea"
+        || (fc.tag == "input" && fc.input_type != "radio" && fc.input_type != "hidden")
+    if is_editable {
+        let cur_val = form_inputs.lookup(key) ?? fc.value.clone()
+        let placeholder = if !fc.placeholder.is_empty() {
+            fc.placeholder.clone()
+        } else if !fc.name.is_empty() {
+            fc.name.clone()
+        } else {
+            "Enter text..."
+        }
+        let input_st = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 5.0)
+            radius: 6.0
+            border_w: 1.0
+            bg: .Some(to_ui_color(palette.surface))
+            border: .Some(to_ui_color(palette.border))
+            hover_border: .Some(to_ui_color(palette.accent))
+            color: .Some(to_ui_color(palette.text))
+            font: ui.Font.sized(clamp_font_pt(13.0 * zoom), ui.FACE_REGULAR)
+        })
+        let field_w = max_f32(w, 140.0)
+        let field_h = if fc.tag == "textarea" { max_f32(h, 64.0) } else { max_f32(h, 30.0) }
+        v.col_at("dl-form", block_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+            v.field(
+                "input",
+                placeholder,
+                cur_val,
+                ui.FieldSpec { w: .Fixed(field_w), h: .Fixed(field_h), style: input_st },
+                { move next => Msg.FormInputChanged { key: key.clone(), value: move next } },
+            )
+            v.on_key(.Enter, ui.Mods {}, Msg.SubmitForm(form_idx))
+        })
+    }
+}
+
+/// Direct `pkg/paint.DisplayList` GPU compositor emitting exact positioned quads, borders,
+/// text runs, uploaded GPU textures, transparent link hit boxes, and interactive form overlays.
+pub fn draw_display_list(
+    dl: vixen.paint.DisplayList,
+    doc: vixen.layout.DisplayDoc,
+    palette: vixen.style.Palette,
+    zoom: f32,
+    gpu_images: Map<str, UploadedImage>,
+    form_inputs: Map<str, str>,
+    mut v: ui.View<Msg>,
+) {
+    let z = if zoom > 0.1 { zoom } else { 1.0 }
+    let surface_w = max_f32(dl.viewport_width * z, 1.0)
+    let surface_h = max_f32(dl.content_height * z + 48.0, 64.0)
+    let surface_bg = v.style(ui.Style {
+        bg: .Some(to_ui_color(dl.background))
+    })
+    let placeholder_meta_st = v.style(ui.Style {
+        color: .Some(to_ui_color(palette.muted))
+        font: ui.Font.sized(clamp_font_pt(11.5 * z), ui.FACE_MONO)
+    })
+    let link_hit_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(to_ui_color_alpha(palette.link, 0.16))
+        pressed_bg: .Some(to_ui_color_alpha(palette.link, 0.26))
+        radius: 3.0
+    })
+
+    v.scroll("dl-viewport", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets.xy(24.0, 18.0)
+        style: surface_bg
+    }, { mut v =>
+        v.stack("dl-surface", ui.Box {
+            w: .Fixed(surface_w)
+            h: .Fixed(surface_h)
+            style: surface_bg
+        }, { mut v =>
+            let opacity_stack: Vec<f32> = [1.0]
+            let drawn_svg_blocks: Set<u64> = Set.new()
+
+            for op_idx in 0..dl.ops.len() {
+                let cur_opacity = opacity_stack[opacity_stack.len() - 1]
+                match dl.ops[op_idx] {
+                    .PushOpacity { alpha } => {
+                        let clamped = std.num.clamp(alpha, 0.0, 1.0)
+                        opacity_stack.push(cur_opacity * clamped)
+                    }
+                    .PopOpacity => {
+                        if opacity_stack.len() > 1 {
+                            opacity_stack.truncate(opacity_stack.len() - 1)
+                        }
+                    }
+                    .FillRect { rect, color, radius } => {
+                        let x = nonneg_f32(rect.x * z)
+                        let y = nonneg_f32(rect.y * z)
+                        let w = nonneg_f32(rect.width * z)
+                        let h = nonneg_f32(rect.height * z)
+                        if w > 0.0 && h > 0.0 {
+                            let st = v.style(ui.Style {
+                                bg: .Some(to_ui_color(color))
+                                radius: nonneg_f32(radius * z)
+                                opacity: cur_opacity
+                            })
+                            let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.rect("fill", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            })
+                        }
+                    }
+                    .BorderRect { rect, color, width, radius } => {
+                        let x = nonneg_f32(rect.x * z)
+                        let y = nonneg_f32(rect.y * z)
+                        let w = nonneg_f32(rect.width * z)
+                        let h = nonneg_f32(rect.height * z)
+                        if w > 0.0 && h > 0.0 {
+                            let st = v.style(ui.Style {
+                                border_w: max_f32(width * z, 1.0)
+                                border: .Some(to_ui_color(color))
+                                radius: nonneg_f32(radius * z)
+                                opacity: cur_opacity
+                            })
+                            let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.rect("border", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            })
+                        }
+                    }
+                    .Rule { rect, color } => {
+                        let x = nonneg_f32(rect.x * z)
+                        let y = nonneg_f32(rect.y * z)
+                        let w = nonneg_f32(rect.width * z)
+                        if w > 0.0 {
+                            let st = v.style(ui.Style {
+                                bg: .Some(to_ui_color(color))
+                                opacity: cur_opacity
+                            })
+                            let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.rect("rule", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: st })
+                            })
+                        }
+                    }
+                    .Text { rect, text, color, font_size, bold, monospace } => {
+                        if !text.is_empty() {
+                            let x = nonneg_f32(rect.x * z)
+                            let y = nonneg_f32(rect.y * z)
+                            let w = max_f32(rect.width * z, 1.0)
+                            let face = if monospace {
+                                ui.FACE_MONO
+                            } else if bold {
+                                ui.FACE_BOLD
+                            } else {
+                                ui.FACE_REGULAR
+                            }
+                            let font_pt = clamp_font_pt(font_size * z)
+                            let st = v.style(ui.Style {
+                                color: .Some(to_ui_color(color))
+                                font: ui.Font.sized(font_pt, face)
+                                opacity: cur_opacity
+                            })
+                            let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.text_box("txt", text, .Fixed(w), .Hug, st)
+                            })
+                        }
+                    }
+                    .Image { rect, src, alt } => {
+                        let x = nonneg_f32(rect.x * z)
+                        let y = nonneg_f32(rect.y * z)
+                        let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                        let uploaded_opt: Option<UploadedImage> = match gpu_images.lookup(src) {
+                            .Some(up) if !up.id.is_none() => .Some(up)
+                            _ => .None
+                        }
+                        if uploaded_opt is .Some(up) {
+                            let w = if rect.width >= 1.0 { rect.width * z } else { max_f32(up.w * z, 1.0) }
+                            let h = if rect.height >= 1.0 { rect.height * z } else { max_f32(up.h * z, 1.0) }
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                if cur_opacity < 0.999 {
+                                    v.image_styled(
+                                        "dl-img",
+                                        ui.Size { w, h },
+                                        up.id,
+                                        v.style(ui.Style { opacity: cur_opacity }),
+                                    )
+                                } else {
+                                    v.image("dl-img", ui.Size { w, h }, up.id)
+                                }
+                            })
+                        } else {
+                            let w = if rect.width >= 1.0 { rect.width * z } else { 120.0 * z }
+                            let h = if rect.height >= 1.0 { rect.height * z } else { 60.0 * z }
+                            let frame_st = v.style(ui.Style {
+                                pad: ui.Insets.xy(8.0, 6.0)
+                                radius: 6.0
+                                border_w: 1.0
+                                bg: .Some(to_ui_color(palette.surface))
+                                border: .Some(to_ui_color(palette.border))
+                                opacity: cur_opacity
+                                clip_children: true
+                            })
+                            let label = if !alt.is_empty() {
+                                "[img: $alt]"
+                            } else if !src.is_empty() {
+                                "[img: $src]"
+                            } else {
+                                "[img]"
+                            }
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.col("img-ph", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame_st }, { mut v =>
+                                    v.text_box("alt", label, .Fill, .Hug, placeholder_meta_st)
+                                })
+                            })
+                        }
+                    }
+                    .Svg { rect, markup } => {
+                        let x = nonneg_f32(rect.x * z)
+                        let y = nonneg_f32(rect.y * z)
+                        let w = if rect.width >= 1.0 { rect.width * z } else { 120.0 * z }
+                        let h = if rect.height >= 1.0 { rect.height * z } else { 60.0 * z }
+                        let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                        if find_svg_upload_for_op(doc, markup, gpu_images, mut drawn_svg_blocks) is .Some(up) {
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                if cur_opacity < 0.999 {
+                                    v.image_styled(
+                                        "dl-svg",
+                                        ui.Size { w, h },
+                                        up.id,
+                                        v.style(ui.Style { opacity: cur_opacity }),
+                                    )
+                                } else {
+                                    v.image("dl-svg", ui.Size { w, h }, up.id)
+                                }
+                            })
+                        } else {
+                            let frame_st = v.style(ui.Style {
+                                pad: ui.Insets.xy(8.0, 6.0)
+                                radius: 6.0
+                                border_w: 1.0
+                                bg: .Some(to_ui_color(palette.surface))
+                                border: .Some(to_ui_color(palette.border))
+                                opacity: cur_opacity
+                                clip_children: true
+                            })
+                            v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.col("svg-ph", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame_st }, { mut v =>
+                                    v.text_box("lbl", "[svg]", .Fill, .Hug, placeholder_meta_st)
+                                })
+                            })
+                        }
+                    }
+                    // PushClip, PopClip, and any future Op variants added in parallel.
+                    _ => {}
+                }
+            }
+
+            // Fallback overlay for rasterized inline `<svg>` textures not yet emitted as `.Svg` ops.
+            for bi in 0..doc.blocks.len() {
+                if drawn_svg_blocks.contains(bi) { continue }
+                let node = doc.blocks[bi]
+                if node.svg_markup.is_some() {
+                    if gpu_images.lookup("svg:$bi") is .Some(up) {
+                        if !up.id.is_none() {
+                            let x = nonneg_f32(node.rect.x * z)
+                            let y = nonneg_f32(node.rect.y * z)
+                            let w = if node.rect.width >= 1.0 { node.rect.width * z } else { max_f32(up.w * z, 1.0) }
+                            let h = if node.rect.height >= 1.0 { node.rect.height * z } else { max_f32(up.h * z, 1.0) }
+                            let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                            v.col_at("dl-svg-ovr", bi, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                                v.image("dl-svg", ui.Size { w, h }, up.id)
+                            })
+                        }
+                    }
+                }
+            }
+
+            // Interactive transparent hit buttons for every laid-out `LinkHitBox`.
+            let link_ix: u64 = 0
+            for bi in 0..doc.blocks.len() {
+                for lb in doc.blocks[bi].link_boxes {
+                    let w = nonneg_f32(lb.rect.width * z)
+                    let h = nonneg_f32(lb.rect.height * z)
+                    if w >= 1.0 && h >= 1.0 && !lb.href.is_empty() {
+                        let x = nonneg_f32(lb.rect.x * z)
+                        let y = nonneg_f32(lb.rect.y * z)
+                        let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                        v.col_at("dl-link", link_ix, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                            v.button_box("hit", "", .Fixed(w), .Fixed(h), link_hit_st, Msg.Navigate(lb.href.clone()))
+                        })
+                        link_ix += 1
+                    }
+                }
+            }
+
+            // Interactive `<input>` / `<button>` / `<textarea>` form controls at their laid-out rects.
+            for bi in 0..doc.blocks.len() {
+                if doc.blocks[bi].form_control is .Some(fc) {
+                    draw_positioned_form_control(
+                        doc,
+                        doc.blocks[bi],
+                        fc,
+                        bi,
+                        palette,
+                        z,
+                        form_inputs,
+                        mut v,
+                    )
+                }
+            }
+        })
+    })
 }
 
 priv fn contains_ignore_case(haystack: str, needle: str) -> bool {

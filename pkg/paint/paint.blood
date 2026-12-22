@@ -1,5 +1,15 @@
 namespace vixen.paint
 
+/// 2D canvas drawing command for `Op.CanvasDraw` (decoupled from `pkg/js`).
+@derive(Eq, Show)
+pub enum CanvasDrawCmd {
+    FillRect { rect: vixen.layout.Rect, color: vixen.style.Rgba }
+    StrokeRect { rect: vixen.layout.Rect, color: vixen.style.Rgba, line_width: f32 }
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, color: vixen.style.Rgba, line_width: f32 }
+    Arc { cx: f32, cy: f32, radius: f32, start_angle: f32, end_angle: f32, color: vixen.style.Rgba, fill: bool, line_width: f32 }
+    FillText { text: str, x: f32, y: f32, color: vixen.style.Rgba, font_size: f32 }
+}
+
 /// Flat GPU display-list operation (WebRender / Ladybird style).
 @derive(Eq, Show)
 pub enum Op {
@@ -9,6 +19,9 @@ pub enum Op {
     Rule { rect: vixen.layout.Rect, color: vixen.style.Rgba }
     Image { rect: vixen.layout.Rect, src: str, alt: str }
     Svg { rect: vixen.layout.Rect, markup: str }
+    LinkOverlay { rect: vixen.layout.Rect, href: str }
+    FormControl { rect: vixen.layout.Rect, control: vixen.layout.FormControlMeta }
+    CanvasDraw { rect: vixen.layout.Rect, dom_id: u32, cmds: Vec<CanvasDrawCmd> }
     PushClip { rect: vixen.layout.Rect, radius: f32 }
     PopClip
     PushOpacity { alpha: f32 }
@@ -31,8 +44,30 @@ priv enum ScopeKind {
     Opacity
 }
 
+@derive(Copy, Eq)
+priv struct LayerEntry {
+    bid: vixen.layout.BlockId
+    z_index: i32
+    order: u64
+}
+
+@derive(Copy, Eq)
+priv struct LineTextStyle {
+    color: vixen.style.Rgba
+    bold: bool
+    monospace: bool
+}
+
 priv fn nonneg_f32(v: f32) -> f32 {
     if v > 0.0 { v } else { 0.0 }
+}
+
+priv fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
 }
 
 priv fn clean_f32(v: f32) -> f32 {
@@ -72,12 +107,54 @@ priv fn all_runs_monospace(runs: Vec<vixen.layout.TextRun>) -> bool {
     true
 }
 
+priv fn resolve_line_style(
+    st: vixen.style.ComputedStyle,
+    tag: str,
+    runs: Vec<vixen.layout.TextRun>,
+    start: u64,
+    end: u64,
+) -> LineTextStyle {
+    let base_bold = st.font_weight == .Bold || is_bold_tag(tag)
+    let overlap_count: u64 = 0
+    let single_color = st.color
+    let all_bold = true
+    let all_mono = true
+    for r in runs {
+        if r.end > start && r.start < end {
+            overlap_count += 1
+            single_color = r.color
+            if !r.bold { all_bold = false }
+            if !r.monospace { all_mono = false }
+        }
+    }
+    if overlap_count == 0 {
+        return LineTextStyle {
+            color: if runs.len() == 1 { runs[0].color } else { st.color }
+            bold: base_bold || all_runs_bold(runs)
+            monospace: st.monospace || all_runs_monospace(runs)
+        }
+    }
+    LineTextStyle {
+        color: if overlap_count == 1 { single_color } else { st.color }
+        bold: base_bold || all_bold
+        monospace: st.monospace || all_mono
+    }
+}
+
 priv fn is_svg_tag(tag: str) -> bool {
     if tag.len() != 3 { return false }
     let b0 = tag.byte(0)
     let b1 = tag.byte(1)
     let b2 = tag.byte(2)
     (b0 == 's' || b0 == 'S') && (b1 == 'v' || b1 == 'V') && (b2 == 'g' || b2 == 'G')
+}
+
+priv fn has_any_border(st: vixen.style.ComputedStyle) -> bool {
+    st.border_width > 0.0
+        || st.border_top_width > 0.0
+        || st.border_right_width > 0.0
+        || st.border_bottom_width > 0.0
+        || st.border_left_width > 0.0
 }
 
 priv fn emit_border(
@@ -87,26 +164,256 @@ priv fn emit_border(
     palette: vixen.style.Palette,
     mut ops: Vec<Op>,
 ) {
-    if st.border_width > 0.0 {
+    let uniform = nonneg_f32(st.border_width)
+    let bt = if st.border_top_width > 0.0 { st.border_top_width } else { uniform }
+    let br = if st.border_right_width > 0.0 { st.border_right_width } else { uniform }
+    let bb = if st.border_bottom_width > 0.0 { st.border_bottom_width } else { uniform }
+    let bl = if st.border_left_width > 0.0 { st.border_left_width } else { uniform }
+
+    if bt <= 0.0 && br <= 0.0 && bb <= 0.0 && bl <= 0.0 {
+        return
+    }
+
+    let is_uniform = bt > 0.0 && bt == br && bt == bb && bt == bl
+    if is_uniform {
         let color = st.border_color ?? palette.border
-        ops.push(.BorderRect { rect, color, width: st.border_width, radius })
-    } else if st.border_left_width > 0.0 {
-        let color = st.border_color ?? palette.accent
-        let bar = vixen.layout.Rect {
-            x: rect.x
-            y: rect.y
-            width: st.border_left_width
-            height: rect.height
+        ops.push(.BorderRect { rect, color, width: bt, radius })
+        return
+    }
+
+    let color = match st.border_color {
+        .Some(c) => c
+        .None => if bl > 0.0 && bt <= 0.0 && br <= 0.0 && bb <= 0.0 {
+            palette.accent
+        } else {
+            palette.border
         }
-        ops.push(.BorderRect { rect: bar, color, width: st.border_left_width, radius: 0.0 })
+    }
+
+    let rw = nonneg_f32(rect.width)
+    let rh = nonneg_f32(rect.height)
+    if rw <= 0.0 || rh <= 0.0 { return }
+
+    if bt > 0.0 {
+        let h = f32_min(bt, rh)
+        ops.push(.FillRect {
+            rect: vixen.layout.Rect { x: rect.x, y: rect.y, width: rw, height: h }
+            color
+            radius: 0.0
+        })
+    }
+    if br > 0.0 {
+        let w = f32_min(br, rw)
+        ops.push(.FillRect {
+            rect: vixen.layout.Rect { x: rect.x + rw - w, y: rect.y, width: w, height: rh }
+            color
+            radius: 0.0
+        })
+    }
+    if bb > 0.0 {
+        let h = f32_min(bb, rh)
+        ops.push(.FillRect {
+            rect: vixen.layout.Rect { x: rect.x, y: rect.y + rh - h, width: rw, height: h }
+            color
+            radius: 0.0
+        })
+    }
+    if bl > 0.0 {
+        let w = f32_min(bl, rw)
+        ops.push(.FillRect {
+            rect: vixen.layout.Rect { x: rect.x, y: rect.y, width: w, height: rh }
+            color
+            radius: 0.0
+        })
+    }
+}
+
+priv fn is_positioned_block(st: vixen.style.ComputedStyle, in_flex_or_grid: bool) -> bool {
+    st.position != .Static || (in_flex_or_grid && st.z_index != 0)
+}
+
+priv fn establishes_local_stacking_context(st: vixen.style.ComputedStyle, radius: f32) -> bool {
+    st.opacity < 0.999 || radius > 0.0 || st.overflow != .Visible
+}
+
+priv fn compare_layer_entries(a: LayerEntry, b: LayerEntry) -> Ordering {
+    if a.z_index < b.z_index {
+        .Less
+    } else if a.z_index > b.z_index {
+        .Greater
+    } else if a.order < b.order {
+        .Less
+    } else if a.order > b.order {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn collect_positioned_descendants(
+    doc: vixen.layout.DisplayDoc,
+    children: Vec<vixen.layout.BlockId>,
+    in_flex_or_grid: bool,
+    mut next_order: u64,
+    mut neg: Vec<LayerEntry>,
+    mut pos: Vec<LayerEntry>,
+) {
+    for cid in children {
+        let idx = cid.index()
+        if idx >= doc.blocks.len() { continue }
+        let node = doc.blocks[idx]
+        let st = node.style
+        let radius = nonneg_f32(st.border_radius)
+        if is_positioned_block(st, in_flex_or_grid) {
+            let entry = LayerEntry { bid: cid, z_index: st.z_index, order: next_order }
+            next_order += 1
+            if st.z_index < 0 {
+                neg.push(entry)
+            } else {
+                pos.push(entry)
+            }
+            continue
+        }
+        if establishes_local_stacking_context(st, radius) {
+            continue
+        }
+        match node.kind {
+            .Container { children: kids } => {
+                let child_flex_or_grid = st.display == .Flex || st.grid_columns > 0
+                collect_positioned_descendants(doc, kids, child_flex_or_grid, mut next_order, mut neg, mut pos)
+            }
+            .FlexRow { children: kids } => {
+                collect_positioned_descendants(doc, kids, true, mut next_order, mut neg, mut pos)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn emit_stacking_children(
+    doc: vixen.layout.DisplayDoc,
+    children: Vec<vixen.layout.BlockId>,
+    in_flex_or_grid: bool,
+    palette: vixen.style.Palette,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    let neg: Vec<LayerEntry> = []
+    let pos: Vec<LayerEntry> = []
+    let next_order: u64 = 0
+    collect_positioned_descendants(doc, children, in_flex_or_grid, mut next_order, mut neg, mut pos)
+
+    neg.sort_by { a, b => compare_layer_entries(a, b) }
+    for entry in neg {
+        emit_block(doc, entry.bid, true, palette, mut ops, mut svg_count, mut image_count)
+    }
+
+    for cid in children {
+        let idx = cid.index()
+        if idx >= doc.blocks.len() { continue }
+        if is_positioned_block(doc.blocks[idx].style, in_flex_or_grid) { continue }
+        emit_block(doc, cid, false, palette, mut ops, mut svg_count, mut image_count)
+    }
+
+    pos.sort_by { a, b => compare_layer_entries(a, b) }
+    for entry in pos {
+        emit_block(doc, entry.bid, true, palette, mut ops, mut svg_count, mut image_count)
+    }
+}
+
+priv fn emit_paragraph_text(
+    node: vixen.layout.BlockNode,
+    text: str,
+    runs: Vec<vixen.layout.TextRun>,
+    list_marker: Option<str>,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    let rect = node.rect
+    if !node.lines.is_empty() {
+        let bl = f32_max(f32_max(st.border_width, st.border_left_width), 0.0)
+        let br = nonneg_f32(st.border_width)
+        let pl = nonneg_f32(st.padding.left)
+        let pr = nonneg_f32(st.padding.right)
+        let content_x = rect.x + pl + bl
+        let max_w = nonneg_f32(rect.width - pl - pr - bl - br)
+
+        for i in 0..node.lines.len() {
+            let line = node.lines[i]
+            let s = std.num.min(line.start, text.len())
+            let e = std.num.min(line.end, text.len())
+            let slice = if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
+                let sv: view str = text[s..e]
+                sv.to_owned()
+            } else {
+                ""
+            }
+            let line_text = if i == 0 {
+                match list_marker {
+                    .Some(marker) => if slice.is_empty() { marker.clone() } else { "$marker $slice" }
+                    .None => move slice
+                }
+            } else {
+                move slice
+            }
+            if line_text.is_empty() { continue }
+
+            let line_x = match st.text_align {
+                .Left => content_x
+                .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+                .Right => content_x + nonneg_f32(max_w - line.width)
+            }
+            let lstyle = resolve_line_style(st, node.tag, runs, s, e)
+            ops.push(.Text {
+                rect: vixen.layout.Rect {
+                    x: line_x
+                    y: line.y
+                    width: nonneg_f32(line.width)
+                    height: nonneg_f32(line.height)
+                }
+                text: move line_text
+                color: lstyle.color
+                font_size: st.font_size
+                bold: lstyle.bold
+                monospace: lstyle.monospace
+            })
+        }
+    } else {
+        let display_text = match list_marker {
+            .Some(marker) => "$marker $text"
+            .None => text.clone()
+        }
+        if !display_text.is_empty() {
+            let bold = st.font_weight == .Bold || is_bold_tag(node.tag) || all_runs_bold(runs)
+            let monospace = st.monospace || all_runs_monospace(runs)
+            let color = if runs.len() == 1 { runs[0].color } else { st.color }
+            ops.push(.Text {
+                rect: inset_rect(rect, st.padding)
+                text: move display_text
+                color
+                font_size: st.font_size
+                bold
+                monospace
+            })
+        }
+    }
+
+    for lb in node.link_boxes {
+        ops.push(.LinkOverlay {
+            rect: lb.rect
+            href: lb.href.clone()
+        })
     }
 }
 
 priv fn emit_block(
     doc: vixen.layout.DisplayDoc,
     bid: vixen.layout.BlockId,
+    as_stacking_root: bool,
     palette: vixen.style.Palette,
     mut ops: Vec<Op>,
+    mut svg_count: u64,
     mut image_count: u64,
 ) {
     let idx = bid.index()
@@ -115,6 +422,14 @@ priv fn emit_block(
     let st = node.style
     let rect = node.rect
     let radius = nonneg_f32(st.border_radius)
+    let is_container = match node.kind {
+        .Container { .. } | .FlexRow { .. } => true
+        _ => false
+    }
+
+    if st.visibility_hidden && !is_container {
+        return
+    }
 
     let pushed_opacity = st.opacity < 0.999
     if pushed_opacity {
@@ -126,7 +441,7 @@ priv fn emit_block(
         if st.background is .Some(bg) {
             ops.push(.FillRect { rect, color: bg, radius })
         }
-        let clipped = radius > 0.0
+        let clipped = radius > 0.0 || st.overflow != .Visible
         if clipped {
             ops.push(.PushClip { rect, radius })
         }
@@ -136,6 +451,56 @@ priv fn emit_block(
             alt: img.alt.clone()
         })
         image_count += 1
+        if clipped {
+            ops.push(.PopClip)
+        }
+        emit_border(rect, st, radius, palette, mut ops)
+    } else if node.svg_markup is .Some(markup) {
+        if st.background is .Some(bg) {
+            ops.push(.FillRect { rect, color: bg, radius })
+        }
+        let clipped = radius > 0.0 || st.overflow != .Visible
+        if clipped {
+            ops.push(.PushClip { rect, radius })
+        }
+        ops.push(.Svg {
+            rect: inset_rect(rect, st.padding)
+            markup: markup.clone()
+        })
+        svg_count += 1
+        if clipped {
+            ops.push(.PopClip)
+        }
+        emit_border(rect, st, radius, palette, mut ops)
+    } else if node.form_control is .Some(fc) {
+        if st.background is .Some(bg) {
+            ops.push(.FillRect { rect, color: bg, radius })
+        }
+        let clipped = radius > 0.0 || st.overflow != .Visible
+        if clipped {
+            ops.push(.PushClip { rect, radius })
+        }
+        ops.push(.FormControl {
+            rect
+            control: fc.clone()
+        })
+        if clipped {
+            ops.push(.PopClip)
+        }
+        emit_border(rect, st, radius, palette, mut ops)
+    } else if node.tag == "canvas" {
+        if st.background is .Some(bg) {
+            ops.push(.FillRect { rect, color: bg, radius })
+        }
+        let clipped = radius > 0.0 || st.overflow != .Visible
+        if clipped {
+            ops.push(.PushClip { rect, radius })
+        }
+        ops.push(.CanvasDraw {
+            rect: inset_rect(rect, st.padding)
+            dom_id: node.dom_id.raw
+            cmds: []
+        })
         if clipped {
             ops.push(.PopClip)
         }
@@ -171,48 +536,49 @@ priv fn emit_block(
                 if st.background is .Some(bg) {
                     ops.push(.FillRect { rect, color: bg, radius })
                 }
-                let clipped = radius > 0.0
-                    && (st.background.is_some() || st.border_width > 0.0 || st.border_left_width > 0.0)
+                let clipped = st.overflow != .Visible
+                    || (radius > 0.0 && (st.background.is_some() || has_any_border(st)))
                 if clipped {
                     ops.push(.PushClip { rect, radius })
                 }
-                let display_text = match list_marker {
-                    .Some(marker) => "$marker $text"
-                    .None => text.clone()
-                }
-                if !display_text.is_empty() {
-                    let bold = st.font_weight == .Bold || is_bold_tag(node.tag) || all_runs_bold(runs)
-                    let monospace = st.monospace || all_runs_monospace(runs)
-                    let color = if runs.len() == 1 { runs[0].color } else { st.color }
-                    ops.push(.Text {
-                        rect: inset_rect(rect, st.padding)
-                        text: move display_text
-                        color
-                        font_size: st.font_size
-                        bold
-                        monospace
-                    })
-                }
+                emit_paragraph_text(node, text, runs, list_marker, mut ops)
                 if clipped {
                     ops.push(.PopClip)
                 }
                 emit_border(rect, st, radius, palette, mut ops)
             }
             .Container { children } | .FlexRow { children } => {
-                if st.background is .Some(bg) {
-                    ops.push(.FillRect { rect, color: bg, radius })
+                let child_flex_or_grid = match node.kind {
+                    .FlexRow { .. } => true
+                    .Container { .. } => st.display == .Flex || st.grid_columns > 0
+                    _ => false
                 }
-                let clipped = radius > 0.0
+                if !st.visibility_hidden {
+                    if st.background is .Some(bg) {
+                        ops.push(.FillRect { rect, color: bg, radius })
+                    }
+                }
+                let clipped = radius > 0.0 || st.overflow != .Visible
                 if clipped {
                     ops.push(.PushClip { rect, radius })
                 }
-                for cid in children {
-                    emit_block(doc, cid, palette, mut ops, mut image_count)
+                let is_local_sc = as_stacking_root || establishes_local_stacking_context(st, radius)
+                if is_local_sc {
+                    emit_stacking_children(doc, children, child_flex_or_grid, palette, mut ops, mut svg_count, mut image_count)
+                } else {
+                    for cid in children {
+                        let cidx = cid.index()
+                        if cidx >= doc.blocks.len() { continue }
+                        if is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
+                        emit_block(doc, cid, false, palette, mut ops, mut svg_count, mut image_count)
+                    }
                 }
                 if clipped {
                     ops.push(.PopClip)
                 }
-                emit_border(rect, st, radius, palette, mut ops)
+                if !st.visibility_hidden {
+                    emit_border(rect, st, radius, palette, mut ops)
+                }
             }
         }
     }
@@ -222,19 +588,18 @@ priv fn emit_block(
     }
 }
 
-/// Build a flat GPU display list by walking `doc.root_blocks` recursively.
+/// Build a flat GPU display list by walking `doc.root_blocks` in CSS stacking-context order.
 pub fn build_display_list(doc: vixen.layout.DisplayDoc, palette: vixen.style.Palette) -> DisplayList {
     let ops: Vec<Op> = []
+    let svg_count: u64 = 0
     let image_count: u64 = 0
-    for bid in doc.root_blocks {
-        emit_block(doc, bid, palette, mut ops, mut image_count)
-    }
+    emit_stacking_children(doc, doc.root_blocks, false, palette, mut ops, mut svg_count, mut image_count)
     DisplayList {
         viewport_width: doc.viewport_width
         content_height: doc.content_height
         background: palette.bg
         ops: move ops
-        svg_count: 0
+        svg_count
         image_count
     }
 }
@@ -281,6 +646,52 @@ priv fn write_rgba_field(mut w: std.json.Writer, name: str, c: vixen.style.Rgba)
     })
 }
 
+priv fn write_canvas_cmd(mut w: std.json.Writer, cmd: CanvasDrawCmd) {
+    w.object({ mut w =>
+        match cmd {
+            .FillRect { rect, color } => {
+                w.field_str("cmd", "fill_rect")
+                write_rect_field(mut w, "rect", rect)
+                write_rgba_field(mut w, "color", color)
+            }
+            .StrokeRect { rect, color, line_width } => {
+                w.field_str("cmd", "stroke_rect")
+                write_rect_field(mut w, "rect", rect)
+                write_rgba_field(mut w, "color", color)
+                w.field_f32("line_width", clean_f32(line_width))
+            }
+            .Line { x1, y1, x2, y2, color, line_width } => {
+                w.field_str("cmd", "line")
+                w.field_f32("x1", clean_f32(x1))
+                w.field_f32("y1", clean_f32(y1))
+                w.field_f32("x2", clean_f32(x2))
+                w.field_f32("y2", clean_f32(y2))
+                write_rgba_field(mut w, "color", color)
+                w.field_f32("line_width", clean_f32(line_width))
+            }
+            .Arc { cx, cy, radius, start_angle, end_angle, color, fill, line_width } => {
+                w.field_str("cmd", "arc")
+                w.field_f32("cx", clean_f32(cx))
+                w.field_f32("cy", clean_f32(cy))
+                w.field_f32("radius", clean_f32(radius))
+                w.field_f32("start_angle", clean_f32(start_angle))
+                w.field_f32("end_angle", clean_f32(end_angle))
+                write_rgba_field(mut w, "color", color)
+                w.field_bool("fill", fill)
+                w.field_f32("line_width", clean_f32(line_width))
+            }
+            .FillText { text, x, y, color, font_size } => {
+                w.field_str("cmd", "fill_text")
+                w.field_str("text", text)
+                w.field_f32("x", clean_f32(x))
+                w.field_f32("y", clean_f32(y))
+                write_rgba_field(mut w, "color", color)
+                w.field_f32("font_size", clean_f32(font_size))
+            }
+        }
+    })
+}
+
 priv fn write_op(mut w: std.json.Writer, op: Op) {
     w.object({ mut w =>
         match op {
@@ -321,6 +732,32 @@ priv fn write_op(mut w: std.json.Writer, op: Op) {
                 w.field_str("op", "svg")
                 write_rect_field(mut w, "rect", rect)
                 w.field_str("markup", markup)
+            }
+            .LinkOverlay { rect, href } => {
+                w.field_str("op", "link_overlay")
+                write_rect_field(mut w, "rect", rect)
+                w.field_str("href", href)
+            }
+            .FormControl { rect, control } => {
+                w.field_str("op", "form_control")
+                write_rect_field(mut w, "rect", rect)
+                w.field_object("control", { mut w =>
+                    w.field_str("tag", control.tag)
+                    w.field_str("input_type", control.input_type)
+                    w.field_str("name", control.name)
+                    w.field_str("value", control.value)
+                    w.field_str("placeholder", control.placeholder)
+                })
+            }
+            .CanvasDraw { rect, dom_id, cmds } => {
+                w.field_str("op", "canvas_draw")
+                write_rect_field(mut w, "rect", rect)
+                w.field_u64("dom_id", dom_id.to_u64())
+                w.field_array("cmds", { mut w =>
+                    for cmd in cmds {
+                        write_canvas_cmd(mut w, cmd)
+                    }
+                })
             }
             .PushClip { rect, radius } => {
                 w.field_str("op", "push_clip")

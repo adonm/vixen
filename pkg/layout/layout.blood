@@ -73,6 +73,15 @@ pub struct LinkHitBox {
     pub rect: Rect
 }
 
+@derive(Copy, Eq, Show)
+pub struct FontMetricsSpec {
+    pub char_width_ratio: f32 = 0.52
+    pub mono_width_ratio: f32 = 0.60
+    pub ascent_ratio: f32 = 0.80
+    pub descent_ratio: f32 = 0.20
+    pub leading_ratio: f32 = 0.15
+}
+
 @derive(Eq, Show)
 pub struct FormControlMeta {
     pub tag: str
@@ -107,6 +116,7 @@ pub struct BlockNode {
     pub link_boxes: Vec<LinkHitBox> = []
     pub svg_markup: Option<str> = .None
     pub form_control: Option<FormControlMeta> = .None
+    pub is_canvas: bool = false
     pub kind: BlockKind
 }
 
@@ -122,6 +132,7 @@ pub struct DisplayDoc {
     pub anchors: Vec<AnchorEntry>
     pub images: Vec<ImageMeta> = []
     pub svg_count: u64 = 0
+    pub canvas_count: u64 = 0
     pub form_controls: Vec<FormControlMeta> = []
     pub dom_nodes: u64
 }
@@ -268,6 +279,7 @@ priv fn count_nonempty_leaves(doc: DisplayDoc, bid: BlockId) -> u64 {
                 || list_marker.is_some()
                 || b.image.is_some()
                 || b.svg_markup.is_some()
+                || b.is_canvas
                 || b.form_control.is_some()
             {
                 1
@@ -506,6 +518,8 @@ pub fn DisplayDoc.dump_json(doc: DisplayDoc) -> str {
     }
     out.push_str("  ],\n  \"svg_count\": ")
     out.push_u64(doc.svg_count)
+    out.push_str(",\n  \"canvas_count\": ")
+    out.push_u64(doc.canvas_count)
     out.push_str(",\n  \"form_controls\": [\n")
     for i in 0..doc.form_controls.len() {
         let fc = doc.form_controls[i]
@@ -541,6 +555,7 @@ priv struct BuilderState {
     anchors: Vec<AnchorEntry> = []
     images: Vec<ImageMeta> = []
     svg_count: u64 = 0
+    canvas_count: u64 = 0
     form_controls: Vec<FormControlMeta> = []
 }
 
@@ -561,6 +576,17 @@ pub fn build_display_doc(
     url: vixen.cap.Url,
     viewport_width: f32,
 ) -> DisplayDoc {
+    build_display_doc_with_metrics(dom, styles, url, viewport_width, FontMetricsSpec {})
+}
+
+/// Pure function: build a flat `DisplayDoc` calibrated with real host `FontMetricsSpec`.
+pub fn build_display_doc_with_metrics(
+    dom: vixen.dom.Arena,
+    styles: vixen.style.Tree,
+    url: vixen.cap.Url,
+    viewport_width: f32,
+    metrics: FontMetricsSpec,
+) -> DisplayDoc {
     let base_url = match dom.base_href() {
         .Some(href) => (try url.resolve(href)).ok() ?? url.clone()
         .None => url.clone()
@@ -579,8 +605,51 @@ pub fn build_display_doc(
     }
 
     let blocks = move b.blocks
-    let end_y = solve_vertical_stack(mut blocks, dom, root_blocks, 0.0, 0.0, viewport_width)
+    let root_abs: Vec<DeferredPos> = []
+    let root_fixed: Vec<DeferredPos> = []
+    let end_y = solve_vertical_stack(
+        mut blocks,
+        dom,
+        root_blocks,
+        0.0,
+        0.0,
+        viewport_width,
+        true,
+        metrics,
+        mut root_abs,
+        mut root_fixed,
+    )
     let content_height = f32_max(end_y, 0.0)
+
+    for dp in root_abs {
+        solve_out_of_flow(
+            mut blocks,
+            dom,
+            dp,
+            0.0,
+            0.0,
+            viewport_width,
+            content_height,
+            metrics,
+            mut root_fixed,
+        )
+    }
+    while !root_fixed.is_empty() {
+        let batch = std.mem.take(mut root_fixed)
+        for dp in batch {
+            solve_out_of_flow(
+                mut blocks,
+                dom,
+                dp,
+                0.0,
+                0.0,
+                viewport_width,
+                content_height,
+                metrics,
+                mut root_fixed,
+            )
+        }
+    }
 
     DisplayDoc {
         url: url.clone()
@@ -593,6 +662,7 @@ pub fn build_display_doc(
         anchors: move b.anchors
         images: move b.images
         svg_count: b.svg_count
+        canvas_count: b.canvas_count
         form_controls: move b.form_controls
         dom_nodes: dom.len()
     }
@@ -642,7 +712,7 @@ priv fn is_form_control_tag(tag: str) -> bool {
 }
 
 priv fn is_embedded_block_tag(tag: str) -> bool {
-    tag == "svg" || is_form_control_tag(tag)
+    tag == "svg" || tag == "canvas" || is_form_control_tag(tag)
 }
 
 priv fn subtree_has_embedded_block(
@@ -659,7 +729,14 @@ priv fn subtree_has_embedded_block(
         let st = styles.get(id)
         if dom.nodes[id.index()].kind is .Element(el) {
             if is_embedded_block_tag(el.tag) { return true }
-            if st.display == .Block || st.display == .Flex { return true }
+            if st.display == .Block
+                || st.display == .Flex
+                || st.position == .Absolute
+                || st.position == .Fixed
+                || st.float_mode != .None
+            {
+                return true
+            }
             let kids = dom.children_ids(id)
             for k in kids {
                 stack.push(k)
@@ -688,6 +765,9 @@ priv fn build_children(
         let is_block = match dom.nodes[child.index()].kind {
             .Element(el) => st.display == .Block
                 || st.display == .Flex
+                || st.position == .Absolute
+                || st.position == .Fixed
+                || st.float_mode != .None
                 || el.tag == "img"
                 || is_embedded_block_tag(el.tag)
                 || subtree_has_embedded_block(dom, styles, child)
@@ -1254,6 +1334,93 @@ priv fn build_svg_block(
     [bid]
 }
 
+priv fn compute_canvas_size(
+    el: vixen.dom.ElementData,
+    st: vixen.style.ComputedStyle,
+    viewport_width: f32,
+) -> SvgSize {
+    let raw_w: f32 = match st.width {
+        .Some(sw) if sw > 0.0 => sw
+        _ => match el.attr("width") {
+            .Some(attr_w) => parse_img_len(attr_w) ?? 300.0
+            .None => 300.0
+        }
+    }
+    let raw_h: f32 = match st.height {
+        .Some(sh) if sh > 0.0 => sh
+        _ => match el.attr("height") {
+            .Some(attr_h) => parse_img_len(attr_h) ?? 150.0
+            .None => 150.0
+        }
+    }
+
+    let max_w = f32_max(viewport_width, 40.0)
+    if st.max_width is .Some(mw) {
+        if mw > 0.0 {
+            max_w = f32_min(max_w, mw)
+        }
+    }
+
+    let width = raw_w
+    let height = raw_h
+    if width > max_w && width > 0.0 {
+        height = height * (max_w / width)
+        width = max_w
+    }
+
+    SvgSize { width: f32_max(width, 1.0), height: f32_max(height, 1.0) }
+}
+
+priv fn build_canvas_block(
+    mut b: BuilderState,
+    id: vixen.dom.NodeId,
+    el: vixen.dom.ElementData,
+    move st: vixen.style.ComputedStyle,
+    move list_marker: Option<str>,
+) -> Vec<BlockId> {
+    let element_id = el.id()
+    let sz = compute_canvas_size(el, st, b.viewport_width)
+    b.canvas_count += 1
+
+    let aria = (el.attr("aria-label") ?? "").trim()
+    let label = if !aria.is_empty() {
+        "[canvas: $aria]"
+    } else {
+        "[canvas]"
+    }
+
+    st.width = .Some(sz.width)
+    st.height = .Some(sz.height)
+
+    let runs: Vec<TextRun> = [
+        TextRun {
+            start: 0
+            end: label.len()
+            color: st.color
+            bold: false
+            italic: true
+            underline: false
+            monospace: false
+            background: .None
+        }
+    ]
+    let bid = alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }
+        dom_id: id
+        tag: "canvas"
+        element_id
+        style: st
+        is_canvas: true
+        kind: .Paragraph {
+            text: move label
+            runs: move runs
+            links: []
+            list_marker: move list_marker
+        }
+    })
+    [bid]
+}
+
 priv fn select_initial_value(dom: vixen.dom.Arena, styles: vixen.style.Tree, id: vixen.dom.NodeId) -> str {
     let first_val: Option<str> = .None
     let stack: Vec<vixen.dom.NodeId> = []
@@ -1442,6 +1609,10 @@ priv fn build_block(
         return build_svg_block(dom, mut b, id, el, move st, move list_marker)
     }
 
+    if tag == "canvas" {
+        return build_canvas_block(mut b, id, el, move st, move list_marker)
+    }
+
     if is_form_control_tag(tag) {
         return build_form_control_block(dom, styles, mut b, id, el, move st, move list_marker)
     }
@@ -1551,6 +1722,7 @@ priv fn build_block(
             || st.overflow != .Visible
             || st.opacity < 0.999
             || st.position != .Static
+            || st.float_mode != .None
             || st.visibility_hidden
             || element_id.is_some()
             || tag == "blockquote" || tag == "table" || tag == "ul" || tag == "ol" || tag == "figure" || tag == "form"
@@ -1570,7 +1742,27 @@ priv fn build_block(
 
     match flush_inline_for_block(dom, styles, mut b, id, tag, element_id, st, dom_kids, move list_marker, true) {
         .Some(bid) => [bid]
-        .None => []
+        .None => {
+            let has_explicit_box = (st.width.is_some() && (st.height.is_some() || st.aspect_ratio.is_some()))
+                || ((st.height.is_some() || st.aspect_ratio.is_some())
+                    && (st.background.is_some()
+                        || st.border_width > 0.0
+                        || st.position != .Static
+                        || st.float_mode != .None))
+            if has_explicit_box {
+                let bid = alloc_block(mut b, BlockNode {
+                    id: BlockId { raw: 0 }
+                    dom_id: id
+                    tag
+                    element_id
+                    style: st
+                    kind: .Container { children: [] }
+                })
+                [bid]
+            } else {
+                []
+            }
+        }
     }
 }
 
@@ -2001,6 +2193,144 @@ priv fn resolve_box_height(tag: str, st: vixen.style.ComputedStyle, raw_h: f32) 
     }
 }
 
+@derive(Copy, Eq)
+priv struct DeferredPos {
+    bid: BlockId
+    static_x: f32
+    static_y: f32
+}
+
+@derive(Copy, Eq)
+priv struct FloatBox {
+    top: f32
+    left: f32
+    right: f32
+    bottom: f32
+}
+
+@derive(Copy, Eq)
+priv enum ClearMode {
+    None
+    Left
+    Right
+    Both
+}
+
+priv fn parse_clear_value(raw: str) -> Option<ClearMode> {
+    let lower = vixen.cap.to_ascii_lower(raw.trim())
+    let clean = match (try lower.find("!")).ok() {
+        .Some(bang) => {
+            let v: view str = lower[0..bang]
+            v.to_owned().trim()
+        }
+        .None => lower
+    }
+    if clean == "left" || clean == "inline-start" {
+        .Some(.Left)
+    } else if clean == "right" || clean == "inline-end" {
+        .Some(.Right)
+    } else if clean == "both" || clean == "all" {
+        .Some(.Both)
+    } else if clean == "none" {
+        .Some(.None)
+    } else {
+        .None
+    }
+}
+
+priv fn element_clear_mode(dom: vixen.dom.Arena, dom_id: vixen.dom.NodeId) -> ClearMode {
+    let found: Option<ClearMode> = .None
+    if dom.get_element_attr(dom_id, "style") is .Some(raw_style) {
+        let decls = raw_style.split(";")
+        for decl in decls {
+            if (try decl.find(":")).ok() is .Some(ci) {
+                let kv: view str = decl[0..ci]
+                let prop = vixen.cap.to_ascii_lower(kv.to_owned().trim())
+                if prop == "clear" {
+                    let vv: view str = decl[(ci + 1)..decl.len()]
+                    if parse_clear_value(vv.to_owned()) is .Some(cm) {
+                        found = .Some(cm)
+                    }
+                }
+            }
+        }
+    }
+    if found is .Some(cm) {
+        return cm
+    }
+    if dom.get_element_attr(dom_id, "clear") is .Some(raw_clear) {
+        if parse_clear_value(raw_clear) is .Some(cm) {
+            return cm
+        }
+    }
+    .None
+}
+
+priv fn left_exclusion_edge(left_floats: Vec<FloatBox>, base_x: f32, y: f32) -> f32 {
+    let edge = base_x
+    for fb in left_floats {
+        if fb.top <= y + 0.001 && fb.bottom > y + 0.001 && fb.right > edge {
+            edge = fb.right
+        }
+    }
+    edge
+}
+
+priv fn right_exclusion_edge(right_floats: Vec<FloatBox>, base_right: f32, y: f32) -> f32 {
+    let edge = base_right
+    for fb in right_floats {
+        if fb.top <= y + 0.001 && fb.bottom > y + 0.001 && fb.left < edge {
+            edge = fb.left
+        }
+    }
+    edge
+}
+
+priv fn next_float_step_y(left_floats: Vec<FloatBox>, right_floats: Vec<FloatBox>, y: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    for fb in left_floats {
+        if fb.top <= y + 0.001 && fb.bottom > y + 0.001 {
+            best = match best {
+                .Some(b) => .Some(f32_min(b, fb.bottom))
+                .None => .Some(fb.bottom)
+            }
+        }
+    }
+    for fb in right_floats {
+        if fb.top <= y + 0.001 && fb.bottom > y + 0.001 {
+            best = match best {
+                .Some(b) => .Some(f32_min(b, fb.bottom))
+                .None => .Some(fb.bottom)
+            }
+        }
+    }
+    best
+}
+
+priv fn max_float_bottom_of(floats: Vec<FloatBox>, y: f32) -> f32 {
+    let res = y
+    for fb in floats {
+        if fb.bottom > res {
+            res = fb.bottom
+        }
+    }
+    res
+}
+
+priv fn apply_clear_y(
+    y: f32,
+    clr: ClearMode,
+    left_floats: Vec<FloatBox>,
+    right_floats: Vec<FloatBox>,
+) -> f32 {
+    match clr {
+        .None => y
+        .Left => max_float_bottom_of(left_floats, y)
+        .Right => max_float_bottom_of(right_floats, y)
+        .Both => f32_max(max_float_bottom_of(left_floats, y), max_float_bottom_of(right_floats, y))
+    }
+}
+
 priv fn solve_vertical_stack(
     mut blocks: Vec<BlockNode>,
     dom: vixen.dom.Arena,
@@ -2008,26 +2338,332 @@ priv fn solve_vertical_stack(
     x: f32,
     start_y: f32,
     avail_width: f32,
+    enclose_floats: bool,
+    metrics: FontMetricsSpec,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
     if children.is_empty() { return start_y }
+    let base_x = x
+    let base_right = x + avail_width
     let cursor_y = start_y
     let prev_mb: f32 = 0.0
     let has_prev = false
+    let left_floats: Vec<FloatBox> = []
+    let right_floats: Vec<FloatBox> = []
+    let max_float_bottom = start_y
+    let last_float_top = start_y
+
     for child in children {
         let cidx = child.index()
-        let child_mt = blocks[cidx].style.margin.top
-        let child_mb = blocks[cidx].style.margin.bottom
+        let cst = blocks[cidx].style.clone()
+
+        if cst.position == .Absolute || cst.position == .Fixed {
+            let static_y = if has_prev { cursor_y + prev_mb } else { cursor_y }
+            let dp = DeferredPos { bid: child, static_x: base_x, static_y }
+            if cst.position == .Absolute {
+                abs_queue.push(dp)
+            } else {
+                fixed_queue.push(dp)
+            }
+            continue
+        }
+
+        let clr = match cst.clear_mode {
+            .Left => ClearMode.Left
+            .Right => ClearMode.Right
+            .Both => ClearMode.Both
+            .None => element_clear_mode(dom, blocks[cidx].dom_id)
+        }
+
+        if cst.float_mode == .Left || cst.float_mode == .Right {
+            let base_fy = if has_prev {
+                f32_max(cursor_y + prev_mb, last_float_top)
+            } else {
+                f32_max(cursor_y, last_float_top)
+            }
+            let fy = apply_clear_y(base_fy, clr, left_floats, right_floats)
+
+            let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+            let ctag = blocks[cidx].tag.clone()
+            let outer_w: f32 = if cst.width is .Some(w) {
+                if w > 0.0 {
+                    let eff = resolve_box_width(ctag, cst, w)
+                    if cst.max_width is .Some(mw) {
+                        if mw > 0.0 {
+                            eff = f32_min(eff, resolve_box_width(ctag, cst, mw))
+                        }
+                    }
+                    if cst.min_width is .Some(mnw) {
+                        if mnw > 0.0 {
+                            eff = f32_max(eff, resolve_box_width(ctag, cst, mnw))
+                        }
+                    }
+                    f32_min(eff + hm, avail_width)
+                } else {
+                    measure_natural_width(blocks, child, avail_width, metrics)
+                }
+            } else {
+                measure_natural_width(blocks, child, avail_width, metrics)
+            }
+
+            loop {
+                let l_edge = left_exclusion_edge(left_floats, base_x, fy)
+                let r_edge = right_exclusion_edge(right_floats, base_right, fy)
+                let has_active = l_edge > base_x + 0.001 || r_edge < base_right - 0.001
+                let slot_w = r_edge - l_edge
+                if !has_active || slot_w >= outer_w - 0.001 {
+                    break
+                }
+                if next_float_step_y(left_floats, right_floats, fy) is .Some(next_y) {
+                    fy = next_y
+                } else {
+                    break
+                }
+            }
+
+            let l_edge = left_exclusion_edge(left_floats, base_x, fy)
+            let r_edge = right_exclusion_edge(right_floats, base_right, fy)
+            let slot_w = f32_max(r_edge - l_edge, 1.0)
+            let used_w = f32_min(outer_w, slot_w)
+            let box_y = fy + cst.margin.top
+
+            if cst.float_mode == .Left {
+                let border_bottom = solve_block_at(
+                    mut blocks,
+                    dom,
+                    child,
+                    l_edge,
+                    box_y,
+                    used_w,
+                    .None,
+                    metrics,
+                    mut abs_queue,
+                    mut fixed_queue,
+                )
+                let f_right = l_edge
+                    + f32_max(cst.margin.left, 0.0)
+                    + blocks[cidx].rect.width
+                    + f32_max(cst.margin.right, 0.0)
+                let f_bottom = border_bottom + f32_max(cst.margin.bottom, 0.0)
+                left_floats.push(FloatBox { top: fy, left: l_edge, right: f_right, bottom: f_bottom })
+                max_float_bottom = f32_max(max_float_bottom, f_bottom)
+            } else {
+                let abs_mark = abs_queue.len()
+                let place_x = r_edge - used_w
+                let border_bottom = solve_block_at(
+                    mut blocks,
+                    dom,
+                    child,
+                    place_x,
+                    box_y,
+                    used_w,
+                    .None,
+                    metrics,
+                    mut abs_queue,
+                    mut fixed_queue,
+                )
+                let unshifted_right = place_x
+                    + cst.margin.left
+                    + blocks[cidx].rect.width
+                    + f32_max(cst.margin.right, 0.0)
+                let shift_x = r_edge - unshifted_right
+                if shift_x > 0.01 || shift_x < -0.01 {
+                    offset_block_subtree(mut blocks, child, shift_x, 0.0)
+                    for k in abs_mark..abs_queue.len() {
+                        abs_queue[k].static_x += shift_x
+                    }
+                }
+                let f_left = r_edge
+                    - blocks[cidx].rect.width
+                    - f32_max(cst.margin.left, 0.0)
+                    - f32_max(cst.margin.right, 0.0)
+                let f_bottom = border_bottom + f32_max(cst.margin.bottom, 0.0)
+                right_floats.push(FloatBox { top: fy, left: f_left, right: r_edge, bottom: f_bottom })
+                max_float_bottom = f32_max(max_float_bottom, f_bottom)
+            }
+            last_float_top = f32_max(last_float_top, fy)
+            continue
+        }
+
+        let child_mt = cst.margin.top
+        let child_mb = cst.margin.bottom
         let gap = if has_prev {
             collapse_margins(prev_mb, child_mt)
         } else {
             child_mt
         }
-        let child_y = cursor_y + gap
-        cursor_y = solve_block_at(mut blocks, dom, child, x, child_y, avail_width)
+        let child_y = apply_clear_y(cursor_y + gap, clr, left_floats, right_floats)
+
+        let min_fit = f32_min(80.0, avail_width)
+        let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+        let needed_w = min_fit + hm
+        if cst.width is .Some(w) {
+            if w > 0.0 {
+                let explicit_outer = resolve_box_width(blocks[cidx].tag, cst, w) + hm
+                if explicit_outer <= avail_width + 0.001 {
+                    needed_w = f32_max(needed_w, explicit_outer)
+                }
+            }
+        }
+
+        loop {
+            let l_edge = left_exclusion_edge(left_floats, base_x, child_y)
+            let r_edge = right_exclusion_edge(right_floats, base_right, child_y)
+            let has_active = l_edge > base_x + 0.001 || r_edge < base_right - 0.001
+            if !has_active {
+                break
+            }
+            let slot_w = r_edge - l_edge
+            if slot_w >= needed_w - 0.001 {
+                break
+            }
+            if next_float_step_y(left_floats, right_floats, child_y) is .Some(next_y) {
+                child_y = next_y
+            } else {
+                break
+            }
+        }
+
+        let l_edge = left_exclusion_edge(left_floats, base_x, child_y)
+        let r_edge = right_exclusion_edge(right_floats, base_right, child_y)
+        let slot_w = f32_max(r_edge - l_edge, 1.0)
+        cursor_y = solve_block_at(
+            mut blocks,
+            dom,
+            child,
+            l_edge,
+            child_y,
+            slot_w,
+            .None,
+            metrics,
+            mut abs_queue,
+            mut fixed_queue,
+        )
         prev_mb = child_mb
         has_prev = true
     }
-    cursor_y + prev_mb
+    let flow_end = if has_prev { cursor_y + prev_mb } else { start_y }
+    if enclose_floats {
+        f32_max(flow_end, max_float_bottom)
+    } else {
+        flow_end
+    }
+}
+
+priv fn solve_out_of_flow(
+    mut blocks: Vec<BlockNode>,
+    dom: vixen.dom.Arena,
+    dp: DeferredPos,
+    cb_x: f32,
+    cb_y: f32,
+    cb_w: f32,
+    cb_h: f32,
+    metrics: FontMetricsSpec,
+    mut fixed_queue: Vec<DeferredPos>,
+) {
+    let idx = dp.bid.index()
+    let st = blocks[idx].style.clone()
+    let tag = blocks[idx].tag.clone()
+    let ml = st.margin.left
+    let mr = st.margin.right
+    let mt = st.margin.top
+    let mb = st.margin.bottom
+
+    let slot_avail_w: f32 = if st.width is .Some(w) {
+        if w > 0.0 {
+            let bw = resolve_box_width(tag, st, w)
+            if st.max_width is .Some(mw) {
+                if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
+            }
+            if st.min_width is .Some(mnw) {
+                if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
+            }
+            bw + ml + mr
+        } else {
+            measure_natural_width(blocks, dp.bid, f32_max(cb_w, 40.0), metrics)
+        }
+    } else if st.left is .Some(l) {
+        if st.right is .Some(r) {
+            let bw = f32_max(cb_w - l - r - ml - mr, 1.0)
+            if st.max_width is .Some(mw) {
+                if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
+            }
+            if st.min_width is .Some(mnw) {
+                if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
+            }
+            bw + ml + mr
+        } else {
+            let rem = cb_w - f32_max(l, 0.0)
+            let cap = if rem >= 40.0 { rem } else { f32_max(cb_w, 40.0) }
+            measure_natural_width(blocks, dp.bid, cap, metrics)
+        }
+    } else {
+        let inset_r = f32_max(st.right ?? 0.0, 0.0)
+        let rem = cb_w - inset_r
+        let cap = if rem >= 40.0 { rem } else { f32_max(cb_w, 40.0) }
+        measure_natural_width(blocks, dp.bid, cap, metrics)
+    }
+
+    let forced_h: Option<f32> = if st.height.is_none() {
+        match st.top {
+            .Some(t) => match st.bottom {
+                .Some(bt) => {
+                    let stretch = cb_h - t - bt - mt - mb
+                    if stretch > 0.0 { .Some(stretch) } else { .None }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    let init_box_x = match st.left {
+        .Some(l) => cb_x + l + ml
+        .None => dp.static_x + ml
+    }
+    let init_box_y = match st.top {
+        .Some(t) => cb_y + t + mt
+        .None => dp.static_y + mt
+    }
+
+    let dummy_abs: Vec<DeferredPos> = []
+    solve_block_at(
+        mut blocks,
+        dom,
+        dp.bid,
+        init_box_x - ml,
+        init_box_y,
+        slot_avail_w,
+        forced_h,
+        metrics,
+        mut dummy_abs,
+        mut fixed_queue,
+    )
+
+    let actual_w = blocks[idx].rect.width
+    let actual_h = blocks[idx].rect.height
+    let final_x = match st.left {
+        .Some(l) => cb_x + l + ml
+        .None => match st.right {
+            .Some(r) => cb_x + cb_w - r - mr - actual_w
+            .None => dp.static_x + ml
+        }
+    }
+    let final_y = match st.top {
+        .Some(t) => cb_y + t + mt
+        .None => match st.bottom {
+            .Some(bt) => cb_y + cb_h - bt - mb - actual_h
+            .None => dp.static_y + mt
+        }
+    }
+    let dx = final_x - blocks[idx].rect.x
+    let dy = final_y - blocks[idx].rect.y
+    if dx != 0.0 || dy != 0.0 {
+        offset_block_subtree(mut blocks, dp.bid, dx, dy)
+    }
 }
 
 priv fn offset_block_subtree(mut blocks: Vec<BlockNode>, bid: BlockId, dx: f32, dy: f32) {
@@ -2047,11 +2683,17 @@ priv fn offset_block_subtree(mut blocks: Vec<BlockNode>, bid: BlockId, dx: f32, 
         _ => []
     }
     for c in child_ids {
+        if blocks[c.index()].style.position == .Fixed { continue }
         offset_block_subtree(mut blocks, c, dx, dy)
     }
 }
 
-priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) -> f32 {
+priv fn measure_natural_width(
+    blocks: Vec<BlockNode>,
+    bid: BlockId,
+    max_w: f32,
+    metrics: FontMetricsSpec,
+) -> f32 {
     let idx = bid.index()
     let st = blocks[idx].style.clone()
     let tag = blocks[idx].tag.clone()
@@ -2075,7 +2717,7 @@ priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) 
             return f32_min(eff + hm, max_w)
         }
     }
-    if blocks[idx].svg_markup.is_some() {
+    if blocks[idx].svg_markup.is_some() || blocks[idx].is_canvas {
         let w = (st.width ?? 300.0) + h_extras
         return f32_min(w + hm, max_w)
     }
@@ -2088,7 +2730,7 @@ priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) 
             || (fc.tag == "input" && (fc.input_type == "submit" || fc.input_type == "button" || fc.input_type == "reset"))
         {
             let tw = match blocks[idx].kind {
-                .Paragraph { text, .. } => measure_text_range(text, 0, text.len(), st.font_size, st.monospace)
+                .Paragraph { text, .. } => measure_text_range(text, 0, text.len(), st.font_size, st.monospace, metrics)
                 _ => 64.0
             }
             f32_max(tw + 24.0, 64.0)
@@ -2106,7 +2748,7 @@ priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) 
             while pos <= n {
                 let end = pos
                 while end < n && text.byte(end) != '\n' { end += 1 }
-                let lw = measure_text_range(text, pos, end, st.font_size, st.monospace)
+                let lw = measure_text_range(text, pos, end, st.font_size, st.monospace, metrics)
                 best = f32_max(best, lw)
                 if end >= n { break }
                 pos = end + 1
@@ -2117,7 +2759,7 @@ priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) 
             let best: f32 = 0.0
             let ls = text.lines()
             for line in ls {
-                let lw = measure_text_range(line, 0, line.len(), st.font_size, true)
+                let lw = measure_text_range(line, 0, line.len(), st.font_size, true, metrics)
                 best = f32_max(best, lw)
             }
             if best > 0.0 { best + 0.5 } else { 0.0 }
@@ -2127,7 +2769,9 @@ priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) 
             let best: f32 = 0.0
             let inner_cap = f32_max(max_w - hm - h_extras, 1.0)
             for c in children {
-                best = f32_max(best, measure_natural_width(blocks, c, inner_cap))
+                let cpos = blocks[c.index()].style.position
+                if cpos == .Absolute || cpos == .Fixed { continue }
+                best = f32_max(best, measure_natural_width(blocks, c, inner_cap, metrics))
             }
             best
         }
@@ -2135,9 +2779,13 @@ priv fn measure_natural_width(blocks: Vec<BlockNode>, bid: BlockId, max_w: f32) 
             let sum: f32 = 0.0
             let g = f32_max(st.gap, 0.0)
             let inner_cap = f32_max(max_w - hm - h_extras, 1.0)
-            for i in 0..children.len() {
-                if i > 0 { sum += g }
-                sum += measure_natural_width(blocks, children[i], inner_cap)
+            let added: u64 = 0
+            for c in children {
+                let cpos = blocks[c.index()].style.position
+                if cpos == .Absolute || cpos == .Fixed { continue }
+                if added > 0 { sum += g }
+                sum += measure_natural_width(blocks, c, inner_cap, metrics)
+                added += 1
             }
             sum
         }
@@ -2173,12 +2821,28 @@ priv fn solve_flex_row(
     justify_content: vixen.style.JustifyContent,
     align_items: vixen.style.AlignItems,
     min_inner_h: f32,
+    metrics: FontMetricsSpec,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
     if kids.is_empty() { return 0.0 }
-    let gap = f32_max(raw_gap, 0.0)
-    let specs: Vec<FlexItemSpec> = Vec.with_capacity(kids.len())
-
+    let inflow: Vec<BlockId> = []
     for child in kids {
+        let pos = blocks[child.index()].style.position
+        if pos == .Absolute {
+            abs_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else if pos == .Fixed {
+            fixed_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else {
+            inflow.push(child)
+        }
+    }
+    if inflow.is_empty() { return 0.0 }
+
+    let gap = f32_max(raw_gap, 0.0)
+    let specs: Vec<FlexItemSpec> = Vec.with_capacity(inflow.len())
+
+    for child in inflow {
         let cidx = child.index()
         let cst = blocks[cidx].style.clone()
         let ctag = blocks[cidx].tag.clone()
@@ -2213,7 +2877,7 @@ priv fn solve_flex_row(
             }
         }
         if justify_content != .Start && cst.flex_grow <= 0.0 {
-            let nat_w = measure_natural_width(blocks, child, inner_w)
+            let nat_w = measure_natural_width(blocks, child, inner_w, metrics)
             specs.push(FlexItemSpec { bid: child, has_fixed: true, fixed_w: nat_w, min_w: nat_w, max_w: .Some(nat_w) })
             continue
         }
@@ -2328,6 +2992,8 @@ priv fn solve_flex_row(
 
         let row_max_h: f32 = 0.0
         let item_heights: Vec<f32> = Vec.with_capacity(row_count)
+        let abs_starts: Vec<u64> = Vec.with_capacity(row_count)
+        let abs_ends: Vec<u64> = Vec.with_capacity(row_count)
         for j in 0..row_count {
             let cid = specs[row_start + j].bid
             let cidx = cid.index()
@@ -2335,7 +3001,20 @@ priv fn solve_flex_row(
             let child_mb = blocks[cidx].style.margin.bottom
             let slot_w = widths[j]
             let child_y = cy + child_mt
-            let border_bottom = solve_block_at(mut blocks, dom, cid, cx, child_y, slot_w)
+            abs_starts.push(abs_queue.len())
+            let border_bottom = solve_block_at(
+                mut blocks,
+                dom,
+                cid,
+                cx,
+                child_y,
+                slot_w,
+                .None,
+                metrics,
+                mut abs_queue,
+                mut fixed_queue,
+            )
+            abs_ends.push(abs_queue.len())
             let child_outer_h = (border_bottom + child_mb) - cy
             item_heights.push(child_outer_h)
             row_max_h = f32_max(row_max_h, child_outer_h)
@@ -2358,6 +3037,9 @@ priv fn solve_flex_row(
                     }
                     if shift_y > 0.0 {
                         offset_block_subtree(mut blocks, specs[row_start + j].bid, 0.0, shift_y)
+                        for k in abs_starts[j]..abs_ends[j] {
+                            abs_queue[k].static_y += shift_y
+                        }
                     }
                 }
             }
@@ -2384,14 +3066,32 @@ priv fn solve_flex_column(
     justify_content: vixen.style.JustifyContent,
     align_items: vixen.style.AlignItems,
     min_inner_h: f32,
+    metrics: FontMetricsSpec,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
     if kids.is_empty() { return 0.0 }
+    let inflow: Vec<BlockId> = []
+    for child in kids {
+        let pos = blocks[child.index()].style.position
+        if pos == .Absolute {
+            abs_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else if pos == .Fixed {
+            fixed_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else {
+            inflow.push(child)
+        }
+    }
+    if inflow.is_empty() { return 0.0 }
+
     let gap = f32_max(raw_gap, 0.0)
     let cy = start_y
-    let n = kids.len()
+    let n = inflow.len()
+    let abs_starts: Vec<u64> = Vec.with_capacity(n)
+    let abs_ends: Vec<u64> = Vec.with_capacity(n)
 
     for i in 0..n {
-        let cid = kids[i]
+        let cid = inflow[i]
         let cidx = cid.index()
         let cst = blocks[cidx].style.clone()
         let child_mt = cst.margin.top
@@ -2399,10 +3099,25 @@ priv fn solve_flex_column(
         let slot_w = if align_items == .Stretch || cst.width.is_some() {
             inner_w
         } else {
-            measure_natural_width(blocks, cid, inner_w)
+            measure_natural_width(blocks, cid, inner_w, metrics)
         }
         let child_y = cy + child_mt
-        let border_bottom = solve_block_at(mut blocks, dom, cid, start_x, child_y, slot_w)
+        let a_start = abs_queue.len()
+        let border_bottom = solve_block_at(
+            mut blocks,
+            dom,
+            cid,
+            start_x,
+            child_y,
+            slot_w,
+            .None,
+            metrics,
+            mut abs_queue,
+            mut fixed_queue,
+        )
+        let a_end = abs_queue.len()
+        abs_starts.push(a_start)
+        abs_ends.push(a_end)
         if align_items == .Center || align_items == .End {
             let child_outer_w = blocks[cidx].rect.width
                 + f32_max(cst.margin.left, 0.0)
@@ -2415,6 +3130,9 @@ priv fn solve_flex_column(
             }
             if dx > 0.001 {
                 offset_block_subtree(mut blocks, cid, dx, 0.0)
+                for k in a_start..a_end {
+                    abs_queue[k].static_x += dx
+                }
             }
         }
         let child_outer_h = (border_bottom + child_mb) - cy
@@ -2431,33 +3149,51 @@ priv fn solve_flex_column(
             .Start => {}
             .Center => {
                 let shift = rem_y * 0.5
-                for cid in kids {
-                    offset_block_subtree(mut blocks, cid, 0.0, shift)
+                for i in 0..n {
+                    offset_block_subtree(mut blocks, inflow[i], 0.0, shift)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_y += shift
+                    }
                 }
             }
             .End => {
-                for cid in kids {
-                    offset_block_subtree(mut blocks, cid, 0.0, rem_y)
+                for i in 0..n {
+                    offset_block_subtree(mut blocks, inflow[i], 0.0, rem_y)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_y += rem_y
+                    }
                 }
             }
             .SpaceBetween => {
                 if n > 1 {
                     let step = rem_y / (n - 1).to_f32()
                     for i in 1..n {
-                        offset_block_subtree(mut blocks, kids[i], 0.0, step * i.to_f32())
+                        let dy = step * i.to_f32()
+                        offset_block_subtree(mut blocks, inflow[i], 0.0, dy)
+                        for k in abs_starts[i]..abs_ends[i] {
+                            abs_queue[k].static_y += dy
+                        }
                     }
                 }
             }
             .SpaceAround => {
                 let slot = rem_y / n.to_f32()
                 for i in 0..n {
-                    offset_block_subtree(mut blocks, kids[i], 0.0, slot * 0.5 + slot * i.to_f32())
+                    let dy = slot * 0.5 + slot * i.to_f32()
+                    offset_block_subtree(mut blocks, inflow[i], 0.0, dy)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_y += dy
+                    }
                 }
             }
             .SpaceEvenly => {
                 let slot = rem_y / (n + 1).to_f32()
                 for i in 0..n {
-                    offset_block_subtree(mut blocks, kids[i], 0.0, slot * (i + 1).to_f32())
+                    let dy = slot * (i + 1).to_f32()
+                    offset_block_subtree(mut blocks, inflow[i], 0.0, dy)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_y += dy
+                    }
                 }
             }
         }
@@ -2490,7 +3226,7 @@ priv fn cell_contains_table(blocks: Vec<BlockNode>, bid: BlockId) -> bool {
 
 priv fn is_empty_table_cell(blocks: Vec<BlockNode>, bid: BlockId) -> bool {
     let b = blocks[bid.index()]
-    if b.image.is_some() || b.svg_markup.is_some() || b.form_control.is_some() {
+    if b.image.is_some() || b.svg_markup.is_some() || b.is_canvas || b.form_control.is_some() {
         return false
     }
     if b.style.width.is_some() || b.style.min_width.is_some() {
@@ -2517,6 +3253,9 @@ priv fn solve_table_children(
     start_x: f32,
     start_y: f32,
     inner_w: f32,
+    metrics: FontMetricsSpec,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
     let max_cols: u64 = 0
     let table_gap: f32 = 0.0
@@ -2536,7 +3275,18 @@ priv fn solve_table_children(
         }
     }
     if max_cols == 0 {
-        let end_y = solve_vertical_stack(mut blocks, dom, kids, start_x, start_y, inner_w)
+        let end_y = solve_vertical_stack(
+            mut blocks,
+            dom,
+            kids,
+            start_x,
+            start_y,
+            inner_w,
+            true,
+            metrics,
+            mut abs_queue,
+            mut fixed_queue,
+        )
         return f32_max(end_y - start_y, 0.0)
     }
 
@@ -2644,6 +3394,16 @@ priv fn solve_table_children(
     for child in kids {
         let cidx = child.index()
         let row_st = blocks[cidx].style.clone()
+        if row_st.position == .Absolute || row_st.position == .Fixed {
+            let static_y = if has_prev { cursor_y + prev_mb } else { cursor_y }
+            let dp = DeferredPos { bid: child, static_x: start_x, static_y }
+            if row_st.position == .Absolute {
+                abs_queue.push(dp)
+            } else {
+                fixed_queue.push(dp)
+            }
+            continue
+        }
         let gap_y = if has_prev {
             collapse_margins(prev_mb, row_st.margin.top)
         } else {
@@ -2697,7 +3457,18 @@ priv fn solve_table_children(
                 if cw <= 0.001 {
                     blocks[cell_idx].rect = Rect { x: cx, y: cell_y, width: 0.0, height: 0.0 }
                 } else {
-                    let cell_bottom = solve_block_at(mut blocks, dom, cell_id, cx, cell_y, cw)
+                    let cell_bottom = solve_block_at(
+                        mut blocks,
+                        dom,
+                        cell_id,
+                        cx,
+                        cell_y,
+                        cw,
+                        .None,
+                        metrics,
+                        mut abs_queue,
+                        mut fixed_queue,
+                    )
                     let cell_outer_h = (cell_bottom + cell_mb) - row_inner_y
                     row_max_h = f32_max(row_max_h, cell_outer_h)
                     cx += cw + table_gap * w_scale
@@ -2715,7 +3486,18 @@ priv fn solve_table_children(
             blocks[cidx].rect = Rect { x: row_x, y: child_y, width: row_box_w, height: row_box_h }
             cursor_y = child_y + row_box_h
         } else {
-            cursor_y = solve_block_at(mut blocks, dom, child, start_x, child_y, inner_w)
+            cursor_y = solve_block_at(
+                mut blocks,
+                dom,
+                child,
+                start_x,
+                child_y,
+                inner_w,
+                .None,
+                metrics,
+                mut abs_queue,
+                mut fixed_queue,
+            )
         }
         prev_mb = row_st.margin.bottom
         has_prev = true
@@ -2734,8 +3516,24 @@ priv fn solve_grid_2d(
     inner_w: f32,
     grid_columns: u32,
     raw_gap: f32,
+    metrics: FontMetricsSpec,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
     if kids.is_empty() { return 0.0 }
+    let inflow: Vec<BlockId> = []
+    for child in kids {
+        let pos = blocks[child.index()].style.position
+        if pos == .Absolute {
+            abs_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else if pos == .Fixed {
+            fixed_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else {
+            inflow.push(child)
+        }
+    }
+    if inflow.is_empty() { return 0.0 }
+
     let cols: u64 = if grid_columns == 0 { 1 } else { grid_columns.to_u64() }
     let gap = f32_max(raw_gap, 0.0)
     let total_gap = gap * (cols - 1).to_f32()
@@ -2743,18 +3541,29 @@ priv fn solve_grid_2d(
 
     let cy = start_y
     let row_start: u64 = 0
-    let n = kids.len()
+    let n = inflow.len()
     while row_start < n {
         let row_end = std.num.min(row_start + cols, n)
         let row_max_h: f32 = 0.0
         for col in 0..(row_end - row_start) {
-            let cid = kids[row_start + col]
+            let cid = inflow[row_start + col]
             let cidx = cid.index()
             let child_mt = blocks[cidx].style.margin.top
             let child_mb = blocks[cidx].style.margin.bottom
             let cell_x = start_x + col.to_f32() * (col_w + gap)
             let child_y = cy + child_mt
-            let border_bottom = solve_block_at(mut blocks, dom, cid, cell_x, child_y, col_w)
+            let border_bottom = solve_block_at(
+                mut blocks,
+                dom,
+                cid,
+                cell_x,
+                child_y,
+                col_w,
+                .None,
+                metrics,
+                mut abs_queue,
+                mut fixed_queue,
+            )
             let child_outer_h = (border_bottom + child_mb) - cy
             row_max_h = f32_max(row_max_h, child_outer_h)
         }
@@ -2775,12 +3584,18 @@ priv fn solve_block_at(
     x: f32,
     box_y: f32,
     avail_width: f32,
+    forced_height: Option<f32>,
+    metrics: FontMetricsSpec,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
     let idx = bid.index()
     let st = blocks[idx].style.clone()
     let tag = blocks[idx].tag.clone()
     let bl = style_border_left(st)
+    let br = style_border_right(st)
     let bt = style_border_top(st)
+    let bb = style_border_bottom(st)
     let h_extras = style_h_extras(st)
     let v_extras = style_v_extras(st)
     let max_box_w = f32_max(avail_width - st.margin.left - st.margin.right, 1.0)
@@ -2801,12 +3616,23 @@ priv fn solve_block_at(
 
     let img_opt = blocks[idx].image.clone()
     let has_svg = blocks[idx].svg_markup.is_some()
+    let is_canvas = blocks[idx].is_canvas
     let fc_opt = blocks[idx].form_control.clone()
 
     let target_outer_h: f32 = 0.0
     if st.height is .Some(h) {
         if h > 0.0 {
             target_outer_h = f32_max(target_outer_h, resolve_box_height(tag, st, h))
+        }
+    } else if st.aspect_ratio is .Some(ar) {
+        if ar > 0.0 {
+            let derived_h = box_w / ar
+            target_outer_h = f32_max(target_outer_h, resolve_box_height(tag, st, derived_h))
+        }
+    }
+    if forced_height is .Some(fh) {
+        if fh > 0.0 {
+            target_outer_h = f32_max(target_outer_h, fh)
         }
     }
     if st.min_height is .Some(mh) {
@@ -2815,6 +3641,9 @@ priv fn solve_block_at(
         }
     }
     let min_inner_h = f32_max(target_outer_h - v_extras, 0.0)
+
+    let is_cb = st.position != .Static
+    let local_abs: Vec<DeferredPos> = []
 
     let content_h: f32 = if img_opt is .Some(img) {
         let draw_w = img.width
@@ -2827,7 +3656,7 @@ priv fn solve_block_at(
             box_w = f32_min(max_box_w, draw_w + h_extras)
         }
         f32_max(draw_h, 1.0)
-    } else if has_svg {
+    } else if has_svg || is_canvas {
         let max_inner_w = f32_max(max_box_w - h_extras, 1.0)
         if st.max_width is .Some(mw) {
             if mw > 0.0 {
@@ -2844,7 +3673,7 @@ priv fn solve_block_at(
         box_w = f32_min(max_box_w, draw_w + h_extras)
         f32_max(draw_h, 1.0)
     } else if fc_opt is .Some(fc) {
-        let line_h = st.font_size * st.line_height
+        let line_h = resolved_line_height(st.font_size, st.line_height, metrics)
         if fc.tag == "input" && (fc.input_type == "checkbox" || fc.input_type == "radio") {
             let sz = f32_max(st.font_size + 4.0, 20.0)
             if st.width.is_none() {
@@ -2860,7 +3689,7 @@ priv fn solve_block_at(
             || (fc.tag == "input" && (fc.input_type == "submit" || fc.input_type == "button" || fc.input_type == "reset"))
         {
             let text_w = match blocks[idx].kind {
-                .Paragraph { text, .. } => measure_text_range(text, 0, text.len(), st.font_size, st.monospace)
+                .Paragraph { text, .. } => measure_text_range(text, 0, text.len(), st.font_size, st.monospace, metrics)
                 _ => 64.0
             }
             let pref_w = f32_max(text_w + 24.0, 64.0)
@@ -2889,6 +3718,7 @@ priv fn solve_block_at(
                     st.line_height,
                     st.monospace,
                     st.text_align,
+                    metrics,
                 )
                 blocks[idx].lines = move laid.lines
                 blocks[idx].link_boxes = move laid.link_boxes
@@ -2897,17 +3727,82 @@ priv fn solve_block_at(
             .CodeBlock { text } => {
                 let ls = text.lines()
                 let count = if ls.is_empty() { 1 } else { ls.len() }
-                count.to_f32() * st.font_size * st.line_height
+                count.to_f32() * resolved_line_height(st.font_size, st.line_height, metrics)
             }
             .Rule => 1.0
             .Container { children } => {
                 let kids = children.clone()
+                let enclose = st.overflow != .Visible
+                    || st.float_mode != .None
+                    || st.position == .Absolute
+                    || st.position == .Fixed
+                    || tag == "td"
+                    || tag == "th"
                 if tag == "table" {
-                    solve_table_children(mut blocks, dom, kids, content_x, content_y, inner_w)
+                    if is_cb {
+                        solve_table_children(mut blocks, dom, kids, content_x, content_y, inner_w, metrics, mut local_abs, mut fixed_queue)
+                    } else {
+                        solve_table_children(mut blocks, dom, kids, content_x, content_y, inner_w, metrics, mut abs_queue, mut fixed_queue)
+                    }
                 } else if st.grid_columns > 0 {
-                    solve_grid_2d(mut blocks, dom, kids, content_x, content_y, inner_w, st.grid_columns, st.gap)
+                    if is_cb {
+                        solve_grid_2d(mut blocks, dom, kids, content_x, content_y, inner_w, st.grid_columns, st.gap, metrics, mut local_abs, mut fixed_queue)
+                    } else {
+                        solve_grid_2d(mut blocks, dom, kids, content_x, content_y, inner_w, st.grid_columns, st.gap, metrics, mut abs_queue, mut fixed_queue)
+                    }
                 } else if st.display == .Flex && st.flex_direction == .Column {
-                    solve_flex_column(
+                    if is_cb {
+                        solve_flex_column(
+                            mut blocks,
+                            dom,
+                            kids,
+                            content_x,
+                            content_y,
+                            inner_w,
+                            st.gap,
+                            st.justify_content,
+                            st.align_items,
+                            min_inner_h,
+                            metrics,
+                            mut local_abs,
+                            mut fixed_queue,
+                        )
+                    } else {
+                        solve_flex_column(
+                            mut blocks,
+                            dom,
+                            kids,
+                            content_x,
+                            content_y,
+                            inner_w,
+                            st.gap,
+                            st.justify_content,
+                            st.align_items,
+                            min_inner_h,
+                            metrics,
+                            mut abs_queue,
+                            mut fixed_queue,
+                        )
+                    }
+                } else {
+                    let end_y = if is_cb {
+                        solve_vertical_stack(mut blocks, dom, kids, content_x, content_y, inner_w, enclose, metrics, mut local_abs, mut fixed_queue)
+                    } else {
+                        solve_vertical_stack(mut blocks, dom, kids, content_x, content_y, inner_w, enclose, metrics, mut abs_queue, mut fixed_queue)
+                    }
+                    f32_max(end_y - content_y, 0.0)
+                }
+            }
+            .FlexRow { children } => {
+                let kids = children.clone()
+                if st.grid_columns > 0 {
+                    if is_cb {
+                        solve_grid_2d(mut blocks, dom, kids, content_x, content_y, inner_w, st.grid_columns, st.gap, metrics, mut local_abs, mut fixed_queue)
+                    } else {
+                        solve_grid_2d(mut blocks, dom, kids, content_x, content_y, inner_w, st.grid_columns, st.gap, metrics, mut abs_queue, mut fixed_queue)
+                    }
+                } else if is_cb {
+                    solve_flex_row(
                         mut blocks,
                         dom,
                         kids,
@@ -2918,16 +3813,10 @@ priv fn solve_block_at(
                         st.justify_content,
                         st.align_items,
                         min_inner_h,
+                        metrics,
+                        mut local_abs,
+                        mut fixed_queue,
                     )
-                } else {
-                    let end_y = solve_vertical_stack(mut blocks, dom, kids, content_x, content_y, inner_w)
-                    f32_max(end_y - content_y, 0.0)
-                }
-            }
-            .FlexRow { children } => {
-                let kids = children.clone()
-                if st.grid_columns > 0 {
-                    solve_grid_2d(mut blocks, dom, kids, content_x, content_y, inner_w, st.grid_columns, st.gap)
                 } else {
                     solve_flex_row(
                         mut blocks,
@@ -2940,6 +3829,9 @@ priv fn solve_block_at(
                         st.justify_content,
                         st.align_items,
                         min_inner_h,
+                        metrics,
+                        mut abs_queue,
+                        mut fixed_queue,
                     )
                 }
             }
@@ -2947,7 +3839,7 @@ priv fn solve_block_at(
     }
 
     let box_h = v_extras + content_h
-    if img_opt.is_none() && !has_svg {
+    if img_opt.is_none() && !has_svg && !is_canvas {
         if st.height is .Some(h) {
             if h > 0.0 {
                 let resolved_h = resolve_box_height(tag, st, h)
@@ -2958,6 +3850,15 @@ priv fn solve_block_at(
                 }
             }
         }
+        if forced_height is .Some(fh) {
+            if fh > 0.0 {
+                if st.overflow != .Visible {
+                    box_h = fh
+                } else {
+                    box_h = f32_max(box_h, fh)
+                }
+            }
+        }
         if st.min_height is .Some(mh) {
             if mh > 0.0 {
                 box_h = f32_max(box_h, resolve_box_height(tag, st, mh))
@@ -2965,6 +3866,27 @@ priv fn solve_block_at(
         }
     }
     blocks[idx].rect = Rect { x: box_x, y: box_y, width: box_w, height: box_h }
+
+    if is_cb && !local_abs.is_empty() {
+        let cb_x = box_x + bl
+        let cb_y = box_y + bt
+        let cb_w = f32_max(box_w - bl - br, 1.0)
+        let cb_h = f32_max(box_h - bt - bb, 1.0)
+        for dp in local_abs {
+            solve_out_of_flow(
+                mut blocks,
+                dom,
+                dp,
+                cb_x,
+                cb_y,
+                cb_w,
+                cb_h,
+                metrics,
+                mut fixed_queue,
+            )
+        }
+    }
+
     let normal_bottom = box_y + box_h
     if st.position == .Relative {
         let rel_dx: f32 = match st.left {
@@ -2994,25 +3916,33 @@ priv struct ParagraphLayout {
     height: f32
 }
 
-priv fn char_advance(cp: u32, font_size: f32, monospace: bool) -> f32 {
+priv fn resolved_line_height(font_size: f32, line_height_mult: f32, metrics: FontMetricsSpec) -> f32 {
+    let metric_mult = f32_max(metrics.ascent_ratio + metrics.descent_ratio + metrics.leading_ratio, 0.0)
+    let eff_mult = f32_max(line_height_mult, metric_mult)
+    font_size * eff_mult
+}
+
+priv fn char_advance(cp: u32, font_size: f32, monospace: bool, metrics: FontMetricsSpec) -> f32 {
     if monospace {
-        return f32_max(font_size * 0.6, 4.0)
+        let mono_r = if metrics.mono_width_ratio > 0.0 { metrics.mono_width_ratio } else { 0.60 }
+        return f32_max(font_size * mono_r, 1.0)
     }
+    let base_r = if metrics.char_width_ratio > 0.0 { metrics.char_width_ratio } else { 0.52 }
     if cp == 32 || cp == 9 {
-        return f32_max(font_size * 0.30, 3.0)
+        return f32_max(font_size * base_r * 0.577, 1.0)
     }
     if cp == 105 || cp == 108 || cp == 73 || cp == 49 || cp == 46 || cp == 44
         || cp == 58 || cp == 59 || cp == 33 || cp == 124 || cp == 39
     {
-        return f32_max(font_size * 0.32, 3.0)
+        return f32_max(font_size * base_r * 0.615, 1.0)
     }
     if cp == 109 || cp == 119 || cp == 77 || cp == 87 {
-        return f32_max(font_size * 0.78, 5.0)
+        return f32_max(font_size * base_r * 1.48, 1.0)
     }
     if cp >= 0x1100 {
-        return f32_max(font_size * 0.95, 6.0)
+        return f32_max(font_size * base_r * 1.82, 1.0)
     }
-    f32_max(font_size * 0.54, 4.0)
+    f32_max(font_size * base_r, 1.0)
 }
 
 priv fn measure_text_range(
@@ -3021,6 +3951,7 @@ priv fn measure_text_range(
     end: u64,
     font_size: f32,
     monospace: bool,
+    metrics: FontMetricsSpec,
 ) -> f32 {
     let limit = std.num.min(end, text.len())
     let pos = start
@@ -3029,7 +3960,7 @@ priv fn measure_text_range(
         if !text.is_char_boundary(pos) { break }
         let dec = std.text.decode_char(text, pos)
         if dec.len == 0 { break }
-        total += char_advance(dec.c, font_size, monospace)
+        total += char_advance(dec.c, font_size, monospace, metrics)
         pos += dec.len
     }
     total
@@ -3045,8 +3976,9 @@ priv fn layout_paragraph_lines(
     line_height_mult: f32,
     monospace: bool,
     text_align: vixen.style.TextAlign,
+    metrics: FontMetricsSpec,
 ) -> ParagraphLayout {
-    let line_h = font_size * line_height_mult
+    let line_h = resolved_line_height(font_size, line_height_mult, metrics)
     let lines: Vec<LineBox> = []
     let cur_y = content_y
     let n = text.len()
@@ -3095,7 +4027,7 @@ priv fn layout_paragraph_lines(
                     let dec = std.text.decode_char(text, pos)
                     if dec.len == 0 { break }
                     let next_pos = pos + dec.len
-                    let cw = char_advance(dec.c, font_size, monospace)
+                    let cw = char_advance(dec.c, font_size, monospace, metrics)
                     let is_space = dec.c == 32 || dec.c == 9
 
                     if is_space {
@@ -3151,7 +4083,7 @@ priv fn layout_paragraph_lines(
                     let final_w = if final_end == pos {
                         line_w
                     } else {
-                        measure_text_range(text, line_start, final_end, font_size, monospace)
+                        measure_text_range(text, line_start, final_end, font_size, monospace, metrics)
                     }
                     if final_end > line_start || !emitted_any {
                         lines.push(LineBox {
@@ -3190,8 +4122,8 @@ priv fn layout_paragraph_lines(
                     .Center => content_x + f32_max((max_width - line.width) * 0.5, 0.0)
                     .Right => content_x + f32_max(max_width - line.width, 0.0)
                 }
-                let prefix_w = measure_text_range(text, line.start, ov_start, font_size, monospace)
-                let seg_w = measure_text_range(text, ov_start, ov_end, font_size, monospace)
+                let prefix_w = measure_text_range(text, line.start, ov_start, font_size, monospace, metrics)
+                let seg_w = measure_text_range(text, ov_start, ov_end, font_size, monospace, metrics)
                 if seg_w > 0.0 {
                     link_boxes.push(LinkHitBox {
                         href: link.href.clone()
