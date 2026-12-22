@@ -22,12 +22,136 @@ pub fn decode_http_body(
     vixen.cap.decompress_body(raw, enc, max_out)?
 }
 
+/// CPU-side decoded straight RGBA8 image/SVG buffer ready for `ui.Window.upload_image`.
+pub struct PendingTexture {
+    pub key: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
 /// Probe image header dimensions and format using Blood's pure `pkg/image`.
 pub fn probe_image_summary(raw: [u8]) -> Option<str> {
     if image.probe(raw, image.Caps.default()) is .Some(hdr) {
         return .Some("${std.text.show(hdr.format)} ${hdr.w}x${hdr.h}")
     }
     .None
+}
+
+/// Decode a PNG/JPEG/GIF/WebP/BMP/QOI/PPM image into a verified RGBA8 `image.Image`.
+pub fn decode_image_rgba(raw: [u8]) -> Option<image.Image> {
+    let img = (try image.decode(raw, image.Caps.default())).ok() ?? return .None
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4
+    if img.pixels.len() != expected { return .None }
+    .Some(move img)
+}
+
+/// Decode raster image bytes (via `pkg/image`) or SVG bytes (via `vixen.paint.rasterize_svg`) into a `PendingTexture`.
+pub fn decode_asset_texture(key: str, raw: [u8], content_type: str) -> Option<PendingTexture> {
+    if decode_image_rgba(raw) is .Some(img) {
+        return .Some(PendingTexture {
+            key: key.clone()
+            width: img.w
+            height: img.h
+            rgba: move img.pixels
+        })
+    }
+    let ct_lower = vixen.cap.to_ascii_lower(content_type)
+    let key_lower = vixen.cap.to_ascii_lower(key)
+    if ct_lower.contains("svg") || key_lower.ends_with(".svg") {
+        let markup = std.text.from_utf8_lossy(raw)
+        if vixen.paint.rasterize_svg(markup, 256u32, 256u32) is .Some(buf) {
+            return .Some(PendingTexture {
+                key: key.clone()
+                width: buf.width
+                height: buf.height
+                rgba: move buf.rgba
+            })
+        }
+    }
+    .None
+}
+
+/// Fetch and decode up to 12 page images into `image_info` summaries and GPU-ready `PendingTexture` buffers.
+pub fn fetch_and_decode_images(
+    urls: Vec<str>,
+    mut image_info: Map<str, str>,
+    mut pending_textures: Vec<PendingTexture>,
+) needs { vixen.cap.AssetNet, std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let limit = std.num.min(urls.len(), 12)
+    for i in 0..limit {
+        let src = urls[i]
+        if seen.contains(src) { continue }
+        let _ = seen.insert(src.clone())
+        if (try vixen.cap.Url.parse(src)).ok() is .Some(u) {
+            if u.scheme == "http" || u.scheme == "https" {
+                if (try vixen.cap.AssetNet.get_bytes(u)).ok() is .Some(raw) {
+                    if probe_image_summary(raw.body.view_of()) is .Some(summary) {
+                        image_info.insert(src.clone(), move summary)
+                    }
+                    if decode_asset_texture(src, raw.body.view_of(), raw.content_type) is .Some(tex) {
+                        if !image_info.contains(src) {
+                            image_info.insert(src.clone(), "SVG ${tex.width}x${tex.height}")
+                        }
+                        pending_textures.push(move tex)
+                    }
+                }
+            } else if u.scheme == "file" {
+                let raw_path = u.to_file_path() ?? u.path.clone()
+                if (try std.sys.Fs.read(raw_path)).ok() is .Some(bytes) {
+                    if probe_image_summary(bytes.view_of()) is .Some(summary) {
+                        image_info.insert(src.clone(), move summary)
+                    }
+                    if decode_asset_texture(src, bytes.view_of(), "") is .Some(tex) {
+                        if !image_info.contains(src) {
+                            image_info.insert(src.clone(), "SVG ${tex.width}x${tex.height}")
+                        }
+                        pending_textures.push(move tex)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract up to 12 resolved `<img src>` URLs from `html` for off-thread background prefetching.
+pub fn extract_html_image_urls(base_url: vixen.cap.Url, html: str) -> Vec<str> {
+    let probe = vixen.dom.parse_html(html)
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if probe.nodes.is_empty() { return out }
+    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
+    while !stack.is_empty() && out.len() < 12 {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if probe.nodes[id.index()].kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "img") {
+                if el.attr("src") is .Some(raw_src) {
+                    let trimmed = raw_src.trim()
+                    if !trimmed.is_empty() {
+                        if (try base_url.resolve(trimmed)).ok() is .Some(resolved) {
+                            let s = resolved.to_string()
+                            if !seen.contains(s) {
+                                let _ = seen.insert(s.clone())
+                                out.push(move s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kids = probe.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
 }
 
 priv fn set_req_header(mut req: http.ClientRequest, name: str, value: str) {
@@ -39,14 +163,18 @@ priv fn set_req_header(mut req: http.ClientRequest, name: str, value: str) {
     }
 }
 
-priv fn build_get_request(
+/// Build an HTTP GET request for `pkg/http`.
+/// Note: `pkg/http`'s wire formatter unconditionally emits `User-Agent: blood`, so omitting a second
+/// `User-Agent` header prevents duplicate `User-Agent: blood,Vixen/...` headers on the wire.
+/// `Accept` is cleanly deduplicated by `pkg/http` via `REQ_HDR_ACCEPT`.
+pub fn build_http_get_request(
     raw_url: str,
     accept_encoding: bool,
     cookie_header: Option<str>,
 ) -> http.ClientRequest {
     let req = http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
-    set_req_header(mut req, "User-Agent", "Vixen/0.3 (Blood; reading-first)")
     if accept_encoding {
+        set_req_header(mut req, "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         set_req_header(mut req, "Accept-Encoding", "gzip, deflate, br, zstd")
     }
     if cookie_header is .Some(cookie_val) {
@@ -174,7 +302,7 @@ pub layer LiveNet: vixen.cap.Net needs { http.Client, std.sys.Clock } {
         let saw_set_cookie = false
         let hop: u32 = 0u32
         let resp: http.ClientResponse = loop {
-            let req = build_get_request(cur_url.to_string(), true, cur_cookie)
+            let req = build_http_get_request(cur_url.to_string(), true, cur_cookie)
             let r = try { http.Client.execute(req)? } catch {
                 e => fail vixen.cap.Error.Network(format_http_error(e))
             }
@@ -240,7 +368,7 @@ pub layer LiveNet: vixen.cap.Net needs { http.Client, std.sys.Clock } {
 pub layer LiveAssetNet: vixen.cap.AssetNet needs { http.Client } {
     fn get_bytes(url: vixen.cap.Url) -> vixen.cap.RawResponse fails { vixen.cap.Error } {
         let raw_url = url.to_string()
-        let req = build_get_request(raw_url, false, .None)
+        let req = build_http_get_request(raw_url, false, .None)
         let redirects = http.RedirectConfig {
             max_redirects: 10u32
             strip_sensitive_cross_origin: true
@@ -262,6 +390,214 @@ pub layer LiveAssetNet: vixen.cap.AssetNet needs { http.Client } {
             content_type
             body: move resp.body
             cache_control
+        }
+    }
+}
+
+/// Request message sent from the UI thread to the background navigation worker.
+pub struct NavRequest {
+    pub ticket_raw: u64
+    pub tab_id: vixen.browser.TabId
+    pub target: str
+    pub push_history: bool
+    pub allow_scripting: bool
+}
+
+/// Outcome of an off-thread background page fetch.
+pub enum NavOutcome {
+    Loaded(vixen.browser.FetchedPage)
+    Failed { url: vixen.cap.Url, error: str }
+}
+
+/// Completed navigation payload returned from the background worker to the UI thread.
+pub struct NavResult {
+    pub ticket_raw: u64
+    pub tab_id: vixen.browser.TabId
+    pub push_history: bool
+    pub outcome: NavOutcome
+    pub image_info: Map<str, str> = Map.new()
+    pub decoded_textures: Vec<PendingTexture> = []
+}
+
+/// UI-thread-owned async navigation ticket tracker backed by `ui.inbox.TicketTable`.
+/// Automatically cancels stale in-flight requests when the user initiates a newer navigation on the same tab.
+pub struct NavTracker {
+    pub table: ui.inbox.TicketTable
+    pub endpoint: Option<ui.inbox.Endpoint>
+    pub active_by_tab: Map<vixen.browser.TabId, ui.inbox.Ticket> = Map.new()
+}
+
+pub fn NavTracker.new() -> NavTracker {
+    let table = ui.inbox.TicketTable.new(4u32, 64u32)
+    let endpoint = table.open_endpoint()
+    NavTracker { table, endpoint }
+}
+
+/// Reserve a ticket for a new navigation on `tab_id`, cancelling any previous in-flight ticket on that tab.
+pub fn NavTracker.begin_nav(mut tr: NavTracker, tab_id: vixen.browser.TabId) -> Option<ui.inbox.Ticket> {
+    let .Some(ep) = tr.endpoint else { return .None }
+    if tr.active_by_tab.lookup(tab_id) is .Some(prev) {
+        let _ = tr.table.cancel(prev)
+    }
+    match tr.table.reserve(ep) {
+        .Ok(ticket) => {
+            tr.active_by_tab.insert(tab_id, ticket)
+            .Some(ticket)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Cancel any in-flight navigation for `tab_id` (e.g. when closing a tab).
+pub fn NavTracker.cancel_tab(mut tr: NavTracker, tab_id: vixen.browser.TabId) -> bool {
+    if tr.active_by_tab.remove(tab_id) is .Some(prev) {
+        return tr.table.cancel(prev)
+    }
+    false
+}
+
+/// Record completion of `ticket_raw` in `TicketTable`; returns `true` iff the ticket is still live (not stale/cancelled).
+pub fn NavTracker.accept_completion(
+    mut tr: NavTracker,
+    ticket_raw: u64,
+    tab_id: vixen.browser.TabId,
+    ok: bool,
+) -> bool {
+    let ticket = ui.inbox.Ticket.from_raw(ticket_raw)
+    let outcome = if ok {
+        ui.inbox.Outcome.Ready { tag: tab_id.raw, payload_id: ticket_raw }
+    } else {
+        ui.inbox.Outcome.Failed { code: 1u32 }
+    }
+    let status = tr.table.finish(ticket, outcome)
+    if status != ui.inbox.FinishStatus.Accepted {
+        return false
+    }
+    let drained: Vec<ui.inbox.Completed> = []
+    let _ = tr.table.drain(mut drained, 64u32)
+    if tr.active_by_tab.lookup(tab_id) == .Some(ticket) {
+        let _ = tr.active_by_tab.remove(tab_id)
+    }
+    true
+}
+
+pub fn NavTracker.has_in_flight(tr: NavTracker) -> bool {
+    !tr.active_by_tab.is_empty()
+}
+
+/// Execute a single `NavRequest` (page + external CSS/JS + decoded `<img>` RGBA textures).
+pub fn execute_nav_request(
+    req: NavRequest,
+) -> NavResult needs { vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+    let policy = vixen.cap.PermissionPolicy.reading_default()
+    policy.default_scripting = req.allow_scripting
+    let fetched = try vixen.browser.fetch_page(req.target, mut policy)
+    match move fetched {
+        .Ok(page) => {
+            let image_info: Map<str, str> = Map.new()
+            let decoded_textures: Vec<PendingTexture> = []
+            let img_urls = extract_html_image_urls(page.final_url, page.html)
+            fetch_and_decode_images(img_urls, mut image_info, mut decoded_textures)
+            NavResult {
+                ticket_raw: req.ticket_raw
+                tab_id: req.tab_id
+                push_history: req.push_history
+                outcome: .Loaded(move page)
+                image_info
+                decoded_textures
+            }
+        }
+        .Err(e) => {
+            let fallback_url = (try vixen.browser.resolve_omnibox(req.target)).ok()
+                ?? vixen.cap.Url { scheme: "vixen", host: "error", path: "/" }
+            NavResult {
+                ticket_raw: req.ticket_raw
+                tab_id: req.tab_id
+                push_history: req.push_history
+                outcome: .Failed { url: fallback_url, error: e.message() }
+            }
+        }
+    }
+}
+
+/// Persistent off-UI-thread navigation worker driven over Blood `std.sync.Channel`.
+pub fn run_nav_worker(
+    req_ch: std.sync.Channel<NavRequest>,
+    res_ch: std.sync.Channel<NavResult>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    provide { LiveNet, LiveAssetNet } {
+        loop {
+            let req = try { req_ch.recv()? } catch {
+                std.sync.ChannelClosed {} => break
+            }
+            let res = execute_nav_request(req)
+            let _ = res_ch.send(move res)
+        }
+    }
+}
+
+/// Open optional SQLite `BrowserDb` when `VIXEN_DB` environment variable is set (`:memory:` or file path).
+pub fn open_configured_db() -> Option<vixen.storage.BrowserDb> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw_path) = std.sys.Env.var("VIXEN_DB") else { return .None }
+    let path = raw_path.trim()
+    if path.is_empty() { return .None }
+    if path == ":memory:" {
+        return (try vixen.storage.BrowserDb.open_memory()).ok()
+    }
+    (try vixen.storage.BrowserDb.open_file(path)).ok()
+}
+
+/// Close an optional linear `BrowserDb` cleanly.
+pub fn close_optional_db(move db_opt: Option<vixen.storage.BrowserDb>) needs { std.sys.Fs } {
+    if move db_opt is .Some(db) {
+        vixen.storage.BrowserDb.close(move db)
+    }
+}
+
+/// Load persisted cookies from `db` into `browser.cookies` on startup.
+pub fn load_browser_from_db(
+    mut db: vixen.storage.BrowserDb,
+    mut browser: vixen.browser.State,
+) needs { std.sys.Fs } fails { vixen.storage.Error } {
+    browser.cookies = db.load_cookie_jar()?
+}
+
+/// Record the active tab's visit, cookies, and active origin `localStorage` into `db`.
+pub fn record_active_visit_in_db(
+    mut db: vixen.storage.BrowserDb,
+    browser: vixen.browser.State,
+    visited_ms: u64,
+) needs { std.sys.Fs } fails { vixen.storage.Error } {
+    if browser.tabs.is_empty() { return }
+    let tab = browser.tabs[browser.active_tab]
+    db.record_visit(tab.url.to_string(), tab.title, visited_ms)?
+    db.save_cookie_jar(browser.cookies)?
+    let origin = tab.url.origin()
+    if browser.origin_storage.lookup(origin) is .Some(kv) {
+        let keys = kv.keys_view()
+        for k in keys {
+            if kv.lookup(k) is .Some(val) {
+                db.storage_set(origin, k, val)?
+            }
+        }
+    }
+}
+
+/// Persist cookies and all origin `localStorage` entries to `db` on shutdown.
+pub fn save_browser_to_db(
+    mut db: vixen.storage.BrowserDb,
+    browser: vixen.browser.State,
+) needs { std.sys.Fs } fails { vixen.storage.Error } {
+    db.save_cookie_jar(browser.cookies)?
+    let origins = browser.origin_storage.keys_view()
+    for origin in origins {
+        if browser.origin_storage.lookup(origin) is .Some(kv) {
+            let keys = kv.keys_view()
+            for k in keys {
+                if kv.lookup(k) is .Some(val) {
+                    db.storage_set(origin, k, val)?
+                }
+            }
         }
     }
 }

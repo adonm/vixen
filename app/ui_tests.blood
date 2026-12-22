@@ -286,3 +286,248 @@ test "LiveNet CookieJar captures Set-Cookie and attaches Cookie header on subseq
         assert sent_cookie.contains("theme=dark")
     }
 }
+
+test "LiveNet fetches external script src and >8 external stylesheets through http.Client.Stub" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        LiveAssetNet,
+        std.sys.MemFs,
+    } {
+        let links = std.bytes.Bytes.new()
+        for i in 1..=12 {
+            links.push_str("<link rel=\"stylesheet\" href=\"/css/s$i.css\">")
+            let body = if i == 12 { "#out { color: #22cc88; }" } else { ".s$i { margin: 0; }" }
+            http.ClientStubCtrl.on_get("/css/s$i.css", 200u16, body)
+        }
+        let links_html = links.to_str() ?? ""
+        http.ClientStubCtrl.on_get(
+            "/ext-page",
+            200u16,
+            "<html><head><title>Ext Page</title>$links_html<script type=\"application/ld+json\" src=\"/ld.json\"></script></head><body><h1 id=\"out\">init</h1><script>let seq = \"A\";</script><script src=\"/app.js\"></script><script>document.getElementById(\"out\").textContent = seq + \"C\";</script></body></html>",
+        )
+        http.ClientStubCtrl.on_get("/app.js", 200u16, "seq = seq + \"B\";")
+        http.ClientStubCtrl.on_get("/ld.json", 200u16, "NOT JAVASCRIPT")
+
+        let browser = vixen.browser.State.new(860.0, true)
+        browser.navigate("https://ext.test/ext-page", true)?
+        let tab = browser.tabs[0]
+        assert tab.metrics.stylesheets_loaded == 12
+        assert tab.metrics.scripts_loaded == 1
+        assert tab.metrics.js_errors.is_empty()
+        assert tab.doc.dump_text().contains("ABC")
+
+        let cascaded = for b in tab.doc.blocks {
+            if b.element_id == .Some("out") { break b.style.color }
+        } else {
+            vixen.style.Rgba.rgb(0, 0, 0)
+        }
+        assert cascaded == vixen.style.Rgba.rgb(34, 204, 136)
+    }
+}
+
+test "image.decode and rasterize_svg produce PendingTexture buffers and draw_app emits GPU v.image runs" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        LiveAssetNet,
+        std.sys.MemFs,
+    } {
+        let pixels: Vec<u8> = []
+        for _ in 0..16 {
+            pixels.push(255u8)
+            pixels.push(40u8)
+            pixels.push(20u8)
+            pixels.push(255u8)
+        }
+        let png = (try image.png_encode(image.Image { w: 4u32, h: 4u32, pixels })).ok() ?? []
+        assert !png.is_empty()
+        let img_hdrs = http.ClientHeaders.new()
+        img_hdrs.set("Content-Type", "image/png")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/logo.png" },
+            200u16,
+            move img_hdrs,
+            move png,
+        ))
+        http.ClientStubCtrl.on_get(
+            "/gallery",
+            200u16,
+            """
+            <html><head><title>Media Gallery</title></head><body>
+                <h1>Textures</h1>
+                <img src="/logo.png" alt="Vixen Logo" width="64" height="64">
+                <svg width="48" height="48" aria-label="Blue Badge">
+                    <rect x="2" y="2" width="44" height="44" fill="#33aaee"/>
+                </svg>
+            </body></html>
+            """,
+        )
+
+        let model = AppModel.new(.Some("https://media.test/gallery"), true)
+        assert model.pending_textures.len() == 2
+
+        let found_img = false
+        let found_svg = false
+        let svg_key = ""
+        for tex in model.pending_textures {
+            if tex.key == "https://media.test/logo.png" {
+                assert tex.width == 4u32 && tex.height == 4u32
+                assert tex.rgba.len() == 64
+                assert tex.rgba[0] == 255u8 && tex.rgba[1] == 40u8 && tex.rgba[2] == 20u8 && tex.rgba[3] == 255u8
+                found_img = true
+            } else if tex.key.starts_with("svg:") {
+                assert tex.width == 48u32 && tex.height == 48u32
+                assert tex.rgba.len() == 48 * 48 * 4
+                svg_key = tex.key.clone()
+                found_svg = true
+            }
+        }
+        assert found_img && found_svg
+
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(4096, 1220.0, 820.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+
+        // Before GPU upload: headless fallback renders styled cards with 0 GPU image instances.
+        let k1 = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k1 is .Idle)
+        assert sh.core.fb.images.is_empty()
+
+        // After GPU upload (simulated IDs): draw_app renders both <img> and <svg> via real v.image(...).
+        model.gpu_images.insert(
+            "https://media.test/logo.png",
+            UploadedImage { id: ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }), w: 4.0, h: 4.0 },
+        )
+        model.gpu_images.insert(
+            svg_key,
+            UploadedImage { id: ui.ImageId.external(ui.ExternalSlot { raw: 2u32 }), w: 48.0, h: 48.0 },
+        )
+        scene.invalidate()
+        let k2 = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k2 is .Idle)
+        assert sh.core.fb.images.len() == 2
+
+        // Queueing release drains live gpu_images into release_gpu_images for sh.release_image.
+        model.queue_release_gpu_images()
+        assert model.gpu_images.is_empty()
+        assert model.release_gpu_images.len() == 2
+    }
+}
+
+test "NavTracker TicketTable cancels stale async navigation and Channel worker commits fresh page" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        LiveAssetNet,
+        std.sys.MemFs,
+    } {
+        http.ClientStubCtrl.on_get(
+            "/stale",
+            200u16,
+            "<html><head><title>Stale Page</title></head><body><p>Must be ignored</p></body></html>",
+        )
+        http.ClientStubCtrl.on_get(
+            "/fresh",
+            200u16,
+            "<html><head><title>Fresh Final</title></head><body><p>Latest async content</p></body></html>",
+        )
+
+        let model = AppModel.new(.None, true)
+        let req_ch = std.sync.Channel.unbounded<NavRequest>()
+        let res_ch = std.sync.Channel.unbounded<NavResult>()
+
+        scope {
+            let worker = fork {
+                run_nav_worker(req_ch, res_ch)
+            }
+            // Dispatch two back-to-back navigations on the same tab: the first ticket is cancelled!
+            assert dispatch_async_nav(mut model, "https://async.test/stale", true, req_ch)
+            assert model.browser.tabs[0].loading
+            assert format_window_title(model) == "Loading... — Vixen"
+
+            assert dispatch_async_nav(mut model, "https://async.test/fresh", true, req_ch)
+            assert model.status_notice.contains("Loading https://async.test/fresh")
+
+            std.sync.Channel.close(req_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+
+        assert poll_async_nav_results(mut model, res_ch)
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move res_ch)
+
+        let tab = model.browser.tabs[0]
+        assert !tab.loading
+        assert tab.title == "Fresh Final"
+        assert tab.doc.dump_text().contains("Latest async content")
+        assert !tab.doc.dump_text().contains("Must be ignored")
+        assert format_window_title(model) == "Fresh Final — Vixen"
+        assert !model.nav_tracker.has_in_flight()
+    }
+}
+
+test "build_http_get_request omits duplicate User-Agent so pkg/http emits exactly one User-Agent header" {
+    let req = build_http_get_request("https://httpbin.org/headers", true, .None)
+    assert req.headers.get("user-agent").is_none()
+    assert req.headers.get("accept").is_some()
+    let parsed = http.parse_url("https://httpbin.org/headers")?
+    let head = http.format_request_head(
+        http.Method.Get,
+        parsed,
+        "*/*",
+        "Accept: text/html\r\nAccept-Encoding: gzip\r\n",
+        0,
+        false,
+    )?
+    let ua_count: u64 = 0
+    for line in head.lines() {
+        if line.starts_with("User-Agent:") {
+            ua_count += 1
+        }
+    }
+    assert ua_count == 1
+}
+
+test "BrowserDb open_memory persists visits, cookies, and origin localStorage round-trip" {
+    provide { vixen.cap.Net.Offline, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = vixen.storage.BrowserDb.open_memory()?
+        defer vixen.storage.BrowserDb.close(move db)
+
+        let browser = vixen.browser.State.new(860.0, true)
+        let origin_url = vixen.cap.Url.parse("https://db.test/home")?
+        browser.cookies.store_header("session=abc123; Path=/", origin_url, 1000)
+        let kv: Map<str, str> = Map.new()
+        kv.insert("theme", "midnight")
+        browser.origin_storage.insert("https://db.test", move kv)
+        browser.commit_page(
+            origin_url,
+            "<html><head><title>DB Home</title></head><body><h1>Persisted</h1></body></html>",
+            true,
+            12,
+        )
+
+        record_active_visit_in_db(mut db, browser, 2000)?
+        save_browser_to_db(mut db, browser)?
+
+        let history = db.recent_history(10)?
+        assert history.len() == 1
+        assert history[0].url == "https://db.test/home"
+        assert history[0].title == "DB Home"
+
+        let restored = vixen.browser.State.new(860.0, true)
+        load_browser_from_db(mut db, mut restored)?
+        assert restored.cookies.len() == 1
+        let cookie_hdr = restored.cookies.cookie_header_for(origin_url, 2000) ?? ""
+        assert cookie_hdr.contains("session=abc123")
+
+        let restored_kv = db.storage_load_origin("https://db.test")?
+        assert restored_kv.lookup("theme") == .Some("midnight")
+    }
+}

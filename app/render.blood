@@ -25,6 +25,14 @@ pub enum Msg {
     Quit
 }
 
+/// Live GPU texture entry uploaded to `ui.Window` via `upload_image`.
+@derive(Copy, Eq, Show)
+pub struct UploadedImage {
+    pub id: ui.ImageId
+    pub w: f32
+    pub h: f32
+}
+
 /// Complete UI + browser state owned by the native Blood window.
 pub struct AppModel {
     pub browser: vixen.browser.State
@@ -32,11 +40,21 @@ pub struct AppModel {
     pub status_notice: str = ""
     pub image_info: Map<str, str> = Map.new()
     pub svg_info: Map<u64, str> = Map.new()
+    pub gpu_images: Map<str, UploadedImage> = Map.new()
+    pub pending_textures: Vec<PendingTexture> = []
+    pub release_gpu_images: Vec<ui.ImageId> = []
     pub form_inputs: Map<str, str> = Map.new()
+    pub nav_tracker: NavTracker = NavTracker.new()
+    pub deferred_msgs: Vec<Msg> = []
 }
 
-/// Rasterize all inline `<svg>` blocks in `doc` once per page load and cache pixel summaries in `svg_info`.
-pub fn rasterize_tab_svgs(doc: vixen.layout.DisplayDoc, mut svg_info: Map<u64, str>) {
+/// Rasterize all inline `<svg>` blocks in `doc`, caching pixel summaries in `svg_info`
+/// and queuing straight RGBA8 `PendingTexture` buffers for GPU upload via `ui.Window.upload_image`.
+pub fn rasterize_tab_svgs(
+    doc: vixen.layout.DisplayDoc,
+    mut svg_info: Map<u64, str>,
+    mut pending_textures: Vec<PendingTexture>,
+) {
     svg_info.clear()
     for i in 0..doc.blocks.len() {
         let node = doc.blocks[i]
@@ -54,13 +72,31 @@ pub fn rasterize_tab_svgs(doc: vixen.layout.DisplayDoc, mut svg_info: Map<u64, s
                             opaque += 1
                         }
                     }
-                    "${buf.width}x${buf.height} • $opaque px"
+                    let info = "${buf.width}x${buf.height} • $opaque px"
+                    pending_textures.push(PendingTexture {
+                        key: "svg:$i"
+                        width: buf.width
+                        height: buf.height
+                        rgba: move buf.rgba
+                    })
+                    info
                 }
                 .None => "${w_u64}x${h_u64} • vector"
             }
             svg_info.insert(i, move summary)
         }
     }
+}
+
+priv fn clamp_texture_size(raw_w: f32, raw_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let w = if raw_w >= 1.0 { raw_w } else { 120.0 }
+    let h = if raw_h >= 1.0 { raw_h } else { 60.0 }
+    let scale_w = if w > max_w { max_w / w } else { 1.0 }
+    let scale_h = if h > max_h { max_h / h } else { 1.0 }
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let cw = w * scale
+    let ch = h * scale
+    (if cw < 1.0 { 1.0 } else { cw }, if ch < 1.0 { 1.0 } else { ch })
 }
 
 priv fn find_form_index_for_node(forms: Vec<vixen.storage.FormInfo>, dom_id: vixen.dom.NodeId) -> u64 {
@@ -149,12 +185,13 @@ pub fn draw_document(
     find_query: str,
     image_info: Map<str, str>,
     svg_info: Map<u64, str>,
+    gpu_images: Map<str, UploadedImage>,
     form_inputs: Map<str, str>,
     mut v: ui.View<Msg>,
 ) {
     v.col("doc-blocks", ui.Box { w: .Fill, gap: 10.0 }, { mut v =>
         for bid in doc.root_blocks {
-            draw_block(doc, forms, bid, palette, zoom, find_query, image_info, svg_info, form_inputs, mut v)
+            draw_block(doc, forms, bid, palette, zoom, find_query, image_info, svg_info, gpu_images, form_inputs, mut v)
         }
     })
 }
@@ -168,6 +205,7 @@ priv fn draw_block(
     find_query: str,
     image_info: Map<str, str>,
     svg_info: Map<u64, str>,
+    gpu_images: Map<str, UploadedImage>,
     form_inputs: Map<str, str>,
     mut v: ui.View<Msg>,
 ) {
@@ -177,6 +215,23 @@ priv fn draw_block(
     let st = node.style
 
     if node.svg_markup is .Some(_) {
+        let svg_key = "svg:$idx"
+        if gpu_images.lookup(svg_key) is .Some(up) {
+            if !up.id.is_none() {
+                let (clamped_w, clamped_h) = clamp_texture_size(up.w * zoom, up.h * zoom, 820.0, 540.0)
+                let frame_st = v.style(ui.Style {
+                    pad: ui.Insets.all(6.0)
+                    radius: 8.0
+                    border_w: 1.0
+                    bg: .Some(to_ui_color(palette.surface))
+                    border: .Some(to_ui_color(palette.border))
+                })
+                v.col_ix(idx, ui.Box { w: .Hug, gap: 4.0, style: frame_st }, { mut v =>
+                    v.image("svg-tex", ui.Size { w: clamped_w, h: clamped_h }, up.id)
+                })
+                return
+            }
+        }
         let card_st = v.style(ui.Style {
             pad: ui.Insets.xy(14.0, 10.0)
             radius: 8.0
@@ -324,6 +379,31 @@ priv fn draw_block(
     }
 
     if node.image is .Some(img) {
+        if gpu_images.lookup(img.src) is .Some(up) {
+            if !up.id.is_none() {
+                let raw_w = if img.width >= 1.0 { img.width * zoom } else { up.w * zoom }
+                let raw_h = if img.height >= 1.0 { img.height * zoom } else { up.h * zoom }
+                let (clamped_w, clamped_h) = clamp_texture_size(raw_w, raw_h, 820.0, 540.0)
+                let frame_st = v.style(ui.Style {
+                    pad: ui.Insets.all(6.0)
+                    radius: 8.0
+                    border_w: 1.0
+                    bg: .Some(to_ui_color(palette.surface))
+                    border: .Some(to_ui_color(palette.border))
+                })
+                let caption_st = v.style(ui.Style {
+                    color: .Some(to_ui_color(palette.muted))
+                    font: ui.Font.sized(clamp_font_pt(11.5 * zoom), ui.FACE_REGULAR)
+                })
+                v.col_ix(idx, ui.Box { w: .Hug, gap: 4.0, style: frame_st }, { mut v =>
+                    v.image("img-tex", ui.Size { w: clamped_w, h: clamped_h }, up.id)
+                    if !img.alt.is_empty() {
+                        v.text("img-caption", img.alt, caption_st)
+                    }
+                })
+                return
+            }
+        }
         let card_st = v.style(ui.Style {
             pad: ui.Insets.xy(14.0, 10.0)
             radius: 8.0
@@ -417,7 +497,7 @@ priv fn draw_block(
                 for i in 0..children.len() {
                     let cid = children[i]
                     v.col_ix(i, ui.Box { w: .Fill }, { mut v =>
-                        draw_block(doc, forms, cid, palette, zoom, find_query, image_info, svg_info, form_inputs, mut v)
+                        draw_block(doc, forms, cid, palette, zoom, find_query, image_info, svg_info, gpu_images, form_inputs, mut v)
                     })
                 }
             })
@@ -431,7 +511,7 @@ priv fn draw_block(
                 style: box_st
             }, { mut v =>
                 for cid in children {
-                    draw_block(doc, forms, cid, palette, zoom, find_query, image_info, svg_info, form_inputs, mut v)
+                    draw_block(doc, forms, cid, palette, zoom, find_query, image_info, svg_info, gpu_images, form_inputs, mut v)
                 }
             })
         }

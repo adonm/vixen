@@ -53,6 +53,7 @@ pub enum Op {
     Gt
     Ge
     InstanceOf
+    In
     NewObject
     SetPropInit(u32)
     SetIndexInit
@@ -63,6 +64,7 @@ pub enum Op {
     ArraySpread
     ArraySliceFrom
     ToIterable
+    EnumKeys
     MakeRegExp(u32, u32)
     GetProp(u32)
     SetProp(u32)
@@ -105,6 +107,8 @@ pub enum Op {
     Throw
 }
 
+pub const IC_UNINIT: u32 = 4294967295
+
 /// Compiled bytecode chunk for a top-level script or JS function.
 pub struct Chunk {
     pub name: str = ""
@@ -116,11 +120,17 @@ pub struct Chunk {
     pub ops: Vec<Op> = []
     pub consts: Vec<Value> = []
     pub names: Vec<str> = []
+    pub ic_shape: Vec<u32> = []
+    pub ic_slot: Vec<u32> = []
+    pub ic_target_shape: Vec<u32> = []
 }
 
 pub fn Chunk.emit(mut c: Chunk, op: Op) -> u32 {
     let idx = c.ops.len().to_u32()
     c.ops.push(op)
+    c.ic_shape.push(IC_UNINIT)
+    c.ic_slot.push(0)
+    c.ic_target_shape.push(IC_UNINIT)
     idx
 }
 
@@ -171,7 +181,7 @@ priv enum UnaryOp { Neg, Pos, Not, TypeOf, Await }
 priv enum BinaryOp {
     Add, Sub, Mul, Div, Rem,
     Eq, Ne, StrictEq, StrictNe,
-    Lt, Le, Gt, Ge, InstanceOf,
+    Lt, Le, Gt, Ge, InstanceOf, In,
     And, Or, Nullish,
 }
 
@@ -319,6 +329,11 @@ priv enum Stmt {
     ForOf {
         target: ForOfTarget
         iterable: ExprId
+        body: StmtId
+    }
+    ForIn {
+        target: ForOfTarget
+        object: ExprId
         body: StmtId
     }
     Try {
@@ -485,8 +500,27 @@ priv fn decode_escape(src: str, start: u64, mut out: str) -> u64 {
             + (hex_val(src.byte(i + 1)) * 256)
             + (hex_val(src.byte(i + 2)) * 16)
             + hex_val(src.byte(i + 3))
-        std.text.push_scalar(mut out, code)
         i += 4
+        if code >= 0xD800 && code <= 0xDBFF
+            && i + 6 <= n
+            && src.byte(i) == '\\'
+            && src.byte(i + 1) == 'u'
+            && is_hex_digit(src.byte(i + 2))
+            && is_hex_digit(src.byte(i + 3))
+            && is_hex_digit(src.byte(i + 4))
+            && is_hex_digit(src.byte(i + 5))
+        {
+            let lo = (hex_val(src.byte(i + 2)) * 4096)
+                + (hex_val(src.byte(i + 3)) * 256)
+                + (hex_val(src.byte(i + 4)) * 16)
+                + hex_val(src.byte(i + 5))
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let combined = 0x10000 + ((code - 0xD800) * 1024) + (lo - 0xDC00)
+                std.text.push_scalar(mut out, combined)
+                return i + 6
+            }
+        }
+        std.text.push_scalar(mut out, code)
     } else if esc < 128 {
         std.text.push_scalar(mut out, esc.to_u32())
     }
@@ -797,6 +831,7 @@ priv struct Parser {
     tokens: Vec<Tok>
     pos: u64
     in_async: bool = false
+    no_in: bool = false
 }
 
 priv fn peek(p: Parser) -> Token {
@@ -1226,17 +1261,27 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             }
             let init: Option<StmtId> = if decl_kind is .Some(kind) {
                 let first_pat = parse_pattern(mut p, mut ast)?
-                if peek(p) == .Ident("of") {
-                    let _ = bump(mut p)
-                    let iterable = parse_expr(mut p, mut ast)?
+                if peek(p) == .Ident("of") || peek(p) == .Ident("in") {
+                    let is_in = bump(mut p) == .Ident("in")
+                    let rhs_expr = parse_expr(mut p, mut ast)?
                     expect(mut p, .RParen)?
                     let body = parse_stmt(mut p, mut ast)?
-                    return ast.add_stmt(.ForOf {
-                        target: .Decl { kind, pat: first_pat }
-                        iterable
-                        body
-                    })
+                    return if is_in {
+                        ast.add_stmt(.ForIn {
+                            target: .Decl { kind, pat: first_pat }
+                            object: rhs_expr
+                            body
+                        })
+                    } else {
+                        ast.add_stmt(.ForOf {
+                            target: .Decl { kind, pat: first_pat }
+                            iterable: rhs_expr
+                            body
+                        })
+                    }
                 }
+                let prev_no_in = p.no_in
+                p.no_in = true
                 let decls: Vec<VarInit> = []
                 let first_init: Option<ExprId> = if peek(p) == .Assign {
                     let _ = bump(mut p)
@@ -1262,13 +1307,18 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                     }
                     decls.push(VarInit { pat, init: iv })
                 }
+                p.no_in = prev_no_in
                 .Some(ast.add_stmt(.VarDecl { kind, decls: move decls }))
             } else if peek(p) == .Semi {
                 .None
             } else {
                 let saved_pos = p.pos
+                let prev_no_in = p.no_in
+                p.no_in = true
                 let e = parse_expr(mut p, mut ast)?
-                if peek(p) == .Ident("of") {
+                p.no_in = prev_no_in
+                if peek(p) == .Ident("of") || peek(p) == .Ident("in") {
+                    let is_in = peek(p) == .Ident("in")
                     let target: ForOfTarget = if is_assign_target(ast, e) {
                         .Assign(e)
                     } else if ast.exprs[e.raw.to_u64()] is .ArrayLit(_)
@@ -1278,17 +1328,25 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                         let pat = parse_pattern(mut p, mut ast)?
                         .AssignPat(pat)
                     } else {
-                        fail Error.Syntax("invalid left-hand side in for...of loop")
+                        fail Error.Syntax("invalid left-hand side in for loop")
                     }
                     let _ = bump(mut p)
-                    let iterable = parse_expr(mut p, mut ast)?
+                    let rhs_expr = parse_expr(mut p, mut ast)?
                     expect(mut p, .RParen)?
                     let body = parse_stmt(mut p, mut ast)?
-                    return ast.add_stmt(.ForOf {
-                        target
-                        iterable
-                        body
-                    })
+                    return if is_in {
+                        ast.add_stmt(.ForIn {
+                            target
+                            object: rhs_expr
+                            body
+                        })
+                    } else {
+                        ast.add_stmt(.ForOf {
+                            target
+                            iterable: rhs_expr
+                            body
+                        })
+                    }
                 }
                 .Some(ast.add_stmt(.Expr(e)))
             }
@@ -1543,6 +1601,7 @@ priv fn parse_cmp(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
             .Gt => BinaryOp.Gt
             .Ge => BinaryOp.Ge
             .Ident("instanceof") => BinaryOp.InstanceOf
+            .Ident("in") if !p.no_in => BinaryOp.In
             _ => break
         }
         let _ = bump(mut p)
@@ -1770,7 +1829,10 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             }
         }
         .LParen => {
+            let prev_no_in = p.no_in
+            p.no_in = false
             let inner = parse_expr(mut p, mut ast)?
+            p.no_in = prev_no_in
             expect(mut p, .RParen)?
             inner
         }
@@ -2490,115 +2552,10 @@ priv fn compile_stmt(
             }
         }
         .ForOf { target, iterable, body } => {
-            compile_expr(mut comp, iterable, ast, mut chunks, mut heap)?
-            let _ = comp.chunk.emit(.ToIterable)
-            let _ = comp.chunk.emit(.PushEnv)
-            comp.env_depth += 1
-            let arr_ni = comp.chunk.add_name("\0forof_arr")
-            let _ = comp.chunk.emit(.DefineLet(arr_ni))
-            let zero_ci = comp.chunk.add_const(.Number(0.0))
-            let _ = comp.chunk.emit(.Const(zero_ci))
-            let idx_ni = comp.chunk.add_name("\0forof_idx")
-            let _ = comp.chunk.emit(.DefineLet(idx_ni))
-
-            let cond_pc = comp.chunk.ops.len().to_u32()
-            let _ = comp.chunk.emit(.LoadVar(idx_ni))
-            let _ = comp.chunk.emit(.LoadVar(arr_ni))
-            let len_ni = comp.chunk.add_name("length")
-            let _ = comp.chunk.emit(.GetProp(len_ni))
-            let _ = comp.chunk.emit(.Lt)
-            let exit_jump = comp.chunk.emit(.JumpIfFalse(0))
-
-            let has_iter_env = match target {
-                .Decl { kind, .. } => kind == .Let || kind == .Const
-                _ => false
-            }
-            if has_iter_env {
-                let _ = comp.chunk.emit(.PushEnv)
-                comp.env_depth += 1
-            }
-
-            match target {
-                .Decl { kind, pat } => {
-                    let _ = comp.chunk.emit(.LoadVar(arr_ni))
-                    let _ = comp.chunk.emit(.LoadVar(idx_ni))
-                    let _ = comp.chunk.emit(.GetIndex)
-                    let mode: BindMode = if kind == .Var { .Var } else { .Let }
-                    compile_pattern_bind(mut comp, pat, mode, ast, mut chunks, mut heap)?
-                }
-                .AssignPat(pat) => {
-                    let _ = comp.chunk.emit(.LoadVar(arr_ni))
-                    let _ = comp.chunk.emit(.LoadVar(idx_ni))
-                    let _ = comp.chunk.emit(.GetIndex)
-                    compile_pattern_bind(mut comp, pat, .Assign, ast, mut chunks, mut heap)?
-                }
-                .Assign(target_eid) => {
-                    let target_expr = ast.exprs[target_eid.raw.to_u64()].clone()
-                    match target_expr {
-                        .Ident(name) => {
-                            let _ = comp.chunk.emit(.LoadVar(arr_ni))
-                            let _ = comp.chunk.emit(.LoadVar(idx_ni))
-                            let _ = comp.chunk.emit(.GetIndex)
-                            let ni = comp.chunk.add_name(name)
-                            let _ = comp.chunk.emit(.StoreVar(ni))
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        .Member { object, property } => {
-                            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.LoadVar(arr_ni))
-                            let _ = comp.chunk.emit(.LoadVar(idx_ni))
-                            let _ = comp.chunk.emit(.GetIndex)
-                            let ni = comp.chunk.add_name(property)
-                            let _ = comp.chunk.emit(.SetProp(ni))
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        .Index { object, index } => {
-                            compile_expr(mut comp, object, ast, mut chunks, mut heap)?
-                            compile_expr(mut comp, index, ast, mut chunks, mut heap)?
-                            let _ = comp.chunk.emit(.LoadVar(arr_ni))
-                            let _ = comp.chunk.emit(.LoadVar(idx_ni))
-                            let _ = comp.chunk.emit(.GetIndex)
-                            let _ = comp.chunk.emit(.SetIndex)
-                            let _ = comp.chunk.emit(.Pop)
-                        }
-                        _ => fail Error.Syntax("invalid left-hand side in for...of loop")
-                    }
-                }
-            }
-
-            let break_depth = if has_iter_env { comp.env_depth - 2 } else { comp.env_depth - 1 }
-            comp.loops.push(LoopContext {
-                break_env_depth: break_depth
-                continue_env_depth: comp.env_depth
-                try_depth: comp.try_depth
-            })
-            compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
-            let ctx = comp.loops.try_pop() ?? LoopContext { break_env_depth: 0, continue_env_depth: 0, try_depth: 0 }
-
-            let continue_pc = comp.chunk.ops.len().to_u32()
-            for cp in ctx.continue_patches {
-                comp.chunk.patch_jump(cp, continue_pc)
-            }
-            if has_iter_env {
-                let _ = comp.chunk.emit(.PopEnv)
-                comp.env_depth -= 1
-            }
-            let one_ci = comp.chunk.add_const(.Number(1.0))
-            let _ = comp.chunk.emit(.LoadVar(idx_ni))
-            let _ = comp.chunk.emit(.Const(one_ci))
-            let _ = comp.chunk.emit(.Add)
-            let _ = comp.chunk.emit(.StoreVar(idx_ni))
-            let _ = comp.chunk.emit(.Pop)
-            let _ = comp.chunk.emit(.Jump(cond_pc))
-
-            let cond_exit_pc = comp.chunk.ops.len().to_u32()
-            comp.chunk.patch_jump(exit_jump, cond_exit_pc)
-            let _ = comp.chunk.emit(.PopEnv)
-            comp.env_depth -= 1
-            let after_pc = comp.chunk.ops.len().to_u32()
-            for bp in ctx.break_patches {
-                comp.chunk.patch_jump(bp, after_pc)
-            }
+            compile_for_iter(mut comp, target, iterable, body, .ToIterable, ast, mut chunks, mut heap)?
+        }
+        .ForIn { target, object, body } => {
+            compile_for_iter(mut comp, target, object, body, .EnumKeys, ast, mut chunks, mut heap)?
         }
         .Try { try_body, catch_param, catch_body, finally_body } => {
             if finally_body is .Some(fin_stmts) {
@@ -2691,6 +2648,127 @@ priv fn compile_stmt(
                 let _ = comp.chunk.emit(.Pop)
             }
         }
+    }
+}
+
+priv fn compile_for_iter(
+    mut comp: Compiler,
+    target: ForOfTarget,
+    source_expr: ExprId,
+    body: StmtId,
+    prep_op: Op,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
+    compile_expr(mut comp, source_expr, ast, mut chunks, mut heap)?
+    let _ = comp.chunk.emit(prep_op)
+    let _ = comp.chunk.emit(.PushEnv)
+    comp.env_depth += 1
+    let arr_ni = comp.chunk.add_name("\0forof_arr")
+    let _ = comp.chunk.emit(.DefineLet(arr_ni))
+    let zero_ci = comp.chunk.add_const(.Number(0.0))
+    let _ = comp.chunk.emit(.Const(zero_ci))
+    let idx_ni = comp.chunk.add_name("\0forof_idx")
+    let _ = comp.chunk.emit(.DefineLet(idx_ni))
+
+    let cond_pc = comp.chunk.ops.len().to_u32()
+    let _ = comp.chunk.emit(.LoadVar(idx_ni))
+    let _ = comp.chunk.emit(.LoadVar(arr_ni))
+    let len_ni = comp.chunk.add_name("length")
+    let _ = comp.chunk.emit(.GetProp(len_ni))
+    let _ = comp.chunk.emit(.Lt)
+    let exit_jump = comp.chunk.emit(.JumpIfFalse(0))
+
+    let has_iter_env = match target {
+        .Decl { kind, .. } => kind == .Let || kind == .Const
+        _ => false
+    }
+    if has_iter_env {
+        let _ = comp.chunk.emit(.PushEnv)
+        comp.env_depth += 1
+    }
+
+    match target {
+        .Decl { kind, pat } => {
+            let _ = comp.chunk.emit(.LoadVar(arr_ni))
+            let _ = comp.chunk.emit(.LoadVar(idx_ni))
+            let _ = comp.chunk.emit(.GetIndex)
+            let mode: BindMode = if kind == .Var { .Var } else { .Let }
+            compile_pattern_bind(mut comp, pat, mode, ast, mut chunks, mut heap)?
+        }
+        .AssignPat(pat) => {
+            let _ = comp.chunk.emit(.LoadVar(arr_ni))
+            let _ = comp.chunk.emit(.LoadVar(idx_ni))
+            let _ = comp.chunk.emit(.GetIndex)
+            compile_pattern_bind(mut comp, pat, .Assign, ast, mut chunks, mut heap)?
+        }
+        .Assign(target_eid) => {
+            let target_expr = ast.exprs[target_eid.raw.to_u64()].clone()
+            match target_expr {
+                .Ident(name) => {
+                    let _ = comp.chunk.emit(.LoadVar(arr_ni))
+                    let _ = comp.chunk.emit(.LoadVar(idx_ni))
+                    let _ = comp.chunk.emit(.GetIndex)
+                    let ni = comp.chunk.add_name(name)
+                    let _ = comp.chunk.emit(.StoreVar(ni))
+                    let _ = comp.chunk.emit(.Pop)
+                }
+                .Member { object, property } => {
+                    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.LoadVar(arr_ni))
+                    let _ = comp.chunk.emit(.LoadVar(idx_ni))
+                    let _ = comp.chunk.emit(.GetIndex)
+                    let ni = comp.chunk.add_name(property)
+                    let _ = comp.chunk.emit(.SetProp(ni))
+                    let _ = comp.chunk.emit(.Pop)
+                }
+                .Index { object, index } => {
+                    compile_expr(mut comp, object, ast, mut chunks, mut heap)?
+                    compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.LoadVar(arr_ni))
+                    let _ = comp.chunk.emit(.LoadVar(idx_ni))
+                    let _ = comp.chunk.emit(.GetIndex)
+                    let _ = comp.chunk.emit(.SetIndex)
+                    let _ = comp.chunk.emit(.Pop)
+                }
+                _ => fail Error.Syntax("invalid left-hand side in for loop")
+            }
+        }
+    }
+
+    let break_depth = if has_iter_env { comp.env_depth - 2 } else { comp.env_depth - 1 }
+    comp.loops.push(LoopContext {
+        break_env_depth: break_depth
+        continue_env_depth: comp.env_depth
+        try_depth: comp.try_depth
+    })
+    compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
+    let ctx = comp.loops.try_pop() ?? LoopContext { break_env_depth: 0, continue_env_depth: 0, try_depth: 0 }
+
+    let continue_pc = comp.chunk.ops.len().to_u32()
+    for cp in ctx.continue_patches {
+        comp.chunk.patch_jump(cp, continue_pc)
+    }
+    if has_iter_env {
+        let _ = comp.chunk.emit(.PopEnv)
+        comp.env_depth -= 1
+    }
+    let one_ci = comp.chunk.add_const(.Number(1.0))
+    let _ = comp.chunk.emit(.LoadVar(idx_ni))
+    let _ = comp.chunk.emit(.Const(one_ci))
+    let _ = comp.chunk.emit(.Add)
+    let _ = comp.chunk.emit(.StoreVar(idx_ni))
+    let _ = comp.chunk.emit(.Pop)
+    let _ = comp.chunk.emit(.Jump(cond_pc))
+
+    let cond_exit_pc = comp.chunk.ops.len().to_u32()
+    comp.chunk.patch_jump(exit_jump, cond_exit_pc)
+    let _ = comp.chunk.emit(.PopEnv)
+    comp.env_depth -= 1
+    let after_pc = comp.chunk.ops.len().to_u32()
+    for bp in ctx.break_patches {
+        comp.chunk.patch_jump(bp, after_pc)
     }
 }
 
@@ -3093,6 +3171,7 @@ priv fn compile_expr(
                 .Gt => .Gt
                 .Ge => .Ge
                 .InstanceOf => .InstanceOf
+                .In => .In
                 .And | .Or | .Nullish => .Add
             }
             let _ = comp.chunk.emit(bin_op)

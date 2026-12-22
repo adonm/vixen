@@ -2,7 +2,7 @@
 
 A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood](https://github.com/anomalyco/blood)** — from HTML5 parsing, CSS cascade, flat-arena layout, and a Nova-style handle-indexed JS VM all the way up to live HTTPS (`pkg/http`) and a native GPU desktop UI (`pkg/ui` + `pkg/ui/app`).
 
-> **Status (`0.4.0`):** 10-package 100% Blood browser (**244/244 = 100%** internal 6-suite conformance; **208/208** workspace tests; **0** lint findings). Includes bytecode ES2024 JS VM (`class`/`Promise`/`async`/`await`/`RegExp`/`Map`/`Set`/`for...of`/DOM Events), flat GPU `DisplayList` + `pkg/svg` rasterizer, RFC 6265 `CookieJar` + `bsqlite` `BrowserDb` + interactive `<form>` engine, and a WebIDL parser/Blood codegen (`12` WHATWG interfaces). Compiles to a **5.98 MB (5.70 MiB)** native binary on Linux `x86_64`, linked solely against `libc` and `libm`.
+> **Status (`0.5.0`):** 10-package 100% Blood browser (**246/246** workspace tests; **0** lint findings; **244/244 = 100%** internal 6-suite conformance; **987/987 = 100.0%** official upstream WPT `urltestdata.json`; **0/112** true DOM mismatches on official `html5lib` `tests1.dat` and **100% of harness ceiling** across `tests1.dat`/`adoption01.dat`/`tables01.dat`). Runs a direct `ui.Window` GPU compositor with live `Window.upload_image` textures (`<img>` + `<svg>`), off-UI-thread async navigation (`fork`/`Channel`/`ui.inbox`), external `<script src>` execution (runs live `example.com/s.js`), `ShapeId` hidden classes + inline caches, live multi-hop RFC 6265 cookies, and `bsqlite` persistence. Compiles to an **11.5 MB** native ELF on Linux `x86_64`, linked solely against `libc` and `libm`.
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `pkg/tls` / `pkg/http` stack is unaudited. Treat Vixen as an experimental reading-web browser, not a hardened daily driver for sensitive accounts.
 
@@ -91,8 +91,9 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 |---|---|---|
 | Earlier Rust + Rune prototype (`archive/rust-rune-prototype`) | ~25 MB | `libc`, `libm`, `libgcc_s` |
 | Blood `v0.2.0` initial full port | 3.06 MB (2.91 MiB) | `libc.so.6`, `libm.so.6` only |
-| Blood `v0.3.0` (bytecode JS + HTML5 + CSS3 + brotli + image + cache) | 4.03 MB (3.85 MiB) | `libc.so.6`, `libm.so.6` only |
-| **Blood `v0.4.0` (+ ES2024/RegExp/Events + DisplayList/SVG + bsqlite/cookies/forms + WebIDL)** | **5.98 MB (5.70 MiB)** | **`libc.so.6`, `libm.so.6` only** |
+| Blood `v0.3.0` (bytecode JS + HTML5 + CSS3 + brotli + image probe + cache) | 4.03 MB (3.85 MiB) | `libc.so.6`, `libm.so.6` only |
+| Blood `v0.4.0` (+ ES2024/RegExp/Events + DisplayList/SVG + bsqlite/cookies/forms + WebIDL) | 5.98 MB (5.70 MiB) | `libc.so.6`, `libm.so.6` only |
+| **Blood `v0.5.0` (+ WHATWG URL 100% WPT, 21-mode HTML5, full `image.decode` GPU textures, async `fork` worker, JS Shapes/ICs)** | **11.5 MB (11.0 MiB)** | **`libc.so.6`, `libm.so.6` only** |
 
 ## Workspace layout
 

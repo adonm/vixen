@@ -1,24 +1,72 @@
 namespace vixen
 
-priv fn probe_tab_images(
-    doc: vixen.layout.DisplayDoc,
-    mut image_info: Map<str, str>,
-) needs { vixen.cap.AssetNet } {
-    let urls = doc.image_urls()
-    let limit = std.num.min(urls.len(), 4)
-    for i in 0..limit {
-        let src = urls[i]
-        if image_info.contains(src) { continue }
-        if (try vixen.cap.Url.parse(src)).ok() is .Some(u) {
-            if u.scheme == "http" || u.scheme == "https" {
-                if (try vixen.cap.AssetNet.get_bytes(u)).ok() is .Some(raw) {
-                    if probe_image_summary(raw.body.view_of()) is .Some(summary) {
-                        image_info.insert(src.clone(), move summary)
-                    }
-                }
+/// Queue all currently uploaded GPU textures for release on the next `sync_gpu_textures` pass.
+pub fn AppModel.queue_release_gpu_images(mut s: AppModel) {
+    let keys = s.gpu_images.keys_view()
+    for k in keys {
+        if s.gpu_images.lookup(k) is .Some(up) {
+            if !up.id.is_none() {
+                s.release_gpu_images.push(up.id)
             }
         }
     }
+    s.gpu_images.clear()
+}
+
+/// Release stale GPU textures and upload any decoded `PendingTexture` buffers to `sh` via `Window.upload_image`.
+/// Returns `true` if at least one new GPU texture was uploaded.
+pub fn sync_gpu_textures(mut s: AppModel, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !s.release_gpu_images.is_empty() {
+        let to_release = std.mem.replace(mut s.release_gpu_images, [])
+        for id in to_release {
+            sh.release_image(id)
+        }
+    }
+    if !sh.is_open() || s.pending_textures.is_empty() {
+        return false
+    }
+    let pending = std.mem.replace(mut s.pending_textures, [])
+    let uploaded = false
+    for i in 0..pending.len() {
+        let tex = pending[i]
+        if tex.width == 0u32 || tex.height == 0u32 { continue }
+        let expected = tex.width.to_u64() * tex.height.to_u64() * 4
+        if tex.rgba.len() != expected { continue }
+        let id = sh.upload_image(tex.rgba.view_of(), tex.width.to_u64(), tex.height.to_u64())
+        if !id.is_none() {
+            if s.gpu_images.lookup(tex.key) is .Some(prev) {
+                if !prev.id.is_none() {
+                    sh.release_image(prev.id)
+                }
+            }
+            s.gpu_images.insert(tex.key.clone(), UploadedImage {
+                id
+                w: tex.width.to_f32()
+                h: tex.height.to_f32()
+            })
+            uploaded = true
+        }
+    }
+    uploaded
+}
+
+/// Release all live and queued GPU textures before closing the native window.
+pub fn release_all_gpu_textures(mut s: AppModel, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.queue_release_gpu_images()
+    let to_release = std.mem.replace(mut s.release_gpu_images, [])
+    for id in to_release {
+        sh.release_image(id)
+    }
+}
+
+/// Format the dynamic native OS window title from the active tab's state.
+pub fn format_window_title(s: AppModel) -> str {
+    let tab = s.browser.tabs[s.browser.active_tab]
+    if tab.loading {
+        return "Loading... — Vixen"
+    }
+    let t = tab.title.trim()
+    if t.is_empty() { "Vixen" } else { "$t — Vixen" }
 }
 
 /// Initialize browser state and optionally navigate to an initial URL or local file.
@@ -41,9 +89,10 @@ pub fn AppModel.new(
         notice = move nav_res
     }
     let image_info: Map<str, str> = Map.new()
-    probe_tab_images(browser.tabs[browser.active_tab].doc, mut image_info)
+    let pending_textures: Vec<PendingTexture> = []
+    fetch_and_decode_images(browser.tabs[browser.active_tab].doc.image_urls(), mut image_info, mut pending_textures)
     let svg_info: Map<u64, str> = Map.new()
-    rasterize_tab_svgs(browser.tabs[browser.active_tab].doc, mut svg_info)
+    rasterize_tab_svgs(browser.tabs[browser.active_tab].doc, mut svg_info, mut pending_textures)
     let omnibox_text = browser.tabs[browser.active_tab].url.to_string()
     AppModel {
         browser
@@ -51,18 +100,306 @@ pub fn AppModel.new(
         status_notice: move notice
         image_info
         svg_info
+        pending_textures
         form_inputs: Map.new()
     }
 }
 
-priv fn sync_active_tab_ui(mut s: AppModel, reset_forms: bool) needs { vixen.cap.AssetNet } {
+priv fn sync_active_tab_ui(mut s: AppModel, reset_forms: bool) needs { vixen.cap.AssetNet, std.sys.Fs } {
+    s.queue_release_gpu_images()
+    s.pending_textures.clear()
     let tab = s.browser.tabs[s.browser.active_tab]
-    probe_tab_images(tab.doc, mut s.image_info)
-    rasterize_tab_svgs(tab.doc, mut s.svg_info)
+    fetch_and_decode_images(tab.doc.image_urls(), mut s.image_info, mut s.pending_textures)
+    rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
     if reset_forms {
         s.form_inputs.clear()
     }
     s.omnibox_text = tab.url.to_string()
+}
+
+priv fn sync_active_tab_local(mut s: AppModel, reset_forms: bool) {
+    s.queue_release_gpu_images()
+    s.pending_textures.clear()
+    let tab = s.browser.tabs[s.browser.active_tab]
+    rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
+    if reset_forms {
+        s.form_inputs.clear()
+    }
+    s.omnibox_text = tab.url.to_string()
+}
+
+/// Pure chrome & tab-state transitions shared between synchronous `handle_msg` and async `handle_msg_live`.
+/// Returns `.None` when handled, or `.Some(msg)` for navigation messages requiring sync/async dispatch.
+priv fn handle_chrome_msg(
+    mut s: AppModel,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    sync_assets: bool,
+) -> Option<Msg> {
+    match move msg {
+        .OmniboxChanged(next) => {
+            s.omnibox_text = move next
+            .None
+        }
+        .FormInputChanged { key, value } => {
+            s.form_inputs.insert(move key, move value)
+            .None
+        }
+        .NewTab => {
+            let _ = s.browser.new_tab()
+            if !sync_assets {
+                sync_active_tab_local(mut s, true)
+            }
+            s.status_notice = ""
+            .None
+        }
+        .SelectTab(idx) => {
+            s.browser.select_tab(idx)
+            if !sync_assets {
+                sync_active_tab_local(mut s, true)
+            }
+            s.status_notice = ""
+            .None
+        }
+        .CloseTab(idx) => {
+            if idx < s.browser.tabs.len() {
+                let closing_id = s.browser.tabs[idx].id
+                let _ = s.nav_tracker.cancel_tab(closing_id)
+            }
+            s.browser.close_tab(idx)
+            if !sync_assets {
+                sync_active_tab_local(mut s, true)
+            }
+            .None
+        }
+        .ToggleFind => {
+            s.browser.find_open = !s.browser.find_open
+            if !s.browser.find_open {
+                s.browser.find_query = ""
+            }
+            .None
+        }
+        .FindChanged(q) => {
+            s.browser.find_query = move q
+            .None
+        }
+        .ToggleScripting => {
+            s.browser.toggle_scripting()
+            if !sync_assets {
+                sync_active_tab_local(mut s, false)
+            }
+            s.status_notice = if s.browser.policy.default_scripting {
+                "Scripting allowed"
+            } else {
+                "Scripting blocked (reading mode)"
+            }
+            .None
+        }
+        .ToggleTheme => {
+            s.browser.toggle_theme()
+            if !sync_assets {
+                sync_active_tab_local(mut s, false)
+            }
+            .None
+        }
+        .ToggleInspector => {
+            s.browser.inspector_open = !s.browser.inspector_open
+            .None
+        }
+        .ZoomIn => {
+            s.browser.adjust_zoom(0.1)
+            .None
+        }
+        .ZoomOut => {
+            s.browser.adjust_zoom(-0.1)
+            .None
+        }
+        .ZoomReset => {
+            s.browser.reset_zoom()
+            .None
+        }
+        .Quit => {
+            cmds.quit()
+            .None
+        }
+        nav_msg => .Some(move nav_msg)
+    }
+}
+
+/// Enqueue a non-blocking background navigation request on `req_ch`, updating loading UI immediately.
+pub fn dispatch_async_nav(
+    mut s: AppModel,
+    target: str,
+    push_history: bool,
+    req_ch: std.sync.Channel<NavRequest>,
+) -> bool {
+    let idx = s.browser.active_tab
+    let tab_id = s.browser.tabs[idx].id
+    let .Some(ticket) = s.nav_tracker.begin_nav(tab_id) else {
+        s.status_notice = "Navigation queue full"
+        return false
+    }
+    s.browser.tabs[idx].loading = true
+    s.omnibox_text = target.clone()
+    s.status_notice = "Loading $target..."
+    let req = NavRequest {
+        ticket_raw: ticket.raw()
+        tab_id
+        target: target.clone()
+        push_history
+        allow_scripting: s.browser.policy.default_scripting
+    }
+    match req_ch.try_send(move req) {
+        .Ok(()) => true
+        .Err(_) => {
+            let _ = s.nav_tracker.cancel_tab(tab_id)
+            s.browser.tabs[idx].loading = false
+            s.status_notice = "Navigation worker unavailable"
+            false
+        }
+    }
+}
+
+/// Apply one completed `NavResult` if its `ui.inbox.Ticket` is still live (ignores stale/cancelled tickets).
+pub fn apply_async_nav_result(
+    mut s: AppModel,
+    move res: NavResult,
+) -> bool {
+    let ok = match res.outcome {
+        .Loaded(_) => true
+        .Failed { .. } => false
+    }
+    if !s.nav_tracker.accept_completion(res.ticket_raw, res.tab_id, ok) {
+        return false
+    }
+    let err_msg = match move res.outcome {
+        .Loaded(page) => {
+            if !s.browser.commit_fetched_page_for_tab(res.tab_id, move page, res.push_history) {
+                return false
+            }
+            ""
+        }
+        .Failed { url, error } => {
+            if !s.browser.commit_error_for_tab(res.tab_id, url, error) {
+                return false
+            }
+            error
+        }
+    }
+    let active_id = s.browser.tabs[s.browser.active_tab].id
+    if active_id == res.tab_id {
+        s.queue_release_gpu_images()
+        s.pending_textures.clear()
+        s.form_inputs.clear()
+        let img_keys = res.image_info.keys_view()
+        for k in img_keys {
+            if res.image_info.lookup(k) is .Some(info) {
+                s.image_info.insert(k.clone(), move info)
+            }
+        }
+        for tex in res.decoded_textures {
+            s.pending_textures.push(tex.clone())
+        }
+        let tab = s.browser.tabs[s.browser.active_tab]
+        rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
+        s.omnibox_text = tab.url.to_string()
+        s.status_notice = move err_msg
+    }
+    true
+}
+
+/// Non-blocking drain of all completed background navigation results on `res_ch`.
+pub fn poll_async_nav_results(
+    mut s: AppModel,
+    res_ch: std.sync.Channel<NavResult>,
+) -> bool {
+    let changed = false
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                if apply_async_nav_result(mut s, move res) {
+                    changed = true
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    changed
+}
+
+/// Non-blocking pure UI event handler used inside `ui.Window.poll_inputs_with`.
+/// Dispatches navigations off the UI thread via `req_ch`; if the worker channel is unavailable,
+/// queues the message into `s.deferred_msgs` for synchronous fallback via `handle_msg`.
+pub fn handle_msg_live(
+    mut s: AppModel,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    req_ch: std.sync.Channel<NavRequest>,
+) {
+    let .Some(nav_msg) = handle_chrome_msg(mut s, move msg, mut cmds, false) else {
+        return
+    }
+    match move nav_msg {
+        .SubmitOmnibox => {
+            let target = s.omnibox_text.clone()
+            if !dispatch_async_nav(mut s, target, true, req_ch) {
+                s.deferred_msgs.push(.SubmitOmnibox)
+            }
+        }
+        .Navigate(target) => {
+            if !dispatch_async_nav(mut s, target, true, req_ch) {
+                s.deferred_msgs.push(.Navigate(move target))
+            }
+        }
+        .SubmitForm(form_idx) => {
+            let idx = s.browser.active_tab
+            if form_idx >= s.browser.tabs[idx].forms.len() {
+                s.status_notice = "Form index out of range"
+            } else {
+                let form = s.browser.tabs[idx].forms[form_idx].clone()
+                let base_url = s.browser.tabs[idx].url.clone()
+                let built = try vixen.storage.build_submission(form, base_url, s.form_inputs)
+                match move built {
+                    .Ok(sub) => {
+                        if sub.method == "GET" {
+                            let dest = sub.url.to_string()
+                            if !dispatch_async_nav(mut s, dest, true, req_ch) {
+                                s.deferred_msgs.push(.Navigate(move dest))
+                            }
+                        } else {
+                            s.status_notice = "HTTP POST form submission is not supported by read-only Net"
+                        }
+                    }
+                    .Err(e) => {
+                        s.status_notice = e.message()
+                    }
+                }
+            }
+        }
+        .GoBack => {
+            if s.browser.go_back_url() is .Some(u) {
+                let dest = u.to_string()
+                if !dispatch_async_nav(mut s, dest, false, req_ch) {
+                    s.deferred_msgs.push(.Navigate(move dest))
+                }
+            }
+        }
+        .GoForward => {
+            if s.browser.go_forward_url() is .Some(u) {
+                let dest = u.to_string()
+                if !dispatch_async_nav(mut s, dest, false, req_ch) {
+                    s.deferred_msgs.push(.Navigate(move dest))
+                }
+            }
+        }
+        .Reload => {
+            let cur = s.browser.tabs[s.browser.active_tab].url.to_string()
+            if !dispatch_async_nav(mut s, cur, false, req_ch) {
+                s.deferred_msgs.push(.Reload)
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn navigate_model(
@@ -106,25 +443,35 @@ priv fn submit_form_model(
     s.status_notice = move err_msg
 }
 
-/// Pure state transition + capability-checked navigation handler.
+/// Pure state transition + synchronous capability-checked navigation handler (headless & fallback path).
 pub fn handle_msg(
     mut s: AppModel,
     move msg: Msg,
     mut cmds: ui.Cmds<Msg>,
 ) needs { vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
-    match move msg {
-        .OmniboxChanged(next) => {
-            s.omnibox_text = move next
+    let needs_sync_reset = match msg {
+        .NewTab | .SelectTab(_) | .CloseTab(_) => true
+        _ => false
+    }
+    let needs_sync_keep = match msg {
+        .ToggleScripting | .ToggleTheme => true
+        _ => false
+    }
+    let .Some(nav_msg) = handle_chrome_msg(mut s, move msg, mut cmds, true) else {
+        if needs_sync_reset {
+            sync_active_tab_ui(mut s, true)
+        } else if needs_sync_keep {
+            sync_active_tab_ui(mut s, false)
         }
+        return
+    }
+    match move nav_msg {
         .SubmitOmnibox => {
             let target = s.omnibox_text.clone()
             navigate_model(mut s, target, true)
         }
         .Navigate(target) => {
             navigate_model(mut s, target, true)
-        }
-        .FormInputChanged { key, value } => {
-            s.form_inputs.insert(move key, move value)
         }
         .SubmitForm(form_idx) => {
             submit_form_model(mut s, form_idx)
@@ -143,57 +490,7 @@ pub fn handle_msg(
             let cur = s.browser.tabs[s.browser.active_tab].url.to_string()
             navigate_model(mut s, cur, false)
         }
-        .NewTab => {
-            let _ = s.browser.new_tab()
-            sync_active_tab_ui(mut s, true)
-            s.status_notice = ""
-        }
-        .SelectTab(idx) => {
-            s.browser.select_tab(idx)
-            sync_active_tab_ui(mut s, true)
-            s.status_notice = ""
-        }
-        .CloseTab(idx) => {
-            s.browser.close_tab(idx)
-            sync_active_tab_ui(mut s, true)
-        }
-        .ToggleFind => {
-            s.browser.find_open = !s.browser.find_open
-            if !s.browser.find_open {
-                s.browser.find_query = ""
-            }
-        }
-        .FindChanged(q) => {
-            s.browser.find_query = move q
-        }
-        .ToggleScripting => {
-            s.browser.toggle_scripting()
-            sync_active_tab_ui(mut s, false)
-            s.status_notice = if s.browser.policy.default_scripting {
-                "Scripting allowed"
-            } else {
-                "Scripting blocked (reading mode)"
-            }
-        }
-        .ToggleTheme => {
-            s.browser.toggle_theme()
-            sync_active_tab_ui(mut s, false)
-        }
-        .ToggleInspector => {
-            s.browser.inspector_open = !s.browser.inspector_open
-        }
-        .ZoomIn => {
-            s.browser.adjust_zoom(0.1)
-        }
-        .ZoomOut => {
-            s.browser.adjust_zoom(-0.1)
-        }
-        .ZoomReset => {
-            s.browser.reset_zoom()
-        }
-        .Quit => {
-            cmds.quit()
-        }
+        _ => {}
     }
 }
 
@@ -291,7 +588,12 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
             v.text("brand", "Vixen", badge_st)
             for i in 0..s.browser.tabs.len() {
                 let is_active = i == s.browser.active_tab
-                let label = truncate_label(s.browser.tabs[i].title, 22)
+                let raw_title = if s.browser.tabs[i].loading {
+                    "Loading..."
+                } else {
+                    s.browser.tabs[i].title
+                }
+                let label = truncate_label(raw_title, 22)
                 let tab_st = if is_active { active_btn_st } else { btn_st }
                 v.row_ix(i, ui.Box { w: .Hug, gap: 2.0, align: .Center }, { mut v =>
                     v.button_styled("sel", label, tab_st, .SelectTab(i))
@@ -377,6 +679,7 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
                         s.browser.find_query,
                         s.image_info,
                         s.svg_info,
+                        s.gpu_images,
                         s.form_inputs,
                         mut v,
                     )
@@ -390,11 +693,13 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
 
         // 6. Status bar
         let m = tab.metrics
-        let left_status = "DOM ${m.dom_nodes} • Blocks ${m.layout_blocks} • CSS ${m.stylesheets_loaded} • IMG ${m.images_found} • Links ${m.links} • JS ${m.js_instructions} ops (GC -${m.js_reclaimed_objects}) • ${m.load_ms}ms"
-        let right_status = if !s.status_notice.is_empty() {
+        let left_status = "DOM ${m.dom_nodes} • Blocks ${m.layout_blocks} • CSS ${m.stylesheets_loaded} • JS ${m.scripts_loaded} ext/${m.js_instructions} ops (GC -${m.js_reclaimed_objects}) • IMG ${m.images_found} (${s.gpu_images.len()} GPU) • ${m.load_ms}ms"
+        let right_status = if tab.loading {
+            if !s.status_notice.is_empty() { s.status_notice.clone() } else { "Loading..." }
+        } else if !s.status_notice.is_empty() {
             s.status_notice.clone()
         } else {
-            "100% Blood • Bytecode JS • Capability-gated"
+            "100% Blood • Direct GPU • Async Net"
         }
         v.row("status", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 12.0, align: .Center, style: bar_st }, { mut v =>
             v.text("metrics", left_status, muted_st)
@@ -435,13 +740,13 @@ priv fn draw_inspector(s: AppModel, palette: vixen.style.Palette, mut v: ui.View
         v.text("h-page", "Page & Layout", heading_st)
         v.text_box("p-url", "URL: ${tab.url.to_string()}", .Fill, .Hug, line_st)
         v.text_box("p-stats", "DOM: ${m.dom_nodes}  Blocks: ${m.layout_blocks}  Links: ${m.links}", .Fill, .Hug, muted_st)
-        v.text_box("p-res", "External CSS: ${m.stylesheets_loaded}  Images: ${m.images_found}", .Fill, .Hug, muted_st)
+        v.text_box("p-res", "External CSS: ${m.stylesheets_loaded}  Scripts: ${m.scripts_loaded}  Images: ${m.images_found}", .Fill, .Hug, muted_st)
 
         v.text("h-paint", "Paint & Storage", heading_st)
         let dl_ops = tab.display_list.ops.len()
         let dl_ok = if tab.display_list.is_balanced() { "balanced" } else { "unbalanced" }
         v.text_box("dl-stats", "DisplayList: $dl_ops ops ($dl_ok)", .Fill, .Hug, line_st)
-        v.text_box("svg-stats", "Inline SVGs rasterized: ${s.svg_info.len()}  Forms: ${tab.forms.len()}", .Fill, .Hug, muted_st)
+        v.text_box("svg-stats", "GPU Textures: ${s.gpu_images.len()}  SVGs: ${s.svg_info.len()}  Forms: ${tab.forms.len()}", .Fill, .Hug, muted_st)
         v.text_box("ck-stats", "Stored cookies: ${s.browser.cookies.len()}", .Fill, .Hug, muted_st)
 
         let active_origin = tab.url.origin()
@@ -617,10 +922,149 @@ priv fn run_js_cli(source: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+/// Run the direct native `ui.Window` + `ui.Scene` GPU event loop with live texture uploads,
+/// dynamic OS window title sync, SQLite persistence, and off-UI-thread async page navigation.
+priv fn run_gpu_window(
+    initial: Option<str>,
+) -> u8 needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    let db_opt: Option<vixen.storage.BrowserDb> = open_configured_db()
+    let defer_async = match initial {
+        .Some(ref_u) => ref_u.starts_with("http://") || ref_u.starts_with("https://")
+        .None => false
+    }
+    let sync_target: Option<str> = if defer_async { .None } else { initial.clone() }
+    let model = AppModel.new(sync_target, true)
+    let cur_db = std.mem.replace(mut db_opt, .None)
+    if move cur_db is .Some(db) {
+        let _ = try { load_browser_from_db(mut db, mut model.browser)?; true } catch {
+            e => {
+                std.sys.Stdio.eprintln("vixen: db load failed: ${e.message()}")
+                false
+            }
+        }
+        close_optional_db(std.mem.replace(mut db_opt, .Some(move db)))
+    }
+
+    let initial_title = format_window_title(model)
+    let sh = ui.Window.open(1220.0, 820.0, initial_title, .Dark, .Standard {})
+    if !sh.is_open() {
+        close_optional_db(move db_opt)
+        return 2u8
+    }
+
+    let scene = ui.Scene.open<Msg>(8192, 1220.0, 820.0)
+    let req_ch = std.sync.Channel.unbounded<NavRequest>()
+    let res_ch = std.sync.Channel.unbounded<NavResult>()
+    let text = ui.OutlineText {}
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+
+    scope {
+        let worker = fork {
+            run_nav_worker(req_ch, res_ch)
+        }
+        if defer_async {
+            if initial is .Some(url_target) {
+                let _ = dispatch_async_nav(mut model, url_target, true, req_ch)
+            }
+        }
+        let last_title = initial_title
+        let last_dark = model.browser.dark_mode
+        let last_presented_active = false
+
+        loop {
+            if poll_async_nav_results(mut model, res_ch) {
+                let visit_db = std.mem.replace(mut db_opt, .None)
+                if move visit_db is .Some(db) {
+                    let now_ms = std.sys.Clock.now() / 1_000_000
+                    let _ = try { record_active_visit_in_db(mut db, model.browser, now_ms)?; true } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("vixen: db visit write failed: ${e.message()}")
+                            false
+                        }
+                    }
+                    close_optional_db(std.mem.replace(mut db_opt, .Some(move db)))
+                }
+                scene.invalidate()
+            }
+            if sync_gpu_textures(mut model, mut sh) {
+                scene.invalidate()
+            }
+            let next_title = format_window_title(model)
+            if next_title != last_title {
+                let _ = sh.set_title(next_title)
+                last_title = move next_title
+            }
+            if model.browser.dark_mode != last_dark {
+                let _ = sh.set_theme(if model.browser.dark_mode { .Dark } else { .Light })
+                last_dark = model.browser.dark_mode
+            }
+
+            let kind = scene.step_host_with(model, mut sh, draw_app)
+            let active = scene.wants_frame() || model.nav_tracker.has_in_flight()
+            if !(kind is ui.engine.FrameKind.Idle)
+                || sh.has_pending_submit()
+                || (last_presented_active && !active)
+            {
+                let _ = sh.present(mut scene, kind, active)
+                last_presented_active = active
+            }
+
+            if scene.quit || !sh.is_open() { break }
+
+            let alive = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                sh.poll_inputs_with(
+                    16u64,
+                    mut into,
+                    mut scene,
+                    mut model,
+                    text,
+                    draw_app,
+                    |mut st: AppModel, move msg: Msg, move cmds: ui.Cmds<Msg>| {
+                        handle_msg_live(mut st, move msg, mut cmds, req_ch)
+                        cmds
+                    },
+                )
+            }
+            if !alive || scene.quit || !sh.is_open() { break }
+            if !model.deferred_msgs.is_empty() {
+                let pending_msgs = std.mem.replace(mut model.deferred_msgs, [])
+                let fallback_cmds = ui.Cmds.new<Msg>()
+                for i in 0..pending_msgs.len() {
+                    handle_msg(mut model, pending_msgs[i].clone(), mut fallback_cmds)
+                }
+                scene.invalidate()
+            }
+        }
+
+        std.sync.Channel.close(req_ch)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
+    let fin_db = std.mem.replace(mut db_opt, .None)
+    if move fin_db is .Some(db) {
+        let _ = try { save_browser_to_db(mut db, model.browser)?; true } catch {
+            e => {
+                std.sys.Stdio.eprintln("vixen: db shutdown save failed: ${e.message()}")
+                false
+            }
+        }
+        vixen.storage.BrowserDb.close(move db)
+    }
+    close_optional_db(move db_opt)
+    release_all_gpu_textures(mut model, mut sh)
+    sh.close()
+    0u8
+}
+
 /// Entry point: dispatches CLI modes (`--help`, `--dump`, `--conformance`, `--js`) or opens native GPU window.
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
+        std.tasks.PoolTasks,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
         LiveNet,
@@ -667,16 +1111,8 @@ pub fn main() -> u8 {
         }
 
         let initial: Option<str> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
-        let model = AppModel.new(initial, true)
         provide { ui.WindowHost } {
-            ui.app.run(
-                "Vixen — Blood Web Browser",
-                1220.0,
-                820.0,
-                move model,
-                draw_app,
-                { mut st, move msg, mut cmds => handle_msg(mut st, move msg, mut cmds) },
-            )
+            run_gpu_window(initial)
         }
     }
 }
