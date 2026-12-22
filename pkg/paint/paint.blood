@@ -1,0 +1,391 @@
+namespace vixen.paint
+
+/// Flat GPU display-list operation (WebRender / Ladybird style).
+@derive(Eq, Show)
+pub enum Op {
+    FillRect { rect: vixen.layout.Rect, color: vixen.style.Rgba, radius: f32 }
+    BorderRect { rect: vixen.layout.Rect, color: vixen.style.Rgba, width: f32, radius: f32 }
+    Text { rect: vixen.layout.Rect, text: str, color: vixen.style.Rgba, font_size: f32, bold: bool, monospace: bool }
+    Rule { rect: vixen.layout.Rect, color: vixen.style.Rgba }
+    Image { rect: vixen.layout.Rect, src: str, alt: str }
+    Svg { rect: vixen.layout.Rect, markup: str }
+    PushClip { rect: vixen.layout.Rect, radius: f32 }
+    PopClip
+    PushOpacity { alpha: f32 }
+    PopOpacity
+}
+
+/// Complete flat display list for a laid-out document.
+pub struct DisplayList {
+    pub viewport_width: f32
+    pub content_height: f32
+    pub background: vixen.style.Rgba
+    pub ops: Vec<Op>
+    pub svg_count: u64 = 0
+    pub image_count: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum ScopeKind {
+    Clip
+    Opacity
+}
+
+priv fn nonneg_f32(v: f32) -> f32 {
+    if v > 0.0 { v } else { 0.0 }
+}
+
+priv fn clean_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn inset_rect(r: vixen.layout.Rect, pad: vixen.style.Edges) -> vixen.layout.Rect {
+    let pl = nonneg_f32(pad.left)
+    let pt = nonneg_f32(pad.top)
+    let pr = nonneg_f32(pad.right)
+    let pb = nonneg_f32(pad.bottom)
+    vixen.layout.Rect {
+        x: r.x + pl
+        y: r.y + pt
+        width: nonneg_f32(r.width - pl - pr)
+        height: nonneg_f32(r.height - pt - pb)
+    }
+}
+
+priv fn is_bold_tag(tag: str) -> bool {
+    tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "th"
+}
+
+priv fn all_runs_bold(runs: Vec<vixen.layout.TextRun>) -> bool {
+    if runs.is_empty() { return false }
+    for r in runs {
+        if !r.bold { return false }
+    }
+    true
+}
+
+priv fn all_runs_monospace(runs: Vec<vixen.layout.TextRun>) -> bool {
+    if runs.is_empty() { return false }
+    for r in runs {
+        if !r.monospace { return false }
+    }
+    true
+}
+
+priv fn is_svg_tag(tag: str) -> bool {
+    if tag.len() != 3 { return false }
+    let b0 = tag.byte(0)
+    let b1 = tag.byte(1)
+    let b2 = tag.byte(2)
+    (b0 == 's' || b0 == 'S') && (b1 == 'v' || b1 == 'V') && (b2 == 'g' || b2 == 'G')
+}
+
+priv fn emit_border(
+    rect: vixen.layout.Rect,
+    st: vixen.style.ComputedStyle,
+    radius: f32,
+    palette: vixen.style.Palette,
+    mut ops: Vec<Op>,
+) {
+    if st.border_width > 0.0 {
+        let color = st.border_color ?? palette.border
+        ops.push(.BorderRect { rect, color, width: st.border_width, radius })
+    } else if st.border_left_width > 0.0 {
+        let color = st.border_color ?? palette.accent
+        let bar = vixen.layout.Rect {
+            x: rect.x
+            y: rect.y
+            width: st.border_left_width
+            height: rect.height
+        }
+        ops.push(.BorderRect { rect: bar, color, width: st.border_left_width, radius: 0.0 })
+    }
+}
+
+priv fn emit_block(
+    doc: vixen.layout.DisplayDoc,
+    bid: vixen.layout.BlockId,
+    palette: vixen.style.Palette,
+    mut ops: Vec<Op>,
+    mut image_count: u64,
+) {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return }
+    let node = doc.blocks[idx]
+    let st = node.style
+    let rect = node.rect
+    let radius = nonneg_f32(st.border_radius)
+
+    let pushed_opacity = st.opacity < 0.999
+    if pushed_opacity {
+        let alpha = std.num.clamp(st.opacity, 0.0, 1.0)
+        ops.push(.PushOpacity { alpha })
+    }
+
+    if node.image is .Some(img) {
+        if st.background is .Some(bg) {
+            ops.push(.FillRect { rect, color: bg, radius })
+        }
+        let clipped = radius > 0.0
+        if clipped {
+            ops.push(.PushClip { rect, radius })
+        }
+        ops.push(.Image {
+            rect: inset_rect(rect, st.padding)
+            src: img.src.clone()
+            alt: img.alt.clone()
+        })
+        image_count += 1
+        if clipped {
+            ops.push(.PopClip)
+        }
+        emit_border(rect, st, radius, palette, mut ops)
+    } else {
+        match node.kind {
+            .Rule => {
+                let color = match st.border_color {
+                    .Some(c) => c
+                    .None => st.background ?? palette.border
+                }
+                ops.push(.Rule { rect, color })
+            }
+            .CodeBlock { text } => {
+                let bg = st.background ?? palette.code_bg
+                let border_c = st.border_color ?? palette.border
+                let code_radius = if radius > 0.0 { radius } else { 8.0 }
+                let border_w = if st.border_width > 0.0 { st.border_width } else { 1.0 }
+                ops.push(.FillRect { rect, color: bg, radius: code_radius })
+                ops.push(.PushClip { rect, radius: code_radius })
+                ops.push(.Text {
+                    rect: inset_rect(rect, st.padding)
+                    text: text.clone()
+                    color: st.color
+                    font_size: st.font_size
+                    bold: st.font_weight == .Bold
+                    monospace: true
+                })
+                ops.push(.PopClip)
+                ops.push(.BorderRect { rect, color: border_c, width: border_w, radius: code_radius })
+            }
+            .Paragraph { text, runs, list_marker, .. } => {
+                if st.background is .Some(bg) {
+                    ops.push(.FillRect { rect, color: bg, radius })
+                }
+                let clipped = radius > 0.0
+                    && (st.background.is_some() || st.border_width > 0.0 || st.border_left_width > 0.0)
+                if clipped {
+                    ops.push(.PushClip { rect, radius })
+                }
+                let display_text = match list_marker {
+                    .Some(marker) => "$marker $text"
+                    .None => text.clone()
+                }
+                if !display_text.is_empty() {
+                    let bold = st.font_weight == .Bold || is_bold_tag(node.tag) || all_runs_bold(runs)
+                    let monospace = st.monospace || all_runs_monospace(runs)
+                    let color = if runs.len() == 1 { runs[0].color } else { st.color }
+                    ops.push(.Text {
+                        rect: inset_rect(rect, st.padding)
+                        text: move display_text
+                        color
+                        font_size: st.font_size
+                        bold
+                        monospace
+                    })
+                }
+                if clipped {
+                    ops.push(.PopClip)
+                }
+                emit_border(rect, st, radius, palette, mut ops)
+            }
+            .Container { children } | .FlexRow { children } => {
+                if st.background is .Some(bg) {
+                    ops.push(.FillRect { rect, color: bg, radius })
+                }
+                let clipped = radius > 0.0
+                if clipped {
+                    ops.push(.PushClip { rect, radius })
+                }
+                for cid in children {
+                    emit_block(doc, cid, palette, mut ops, mut image_count)
+                }
+                if clipped {
+                    ops.push(.PopClip)
+                }
+                emit_border(rect, st, radius, palette, mut ops)
+            }
+        }
+    }
+
+    if pushed_opacity {
+        ops.push(.PopOpacity)
+    }
+}
+
+/// Build a flat GPU display list by walking `doc.root_blocks` recursively.
+pub fn build_display_list(doc: vixen.layout.DisplayDoc, palette: vixen.style.Palette) -> DisplayList {
+    let ops: Vec<Op> = []
+    let image_count: u64 = 0
+    for bid in doc.root_blocks {
+        emit_block(doc, bid, palette, mut ops, mut image_count)
+    }
+    DisplayList {
+        viewport_width: doc.viewport_width
+        content_height: doc.content_height
+        background: palette.bg
+        ops: move ops
+        svg_count: 0
+        image_count
+    }
+}
+
+/// Verify that every `PushClip`/`PopClip` and `PushOpacity`/`PopOpacity` balances in LIFO order
+/// and never underflows.
+pub fn DisplayList.is_balanced(dl: DisplayList) -> bool {
+    let stack: Vec<ScopeKind> = []
+    for op in dl.ops {
+        match op {
+            .PushClip { .. } => stack.push(.Clip)
+            .PopClip => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Clip { return false }
+                stack.truncate(n - 1)
+            }
+            .PushOpacity { .. } => stack.push(.Opacity)
+            .PopOpacity => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Opacity { return false }
+                stack.truncate(n - 1)
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty()
+}
+
+priv fn write_rect_field(mut w: std.json.Writer, name: str, r: vixen.layout.Rect) {
+    w.field_object(name, { mut w =>
+        w.field_f32("x", clean_f32(r.x))
+        w.field_f32("y", clean_f32(r.y))
+        w.field_f32("width", clean_f32(r.width))
+        w.field_f32("height", clean_f32(r.height))
+    })
+}
+
+priv fn write_rgba_field(mut w: std.json.Writer, name: str, c: vixen.style.Rgba) {
+    w.field_object(name, { mut w =>
+        w.field_u64("r", c.r.to_u64())
+        w.field_u64("g", c.g.to_u64())
+        w.field_u64("b", c.b.to_u64())
+        w.field_u64("a", c.a.to_u64())
+    })
+}
+
+priv fn write_op(mut w: std.json.Writer, op: Op) {
+    w.object({ mut w =>
+        match op {
+            .FillRect { rect, color, radius } => {
+                w.field_str("op", "fill_rect")
+                write_rect_field(mut w, "rect", rect)
+                write_rgba_field(mut w, "color", color)
+                w.field_f32("radius", clean_f32(radius))
+            }
+            .BorderRect { rect, color, width, radius } => {
+                w.field_str("op", "border_rect")
+                write_rect_field(mut w, "rect", rect)
+                write_rgba_field(mut w, "color", color)
+                w.field_f32("width", clean_f32(width))
+                w.field_f32("radius", clean_f32(radius))
+            }
+            .Text { rect, text, color, font_size, bold, monospace } => {
+                w.field_str("op", "text")
+                write_rect_field(mut w, "rect", rect)
+                w.field_str("text", text)
+                write_rgba_field(mut w, "color", color)
+                w.field_f32("font_size", clean_f32(font_size))
+                w.field_bool("bold", bold)
+                w.field_bool("monospace", monospace)
+            }
+            .Rule { rect, color } => {
+                w.field_str("op", "rule")
+                write_rect_field(mut w, "rect", rect)
+                write_rgba_field(mut w, "color", color)
+            }
+            .Image { rect, src, alt } => {
+                w.field_str("op", "image")
+                write_rect_field(mut w, "rect", rect)
+                w.field_str("src", src)
+                w.field_str("alt", alt)
+            }
+            .Svg { rect, markup } => {
+                w.field_str("op", "svg")
+                write_rect_field(mut w, "rect", rect)
+                w.field_str("markup", markup)
+            }
+            .PushClip { rect, radius } => {
+                w.field_str("op", "push_clip")
+                write_rect_field(mut w, "rect", rect)
+                w.field_f32("radius", clean_f32(radius))
+            }
+            .PopClip => {
+                w.field_str("op", "pop_clip")
+            }
+            .PushOpacity { alpha } => {
+                w.field_str("op", "push_opacity")
+                w.field_f32("alpha", clean_f32(alpha))
+            }
+            .PopOpacity => {
+                w.field_str("op", "pop_opacity")
+            }
+        }
+    })
+}
+
+/// Deterministic JSON serialization of `DisplayList` for reftests and visual regression diffing.
+pub fn DisplayList.to_json(dl: DisplayList) -> str {
+    let w = std.json.Writer.new()
+    w.object({ mut w =>
+        w.field_f32("viewport_width", clean_f32(dl.viewport_width))
+        w.field_f32("content_height", clean_f32(dl.content_height))
+        write_rgba_field(mut w, "background", dl.background)
+        w.field_u64("svg_count", dl.svg_count)
+        w.field_u64("image_count", dl.image_count)
+        w.field_u64("op_count", dl.ops.len())
+        w.field_array("ops", { mut w =>
+            for op in dl.ops {
+                write_op(mut w, op)
+            }
+        })
+    })
+    w.finish()
+}
+
+/// Find every top-level `<svg>` element in `dom` in document order and serialize each via `dom.serialize_html`.
+pub fn extract_inline_svgs(dom: vixen.dom.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    if dom.len() == 0 { return out }
+    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if id.index() >= dom.len() { continue }
+        if dom.tag_of(id) is .Some(tag) {
+            if is_svg_tag(tag) {
+                let markup = dom.serialize_html(id)
+                if !markup.is_empty() {
+                    out.push(move markup)
+                }
+                continue
+            }
+        }
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}

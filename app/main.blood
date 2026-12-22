@@ -42,13 +42,27 @@ pub fn AppModel.new(
     }
     let image_info: Map<str, str> = Map.new()
     probe_tab_images(browser.tabs[browser.active_tab].doc, mut image_info)
+    let svg_info: Map<u64, str> = Map.new()
+    rasterize_tab_svgs(browser.tabs[browser.active_tab].doc, mut svg_info)
     let omnibox_text = browser.tabs[browser.active_tab].url.to_string()
     AppModel {
         browser
         omnibox_text
         status_notice: move notice
         image_info
+        svg_info
+        form_inputs: Map.new()
     }
+}
+
+priv fn sync_active_tab_ui(mut s: AppModel, reset_forms: bool) needs { vixen.cap.AssetNet } {
+    let tab = s.browser.tabs[s.browser.active_tab]
+    probe_tab_images(tab.doc, mut s.image_info)
+    rasterize_tab_svgs(tab.doc, mut s.svg_info)
+    if reset_forms {
+        s.form_inputs.clear()
+    }
+    s.omnibox_text = tab.url.to_string()
 }
 
 priv fn navigate_model(
@@ -68,8 +82,27 @@ priv fn navigate_model(
             msg
         }
     }
-    probe_tab_images(s.browser.tabs[s.browser.active_tab].doc, mut s.image_info)
-    s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
+    sync_active_tab_ui(mut s, true)
+    s.status_notice = move err_msg
+}
+
+priv fn submit_form_model(
+    mut s: AppModel,
+    form_index: u64,
+) needs { vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+    let overrides = s.form_inputs.clone()
+    let err_msg = try {
+        s.browser.submit_form(form_index, overrides)?
+        ""
+    } catch {
+        e => {
+            let msg = e.message()
+            let cur_url = s.browser.tabs[s.browser.active_tab].url.clone()
+            s.browser.commit_error(cur_url, msg)
+            msg
+        }
+    }
+    sync_active_tab_ui(mut s, true)
     s.status_notice = move err_msg
 }
 
@@ -90,6 +123,12 @@ pub fn handle_msg(
         .Navigate(target) => {
             navigate_model(mut s, target, true)
         }
+        .FormInputChanged { key, value } => {
+            s.form_inputs.insert(move key, move value)
+        }
+        .SubmitForm(form_idx) => {
+            submit_form_model(mut s, form_idx)
+        }
         .GoBack => {
             if s.browser.go_back_url() is .Some(u) {
                 navigate_model(mut s, u.to_string(), false)
@@ -106,17 +145,17 @@ pub fn handle_msg(
         }
         .NewTab => {
             let _ = s.browser.new_tab()
-            s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
+            sync_active_tab_ui(mut s, true)
             s.status_notice = ""
         }
         .SelectTab(idx) => {
             s.browser.select_tab(idx)
-            s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
+            sync_active_tab_ui(mut s, true)
             s.status_notice = ""
         }
         .CloseTab(idx) => {
             s.browser.close_tab(idx)
-            s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
+            sync_active_tab_ui(mut s, true)
         }
         .ToggleFind => {
             s.browser.find_open = !s.browser.find_open
@@ -129,6 +168,7 @@ pub fn handle_msg(
         }
         .ToggleScripting => {
             s.browser.toggle_scripting()
+            sync_active_tab_ui(mut s, false)
             s.status_notice = if s.browser.policy.default_scripting {
                 "Scripting allowed"
             } else {
@@ -137,6 +177,7 @@ pub fn handle_msg(
         }
         .ToggleTheme => {
             s.browser.toggle_theme()
+            sync_active_tab_ui(mut s, false)
         }
         .ToggleInspector => {
             s.browser.inspector_open = !s.browser.inspector_open
@@ -328,7 +369,17 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
                 pad: ui.Insets.xy(32.0, 24.0)
             }, { mut v =>
                 v.col("page-center", ui.Box { w: .Fill, max_w: 920.0, gap: 12.0 }, { mut v =>
-                    draw_document(tab.doc, palette, tab.zoom, s.browser.find_query, s.image_info, mut v)
+                    draw_document(
+                        tab.doc,
+                        tab.forms,
+                        palette,
+                        tab.zoom,
+                        s.browser.find_query,
+                        s.image_info,
+                        s.svg_info,
+                        s.form_inputs,
+                        mut v,
+                    )
                 })
             })
 
@@ -386,6 +437,29 @@ priv fn draw_inspector(s: AppModel, palette: vixen.style.Palette, mut v: ui.View
         v.text_box("p-stats", "DOM: ${m.dom_nodes}  Blocks: ${m.layout_blocks}  Links: ${m.links}", .Fill, .Hug, muted_st)
         v.text_box("p-res", "External CSS: ${m.stylesheets_loaded}  Images: ${m.images_found}", .Fill, .Hug, muted_st)
 
+        v.text("h-paint", "Paint & Storage", heading_st)
+        let dl_ops = tab.display_list.ops.len()
+        let dl_ok = if tab.display_list.is_balanced() { "balanced" } else { "unbalanced" }
+        v.text_box("dl-stats", "DisplayList: $dl_ops ops ($dl_ok)", .Fill, .Hug, line_st)
+        v.text_box("svg-stats", "Inline SVGs rasterized: ${s.svg_info.len()}  Forms: ${tab.forms.len()}", .Fill, .Hug, muted_st)
+        v.text_box("ck-stats", "Stored cookies: ${s.browser.cookies.len()}", .Fill, .Hug, muted_st)
+
+        let active_origin = tab.url.origin()
+        if s.browser.origin_storage.lookup(active_origin) is .Some(origin_kv) {
+            let ls_keys = origin_kv.keys_view()
+            v.text_box("ls-head", "localStorage ($active_origin): ${ls_keys.len()} keys", .Fill, .Hug, muted_st)
+            let ls_limit = std.num.min(ls_keys.len(), 12)
+            for li in 0..ls_limit {
+                let k = ls_keys[li]
+                let val = origin_kv.lookup(k) ?? ""
+                v.col_ix(li, ui.Box { w: .Fill }, { mut v =>
+                    v.text_box("ls-kv", "  $k = $val", .Fill, .Hug, muted_st)
+                })
+            }
+        } else {
+            v.text_box("ls-empty", "localStorage ($active_origin): 0 keys", .Fill, .Hug, muted_st)
+        }
+
         v.text("h-js", "JS VM & Mark-Sweep GC", heading_st)
         let js_policy = if s.browser.policy.default_scripting { "Allow" } else { "Deny" }
         v.text_box("j-policy", "Policy: $js_policy  Ops: ${m.js_instructions}", .Fill, .Hug, line_st)
@@ -440,7 +514,9 @@ priv fn usage_text() -> str {
     Usage:
       vixen [TARGET]                 Launch native GPU browser window (default: vixen://welcome)
       vixen --dump [text|json] URL   Fetch, execute scripts, lay out, and dump text or JSON
-      vixen --conformance [json]     Run WHATWG URL, HTML5, CSS3, and Test262/DOM scoreboard
+      vixen --paint <TARGET>         Build flat GPU DisplayList and print deterministic JSON
+      vixen --webidl                 Parse core WHATWG WebIDL specs and print Blood bindings
+      vixen --conformance [json]     Run WHATWG URL, HTML5, CSS3, Layout, Test262, Web APIs suite
       vixen --js <SOURCE>            Evaluate JS in Vixen's handle-based Blood bytecode VM
       vixen --help                   Show this help message
     """
@@ -458,6 +534,41 @@ priv fn run_conformance_cli(format: str) -> u8 needs { std.sys.Stdio } {
     }
     std.sys.Stdio.eprintln("vixen: unknown conformance format `$format` (expected `text` or `json`)")
     2u8
+}
+
+priv fn run_paint_cli(
+    target: str,
+) -> u8 needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let browser = vixen.browser.State.new(900.0, true)
+    let err = try {
+        browser.navigate(target, true)?
+        ""
+    } catch {
+        e => e.message()
+    }
+    if !err.is_empty() {
+        std.sys.Stdio.eprintln("vixen: $err")
+        return 1u8
+    }
+    let tab = browser.tabs[browser.active_tab]
+    write_stdout("${tab.display_list.to_json()}\n")
+    0u8
+}
+
+priv fn run_webidl_cli() -> u8 needs { std.sys.Stdio } {
+    let parsed = try vixen.webidl.parse_core_web_specs()
+    match move parsed {
+        .Ok(idl) => {
+            let summary = vixen.webidl.summarize(idl)
+            let code = vixen.webidl.generate_blood(idl, "vixen.bindings")
+            write_stdout("// WHATWG Core WebIDL: $summary\n\n$code\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            1u8
+        }
+    }
 }
 
 priv fn run_dump(
@@ -525,6 +636,16 @@ pub fn main() -> u8 {
             if cmd == "--conformance" {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
                 return run_conformance_cli(fmt)
+            }
+            if cmd == "--paint" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("vixen: --paint requires <target>")
+                    return 2u8
+                }
+                return run_paint_cli(args[1])
+            }
+            if cmd == "--webidl" {
+                return run_webidl_cli()
             }
             if cmd == "--dump" {
                 if args.len() == 2 {

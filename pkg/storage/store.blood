@@ -1,0 +1,390 @@
+namespace vixen.storage
+
+/// Typed failure for persistent storage operations (`fails { Error }`).
+@derive(Eq, Show)
+pub enum Error {
+    Sql(bsqlite.Error)
+    InvalidData(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Sql(inner) => "sqlite error: ${bsqlite.error_text(inner)}"
+        .InvalidData(msg) => "invalid storage data: $msg"
+    }
+}
+
+/// A recorded browser navigation visit.
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub id: i64
+    pub url: str
+    pub title: str
+    pub visited_ms: u64
+}
+
+/// Persistent SQLite-backed browser store (origin localStorage, history, and cookies).
+pub linear struct BrowserDb {
+    priv inner: bsqlite.Database
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS kv_storage (
+            origin TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (origin, key)
+        );
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            visited_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cookies (
+            domain TEXT NOT NULL,
+            path TEXT NOT NULL,
+            name TEXT NOT NULL,
+            value TEXT NOT NULL,
+            expires_ms INTEGER,
+            secure INTEGER NOT NULL,
+            http_only INTEGER NOT NULL,
+            same_site TEXT NOT NULL DEFAULT 'Lax',
+            PRIMARY KEY (domain, path, name)
+        );
+        """
+    try {
+        let _ = db.exec(ddl)?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else { fail .InvalidData("missing text column $col") }
+    let .Some(val) = cell.as_str() else { fail .InvalidData("expected text in column $col") }
+    val
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else { fail .InvalidData("missing integer column $col") }
+    let .Some(val) = cell.as_i64() else { fail .InvalidData("expected integer in column $col") }
+    val
+}
+
+priv fn cell_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 fails { Error } {
+    let v = cell_i64(rows, row, col)?
+    if v < 0 { fail .InvalidData("negative integer in column $col") }
+    v.to_u64()
+}
+
+priv fn cell_opt_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else { fail .InvalidData("missing nullable column $col") }
+    if cell.is_null() { return .None }
+    let .Some(v) = cell.as_i64() else { fail .InvalidData("expected integer in column $col") }
+    if v < 0 { fail .InvalidData("negative integer in column $col") }
+    .Some(v.to_u64())
+}
+
+priv fn cell_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else { fail .InvalidData("missing boolean column $col") }
+    let .Some(val) = cell.as_bool() else { fail .InvalidData("expected boolean in column $col") }
+    val
+}
+
+priv fn u64_to_sql_i64(v: u64) -> i64 {
+    if v > 9_223_372_036_854_775_807 {
+        9_223_372_036_854_775_807
+    } else {
+        v.to_i64()
+    }
+}
+
+/// Open a fresh, deterministic in-memory browser database.
+pub fn BrowserDb.open_memory() -> BrowserDb needs { std.sys.Fs } fails { Error } {
+    let inner = try { bsqlite.Database.open_memory_rw()? } catch {
+        e => fail .Sql(e)
+    }
+    errdefer bsqlite.Database.close(move inner)
+    init_schema(mut inner)?
+    BrowserDb { inner: move inner }
+}
+
+/// Open (or create on first write) a file-backed browser database at `path`.
+pub fn BrowserDb.open_file(path: str) -> BrowserDb needs { std.sys.Fs } fails { Error } {
+    let inner = try { bsqlite.Database.open_rw(path)? } catch {
+        e => fail .Sql(e)
+    }
+    errdefer bsqlite.Database.close(move inner)
+    init_schema(mut inner)?
+    BrowserDb { inner: move inner }
+}
+
+/// Consume and cleanly close the database handle.
+pub fn BrowserDb.close(move db: BrowserDb) needs { std.sys.Fs } {
+    let BrowserDb { inner } = move db
+    bsqlite.Database.close(move inner)
+}
+
+/// Insert or update an origin-scoped `localStorage` entry.
+pub fn BrowserDb.storage_set(
+    mut db: BrowserDb,
+    origin: str,
+    key: str,
+    value: str,
+) needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+    ]
+    try {
+        let _ = db.inner.exec_params(
+            "INSERT INTO kv_storage (origin, key, value) VALUES (?1, ?2, ?3) ON CONFLICT(origin, key) DO UPDATE SET value = excluded.value",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+/// Look up a single origin-scoped `localStorage` entry.
+pub fn BrowserDb.storage_get(
+    mut db: BrowserDb,
+    origin: str,
+    key: str,
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(key),
+    ]
+    let rows = try {
+        db.inner.query_params(
+            "SELECT value FROM kv_storage WHERE origin = ?1 AND key = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() { return .None }
+    .Some(cell_str(rows, 0, 0)?)
+}
+
+/// Remove a single origin-scoped `localStorage` entry.
+pub fn BrowserDb.storage_remove(
+    mut db: BrowserDb,
+    origin: str,
+    key: str,
+) needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(key),
+    ]
+    try {
+        let _ = db.inner.exec_params(
+            "DELETE FROM kv_storage WHERE origin = ?1 AND key = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+/// Clear all `localStorage` entries belonging to `origin`.
+pub fn BrowserDb.storage_clear_origin(
+    mut db: BrowserDb,
+    origin: str,
+) needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(origin)]
+    try {
+        let _ = db.inner.exec_params("DELETE FROM kv_storage WHERE origin = ?1", params.view_of())?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+/// Load all `localStorage` key/value pairs for `origin`, ordered by key.
+pub fn BrowserDb.storage_load_origin(
+    mut db: BrowserDb,
+    origin: str,
+) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(origin)]
+    let rows = try {
+        db.inner.query_params(
+            "SELECT key, value FROM kv_storage WHERE origin = ?1 ORDER BY key ASC",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Map<str, str> = Map.new()
+    for i in 0..rows.len() {
+        let k = cell_str(rows, i, 0)?
+        let v = cell_str(rows, i, 1)?
+        out.insert(move k, move v)
+    }
+    out
+}
+
+/// Append a page visit to navigation history.
+pub fn BrowserDb.record_visit(
+    mut db: BrowserDb,
+    url: str,
+    title: str,
+    visited_ms: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(url),
+        bsqlite.OwnedVal.text(title),
+        bsqlite.OwnedVal.Int(u64_to_sql_i64(visited_ms)),
+    ]
+    try {
+        let _ = db.inner.exec_params(
+            "INSERT INTO history (url, title, visited_ms) VALUES (?1, ?2, ?3)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+/// Return up to `limit` most recent history visits, newest first.
+pub fn BrowserDb.recent_history(
+    mut db: BrowserDb,
+    limit: u64,
+) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { Error } {
+    if limit == 0 { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(u64_to_sql_i64(limit))]
+    let rows = try {
+        db.inner.query_params(
+            "SELECT id, url, title, visited_ms FROM history ORDER BY visited_ms DESC, id DESC LIMIT ?1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Vec<HistoryEntry> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let id = cell_i64(rows, i, 0)?
+        let url = cell_str(rows, i, 1)?
+        let title = cell_str(rows, i, 2)?
+        let visited_ms = cell_u64(rows, i, 3)?
+        out.push(HistoryEntry { id, url, title, visited_ms })
+    }
+    out
+}
+
+/// Persist or update a single cookie keyed by `(domain, path, name)`.
+pub fn BrowserDb.save_cookie(
+    mut db: BrowserDb,
+    cookie: Cookie,
+) needs { std.sys.Fs } fails { Error } {
+    let exp_val = match cookie.expires_ms {
+        .Some(ms) => bsqlite.OwnedVal.Int(u64_to_sql_i64(ms))
+        .None => bsqlite.OwnedVal.Null
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(cookie.domain),
+        bsqlite.OwnedVal.text(cookie.path),
+        bsqlite.OwnedVal.text(cookie.name),
+        bsqlite.OwnedVal.text(cookie.value),
+        move exp_val,
+        bsqlite.OwnedVal.bool(cookie.secure),
+        bsqlite.OwnedVal.bool(cookie.http_only),
+        bsqlite.OwnedVal.text(cookie.same_site),
+    ]
+    try {
+        let _ = db.inner.exec_params(
+            "INSERT INTO cookies (domain, path, name, value, expires_ms, secure, http_only, same_site) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(domain, path, name) DO UPDATE SET value = excluded.value, expires_ms = excluded.expires_ms, secure = excluded.secure, http_only = excluded.http_only, same_site = excluded.same_site",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+/// Delete a single persisted cookie by its `(domain, path, name)` key.
+pub fn BrowserDb.delete_cookie(
+    mut db: BrowserDb,
+    domain: str,
+    path: str,
+    name: str,
+) needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(domain),
+        bsqlite.OwnedVal.text(path),
+        bsqlite.OwnedVal.text(name),
+    ]
+    try {
+        let _ = db.inner.exec_params(
+            "DELETE FROM cookies WHERE domain = ?1 AND path = ?2 AND name = ?3",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+/// Load all persisted cookies ordered deterministically by `(domain, path, name)`.
+pub fn BrowserDb.load_cookies(mut db: BrowserDb) -> Vec<Cookie> needs { std.sys.Fs } fails { Error } {
+    let rows = try {
+        db.inner.query(
+            "SELECT domain, path, name, value, expires_ms, secure, http_only, same_site FROM cookies ORDER BY domain ASC, path ASC, name ASC",
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Vec<Cookie> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let domain = cell_str(rows, i, 0)?
+        let path = cell_str(rows, i, 1)?
+        let name = cell_str(rows, i, 2)?
+        let value = cell_str(rows, i, 3)?
+        let expires_ms = cell_opt_u64(rows, i, 4)?
+        let secure = cell_bool(rows, i, 5)?
+        let http_only = cell_bool(rows, i, 6)?
+        let same_site = cell_str(rows, i, 7)?
+        out.push(Cookie { name, value, domain, path, expires_ms, secure, http_only, same_site })
+    }
+    out
+}
+
+/// Load all persisted cookies directly into a `CookieJar`.
+pub fn BrowserDb.load_cookie_jar(mut db: BrowserDb) -> CookieJar needs { std.sys.Fs } fails { Error } {
+    CookieJar { cookies: db.load_cookies()? }
+}
+
+/// Replace all persisted cookies with the contents of `jar` atomically.
+pub fn BrowserDb.save_cookie_jar(
+    mut db: BrowserDb,
+    jar: CookieJar,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        db.inner.transaction() { mut inner =>
+            let _ = inner.exec("DELETE FROM cookies")?
+            for c in jar.cookies {
+                let exp_val = match c.expires_ms {
+                    .Some(ms) => bsqlite.OwnedVal.Int(u64_to_sql_i64(ms))
+                    .None => bsqlite.OwnedVal.Null
+                }
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(c.domain),
+                    bsqlite.OwnedVal.text(c.path),
+                    bsqlite.OwnedVal.text(c.name),
+                    bsqlite.OwnedVal.text(c.value),
+                    move exp_val,
+                    bsqlite.OwnedVal.bool(c.secure),
+                    bsqlite.OwnedVal.bool(c.http_only),
+                    bsqlite.OwnedVal.text(c.same_site),
+                ]
+                let _ = inner.exec_params(
+                    "INSERT INTO cookies (domain, path, name, value, expires_ms, secure, http_only, same_site) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params.view_of(),
+                )?
+            }
+        }?
+    } catch {
+        e => fail .Sql(e)
+    }
+}

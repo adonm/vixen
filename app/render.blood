@@ -6,6 +6,8 @@ pub enum Msg {
     OmniboxChanged(str)
     SubmitOmnibox
     Navigate(str)
+    FormInputChanged { key: str, value: str }
+    SubmitForm(u64)
     GoBack
     GoForward
     Reload
@@ -29,6 +31,58 @@ pub struct AppModel {
     pub omnibox_text: str
     pub status_notice: str = ""
     pub image_info: Map<str, str> = Map.new()
+    pub svg_info: Map<u64, str> = Map.new()
+    pub form_inputs: Map<str, str> = Map.new()
+}
+
+/// Rasterize all inline `<svg>` blocks in `doc` once per page load and cache pixel summaries in `svg_info`.
+pub fn rasterize_tab_svgs(doc: vixen.layout.DisplayDoc, mut svg_info: Map<u64, str>) {
+    svg_info.clear()
+    for i in 0..doc.blocks.len() {
+        let node = doc.blocks[i]
+        if node.svg_markup is .Some(svg) {
+            let rw = node.style.width ?? node.rect.width
+            let rh = node.style.height ?? node.rect.height
+            let w_u64 = if rw >= 1.0 { std.num.clamp(rw.to_u64(), 1, 512) } else { 120 }
+            let h_u64 = if rh >= 1.0 { std.num.clamp(rh.to_u64(), 1, 512) } else { 60 }
+            let summary = match vixen.paint.rasterize_svg(svg, w_u64.to_u32(), h_u64.to_u32()) {
+                .Some(buf) => {
+                    let opaque: u64 = 0
+                    let total_px = buf.width.to_u64() * buf.height.to_u64()
+                    for p in 0..total_px {
+                        if buf.rgba[p * 4 + 3] > 0 {
+                            opaque += 1
+                        }
+                    }
+                    "${buf.width}x${buf.height} • $opaque px"
+                }
+                .None => "${w_u64}x${h_u64} • vector"
+            }
+            svg_info.insert(i, move summary)
+        }
+    }
+}
+
+priv fn find_form_index_for_node(forms: Vec<vixen.storage.FormInfo>, dom_id: vixen.dom.NodeId) -> u64 {
+    for fi in 0..forms.len() {
+        for fld in forms[fi].fields {
+            if fld.node_id == dom_id {
+                return fi
+            }
+        }
+    }
+    0
+}
+
+priv fn find_checkbox_default(forms: Vec<vixen.storage.FormInfo>, dom_id: vixen.dom.NodeId) -> bool {
+    for form in forms {
+        for fld in form.fields {
+            if fld.node_id == dom_id {
+                return fld.checked
+            }
+        }
+    }
+    false
 }
 
 pub fn to_ui_color(c: vixen.style.Rgba) -> ui.Color {
@@ -89,32 +143,185 @@ priv fn contains_ignore_case(haystack: str, needle: str) -> bool {
 /// Render a `vixen.layout.DisplayDoc` into a Blood `pkg/ui` view tree.
 pub fn draw_document(
     doc: vixen.layout.DisplayDoc,
+    forms: Vec<vixen.storage.FormInfo>,
     palette: vixen.style.Palette,
     zoom: f32,
     find_query: str,
     image_info: Map<str, str>,
+    svg_info: Map<u64, str>,
+    form_inputs: Map<str, str>,
     mut v: ui.View<Msg>,
 ) {
     v.col("doc-blocks", ui.Box { w: .Fill, gap: 10.0 }, { mut v =>
         for bid in doc.root_blocks {
-            draw_block(doc, bid, palette, zoom, find_query, image_info, mut v)
+            draw_block(doc, forms, bid, palette, zoom, find_query, image_info, svg_info, form_inputs, mut v)
         }
     })
 }
 
 priv fn draw_block(
     doc: vixen.layout.DisplayDoc,
+    forms: Vec<vixen.storage.FormInfo>,
     bid: vixen.layout.BlockId,
     palette: vixen.style.Palette,
     zoom: f32,
     find_query: str,
     image_info: Map<str, str>,
+    svg_info: Map<u64, str>,
+    form_inputs: Map<str, str>,
     mut v: ui.View<Msg>,
 ) {
     let idx = bid.index()
     if idx >= doc.blocks.len() { return }
     let node = doc.blocks[idx]
     let st = node.style
+
+    if node.svg_markup is .Some(_) {
+        let card_st = v.style(ui.Style {
+            pad: ui.Insets.xy(14.0, 10.0)
+            radius: 8.0
+            border_w: 1.0
+            bg: .Some(to_ui_color(palette.surface))
+            border: .Some(to_ui_color(palette.border))
+        })
+        let badge_st = v.style(ui.Style {
+            pad: ui.Insets.xy(6.0, 2.0)
+            radius: 4.0
+            bg: .Some(to_ui_color_alpha(palette.accent, 0.20))
+            color: .Some(to_ui_color(palette.accent))
+            font: ui.Font.sized(clamp_font_pt(11.0 * zoom), ui.FACE_BOLD)
+        })
+        let cap_st = v.style(ui.Style {
+            color: .Some(to_ui_color(palette.text))
+            font: ui.Font.sized(clamp_font_pt(13.5 * zoom), ui.FACE_SEMIBOLD)
+        })
+        let meta_st = v.style(ui.Style {
+            color: .Some(to_ui_color(palette.muted))
+            font: ui.Font.sized(clamp_font_pt(11.5 * zoom), ui.FACE_MONO)
+        })
+        let label = match node.kind {
+            .Paragraph { text, .. } if !text.is_empty() => text.clone()
+            _ => "Inline SVG"
+        }
+        let raster_meta = svg_info.lookup(idx) ?? "${node.rect.width.to_u64()}x${node.rect.height.to_u64()} • vector"
+        v.col_ix(idx, ui.Box { w: .Fill, gap: 4.0, style: card_st }, { mut v =>
+            v.row("svg-head", ui.Box { w: .Fill, gap: 8.0, align: .Center }, { mut v =>
+                v.text("svg-tag", "SVG", badge_st)
+                v.text_box("svg-label", label, .Fill, .Hug, cap_st)
+                v.text("svg-raster", raster_meta, meta_st)
+            })
+        })
+        return
+    }
+
+    if node.form_control is .Some(fc) {
+        let form_idx = find_form_index_for_node(forms, node.dom_id)
+        let is_button = fc.tag == "button"
+            || (fc.tag == "input"
+                && (fc.input_type == "submit" || fc.input_type == "button" || fc.input_type == "reset"))
+        if is_button {
+            let btn_label = if !fc.value.is_empty() {
+                fc.value.clone()
+            } else if fc.input_type == "reset" {
+                "Reset"
+            } else {
+                "Submit"
+            }
+            let submit_st = v.style(ui.Style {
+                pad: ui.Insets.xy(14.0, 6.0)
+                radius: 6.0
+                border_w: 1.0
+                bg: .Some(to_ui_color_alpha(palette.accent, 0.22))
+                hover_bg: .Some(to_ui_color_alpha(palette.accent, 0.34))
+                border: .Some(to_ui_color(palette.accent))
+                color: .Some(to_ui_color(palette.text))
+                font: ui.Font.sized(clamp_font_pt(13.0 * zoom), ui.FACE_BOLD)
+            })
+            v.col_ix(idx, ui.Box { w: .Hug }, { mut v =>
+                v.button_styled("submit", btn_label, submit_st, Msg.SubmitForm(form_idx))
+            })
+            return
+        }
+
+        let key = if !fc.name.is_empty() { fc.name.clone() } else { "input-$idx" }
+        if fc.tag == "input" && fc.input_type == "checkbox" {
+            let checked = match form_inputs.lookup(key) {
+                .Some(ov) => ov == "true" || ov == "1" || ov == "on"
+                .None => find_checkbox_default(forms, node.dom_id)
+            }
+            let next_val = if checked { "false" } else { "true" }
+            let box_label = if checked { "[x] $key" } else { "[ ] $key" }
+            let chk_st = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 5.0)
+                radius: 6.0
+                border_w: 1.0
+                bg: .Some(to_ui_color(palette.surface))
+                hover_bg: .Some(to_ui_color_alpha(palette.accent, 0.16))
+                border: .Some(to_ui_color(palette.border))
+                color: .Some(to_ui_color(palette.text))
+                font: ui.Font.sized(clamp_font_pt(13.0 * zoom), ui.FACE_MONO)
+            })
+            v.col_ix(idx, ui.Box { w: .Hug }, { mut v =>
+                v.button_styled(
+                    "chk",
+                    box_label,
+                    chk_st,
+                    Msg.FormInputChanged { key: key.clone(), value: next_val },
+                )
+            })
+            return
+        }
+
+        let is_editable = fc.tag == "textarea"
+            || (fc.tag == "input" && fc.input_type != "radio" && fc.input_type != "hidden")
+        if is_editable {
+            let cur_val = form_inputs.lookup(key) ?? fc.value.clone()
+            let placeholder = if !fc.placeholder.is_empty() {
+                fc.placeholder.clone()
+            } else if !fc.name.is_empty() {
+                fc.name.clone()
+            } else {
+                "Enter text..."
+            }
+            let input_st = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 6.0)
+                radius: 6.0
+                border_w: 1.0
+                bg: .Some(to_ui_color(palette.surface))
+                border: .Some(to_ui_color(palette.border))
+                hover_border: .Some(to_ui_color(palette.accent))
+                color: .Some(to_ui_color(palette.text))
+                font: ui.Font.sized(clamp_font_pt(13.5 * zoom), ui.FACE_REGULAR)
+            })
+            let field_h: f32 = if fc.tag == "textarea" { 68.0 } else { 32.0 }
+            v.col_ix(idx, ui.Box { w: .Fill, max_w: 420.0 }, { mut v =>
+                v.field(
+                    "input",
+                    placeholder,
+                    cur_val,
+                    ui.FieldSpec { w: .Fill, h: .Fixed(field_h), style: input_st },
+                    { move next => Msg.FormInputChanged { key: key.clone(), value: move next } },
+                )
+                v.on_key(.Enter, ui.Mods {}, Msg.SubmitForm(form_idx))
+            })
+            return
+        }
+
+        let ctrl_st = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 5.0)
+            radius: 6.0
+            border_w: 1.0
+            bg: .Some(to_ui_color(palette.surface))
+            border: .Some(to_ui_color(palette.border))
+            color: .Some(to_ui_color(palette.text))
+            font: ui.Font.sized(clamp_font_pt(13.0 * zoom), ui.FACE_MONO)
+        })
+        let disp = if !fc.value.is_empty() { "${fc.tag}: ${fc.value}" } else { "[${fc.tag}]" }
+        v.col_ix(idx, ui.Box { w: .Hug }, { mut v =>
+            v.text("ctrl", disp, ctrl_st)
+        })
+        return
+    }
 
     if node.image is .Some(img) {
         let card_st = v.style(ui.Style {
@@ -210,7 +417,7 @@ priv fn draw_block(
                 for i in 0..children.len() {
                     let cid = children[i]
                     v.col_ix(i, ui.Box { w: .Fill }, { mut v =>
-                        draw_block(doc, cid, palette, zoom, find_query, image_info, mut v)
+                        draw_block(doc, forms, cid, palette, zoom, find_query, image_info, svg_info, form_inputs, mut v)
                     })
                 }
             })
@@ -224,7 +431,7 @@ priv fn draw_block(
                 style: box_st
             }, { mut v =>
                 for cid in children {
-                    draw_block(doc, cid, palette, zoom, find_query, image_info, mut v)
+                    draw_block(doc, forms, cid, palette, zoom, find_query, image_info, svg_info, form_inputs, mut v)
                 }
             })
         }

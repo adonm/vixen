@@ -30,23 +30,42 @@ pub fn probe_image_summary(raw: [u8]) -> Option<str> {
     .None
 }
 
-priv fn build_get_request(raw_url: str, accept_encoding: bool) -> http.ClientRequest {
-    let base = http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
-    let with_ua = (try base.with_header("User-Agent", "Vixen/0.3 (Blood; reading-first)")).ok()
-        ?? http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
-    if !accept_encoding { return with_ua }
-    (try with_ua.with_header("Accept-Encoding", "gzip, deflate, br, zstd")).ok()
-        ?? http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+priv fn set_req_header(mut req: http.ClientRequest, name: str, value: str) {
+    let _ = try { req.headers.set(name, value)?; true } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => false
+    }
+}
+
+priv fn build_get_request(
+    raw_url: str,
+    accept_encoding: bool,
+    cookie_header: Option<str>,
+) -> http.ClientRequest {
+    let req = http.ClientRequest.get(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+    set_req_header(mut req, "User-Agent", "Vixen/0.3 (Blood; reading-first)")
+    if accept_encoding {
+        set_req_header(mut req, "Accept-Encoding", "gzip, deflate, br, zstd")
+    }
+    if cookie_header is .Some(cookie_val) {
+        if !cookie_val.is_empty() {
+            set_req_header(mut req, "Cookie", cookie_val)
+        }
+    }
+    req
 }
 
 priv struct HttpCacheState {
     lru: cache.Lru<str, vixen.cap.HttpResponse>
+    cookies: vixen.storage.CookieJar
 }
 
 priv fn make_cache_state(max_entries: u64) -> Option<HttpCacheState> {
     let cap = if max_entries == 0 { 64 } else { max_entries }
     match (try cache.Lru.new<str, vixen.cap.HttpResponse>(cap)).ok() {
-        .Some(lru) => .Some(HttpCacheState { lru })
+        .Some(lru) => .Some(HttpCacheState { lru, cookies: vixen.storage.CookieJar.new() })
         .None => .None
     }
 }
@@ -90,32 +109,103 @@ priv fn cache_store(
     )
 }
 
-/// Live `vixen.cap.Net` layer backed by `pkg/http`, `std.compress`, `pkg/brotli`, and `pkg/cache` LRU.
-pub layer LiveNet: vixen.cap.Net needs { http.Client } {
+priv fn cookie_header_lookup(
+    store: std.sync.Shared<std.sync.Mutex<Option<HttpCacheState>>>,
+    url: vixen.cap.Url,
+    now_ms: u64,
+) -> Option<str> {
+    std.sync.Shared.with_mutex<Option<HttpCacheState>, Option<str>>(
+        store,
+        { mut opt => {
+            let cur = std.mem.replace(mut opt, .None)
+            if move cur is .Some(st) {
+                let hdr = st.cookies.cookie_header_for(url, now_ms)
+                opt = .Some(move st)
+                hdr
+            } else {
+                .None
+            }
+        } },
+    )
+}
+
+priv fn cookie_store_headers(
+    store: std.sync.Shared<std.sync.Mutex<Option<HttpCacheState>>>,
+    headers: Vec<str>,
+    url: vixen.cap.Url,
+    now_ms: u64,
+) {
+    let _ = std.sync.Shared.with_mutex<Option<HttpCacheState>, bool>(
+        store,
+        { mut opt => {
+            let cur = std.mem.replace(mut opt, .None)
+            if move cur is .Some(st) {
+                for raw in headers {
+                    st.cookies.store_header(raw, url, now_ms)
+                }
+                opt = .Some(move st)
+                true
+            } else {
+                false
+            }
+        } },
+    )
+}
+
+/// Live `vixen.cap.Net` layer backed by `pkg/http`, `std.compress`, `pkg/brotli`, `pkg/cache` LRU,
+/// and `vixen.storage.CookieJar` for automatic `Set-Cookie` / `Cookie` header plumbing.
+pub layer LiveNet: vixen.cap.Net needs { http.Client, std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<Option<HttpCacheState>>> =
         std.sync.Shared.new_mutex<Option<HttpCacheState>>(make_cache_state(128))
 
     fn get(url: vixen.cap.Url) -> vixen.cap.HttpResponse fails { vixen.cap.Error } {
+        let now_ms = std.sys.Clock.now() / 1_000_000
         let key = url.without_fragment()
-        if cache_lookup(store, key) is .Some(cached) {
-            return cached
+        let cookie_hdr = cookie_header_lookup(store, url, now_ms)
+        if cookie_hdr.is_none() {
+            if cache_lookup(store, key) is .Some(cached) {
+                return cached
+            }
         }
 
-        let raw_url = url.to_string()
-        let req = build_get_request(raw_url, true)
-        let redirects = http.RedirectConfig {
-            max_redirects: 10u32
-            strip_sensitive_cross_origin: true
-            allow_https_downgrade: false
-        }
-        let resp = try { http.execute_with_redirects(req, redirects)? } catch {
-            e => fail vixen.cap.Error.Network(format_http_error(e))
+        let cur_url = url.clone()
+        let had_cookie = cookie_hdr.is_some()
+        let cur_cookie = move cookie_hdr
+        let saw_set_cookie = false
+        let hop: u32 = 0u32
+        let resp: http.ClientResponse = loop {
+            let req = build_get_request(cur_url.to_string(), true, cur_cookie)
+            let r = try { http.Client.execute(req)? } catch {
+                e => fail vixen.cap.Error.Network(format_http_error(e))
+            }
+            let hop_cookies = r.headers.get_all("set-cookie")
+            if !hop_cookies.is_empty() {
+                saw_set_cookie = true
+                cookie_store_headers(store, hop_cookies, cur_url, now_ms)
+            }
+            let is_redir = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
+            if is_redir && hop < 10u32 {
+                if r.headers.get("location") is .Some(loc) {
+                    if !loc.is_empty() {
+                        if (try cur_url.resolve(loc)).ok() is .Some(next_url) {
+                            if cur_url.scheme == "https" && next_url.scheme == "http" {
+                                fail vixen.cap.Error.Network("blocked https->http redirect to ${next_url.to_string()}")
+                            }
+                            cur_url = next_url
+                            cur_cookie = cookie_header_lookup(store, cur_url, now_ms)
+                            hop += 1u32
+                            continue
+                        }
+                    }
+                }
+            }
+            break r
         }
 
         let final_url = if resp.url.is_empty() {
-            url.clone()
+            cur_url.clone()
         } else {
-            (try vixen.cap.Url.parse(resp.url)).ok() ?? url.clone()
+            (try vixen.cap.Url.parse(resp.url)).ok() ?? cur_url.clone()
         }
         let content_type = resp.headers.get("content-type") ?? "text/html; charset=utf-8"
         let content_encoding = resp.headers.get("content-encoding") ?? ""
@@ -134,7 +224,12 @@ pub layer LiveNet: vixen.cap.Net needs { http.Client } {
             etag
         }
         let cc = vixen.cap.to_ascii_lower(result.cache_control)
-        if result.status >= 200 && result.status < 300 && !cc.contains("no-store") {
+        if result.status >= 200
+            && result.status < 300
+            && !cc.contains("no-store")
+            && !saw_set_cookie
+            && !had_cookie
+        {
             cache_store(store, key, result)
         }
         result
@@ -145,7 +240,7 @@ pub layer LiveNet: vixen.cap.Net needs { http.Client } {
 pub layer LiveAssetNet: vixen.cap.AssetNet needs { http.Client } {
     fn get_bytes(url: vixen.cap.Url) -> vixen.cap.RawResponse fails { vixen.cap.Error } {
         let raw_url = url.to_string()
-        let req = build_get_request(raw_url, false)
+        let req = build_get_request(raw_url, false, .None)
         let redirects = http.RedirectConfig {
             max_redirects: 10u32
             strip_sensitive_cross_origin: true

@@ -1,0 +1,441 @@
+namespace vixen.storage
+
+// --- RFC 6265 Cookie Jar tests ---------------------------------------------
+
+test "parses Set-Cookie attributes and defaults path to request directory" {
+    let url = vixen.cap.Url.parse("https://app.example.com/docs/v2/page.html")?
+    let .Some(c) = parse_set_cookie(
+        "session=abc123; Domain=.example.com; Max-Age=60; Secure; HttpOnly; SameSite=Strict",
+        url,
+        1_000,
+    ) else {
+        assert false
+        return
+    }
+    assert c.name == "session"
+    assert c.value == "abc123"
+    assert c.domain == "example.com"
+    assert c.path == "/docs/v2"
+    assert c.expires_ms == .Some(61_000)
+    assert c.secure
+    assert c.http_only
+    assert c.same_site == "Strict"
+
+    let root_url = vixen.cap.Url.parse("https://example.com/index.html")?
+    let .Some(c2) = parse_set_cookie("theme=dark", root_url, 1_000) else {
+        assert false
+        return
+    }
+    assert c2.domain == "example.com"
+    assert c2.path == "/"
+    assert c2.expires_ms == .None
+    assert !c2.secure
+    assert !c2.http_only
+    assert c2.same_site == "Lax"
+}
+
+test "rejects malformed cookies, public suffixes, and cross-domain spoofing" {
+    let url = vixen.cap.Url.parse("https://app.example.co.uk/home")?
+    assert parse_set_cookie("", url, 1_000).is_none()
+    assert parse_set_cookie("noequals", url, 1_000).is_none()
+    assert parse_set_cookie("=emptyname", url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=uk", url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=co.uk", url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=.co.uk", url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=evil.co.uk", url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=sub.app.example.co.uk", url, 1_000).is_none()
+
+    let tricky = vixen.cap.Url.parse("https://notexample.com/")?
+    assert parse_set_cookie("a=1; Domain=example.com", tricky, 1_000).is_none()
+
+    let com_url = vixen.cap.Url.parse("https://example.com/")?
+    assert parse_set_cookie("a=1; Domain=com", com_url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=.com", com_url, 1_000).is_none()
+
+    let ip_url = vixen.cap.Url.parse("http://127.0.0.1:8080/a")?
+    assert parse_set_cookie("a=1; Domain=0.0.1", ip_url, 1_000).is_none()
+    assert parse_set_cookie("a=1; Domain=127.0.0.1", ip_url, 1_000).is_some()
+}
+
+test "stores, replaces, and deletes cookies with Max-Age<=0" {
+    let jar = CookieJar.new()
+    let url = vixen.cap.Url.parse("https://example.com/app/index")?
+
+    jar.store_header("sid=first; Path=/app", url, 1_000)
+    assert jar.len() == 1
+    assert jar.cookie_header_for(url, 1_000) == .Some("sid=first")
+
+    // Replace matching (name, domain, path)
+    jar.store_header("sid=second; Path=/app; Max-Age=10", url, 2_000)
+    assert jar.len() == 1
+    assert jar.cookie_header_for(url, 2_000) == .Some("sid=second")
+
+    // Different path creates a separate cookie; longer path comes first
+    jar.store_header("sid=root; Path=/", url, 2_000)
+    assert jar.len() == 2
+    assert jar.cookie_header_for(url, 2_000) == .Some("sid=second; sid=root")
+
+    // Max-Age=0 deletes matching (name, domain, path)
+    jar.store_header("sid=gone; Path=/app; Max-Age=0", url, 3_000)
+    assert jar.len() == 1
+    assert jar.cookie_header_for(url, 3_000) == .Some("sid=root")
+
+    // Negative Max-Age also deletes
+    jar.store_header("sid=; Path=/; Max-Age=-5", url, 3_000)
+    assert jar.is_empty()
+    assert jar.cookie_header_for(url, 3_000).is_none()
+}
+
+test "filters cookies by domain suffix, path prefix, Secure scheme, and expiration" {
+    let jar = CookieJar.new()
+    let origin = vixen.cap.Url.parse("https://api.example.com/v1/users")?
+
+    jar.store_header("shared=1; Domain=example.com; Path=/", origin, 1_000)
+    jar.store_header("sec=secret; Path=/v1; Secure; Max-Age=30", origin, 1_000)
+    jar.store_header("short=temp; Path=/v1; Max-Age=5", origin, 1_000)
+    jar.store_header("exp_hdr=legacy; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", origin, 1_000)
+    assert jar.len() == 3
+
+    // HTTPS matching path gets all 3 (longer /v1 cookies before /)
+    assert jar.cookie_header_for(origin, 2_000) == .Some("sec=secret; short=temp; shared=1")
+
+    // Plain HTTP excludes Secure cookie
+    let http_url = vixen.cap.Url.parse("http://api.example.com/v1/users")?
+    assert jar.cookie_header_for(http_url, 2_000) == .Some("short=temp; shared=1")
+
+    // Path prefix boundary check: /v10 does NOT match Path=/v1
+    let sibling_path = vixen.cap.Url.parse("https://api.example.com/v10/users")?
+    assert jar.cookie_header_for(sibling_path, 2_000) == .Some("shared=1")
+
+    // Domain suffix match for another subdomain of example.com
+    let sub_url = vixen.cap.Url.parse("https://cdn.example.com/asset")?
+    assert jar.cookie_header_for(sub_url, 2_000) == .Some("shared=1")
+
+    // Unrelated domain gets nothing
+    let other = vixen.cap.Url.parse("https://notexample.com/")?
+    assert jar.cookie_header_for(other, 2_000).is_none()
+
+    // Expiration filtering and eviction
+    assert jar.cookie_header_for(origin, 6_000) == .Some("sec=secret; shared=1")
+    let evicted1 = jar.evict_expired(6_000)
+    assert evicted1 == 1
+    assert jar.len() == 2
+
+    let evicted2 = jar.evict_expired(31_000)
+    assert evicted2 == 1
+    assert jar.len() == 1
+    assert jar.cookie_header_for(origin, 100_000) == .Some("shared=1")
+
+    // Max-Age takes precedence over Expires
+    jar.store_header(
+        "prec=live; Max-Age=20; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        origin,
+        10_000,
+    )
+    assert jar.cookie_header_for(origin, 25_000) == .Some("prec=live; shared=1")
+    assert jar.cookie_header_for(origin, 30_000) == .Some("shared=1")
+
+    jar.clear()
+    assert jar.is_empty()
+}
+
+test "parses IMF-fixdate Expires attribute into UTC epoch milliseconds" {
+    let url = vixen.cap.Url.parse("https://example.com/")?
+    let .Some(c) = parse_set_cookie(
+        "rfc=ok; Expires=Sun, 06 Nov 1994 08:49:37 GMT",
+        url,
+        1_000,
+    ) else {
+        assert false
+        return
+    }
+    assert c.expires_ms == .Some(784_111_777_000)
+}
+
+// --- Persistent SQLite BrowserDb tests -------------------------------------
+
+test "BrowserDb open_memory round-trips origin-scoped localStorage" {
+    provide { std.sys.Fs.Empty } {
+        let db = BrowserDb.open_memory()?
+        defer BrowserDb.close(move db)
+
+        let a = "https://alpha.example"
+        let b = "https://beta.example"
+
+        assert db.storage_get(a, "theme")?.is_none()
+        db.storage_set(a, "theme", "light")?
+        db.storage_set(a, "lang", "en")?
+        db.storage_set(b, "theme", "dark")?
+
+        assert db.storage_get(a, "theme")? == .Some("light")
+        assert db.storage_get(b, "theme")? == .Some("dark")
+
+        // Update existing key
+        db.storage_set(a, "theme", "solarized")?
+        assert db.storage_get(a, "theme")? == .Some("solarized")
+
+        let loaded_a = db.storage_load_origin(a)?
+        assert loaded_a.len() == 2
+        assert loaded_a.get_cloned("lang") == .Some("en")
+        assert loaded_a.get_cloned("theme") == .Some("solarized")
+
+        // Removing key from origin a does not affect origin b
+        db.storage_remove(a, "theme")?
+        assert db.storage_get(a, "theme")?.is_none()
+        assert db.storage_get(b, "theme")? == .Some("dark")
+
+        db.storage_clear_origin(a)?
+        assert db.storage_load_origin(a)?.len() == 0
+        assert db.storage_load_origin(b)?.len() == 1
+    }
+}
+
+test "BrowserDb open_memory records navigation history in reverse chronological order" {
+    provide { std.sys.Fs.Empty } {
+        let db = BrowserDb.open_memory()?
+        defer BrowserDb.close(move db)
+
+        db.record_visit("https://example.org/1", "First", 1_000)?
+        db.record_visit("https://example.org/2", "Second", 3_000)?
+        db.record_visit("https://example.org/3", "Third", 2_000)?
+        db.record_visit("https://example.org/4", "Fourth", 3_000)?
+
+        let top2 = db.recent_history(2)?
+        assert top2.len() == 2
+        assert top2[0].url == "https://example.org/4"
+        assert top2[0].title == "Fourth"
+        assert top2[0].visited_ms == 3_000
+        assert top2[1].url == "https://example.org/2"
+        assert top2[1].visited_ms == 3_000
+
+        let all = db.recent_history(10)?
+        assert all.len() == 4
+        assert all[2].url == "https://example.org/3"
+        assert all[3].url == "https://example.org/1"
+        assert db.recent_history(0)?.is_empty()
+    }
+}
+
+test "BrowserDb open_memory persists, updates, and reloads cookies" {
+    provide { std.sys.Fs.Empty } {
+        let db = BrowserDb.open_memory()?
+        defer BrowserDb.close(move db)
+
+        let c1 = Cookie {
+            name: "sid"
+            value: "v1"
+            domain: "example.com"
+            path: "/"
+            expires_ms: .Some(99_000)
+            secure: true
+            http_only: true
+            same_site: "Strict"
+        }
+        let c2 = Cookie {
+            name: "prefs"
+            value: "compact"
+            domain: "example.com"
+            path: "/app"
+            expires_ms: .None
+            secure: false
+            http_only: false
+            same_site: "None"
+        }
+        db.save_cookie(c1)?
+        db.save_cookie(c2)?
+
+        let updated = Cookie { value: "v2", ..c1 }
+        db.save_cookie(updated)?
+
+        let rows = db.load_cookies()?
+        assert rows.len() == 2
+        assert rows[0] == Cookie {
+            name: "sid"
+            value: "v2"
+            domain: "example.com"
+            path: "/"
+            expires_ms: .Some(99_000)
+            secure: true
+            http_only: true
+            same_site: "Strict"
+        }
+        assert rows[1] == c2
+
+        let jar = db.load_cookie_jar()?
+        let https_url = vixen.cap.Url.parse("https://example.com/app/home")?
+        assert jar.cookie_header_for(https_url, 10_000) == .Some("prefs=compact; sid=v2")
+
+        db.delete_cookie("example.com", "/app", "prefs")?
+        assert db.load_cookies()?.len() == 1
+
+        // save_cookie_jar atomically replaces persisted cookies
+        let next_jar = CookieJar.new()
+        next_jar.store_header("fresh=yes; Path=/; SameSite=Strict", https_url, 10_000)
+        db.save_cookie_jar(next_jar)?
+        let reloaded = db.load_cookies()?
+        assert reloaded.len() == 1
+        assert reloaded[0].name == "fresh"
+        assert reloaded[0].same_site == "Strict"
+
+        assert Error.message(.InvalidData("bad")) == "invalid storage data: bad"
+        assert Error.message(.Sql(.Busy)) == "sqlite error: database is locked"
+    }
+}
+
+test "BrowserDb open_file persists across close and reopen in MemFs" {
+    provide { std.sys.MemFs } {
+        {
+            let db = BrowserDb.open_file("/profile/vixen.db")?
+            defer BrowserDb.close(move db)
+            db.storage_set("https://vixen.test", "k", "persisted")?
+            db.record_visit("https://vixen.test/start", "Start", 5_000)?
+            db.save_cookie(Cookie {
+                name: "tok"
+                value: "xyz"
+                domain: "vixen.test"
+                path: "/"
+                expires_ms: .Some(50_000)
+                secure: true
+                http_only: false
+                same_site: "Lax"
+            })?
+        }
+        {
+            let db = BrowserDb.open_file("/profile/vixen.db")?
+            defer BrowserDb.close(move db)
+            assert db.storage_get("https://vixen.test", "k")? == .Some("persisted")
+            let hist = db.recent_history(5)?
+            assert hist.len() == 1
+            assert hist[0].url == "https://vixen.test/start"
+            let cookies = db.load_cookies()?
+            assert cookies.len() == 1
+            assert cookies[0].value == "xyz"
+        }
+    }
+}
+
+// --- HTML Forms Parser & Submission Builder tests --------------------------
+
+test "percent_encode_form encodes spaces as plus and escapes reserved bytes" {
+    assert percent_encode_form("hello world") == "hello+world"
+    assert percent_encode_form("a+b=c&d%e/f") == "a%2Bb%3Dc%26d%25e%2Ff"
+    assert percent_encode_form("AZaz09-_.~") == "AZaz09-_.~"
+    assert percent_encode_form("café") == "caf%C3%A9"
+}
+
+test "extracts GET search form and builds resolved query submission" {
+    let html = """
+        <html><body>
+          <form action="/search" method="GET">
+            <input type="search" name="q" value="initial" placeholder="Search Vixen">
+            <input type="hidden" name="lang" value="en">
+            <button type="submit">Go</button>
+          </form>
+        </body></html>
+        """
+    let dom = vixen.dom.parse_html(html)
+    let forms = extract_forms(dom)
+    assert forms.len() == 1
+    assert forms[0].action == "/search"
+    assert forms[0].method == "GET"
+    assert forms[0].fields.len() == 3
+    assert forms[0].fields[0].kind == "search"
+    assert forms[0].fields[0].placeholder == "Search Vixen"
+    assert forms[0].fields[2].kind == "submit"
+
+    let base = vixen.cap.Url.parse("https://docs.example.org/guide/intro.html")?
+    let overrides: Map<str, str> = Map.new()
+    overrides.insert("q", "blood lang & cookies")
+
+    let sub = build_submission(forms[0], base, overrides)?
+    assert sub.method == "GET"
+    assert sub.content_type == ""
+    assert sub.body == ""
+    assert sub.url.to_string() == "https://docs.example.org/search?q=blood+lang+%26+cookies&lang=en"
+    assert sub.url.query_param("q") == .Some("blood lang & cookies")
+    assert sub.url.query_param("lang") == .Some("en")
+}
+
+test "extracts POST form with checkbox, radio, textarea, and select controls" {
+    let html = """
+        <form id="login" action="submit?step=2" method="post">
+          <input type="text" name="user" value="guest" placeholder="Username">
+          <input type="password" name="pass">
+          <input type="checkbox" name="remember" value="yes" checked>
+          <input type="checkbox" name="marketing" value="1">
+          <input type="radio" name="plan" value="free" checked>
+          <input type="radio" name="plan" value="pro">
+          <textarea name="bio">Hello &amp; welcome</textarea>
+          <select name="region">
+            <option value="us">United States</option>
+            <option value="eu" selected>Europe</option>
+          </select>
+          <input type="text" name="ignored" value="x" disabled>
+          <input type="reset" name="rst" value="Reset">
+          <button type="submit">Sign In</button>
+        </form>
+        <input form="login" type="hidden" name="csrf" value="tok99">
+        """
+    let dom = vixen.dom.parse_html(html)
+    let forms = extract_forms(dom)
+    assert forms.len() == 1
+    assert forms[0].method == "POST"
+
+    let base = vixen.cap.Url.parse("https://auth.example.org/account/login")?
+
+    // Default submission without overrides
+    let sub1 = build_submission(forms[0], base, Map.new())?
+    assert sub1.method == "POST"
+    assert sub1.url.to_string() == "https://auth.example.org/account/submit?step=2"
+    assert sub1.content_type == "application/x-www-form-urlencoded"
+    assert sub1.body == "user=guest&pass=&remember=yes&plan=free&bio=Hello+%26+welcome&region=eu&csrf=tok99"
+
+    // Submission with overrides: switch radio, enable unchecked checkbox, uncheck checked checkbox, change select
+    let ov: Map<str, str> = Map.new()
+    ov.insert("user", "ada")
+    ov.insert("pass", "p@ss word")
+    ov.insert("remember", "false")
+    ov.insert("marketing", "true")
+    ov.insert("plan", "pro")
+    ov.insert("region", "us")
+
+    let sub2 = build_submission(forms[0], base, ov)?
+    assert sub2.method == "POST"
+    assert sub2.body == "user=ada&pass=p%40ss+word&marketing=1&plan=pro&bio=Hello+%26+welcome&region=us&csrf=tok99"
+}
+
+test "extracts multiple forms, select defaults, disabled optgroups, and empty action" {
+    let html = """
+        <form>
+          <select name="env">
+            <optgroup label="Blocked" disabled>
+              <option value="secret" selected>Secret</option>
+            </optgroup>
+            <option disabled>Disabled</option>
+            <option>Staging</option>
+            <option value="prod">Production</option>
+          </select>
+          <button type="submit" name="op" value="deploy">Deploy</button>
+        </form>
+        <form action="/ping" method="invalid">
+          <input name="tag" value="v1">
+        </form>
+        """
+    let dom = vixen.dom.parse_html(html)
+    let forms = extract_forms(dom)
+    assert forms.len() == 2
+    assert forms[0].method == "GET"
+    assert forms[0].action == ""
+    assert forms[0].fields.len() == 2
+    assert forms[0].fields[0].value == "Staging"
+    assert forms[1].method == "GET"
+
+    let base = vixen.cap.Url.parse("https://ops.example.org/panel?old=1#top")?
+    let ov: Map<str, str> = Map.new()
+    ov.insert("op", "deploy")
+    let sub0 = build_submission(forms[0], base, ov)?
+    assert sub0.url.to_string() == "https://ops.example.org/panel?env=Staging&op=deploy"
+
+    let sub1 = build_submission(forms[1], base, Map.new())?
+    assert sub1.url.to_string() == "https://ops.example.org/ping?tag=v1"
+}

@@ -45,11 +45,11 @@ test "headless ui renders welcome, script-demo, conformance, find bar, inspector
 
 test "LiveNet fetches HTML and external stylesheet through http.Client.Stub with LRU cache" {
     provide {
+        std.sys.Clock.Fixed,
         http.Client.Stub(http.ClientStubConfig.empty()),
         LiveNet,
         LiveAssetNet,
         std.sys.MemFs,
-        std.sys.Clock.Fixed,
     } {
         http.ClientStubCtrl.on_get(
             "/hello",
@@ -95,4 +95,194 @@ test "decode_http_body handles gzip and probe_image_summary decodes Blood PNG" {
     assert !png.is_empty()
     let summary = probe_image_summary(png.view_of()) ?? ""
     assert summary.contains("2x2")
+}
+
+test "headless ui renders vixen://webidl, inline SVG rasterization, and DisplayList" {
+    provide { vixen.cap.Net.Offline, vixen.cap.AssetNet.Offline, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = AppModel.new(.None, true)
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(4096, 1220.0, 820.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // 1. Navigate to vixen://webidl and render in headless UI
+        handle_msg(mut model, .Navigate("vixen://webidl"), mut cmds)
+        assert model.browser.tabs[0].title.contains("WebIDL")
+        assert model.browser.tabs[0].doc.dump_text().contains("12 interfaces")
+        assert model.browser.tabs[0].display_list.is_balanced()
+        assert !model.browser.tabs[0].display_list.ops.is_empty()
+
+        let k1 = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k1 is .Idle)
+        assert sh.core.presented == 1u64
+
+        // 2. Render page with inline SVG and verify rasterization cache + DisplayList JSON
+        let svg_page = """
+            <html><head><title>Vector Card</title></head><body>
+                <h1>Inline Vector</h1>
+                <svg width="64" height="64" aria-label="Red Box">
+                    <rect x="4" y="4" width="56" height="56" fill="#ff3322"/>
+                </svg>
+            </body></html>
+            """
+        std.sys.write_text("vector.html", svg_page)?
+        handle_msg(mut model, .Navigate("vector.html"), mut cmds)
+        assert model.browser.tabs[0].doc.svg_count == 1
+        assert model.svg_info.len() == 1
+        let svg_keys = model.svg_info.keys_view()
+        let raster_info = model.svg_info.lookup(svg_keys[0]) ?? ""
+        assert raster_info.contains("64x64")
+        assert raster_info.contains("px")
+        assert !raster_info.contains("• 0 px")
+
+        let dl_json = model.browser.tabs[0].display_list.to_json()
+        assert dl_json.contains("\"op_count\"")
+        assert dl_json.contains("\"ops\"")
+
+        handle_msg(mut model, .ToggleInspector, mut cmds)
+        scene.invalidate()
+        let k2 = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k2 is .Idle)
+        assert sh.core.presented == 2u64
+    }
+}
+
+test "interactive HTML form GET submission updates page URL in headless UI" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        LiveAssetNet,
+        std.sys.MemFs,
+    } {
+        http.ClientStubCtrl.on_get(
+            "/form",
+            200u16,
+            """
+            <html><head><title>Search Form</title></head><body>
+                <form action="/results" method="get">
+                    <input type="text" name="q" placeholder="Search query" value="default">
+                    <button type="submit">Search</button>
+                </form>
+            </body></html>
+            """,
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Target { target: "/results?q=blood+browser" },
+            200u16,
+            "<html><head><title>Results</title></head><body><h1>Found: blood browser</h1></body></html>",
+        ))
+
+        let model = AppModel.new(.Some("https://search.test/form"), true)
+        assert model.browser.tabs[0].forms.len() == 1
+
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(4096, 1220.0, 820.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let k1 = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k1 is .Idle)
+
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut model, .FormInputChanged { key: "q", value: "blood browser" }, mut cmds)
+        handle_msg(mut model, .SubmitForm(0), mut cmds)
+
+        assert model.browser.tabs[0].url.to_string() == "https://search.test/results?q=blood+browser"
+        assert model.browser.tabs[0].title == "Results"
+        assert model.browser.tabs[0].doc.dump_text().contains("Found: blood browser")
+
+        scene.invalidate()
+        let k2 = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k2 is .Idle)
+    }
+}
+
+test "localStorage persists across page reloads on the same origin" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        LiveAssetNet,
+        std.sys.MemFs,
+    } {
+        let html = """
+            <html><head><title>Storage Demo</title></head><body>
+                <p id="status">pending</p>
+                <script>
+                    let n = Number(localStorage.getItem("reloads") || "0") + 1;
+                    localStorage.setItem("reloads", String(n));
+                    document.getElementById("status").textContent = "reloads=" + n;
+                </script>
+            </body></html>
+            """
+        let hdrs = http.ClientHeaders.new()
+        hdrs.set("Cache-Control", "no-store")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/app" },
+            200u16,
+            move hdrs,
+            std.bytes.of_str(html),
+        ))
+
+        let model = AppModel.new(.Some("https://notes.test/app"), true)
+        assert model.browser.tabs[0].doc.dump_text().contains("reloads=1")
+
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut model, .Reload, mut cmds)
+        assert model.browser.tabs[0].doc.dump_text().contains("reloads=2")
+
+        handle_msg(mut model, .ToggleInspector, mut cmds)
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(4096, 1220.0, 820.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let k = scene.step_with(model, mut sh, text, draw_app)
+        assert !(k is .Idle)
+
+        let .Some(saved) = model.browser.origin_storage.lookup("https://notes.test") else {
+            assert false
+            return
+        }
+        assert saved.lookup("reloads") == .Some("2")
+    }
+}
+
+test "LiveNet CookieJar captures Set-Cookie and attaches Cookie header on subsequent requests" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        LiveAssetNet,
+        std.sys.MemFs,
+    } {
+        let login_hdrs = http.ClientHeaders.new()
+        login_hdrs.append("Set-Cookie", "sid=vixen42; Path=/")?
+        login_hdrs.append("Set-Cookie", "theme=dark; Path=/")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/login" },
+            200u16,
+            move login_hdrs,
+            std.bytes.of_str("<html><head><title>Login</title></head><body><p>Signed in</p></body></html>"),
+        ))
+        http.ClientStubCtrl.on_get(
+            "/profile",
+            200u16,
+            "<html><head><title>Profile</title></head><body><p>Welcome back</p></body></html>",
+        )
+
+        let browser = vixen.browser.State.new(860.0, true)
+        browser.navigate("https://auth.test/login", true)?
+        browser.navigate("https://auth.test/profile", true)?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].headers.get("cookie").is_none()
+        let sent_cookie = reqs[1].headers.get("cookie") ?? ""
+        assert sent_cookie.contains("sid=vixen42")
+        assert sent_cookie.contains("theme=dark")
+    }
 }

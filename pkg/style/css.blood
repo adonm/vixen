@@ -72,8 +72,22 @@ priv struct Specificity {
     tag: u32 = 0
 }
 
+@derive(Copy, Eq, Show)
+pub struct MediaContext {
+    pub viewport_width: f32 = 900.0
+    pub dark_mode: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum PseudoElement {
+    None
+    Before
+    After
+}
+
 priv struct ComplexSelector {
     parts: Vec<SelectorPart>
+    pseudo_element: PseudoElement = .None
     spec_id: u32
     spec_class: u32
     spec_tag: u32
@@ -98,8 +112,17 @@ priv struct ApplyContext {
     parent_font: f32
     root_font: f32
     parent_color: Rgba
+    parent_text_transform: TextTransform = .None
+    parent_visibility_hidden: bool = false
+    viewport_width: f32 = 900.0
     bg_current: bool = false
     border_current: bool = false
+}
+
+priv enum ContentValue {
+    Invalid
+    NoneVal
+    Text(str)
 }
 
 priv enum VarResult {
@@ -130,6 +153,55 @@ priv fn is_selector_delim(b: u8) -> bool {
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// Apply CSS `text-transform` (`none`, `uppercase`, `lowercase`, `capitalize`) to `text`.
+pub fn apply_text_transform(text: str, tf: TextTransform) -> str {
+    match tf {
+        .None => text.clone()
+        .Uppercase => {
+            let out = std.bytes.Bytes.with_capacity(text.len())
+            for i in 0..text.len() {
+                out.push_byte(ascii_upper_byte(text.byte(i)))
+            }
+            out.to_str() ?? text.clone()
+        }
+        .Lowercase => {
+            let out = std.bytes.Bytes.with_capacity(text.len())
+            for i in 0..text.len() {
+                out.push_byte(ascii_lower_byte(text.byte(i)))
+            }
+            out.to_str() ?? text.clone()
+        }
+        .Capitalize => {
+            let out = std.bytes.Bytes.with_capacity(text.len())
+            let at_word_start = true
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if is_ascii_alpha(b) {
+                    if at_word_start {
+                        out.push_byte(ascii_upper_byte(b))
+                        at_word_start = false
+                    } else {
+                        out.push_byte(b)
+                    }
+                } else if is_ascii_digit(b) || b >= 0x80 {
+                    out.push_byte(b)
+                    at_word_start = false
+                } else if b == '\'' {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(b)
+                    at_word_start = true
+                }
+            }
+            out.to_str() ?? text.clone()
+        }
+    }
 }
 
 priv fn strip_css_comments(css: str) -> str {
@@ -414,7 +486,242 @@ priv fn scan_to_rule_delim(s: str, start: u64, stop_semi: bool) -> u64 {
     n
 }
 
+priv fn tokenize_media(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        if s.byte(i) == '(' {
+            let .Some(close_pos) = find_matching_delim(s, i, '(', ')') else { return [] }
+            let gv: view str = s[i..(close_pos + 1)]
+            out.push(gv.to_owned())
+            i = close_pos + 1
+        } else {
+            let start = i
+            while i < n && !is_ws(s.byte(i)) && s.byte(i) != '(' { i += 1 }
+            let wv: view str = s[start..i]
+            out.push(wv.to_owned())
+        }
+    }
+    out
+}
+
+priv fn eval_media_cmp(lhs: f32, op: str, rhs: f32) -> bool {
+    if op == "<" { return lhs < rhs }
+    if op == "<=" { return lhs <= rhs }
+    if op == ">" { return lhs > rhs }
+    if op == ">=" { return lhs >= rhs }
+    if op == "=" { return lhs == rhs }
+    false
+}
+
+priv fn eval_media_range_pair(left: str, op: str, right: str, media: MediaContext) -> bool {
+    if left == "width" || left == "device-width" {
+        let .Some(px) = parse_length(right, 16.0, 16.0) else { return false }
+        return eval_media_cmp(media.viewport_width, op, px)
+    }
+    if right == "width" || right == "device-width" {
+        let .Some(px) = parse_length(left, 16.0, 16.0) else { return false }
+        return eval_media_cmp(px, op, media.viewport_width)
+    }
+    false
+}
+
+priv fn eval_media_range(inner: str, media: MediaContext) -> bool {
+    let parts: Vec<str> = []
+    let n = inner.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let ch = inner.byte(i)
+        if ch == '<' || ch == '>' || ch == '=' {
+            let lv: view str = inner[start..i]
+            let left = lv.to_owned().trim()
+            if !left.is_empty() { parts.push(move left) }
+            if (ch == '<' || ch == '>') && i + 1 < n && inner.byte(i + 1) == '=' {
+                let ov: view str = inner[i..(i + 2)]
+                parts.push(ov.to_owned())
+                i += 2
+            } else {
+                let ov: view str = inner[i..(i + 1)]
+                parts.push(ov.to_owned())
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let tail_v: view str = inner[start..n]
+    let tail = tail_v.to_owned().trim()
+    if !tail.is_empty() { parts.push(move tail) }
+
+    if parts.len() == 3 {
+        return eval_media_range_pair(parts[0], parts[1], parts[2], media)
+    }
+    if parts.len() == 5 {
+        return eval_media_range_pair(parts[0], parts[1], parts[2], media)
+            && eval_media_range_pair(parts[2], parts[3], parts[4], media)
+    }
+    false
+}
+
+priv fn eval_media_feature(inner: str, media: MediaContext) -> bool {
+    if find_first_top_level(inner, ':') is .Some(ci) {
+        let fv: view str = inner[0..ci]
+        let feat = fv.to_owned().trim()
+        let vv: view str = inner[(ci + 1)..]
+        let val = vv.to_owned().trim()
+        if feat == "min-width" || feat == "min-device-width" {
+            let .Some(px) = parse_length(val, 16.0, 16.0) else { return false }
+            return media.viewport_width >= px
+        }
+        if feat == "max-width" || feat == "max-device-width" {
+            let .Some(px) = parse_length(val, 16.0, 16.0) else { return false }
+            return media.viewport_width <= px
+        }
+        if feat == "width" || feat == "device-width" {
+            let .Some(px) = parse_length(val, 16.0, 16.0) else { return false }
+            return media.viewport_width == px
+        }
+        if feat == "prefers-color-scheme" {
+            if val == "dark" { return media.dark_mode }
+            if val == "light" { return !media.dark_mode }
+            return false
+        }
+        if feat == "prefers-reduced-motion" {
+            return val == "no-preference"
+        }
+        if feat == "hover" || feat == "any-hover" {
+            return val == "hover"
+        }
+        if feat == "pointer" || feat == "any-pointer" {
+            return val == "fine"
+        }
+        if feat == "orientation" {
+            return val == "landscape"
+        }
+        return false
+    }
+    if inner.contains("<") || inner.contains(">") || inner.contains("=") {
+        return eval_media_range(inner, media)
+    }
+    if inner == "color" || inner == "hover" || inner == "pointer" {
+        return true
+    }
+    false
+}
+
+priv fn eval_media_factor(
+    toks: Vec<str>,
+    start: u64,
+    end: u64,
+    media: MediaContext,
+    depth: u32,
+) -> bool {
+    if depth > 16 || start >= end { return false }
+    if toks[start] == "not" {
+        return !eval_media_factor(toks, start + 1, end, media, depth + 1)
+    }
+    if end - start != 1 { return false }
+    let tok = toks[start]
+    if tok == "all" || tok == "screen" { return true }
+    if tok == "print" || tok == "speech" || tok == "tty" || tok == "tv" || tok == "braille" {
+        return false
+    }
+    if tok.starts_with("(") && tok.ends_with(")") && tok.len() >= 2 {
+        let iv: view str = tok[1..(tok.len() - 1)]
+        let inner = iv.to_owned().trim()
+        if inner.is_empty() { return false }
+        if inner.starts_with("(") || inner.starts_with("not ") || inner.starts_with("not(") {
+            let sub = tokenize_media(inner)
+            return eval_media_conjunction(sub, 0, sub.len(), media, depth + 1)
+        }
+        return eval_media_feature(inner, media)
+    }
+    false
+}
+
+priv fn eval_media_and_chain(
+    toks: Vec<str>,
+    start: u64,
+    end: u64,
+    media: MediaContext,
+    depth: u32,
+) -> bool {
+    if depth > 16 || start >= end { return false }
+    let seg_start = start
+    for i in start..end {
+        if toks[i] == "and" {
+            if !eval_media_factor(toks, seg_start, i, media, depth) { return false }
+            seg_start = i + 1
+        }
+    }
+    eval_media_factor(toks, seg_start, end, media, depth)
+}
+
+priv fn eval_media_conjunction(
+    toks: Vec<str>,
+    start: u64,
+    end: u64,
+    media: MediaContext,
+    depth: u32,
+) -> bool {
+    if depth > 16 || start >= end { return false }
+    let has_or = for i in start..end {
+        if toks[i] == "or" { break true }
+    } else {
+        false
+    }
+    if !has_or {
+        return eval_media_and_chain(toks, start, end, media, depth)
+    }
+    let seg_start = start
+    for i in start..end {
+        if toks[i] == "or" {
+            if eval_media_and_chain(toks, seg_start, i, media, depth) { return true }
+            seg_start = i + 1
+        }
+    }
+    eval_media_and_chain(toks, seg_start, end, media, depth)
+}
+
+priv fn eval_single_media_query(raw: str, media: MediaContext) -> bool {
+    let q = vixen.cap.to_ascii_lower(raw.trim())
+    if q.is_empty() { return false }
+    let toks = tokenize_media(q)
+    if toks.is_empty() { return false }
+    let negate = false
+    let start: u64 = 0
+    if toks[0] == "not" {
+        negate = true
+        start = 1
+    } else if toks[0] == "only" {
+        start = 1
+    }
+    if start >= toks.len() { return false }
+    let res = eval_media_conjunction(toks, start, toks.len(), media, 0)
+    if negate { !res } else { res }
+}
+
+/// Evaluate a CSS `@media` query list (comma OR, `and`, `not`, `min-width`, `max-width`, `prefers-color-scheme`, `screen`/`print`).
+pub fn eval_media_query(query: str, media: MediaContext) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return true }
+    let parts = split_top_level(trimmed, ',')
+    for part in parts {
+        if eval_single_media_query(part, media) { return true }
+    }
+    false
+}
+
 pub fn parse_stylesheet(css: str) -> Stylesheet {
+    parse_stylesheet_with_context(css, MediaContext {})
+}
+
+pub fn parse_stylesheet_with_context(css: str, media: MediaContext) -> Stylesheet {
     let cleaned = strip_css_comments(css)
     let rules: Vec<Rule> = []
     let n = cleaned.len()
@@ -436,12 +743,19 @@ pub fn parse_stylesheet(css: str) -> Stylesheet {
             if i < n && cleaned.byte(i) == '{' {
                 let block_start = i + 1
                 let close_pos = find_matching_delim(cleaned, i, '{', '}') ?? n
-                let unwrap = (header.starts_with("@media") && !header.contains("print"))
-                    || header.starts_with("@supports")
-                    || header.starts_with("@layer")
+                let unwrap = if header == "@media" {
+                    true
+                } else if header.starts_with("@media") && header.len() > 6
+                    && (is_ws(header.byte(6)) || header.byte(6) == '(')
+                {
+                    let qv: view str = header[6..]
+                    eval_media_query(qv.to_owned(), media)
+                } else {
+                    header.starts_with("@supports") || header.starts_with("@layer")
+                }
                 if unwrap && block_start < close_pos {
                     let inner_v: view str = cleaned[block_start..close_pos]
-                    let nested = parse_stylesheet(inner_v.to_owned())
+                    let nested = parse_stylesheet_with_context(inner_v.to_owned(), media)
                     rules.append_move(move nested.rules)
                 }
                 i = if close_pos < n { close_pos + 1 } else { n }
@@ -680,6 +994,7 @@ priv fn parse_nth_formula(raw: str) -> Option<NthFormula> {
 
 priv struct CompoundParsed {
     simple: SimpleSelector
+    pseudo_element: PseudoElement = .None
     next_i: u64
 }
 
@@ -692,6 +1007,7 @@ priv fn parse_compound_selector(s: str, start: u64, depth: u32) -> Option<Compou
     let classes: Vec<str> = []
     let attrs: Vec<AttrSelector> = []
     let pseudos: Vec<PseudoClass> = []
+    let pseudo_element: PseudoElement = .None
     let matched_any = false
 
     if i < n && s.byte(i) == '*' {
@@ -734,13 +1050,27 @@ priv fn parse_compound_selector(s: str, start: u64, depth: u32) -> Option<Compou
             i = close_pos + 1
             matched_any = true
         } else if ch == ':' {
-            if i + 1 < n && s.byte(i + 1) == ':' { return .None }
-            i += 1
+            let is_double = i + 1 < n && s.byte(i + 1) == ':'
+            i += if is_double { 2 } else { 1 }
             let ps = i
             while i < n && (is_ascii_alpha(s.byte(i)) || s.byte(i) == '-') { i += 1 }
             if i == ps { return .None }
             let pv: view str = s[ps..i]
             let pname = vixen.cap.to_ascii_lower(pv.to_owned())
+
+            if is_double {
+                if depth > 0 || pseudo_element != .None { return .None }
+                if i < n && s.byte(i) == '(' { return .None }
+                if pname == "before" {
+                    pseudo_element = .Before
+                } else if pname == "after" {
+                    pseudo_element = .After
+                } else {
+                    return .None
+                }
+                matched_any = true
+                break
+            }
 
             if i < n && s.byte(i) == '(' {
                 let .Some(close_pos) = find_matching_delim(s, i, '(', ')') else { return .None }
@@ -784,7 +1114,17 @@ priv fn parse_compound_selector(s: str, start: u64, depth: u32) -> Option<Compou
                     return .None
                 }
             } else {
-                if pname == "root" {
+                if pname == "before" {
+                    if depth > 0 || pseudo_element != .None { return .None }
+                    pseudo_element = .Before
+                    matched_any = true
+                    break
+                } else if pname == "after" {
+                    if depth > 0 || pseudo_element != .None { return .None }
+                    pseudo_element = .After
+                    matched_any = true
+                    break
+                } else if pname == "root" {
                     pseudos.push(.Root)
                 } else if pname == "first-child" {
                     pseudos.push(.FirstChild)
@@ -812,6 +1152,7 @@ priv fn parse_compound_selector(s: str, start: u64, depth: u32) -> Option<Compou
     if !matched_any { return .None }
     .Some(CompoundParsed {
         simple: SimpleSelector { tag, ids, classes, attrs, pseudos }
+        pseudo_element
         next_i: i
     })
 }
@@ -824,6 +1165,7 @@ priv fn parse_complex_selector(raw: str, depth: u32) -> Option<ComplexSelector> 
 
     let parts: Vec<SelectorPart> = []
     let pending: Option<Combinator> = .None
+    let pseudo_el: PseudoElement = .None
     let i: u64 = 0
 
     while i < n {
@@ -831,6 +1173,11 @@ priv fn parse_complex_selector(raw: str, depth: u32) -> Option<ComplexSelector> 
         let comb: Option<Combinator> = if parts.is_empty() { .None } else { pending }
         parts.push(SelectorPart { comb, simple: move parsed.simple })
         i = parsed.next_i
+        if parsed.pseudo_element != .None {
+            if i < n { return .None }
+            pseudo_el = parsed.pseudo_element
+            break
+        }
 
         let saw_ws = false
         while i < n && is_ws(s.byte(i)) {
@@ -864,8 +1211,12 @@ priv fn parse_complex_selector(raw: str, depth: u32) -> Option<ComplexSelector> 
     for p in parts {
         total = spec_add(total, compute_simple_specificity(p.simple))
     }
+    if pseudo_el != .None {
+        total.tag += 1
+    }
     .Some(ComplexSelector {
         parts
+        pseudo_element: pseudo_el
         spec_id: total.id
         spec_class: total.cls
         spec_tag: total.tag
@@ -1176,6 +1527,173 @@ priv fn compare_matched(a: MatchedRule, b: MatchedRule) -> Ordering {
     if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
 }
 
+priv fn pick_higher_matched(prev: Option<MatchedRule>, cand: MatchedRule) -> Option<MatchedRule> {
+    match prev {
+        .Some(p) => if compare_matched(cand, p) == .Greater { .Some(cand) } else { .Some(p) }
+        .None => .Some(cand)
+    }
+}
+
+priv fn media_from_palette(palette: Palette) -> MediaContext {
+    let lum: u32 = palette.bg.r.to_u32() + palette.bg.g.to_u32() + palette.bg.b.to_u32()
+    MediaContext {
+        viewport_width: 900.0
+        dark_mode: lum < 384
+    }
+}
+
+priv fn decode_css_quoted_into(s: str, start: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let n = s.len()
+    if start >= n { return .None }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' { return .None }
+    let i = start + 1
+    while i < n {
+        let ch = s.byte(i)
+        if ch == quote {
+            return .Some(i + 1)
+        }
+        if ch == '\\' && i + 1 < n {
+            i += 1
+            let next = s.byte(i)
+            if hex_digit(ascii_lower_byte(next)) is .Some(d0) {
+                let cp: u32 = d0.to_u32()
+                let digits: u32 = 1
+                i += 1
+                while i < n && digits < 6 {
+                    if hex_digit(ascii_lower_byte(s.byte(i))) is .Some(d) {
+                        cp = cp * 16 + d.to_u32()
+                        digits += 1
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if i < n && is_ws(s.byte(i)) {
+                    i += 1
+                }
+                let safe_cp: u32 = if cp == 0 { 0xFFFD } else { cp }
+                out.push_str(std.text.from_scalar(safe_cp))
+            } else {
+                out.push_byte(next)
+                i += 1
+            }
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn parse_content_value(val: str, el: vixen.dom.ElementData) -> ContentValue {
+    let s = val.trim()
+    if s.is_empty() { return .Invalid }
+    let lw = vixen.cap.to_ascii_lower(s)
+    if lw == "none" || lw == "normal" { return .NoneVal }
+
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let got_any = false
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let ch = s.byte(i)
+        if ch == '"' || ch == '\'' {
+            let .Some(next_i) = decode_css_quoted_into(s, i, mut out) else { return .Invalid }
+            i = next_i
+            got_any = true
+        } else if ch == '/' {
+            if got_any { break }
+            return .Invalid
+        } else {
+            let w_start = i
+            while i < n && !is_ws(s.byte(i)) && s.byte(i) != '"' && s.byte(i) != '\'' && s.byte(i) != '(' {
+                i += 1
+            }
+            let wv: view str = s[w_start..i]
+            let word = vixen.cap.to_ascii_lower(wv.to_owned())
+            if i < n && s.byte(i) == '(' {
+                let .Some(close_pos) = find_matching_delim(s, i, '(', ')') else { return .Invalid }
+                if word == "attr" {
+                    let av: view str = s[(i + 1)..close_pos]
+                    let attr_name = vixen.cap.to_ascii_lower(av.to_owned().trim())
+                    if attr_name.is_empty() { return .Invalid }
+                    if el.attr(attr_name) is .Some(attr_val) {
+                        out.push_str(attr_val)
+                    }
+                    got_any = true
+                } else {
+                    return .Invalid
+                }
+                i = close_pos + 1
+            } else if word == "open-quote" || word == "close-quote" {
+                out.push_byte('"')
+                got_any = true
+            } else if word == "no-open-quote" || word == "no-close-quote" {
+                got_any = true
+            } else {
+                return .Invalid
+            }
+        }
+    }
+    if got_any { .Text(out.to_str() ?? "") } else { .Invalid }
+}
+
+priv fn resolve_pseudo_content(
+    matched: Vec<MatchedRule>,
+    sheets: Vec<Stylesheet>,
+    base_vars: Map<str, str>,
+    el: vixen.dom.ElementData,
+) -> Option<str> {
+    if matched.is_empty() { return .None }
+    let vars = base_vars.clone()
+    for mr in matched {
+        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+            if !d.important && d.property.starts_with("--") {
+                vars.insert(d.property.clone(), d.value.clone())
+            }
+        }
+    }
+    for mr in matched {
+        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+            if d.important && d.property.starts_with("--") {
+                vars.insert(d.property.clone(), d.value.clone())
+            }
+        }
+    }
+
+    let out: Option<str> = .None
+    for mr in matched {
+        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+            if !d.important && d.property == "content" {
+                if resolve_vars(d.value, vars) is .Some(resolved) {
+                    match parse_content_value(resolved, el) {
+                        .Text(s) => { out = .Some(move s) }
+                        .NoneVal => { out = .None }
+                        .Invalid => {}
+                    }
+                }
+            }
+        }
+    }
+    for mr in matched {
+        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+            if d.important && d.property == "content" {
+                if resolve_vars(d.value, vars) is .Some(resolved) {
+                    match parse_content_value(resolved, el) {
+                        .Text(s) => { out = .Some(move s) }
+                        .NoneVal => { out = .None }
+                        .Invalid => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Resolve UA + inline `<style>` + inline `style=""` cascade for every node in `dom`.
 pub fn resolve_styles(dom: vixen.dom.Arena, palette: Palette) -> Tree {
     resolve_styles_with_sheets(dom, [], palette)
@@ -1187,13 +1705,23 @@ pub fn resolve_styles_with_sheets(
     external_sheets: Vec<str>,
     palette: Palette,
 ) -> Tree {
+    resolve_styles_with_context(dom, external_sheets, palette, media_from_palette(palette))
+}
+
+/// Resolve UA + external stylesheets + inline `<style>` + inline `style=""` cascade with an explicit `MediaContext`.
+pub fn resolve_styles_with_context(
+    dom: vixen.dom.Arena,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+) -> Tree {
     let sheets: Vec<Stylesheet> = []
     for raw in external_sheets {
-        sheets.push(parse_stylesheet(raw))
+        sheets.push(parse_stylesheet_with_context(raw, media))
     }
     let inline_sheets = dom.inline_stylesheets()
     for raw in inline_sheets {
-        sheets.push(parse_stylesheet(raw))
+        sheets.push(parse_stylesheet_with_context(raw, media))
     }
 
     let styles: Vec<ComputedStyle> = Vec.with_capacity(dom.len())
@@ -1228,10 +1756,14 @@ pub fn resolve_styles_with_sheets(
                 apply_ua_defaults(el.tag, mut st, palette)
 
                 let matched: Vec<MatchedRule> = []
+                let matched_before: Vec<MatchedRule> = []
+                let matched_after: Vec<MatchedRule> = []
                 let order: u64 = 0
                 for si in 0..sheets.len() {
                     for ri in 0..sheets[si].rules.len() {
-                        let best: Option<MatchedRule> = .None
+                        let best_el: Option<MatchedRule> = .None
+                        let best_before: Option<MatchedRule> = .None
+                        let best_after: Option<MatchedRule> = .None
                         for sel in sheets[si].rules[ri].selectors {
                             if selector_matches(dom, id, sel) {
                                 let cand = MatchedRule {
@@ -1242,21 +1774,22 @@ pub fn resolve_styles_with_sheets(
                                     sheet_idx: si
                                     rule_idx: ri
                                 }
-                                best = match best {
-                                    .Some(prev) => {
-                                        if compare_matched(cand, prev) == .Greater { .Some(cand) } else { .Some(prev) }
-                                    }
-                                    .None => .Some(cand)
+                                match sel.pseudo_element {
+                                    .None => { best_el = pick_higher_matched(best_el, cand) }
+                                    .Before => { best_before = pick_higher_matched(best_before, cand) }
+                                    .After => { best_after = pick_higher_matched(best_after, cand) }
                                 }
                             }
                             order += 1
                         }
-                        if best is .Some(mr) {
-                            matched.push(mr)
-                        }
+                        if best_el is .Some(mr) { matched.push(mr) }
+                        if best_before is .Some(mr) { matched_before.push(mr) }
+                        if best_after is .Some(mr) { matched_after.push(mr) }
                     }
                 }
                 matched.sort_by { a, b => compare_matched(a, b) }
+                matched_before.sort_by { a, b => compare_matched(a, b) }
+                matched_after.sort_by { a, b => compare_matched(a, b) }
 
                 let inline_decls: Vec<Declaration> = match el.attr("style") {
                     .Some(inline_css) => parse_declarations(inline_css)
@@ -1295,6 +1828,9 @@ pub fn resolve_styles_with_sheets(
                     parent_font: parent_style.font_size
                     root_font
                     parent_color: parent_style.color
+                    parent_text_transform: parent_style.text_transform
+                    parent_visibility_hidden: parent_style.visibility_hidden
+                    viewport_width: media.viewport_width
                 }
                 for mr in matched {
                     for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
@@ -1320,6 +1856,9 @@ pub fn resolve_styles_with_sheets(
                         apply_decl_with_vars(d, el_vars, mut st, mut ctx)
                     }
                 }
+
+                st.before_content = resolve_pseudo_content(matched_before, sheets, el_vars, el)
+                st.after_content = resolve_pseudo_content(matched_after, sheets, el_vars, el)
 
                 if ctx.bg_current { st.background = .Some(st.color) }
                 if ctx.border_current { st.border_color = .Some(st.color) }
@@ -1469,7 +2008,60 @@ priv fn apply_ua_defaults(tag: str, mut st: ComputedStyle, palette: Palette) {
     }
 }
 
-priv fn count_grid_tracks(raw: str) -> u32 {
+priv fn track_min_width(tok: str, parent_font: f32, root_font: f32) -> Option<f32> {
+    let t = tok.trim()
+    let tl = vixen.cap.to_ascii_lower(t)
+    if tl.starts_with("minmax(") && tl.ends_with(")") {
+        let iv: view str = t[7..(t.len() - 1)]
+        let args = split_top_level(iv.to_owned(), ',')
+        if !args.is_empty() {
+            if parse_length(args[0], parent_font, root_font) is .Some(w) {
+                if w > 0.0 { return .Some(w) }
+            }
+            if args.len() >= 2 {
+                if parse_length(args[1], parent_font, root_font) is .Some(w) {
+                    if w > 0.0 { return .Some(w) }
+                }
+            }
+        }
+        return .None
+    }
+    if parse_length(t, parent_font, root_font) is .Some(w) {
+        if w > 0.0 { return .Some(w) }
+    }
+    .None
+}
+
+priv fn estimate_auto_repeat_tracks(
+    track_list: str,
+    unit_tracks: u32,
+    viewport_width: f32,
+    parent_font: f32,
+    root_font: f32,
+) -> u32 {
+    if viewport_width <= 0.0 { return unit_tracks }
+    let toks = split_ws_top_level(track_list)
+    let total_min: f32 = 0.0
+    let all_measured = true
+    let saw_track = false
+    for tok in toks {
+        let t = tok.trim()
+        if t.is_empty() || (t.starts_with("[") && t.ends_with("]")) { continue }
+        saw_track = true
+        if track_min_width(t, parent_font, root_font) is .Some(w) {
+            total_min += w
+        } else {
+            all_measured = false
+        }
+    }
+    if saw_track && all_measured && total_min > 0.0 {
+        let reps = std.num.clamp((viewport_width / total_min).to_u64(), 1, 64).to_u32()
+        return reps * unit_tracks
+    }
+    unit_tracks
+}
+
+priv fn count_grid_tracks(raw: str, viewport_width: f32, parent_font: f32, root_font: f32) -> u32 {
     let lw = vixen.cap.to_ascii_lower(raw.trim())
     if lw.is_empty() || lw == "none" { return 0 }
     let toks = split_ws_top_level(raw)
@@ -1484,7 +2076,7 @@ priv fn count_grid_tracks(raw: str) -> u32 {
             let args = split_top_level(inner_v.to_owned(), ',')
             if args.len() >= 2 {
                 let rep_s = vixen.cap.to_ascii_lower(args[0].trim())
-                let inner_tracks = count_grid_tracks(args[1])
+                let inner_tracks = count_grid_tracks(args[1], viewport_width, parent_font, root_font)
                 let unit_tracks = if inner_tracks > 0 { inner_tracks } else { 1 }
                 if (try std.num.parse_u64(rep_s)).ok() is .Some(rep) {
                     if rep > 0 {
@@ -1492,7 +2084,13 @@ priv fn count_grid_tracks(raw: str) -> u32 {
                         count += capped * unit_tracks
                     }
                 } else if rep_s == "auto-fill" || rep_s == "auto-fit" {
-                    count += unit_tracks
+                    count += estimate_auto_repeat_tracks(
+                        args[1],
+                        unit_tracks,
+                        viewport_width,
+                        parent_font,
+                        root_font,
+                    )
                 }
             }
         } else {
@@ -1500,6 +2098,54 @@ priv fn count_grid_tracks(raw: str) -> u32 {
         }
     }
     count
+}
+
+priv fn parse_overflow(tok: str) -> Option<Overflow> {
+    if tok == "visible" { return .Some(.Visible) }
+    if tok == "hidden" || tok == "clip" { return .Some(.Hidden) }
+    if tok == "scroll" { return .Some(.Scroll) }
+    if tok == "auto" || tok == "overlay" { return .Some(.Auto) }
+    .None
+}
+
+priv fn parse_inset_token(tok: str, parent_font: f32, root_font: f32) -> Option<Option<f32>> {
+    if vixen.cap.to_ascii_lower(tok.trim()) == "auto" {
+        return .Some(.None)
+    }
+    if parse_length(tok, parent_font, root_font) is .Some(px) {
+        return .Some(.Some(px))
+    }
+    .None
+}
+
+priv fn apply_inset(val: str, parent_font: f32, root_font: f32, mut st: ComputedStyle) {
+    let toks = split_ws_top_level(val)
+    let vals: Vec<Option<f32>> = []
+    for t in toks {
+        let .Some(parsed) = parse_inset_token(t, parent_font, root_font) else { return }
+        vals.push(parsed)
+    }
+    if vals.len() == 1 {
+        st.top = vals[0]
+        st.right = vals[0]
+        st.bottom = vals[0]
+        st.left = vals[0]
+    } else if vals.len() == 2 {
+        st.top = vals[0]
+        st.right = vals[1]
+        st.bottom = vals[0]
+        st.left = vals[1]
+    } else if vals.len() == 3 {
+        st.top = vals[0]
+        st.right = vals[1]
+        st.bottom = vals[2]
+        st.left = vals[1]
+    } else if vals.len() >= 4 {
+        st.top = vals[0]
+        st.right = vals[1]
+        st.bottom = vals[2]
+        st.left = vals[3]
+    }
 }
 
 priv fn parse_numeric_value(raw: str, parent_font: f32, root_font: f32) -> Option<f32> {
@@ -1608,7 +2254,63 @@ priv fn apply_declaration_resolved(
             st.align_items = .Stretch
         }
     } else if prop == "grid-template-columns" {
-        st.grid_columns = count_grid_tracks(val)
+        st.grid_columns = count_grid_tracks(val, ctx.viewport_width, pf, rf)
+    } else if prop == "position" {
+        if lw == "static" { st.position = .Static }
+        else if lw == "relative" { st.position = .Relative }
+        else if lw == "absolute" { st.position = .Absolute }
+        else if lw == "fixed" { st.position = .Fixed }
+        else if lw == "sticky" { st.position = .Sticky }
+    } else if prop == "top" {
+        if lw == "auto" { st.top = .None }
+        else if parse_length(val, pf, rf) is .Some(px) { st.top = .Some(px) }
+    } else if prop == "right" {
+        if lw == "auto" { st.right = .None }
+        else if parse_length(val, pf, rf) is .Some(px) { st.right = .Some(px) }
+    } else if prop == "bottom" {
+        if lw == "auto" { st.bottom = .None }
+        else if parse_length(val, pf, rf) is .Some(px) { st.bottom = .Some(px) }
+    } else if prop == "left" {
+        if lw == "auto" { st.left = .None }
+        else if parse_length(val, pf, rf) is .Some(px) { st.left = .Some(px) }
+    } else if prop == "inset" {
+        apply_inset(val, pf, rf, mut st)
+    } else if prop == "z-index" {
+        if lw == "auto" {
+            st.z_index = 0
+        } else if parse_signed_i64(lw) is .Some(z) {
+            st.z_index = std.num.clamp(z, -2147483648, 2147483647).to_i32()
+        }
+    } else if prop == "float" {
+        if lw == "none" { st.float_mode = .None }
+        else if lw == "left" || lw == "inline-start" { st.float_mode = .Left }
+        else if lw == "right" || lw == "inline-end" { st.float_mode = .Right }
+    } else if prop == "overflow" {
+        let toks = split_ws_top_level(lw)
+        if toks.len() == 1 {
+            if parse_overflow(toks[0]) is .Some(ov) { st.overflow = ov }
+        } else if toks.len() >= 2 {
+            if parse_overflow(toks[0]) is .Some(ov0) {
+                if parse_overflow(toks[1]) is .Some(ov1) {
+                    st.overflow = if ov0 == .Visible { ov1 } else { ov0 }
+                }
+            }
+        }
+    } else if prop == "overflow-x" || prop == "overflow-y" {
+        if parse_overflow(lw) is .Some(ov) { st.overflow = ov }
+    } else if prop == "box-sizing" {
+        if lw == "content-box" { st.box_sizing = .ContentBox }
+        else if lw == "border-box" { st.box_sizing = .BorderBox }
+    } else if prop == "visibility" {
+        if lw == "hidden" || lw == "collapse" { st.visibility_hidden = true }
+        else if lw == "visible" { st.visibility_hidden = false }
+        else if lw == "inherit" { st.visibility_hidden = ctx.parent_visibility_hidden }
+    } else if prop == "text-transform" {
+        if lw == "none" { st.text_transform = .None }
+        else if lw == "uppercase" { st.text_transform = .Uppercase }
+        else if lw == "lowercase" { st.text_transform = .Lowercase }
+        else if lw == "capitalize" { st.text_transform = .Capitalize }
+        else if lw == "inherit" { st.text_transform = ctx.parent_text_transform }
     } else if prop == "color" {
         if lw == "currentcolor" || lw == "inherit" {
             st.color = ctx.parent_color
@@ -1669,8 +2371,8 @@ priv fn apply_declaration_resolved(
     } else if prop == "font-family" {
         if lw.contains("mono") { st.monospace = true }
     } else if prop == "white-space" {
-        if lw == "pre" || lw == "pre-wrap" { st.preserve_ws = true }
-        else if lw == "normal" { st.preserve_ws = false }
+        if lw == "pre" || lw == "pre-wrap" || lw == "break-spaces" { st.preserve_ws = true }
+        else if lw == "normal" || lw == "nowrap" || lw == "pre-line" { st.preserve_ws = false }
     } else if prop == "text-decoration" {
         if lw.contains("none") { st.underline = false }
         else if lw.contains("underline") { st.underline = true }
@@ -1682,13 +2384,19 @@ priv fn apply_declaration_resolved(
         if parse_numeric_value(lw, pf, rf) is .Some(mult) {
             st.line_height = std.num.clamp(mult, 1.0, 3.0)
         }
-    } else if prop == "gap" || prop == "column-gap" || prop == "row-gap" {
-        if parse_length(val, pf, rf) is .Some(px) {
-            st.gap = px
+    } else if prop == "gap" || prop == "column-gap" || prop == "row-gap"
+        || prop == "grid-gap" || prop == "grid-column-gap" || prop == "grid-row-gap"
+    {
+        if lw == "normal" {
+            st.gap = 0.0
+        } else if parse_length(val, pf, rf) is .Some(px) {
+            if px >= 0.0 { st.gap = px }
         } else {
             let toks = split_ws_top_level(val)
             if !toks.is_empty() {
-                if parse_length(toks[0], pf, rf) is .Some(px) { st.gap = px }
+                if parse_length(toks[0], pf, rf) is .Some(px) {
+                    if px >= 0.0 { st.gap = px }
+                }
             }
         }
     } else if prop == "width" {

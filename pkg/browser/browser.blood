@@ -26,6 +26,8 @@ pub struct TabState {
     pub raw_html: str
     pub external_sheets: Vec<str> = []
     pub doc: vixen.layout.DisplayDoc
+    pub display_list: vixen.paint.DisplayList
+    pub forms: Vec<vixen.storage.FormInfo> = []
     pub metrics: PageMetrics
     pub history: Vec<vixen.cap.Url>
     pub history_index: u64 = 0
@@ -50,6 +52,8 @@ pub struct Bookmark {
 
 pub struct PipelineResult {
     pub doc: vixen.layout.DisplayDoc
+    pub display_list: vixen.paint.DisplayList
+    pub forms: Vec<vixen.storage.FormInfo> = []
     pub metrics: PageMetrics
 }
 
@@ -62,6 +66,8 @@ pub struct State {
     pub viewport_width: f32 = 860.0
     pub bookmarks: Vec<Bookmark>
     pub policy: vixen.cap.PermissionPolicy
+    pub cookies: vixen.storage.CookieJar = vixen.storage.CookieJar.new()
+    pub origin_storage: Map<str, Map<str, str>> = Map.new()
     pub find_query: str = ""
     pub find_open: bool = false
     pub inspector_open: bool = false
@@ -71,6 +77,7 @@ pub fn default_bookmarks() -> Vec<Bookmark> {
     [
         Bookmark { title: "Welcome", url: "vixen://welcome" }
         Bookmark { title: "Conformance", url: "vixen://conformance" }
+        Bookmark { title: "WebIDL", url: "vixen://webidl" }
         Bookmark { title: "Blood Arch", url: "vixen://blood" }
         Bookmark { title: "JS Demo", url: "vixen://script-demo" }
         Bookmark { title: "About", url: "vixen://about" }
@@ -80,19 +87,31 @@ pub fn default_bookmarks() -> Vec<Bookmark> {
 
 pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
     let policy = vixen.cap.PermissionPolicy.reading_default()
+    let origin_storage: Map<str, Map<str, str>> = Map.new()
     let welcome_url = (try vixen.cap.Url.parse("vixen://welcome")).ok() ?? vixen.cap.Url {
         scheme: "vixen"
         host: "welcome"
         path: "/"
     }
     let welcome_html = builtin_page(welcome_url) ?? ""
-    let built = run_pipeline(welcome_url, welcome_html, viewport_width, dark_mode, mut policy, 0)
+    let built = run_pipeline_with_sheets(
+        welcome_url,
+        welcome_html,
+        [],
+        viewport_width,
+        dark_mode,
+        mut policy,
+        mut origin_storage,
+        0,
+    )
     let tab = TabState {
         id: TabId { raw: 1 }
         url: welcome_url.clone()
         title: built.doc.title.clone()
         raw_html: move welcome_html
         doc: move built.doc
+        display_list: move built.display_list
+        forms: move built.forms
         metrics: move built.metrics
         history: [move welcome_url]
     }
@@ -102,6 +121,7 @@ pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
         dark_mode
         bookmarks: default_bookmarks()
         policy
+        origin_storage
     }
 }
 
@@ -118,13 +138,24 @@ pub fn State.new_tab(mut s: State) -> TabId {
         path: "/"
     }
     let html = builtin_page(url) ?? ""
-    let built = run_pipeline(url, html, s.viewport_width, s.dark_mode, mut s.policy, 0)
+    let built = run_pipeline_with_sheets(
+        url,
+        html,
+        [],
+        s.viewport_width,
+        s.dark_mode,
+        mut s.policy,
+        mut s.origin_storage,
+        0,
+    )
     s.tabs.push(TabState {
         id
         url: url.clone()
         title: built.doc.title.clone()
         raw_html: move html
         doc: move built.doc
+        display_list: move built.display_list
+        forms: move built.forms
         metrics: move built.metrics
         history: [move url]
     })
@@ -177,9 +208,20 @@ pub fn State.relayout_active(mut s: State) {
     let html = s.tabs[idx].raw_html.clone()
     let sheets = s.tabs[idx].external_sheets.clone()
     let load_ms = s.tabs[idx].metrics.load_ms
-    let built = run_pipeline_with_sheets(url, html, sheets, s.viewport_width, s.dark_mode, mut s.policy, load_ms)
+    let built = run_pipeline_with_sheets(
+        url,
+        html,
+        sheets,
+        s.viewport_width,
+        s.dark_mode,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+    )
     s.tabs[idx].title = built.doc.title.clone()
     s.tabs[idx].doc = move built.doc
+    s.tabs[idx].display_list = move built.display_list
+    s.tabs[idx].forms = move built.forms
     s.tabs[idx].metrics = move built.metrics
 }
 
@@ -201,13 +243,24 @@ pub fn State.commit_page_with_sheets(
     push_history: bool,
     load_ms: u64,
 ) {
-    let built = run_pipeline_with_sheets(url, html, external_sheets, s.viewport_width, s.dark_mode, mut s.policy, load_ms)
+    let built = run_pipeline_with_sheets(
+        url,
+        html,
+        external_sheets,
+        s.viewport_width,
+        s.dark_mode,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+    )
     let idx = s.active_tab
     s.tabs[idx].title = built.doc.title.clone()
     s.tabs[idx].url = url.clone()
     s.tabs[idx].raw_html = move html
     s.tabs[idx].external_sheets = move external_sheets
     s.tabs[idx].doc = move built.doc
+    s.tabs[idx].display_list = move built.display_list
+    s.tabs[idx].forms = move built.forms
     s.tabs[idx].metrics = move built.metrics
     s.tabs[idx].loading = false
     s.tabs[idx].error = .None
@@ -372,7 +425,31 @@ pub fn State.navigate(
     s.commit_page_with_sheets(resp.final_url, move resp.body, move external_sheets, push_history, elapsed)
 }
 
-/// Execute the full pure page pipeline: `HTML -> Arena -> Vm -> Tree -> DisplayDoc`.
+/// Build and submit an HTML `<form>` on the active tab (`GET` navigates to the resolved query URL).
+pub fn State.submit_form(
+    mut s: State,
+    form_index: u64,
+    overrides: Map<str, str>,
+) -> () needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let idx = s.active_tab
+    if form_index >= s.tabs[idx].forms.len() {
+        fail vixen.cap.Error.InvalidUrl("form index $form_index out of range")
+    }
+    let form = s.tabs[idx].forms[form_index].clone()
+    let base_url = s.tabs[idx].url.clone()
+    let sub = try {
+        vixen.storage.build_submission(form, base_url, overrides)?
+    } catch {
+        e => fail vixen.cap.Error.InvalidUrl(e.message())
+    }
+    if sub.method == "GET" {
+        s.navigate(sub.url.to_string(), true)?
+        return
+    }
+    fail vixen.cap.Error.Network("HTTP POST form submission to ${sub.url.to_string()} is not supported by read-only Net")
+}
+
+/// Execute the full pure page pipeline: `HTML -> Arena -> Vm -> Tree -> DisplayDoc -> DisplayList`.
 pub fn run_pipeline(
     url: vixen.cap.Url,
     html: str,
@@ -381,10 +458,11 @@ pub fn run_pipeline(
     mut policy: vixen.cap.PermissionPolicy,
     load_ms: u64,
 ) -> PipelineResult {
-    run_pipeline_with_sheets(url, html, [], viewport_width, dark_mode, mut policy, load_ms)
+    let storage: Map<str, Map<str, str>> = Map.new()
+    run_pipeline_with_sheets(url, html, [], viewport_width, dark_mode, mut policy, mut storage, load_ms)
 }
 
-/// Execute the full pure page pipeline with fetched external CSS stylesheets.
+/// Execute the full pure page pipeline with fetched external CSS stylesheets and origin `localStorage`.
 pub fn run_pipeline_with_sheets(
     url: vixen.cap.Url,
     html: str,
@@ -392,22 +470,41 @@ pub fn run_pipeline_with_sheets(
     viewport_width: f32,
     dark_mode: bool,
     mut policy: vixen.cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
     load_ms: u64,
 ) -> PipelineResult {
     let dom = vixen.dom.parse_html(html)
+    let origin = url.origin()
 
     let js_report = if !dom.inline_scripts().is_empty()
-        && policy.check(url.origin(), .Scripting, load_ms) == .Allow
+        && policy.check(origin, .Scripting, load_ms) == .Allow
     {
         let vm = vixen.js.Vm.new()
-        vm.run_document_scripts(mut dom)
+        let allow_storage = policy.check(origin, .LocalStorage, load_ms) == .Allow
+        if allow_storage {
+            if origin_storage.lookup(origin) is .Some(saved) {
+                vm.storage = move saved
+            }
+        }
+        let report = vm.run_document_scripts(mut dom)
+        if allow_storage {
+            if vm.storage.is_empty() {
+                let _ = origin_storage.remove(origin)
+            } else {
+                origin_storage.insert(origin.clone(), move vm.storage)
+            }
+        }
+        report
     } else {
         vixen.js.Report {}
     }
 
     let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
-    let styles = vixen.style.resolve_styles_with_sheets(dom, external_sheets, palette)
+    let media = vixen.style.MediaContext { viewport_width, dark_mode }
+    let styles = vixen.style.resolve_styles_with_context(dom, external_sheets, palette, media)
     let doc = vixen.layout.build_display_doc(dom, styles, url, viewport_width)
+    let display_list = vixen.paint.build_display_list(doc, palette)
+    let forms = vixen.storage.extract_forms(dom)
 
     let metrics = PageMetrics {
         dom_nodes: doc.dom_nodes
@@ -423,5 +520,5 @@ pub fn run_pipeline_with_sheets(
         load_ms
     }
 
-    PipelineResult { doc, metrics }
+    PipelineResult { doc, display_list, forms, metrics }
 }
