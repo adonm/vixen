@@ -1,6 +1,7 @@
 namespace vixen.font
 
 const INITIAL_FACE_SLOTS: u64 = 16
+const MAX_SHAPE_CACHE_ENTRIES: u64 = 4096
 
 const SLOT_REGULAR: u8 = 0u8
 const SLOT_MEDIUM: u8 = 1u8
@@ -20,24 +21,52 @@ priv struct RawShapedGlyph {
 
 priv fn font_set_init() -> FaceSet {
     let faces: Vec<Option<Font>> = Vec.with_capacity(INITIAL_FACE_SLOTS)
+    let slot_aliases: Vec<Option<u8>> = Vec.with_capacity(INITIAL_FACE_SLOTS)
     for _ in 0..INITIAL_FACE_SLOTS {
         faces.push(.None)
+        slot_aliases.push(.None)
     }
-    FaceSet { loaded_count: 0u32, faces }
+    FaceSet { loaded_count: 0u32, generation: 0u64, faces, slot_aliases }
 }
 
-priv fn font_set_put_face(mut fs: FaceSet, slot: u8, font: Font) {
-    let idx = slot.to_u64()
+priv fn ensure_slot_capacity(mut fs: FaceSet, idx: u64) {
     if fs.faces.len() <= idx {
         fs.faces.reserve(idx + 1 - fs.faces.len())
         while fs.faces.len() <= idx {
             fs.faces.push(.None)
         }
     }
+    if fs.slot_aliases.len() <= idx {
+        fs.slot_aliases.reserve(idx + 1 - fs.slot_aliases.len())
+        while fs.slot_aliases.len() <= idx {
+            fs.slot_aliases.push(.None)
+        }
+    }
+}
+
+priv fn font_set_put_face(mut fs: FaceSet, slot: u8, move font: Font) {
+    let idx = slot.to_u64()
+    ensure_slot_capacity(mut fs, idx)
     if fs.faces[idx].is_none() {
         fs.loaded_count += 1u32
     }
-    fs.faces[idx] = .Some(font.clone())
+    fs.slot_aliases[idx] = .None
+    fs.faces[idx] = .Some(move font)
+    fs.generation += 1u64
+}
+
+priv fn font_set_alias_slot(mut fs: FaceSet, slot: u8, target: u8) {
+    if slot == target { return }
+    let idx = slot.to_u64()
+    ensure_slot_capacity(mut fs, idx)
+    if fs.faces[idx].is_some() {
+        fs.faces[idx] = .None
+        if fs.loaded_count > 0u32 {
+            fs.loaded_count -= 1u32
+        }
+    }
+    fs.slot_aliases[idx] = .Some(target)
+    fs.generation += 1u64
 }
 
 priv fn font_set_has_slot(fs: FaceSet, slot: u8) -> bool {
@@ -45,9 +74,21 @@ priv fn font_set_has_slot(fs: FaceSet, slot: u8) -> bool {
     idx < fs.faces.len() && fs.faces[idx].is_some()
 }
 
-/// Resolve requested slot to a loaded face slot via typographic fallback chain.
+priv fn font_set_slot_occupied(fs: FaceSet, slot: u8) -> bool {
+    let idx = slot.to_u64()
+    if idx < fs.faces.len() && fs.faces[idx].is_some() { return true }
+    idx < fs.slot_aliases.len() && fs.slot_aliases[idx].is_some()
+}
+
+/// Resolve requested slot to a loaded face slot via alias and typographic fallback chain.
 priv fn font_set_resolve_slot(fs: FaceSet, slot: u8) -> Option<u8> {
     if font_set_has_slot(fs, slot) { return .Some(slot) }
+    let idx = slot.to_u64()
+    if idx < fs.slot_aliases.len() {
+        if fs.slot_aliases[idx] is .Some(target) {
+            if font_set_has_slot(fs, target) { return .Some(target) }
+        }
+    }
 
     if slot == SLOT_TABULAR_MONO {
         if font_set_has_slot(fs, SLOT_MONO) { return .Some(SLOT_MONO) }
@@ -69,8 +110,12 @@ priv fn font_set_resolve_slot(fs: FaceSet, slot: u8) -> Option<u8> {
     .None
 }
 
+priv fn effective_size_pt(size_pt: f32) -> f32 {
+    if std.f32.is_finite(size_pt) && size_pt > 0.0 { size_pt } else { 16.0 }
+}
+
 priv fn font_set_metrics(fs: FaceSet, slot: u8, size_pt: f32) -> Metrics {
-    let pt = if std.f32.is_finite(size_pt) && size_pt > 0.0 { size_pt } else { 16.0 }
+    let pt = effective_size_pt(size_pt)
     if font_set_resolve_slot(fs, slot) is .Some(resolved) {
         if fs.faces[resolved.to_u64()] is .Some(face) && face.units_per_em > 0u16 {
             let scale = pt / face.units_per_em.to_f32()
@@ -102,6 +147,23 @@ priv fn font_set_metrics(fs: FaceSet, slot: u8, size_pt: f32) -> Metrics {
         cap_height: pt * 0.72
         line_height: pt * 1.15
     }
+}
+
+priv fn font_set_char_advance(fs: FaceSet, slot: u8, cp: u32, size_pt: f32) -> f32 {
+    let pt = effective_size_pt(size_pt)
+    let .Some(primary_slot) = font_set_resolve_slot(fs, slot) else {
+        return pt * 0.52
+    }
+    let mapped = lookup_codepoint_with_fallback(fs, primary_slot, cp)
+    let gid = mapped.0
+    let chosen_slot = mapped.1
+    if chosen_slot.to_u64() < fs.faces.len() {
+        if fs.faces[chosen_slot.to_u64()] is .Some(face) && face.units_per_em > 0u16 {
+            let adv = font_advance_width(face, gid).to_f32()
+            return adv * (pt / face.units_per_em.to_f32())
+        }
+    }
+    pt * 0.52
 }
 
 priv fn utf8_byte_len(cp: u32) -> u32 {
@@ -153,6 +215,23 @@ priv fn script_bucket(cp: u32) -> u32 {
     } else {
         s
     }
+}
+
+priv fn shape_headless_fallback(slot: u8, text: str, pt: f32) -> Vec<ShapedGlyph> {
+    let out: Vec<ShapedGlyph> = Vec.with_capacity(text.len())
+    let adv = pt * 0.52
+    let byte_off: u32 = 0u32
+    for cp in text.chars() {
+        out.push(ShapedGlyph {
+            gid: 0u16
+            x_advance: adv
+            byte_offset: byte_off
+            codepoint: cp
+            face_slot: slot
+        })
+        byte_off += utf8_byte_len(cp)
+    }
+    out
 }
 
 priv fn shape_run_fallback(
@@ -217,6 +296,68 @@ priv fn shape_run_fallback(
     }
 }
 
+priv fn emit_fibrin_buffer_ascii(
+    buf: shape.Buffer,
+    text: str,
+    run_slot: u8,
+    scale: f32,
+    mut out: Vec<ShapedGlyph>,
+) {
+    let tlen = text.len()
+    let count = std.num.min(buf.info.len(), buf.pos.len())
+    out.reserve(count)
+    for i in 0..count {
+        let info = buf.info[i]
+        let pos = buf.pos[i]
+        let cluster = info.cluster
+        let cp: u32 = if cluster.to_u64() < tlen {
+            text.byte(cluster.to_u64()).to_u32()
+        } else {
+            0u32
+        }
+        out.push(ShapedGlyph {
+            gid: info.code.to_u16()
+            x_advance: pos.x_advance.to_f32() * scale
+            x_offset: pos.x_offset.to_f32() * scale
+            y_offset: pos.y_offset.to_f32() * scale
+            byte_offset: cluster
+            codepoint: cp
+            face_slot: run_slot
+        })
+    }
+}
+
+priv fn emit_fibrin_buffer_utf8(
+    buf: shape.Buffer,
+    text: str,
+    run_slot: u8,
+    scale: f32,
+    mut out: Vec<ShapedGlyph>,
+) {
+    let tlen = text.len()
+    let count = std.num.min(buf.info.len(), buf.pos.len())
+    out.reserve(count)
+    for i in 0..count {
+        let info = buf.info[i]
+        let pos = buf.pos[i]
+        let cluster = info.cluster
+        let cp: u32 = if cluster.to_u64() < tlen {
+            std.text.decode_char(text, cluster.to_u64()).c
+        } else {
+            0u32
+        }
+        out.push(ShapedGlyph {
+            gid: info.code.to_u16()
+            x_advance: pos.x_advance.to_f32() * scale
+            x_offset: pos.x_offset.to_f32() * scale
+            y_offset: pos.y_offset.to_f32() * scale
+            byte_offset: cluster
+            codepoint: cp
+            face_slot: run_slot
+        })
+    }
+}
+
 priv fn shape_run_fibrin(
     face: Font,
     run_slot: u8,
@@ -242,55 +383,201 @@ priv fn shape_run_fibrin(
         buf.push(raw[k].codepoint, raw[k].byte_offset)
     }
     let _ = sf.shape(mut buf)
-
-    let scale = pt / face.units_per_em.to_f32()
-    let count = std.num.min(buf.info.len(), buf.pos.len())
-    for i in 0..count {
-        let info = buf.info[i]
-        let pos = buf.pos[i]
-        let cluster = info.cluster
-        let cp: u32 = if cluster.to_u64() < text.len() {
-            std.text.decode_char(text, cluster.to_u64()).c
-        } else {
-            0u32
-        }
-        out.push(ShapedGlyph {
-            gid: info.code.to_u16()
-            x_advance: pos.x_advance.to_f32() * scale
-            x_offset: pos.x_offset.to_f32() * scale
-            y_offset: pos.y_offset.to_f32() * scale
-            byte_offset: cluster
-            codepoint: cp
-            face_slot: run_slot
-        })
-    }
+    emit_fibrin_buffer_utf8(buf, text, run_slot, pt / face.units_per_em.to_f32(), mut out)
     true
+}
+
+/// Pure-ASCII check: returns `(all_mapped_ascii, has_latin_letter)` in one tight byte pass.
+priv fn scan_ascii_single_face(face: Font, text: str) -> (bool, bool) {
+    let tlen = text.len()
+    let has_latin = false
+    for i in 0..tlen {
+        let b = text.byte(i)
+        if b >= 128u8 {
+            return (false, false)
+        }
+        if face.ascii_gids[b.to_u64()] == 0u16 {
+            return (false, false)
+        }
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            has_latin = true
+        }
+    }
+    (true, has_latin)
+}
+
+priv fn shape_with_open_face_run(
+    sf: shape.Face,
+    latin_plan: shape.Plan,
+    dflt_plan: shape.Plan,
+    mut extra_plans: Map<u32, shape.Plan>,
+    run_script: u32,
+    mut buf: shape.Buffer,
+) {
+    if run_script == shape.SCRIPT_LATIN {
+        let _ = sf.shape_with(latin_plan, mut buf)
+        return
+    }
+    if run_script == 0u32 {
+        let _ = sf.shape_with(dflt_plan, mut buf)
+        return
+    }
+    if extra_plans.get_view(run_script) is .Some(plan) {
+        let _ = sf.shape_with(plan, mut buf)
+        return
+    }
+    let dir = shape.script_direction(run_script) ?? .Ltr
+    let plan = sf.plan(dir, run_script, "")
+    let _ = sf.shape_with(plan, mut buf)
+    extra_plans.insert(run_script, move plan)
+}
+
+priv fn shape_text_with_open_face(
+    fs: FaceSet,
+    primary_slot: u8,
+    primary_face: Font,
+    sf: shape.Face,
+    latin_plan: shape.Plan,
+    dflt_plan: shape.Plan,
+    mut extra_plans: Map<u32, shape.Plan>,
+    text: str,
+    pt: f32,
+    mut buf: shape.Buffer,
+) -> Vec<ShapedGlyph> {
+    let tlen = text.len()
+    let scale = pt / primary_face.units_per_em.to_f32()
+
+    // Fast path: pure ASCII mapped in primary_face -> zero RawShapedGlyph / UTF-8 decode / script lookup.
+    let (ascii_ok, has_latin) = scan_ascii_single_face(primary_face, text)
+    if ascii_ok {
+        buf.clear()
+        for i in 0..tlen {
+            buf.push(text.byte(i).to_u32(), i.to_u32())
+        }
+        if has_latin {
+            let _ = sf.shape_with(latin_plan, mut buf)
+        } else {
+            let _ = sf.shape_with(dflt_plan, mut buf)
+        }
+        let out: Vec<ShapedGlyph> = Vec.with_capacity(tlen)
+        emit_fibrin_buffer_ascii(buf, text, primary_slot, scale, mut out)
+        return out
+    }
+
+    // General Unicode + multi-face fallback + multi-script path
+    let raw: Vec<RawShapedGlyph> = Vec.with_capacity(tlen)
+    let byte_off: u32 = 0u32
+    for cp in text.chars() {
+        let mapped = lookup_codepoint_with_fallback(fs, primary_slot, cp)
+        raw.push(RawShapedGlyph {
+            gid: mapped.0
+            byte_offset: byte_off
+            codepoint: cp
+            face_slot: mapped.1
+        })
+        byte_off += utf8_byte_len(cp)
+    }
+
+    let n = raw.len()
+    let out: Vec<ShapedGlyph> = Vec.with_capacity(n)
+    let run_start: u64 = 0
+    while run_start < n {
+        let run_slot = raw[run_start].face_slot
+        let run_script = script_bucket(raw[run_start].codepoint)
+        let run_end = run_start + 1
+        while run_end < n && raw[run_end].face_slot == run_slot {
+            let s = script_bucket(raw[run_end].codepoint)
+            if s != 0u32 {
+                if run_script == 0u32 {
+                    run_script = s
+                } else if s != run_script {
+                    break
+                }
+            }
+            run_end += 1
+        }
+
+        if run_slot == primary_slot {
+            buf.clear()
+            for k in run_start..run_end {
+                buf.push(raw[k].codepoint, raw[k].byte_offset)
+            }
+            shape_with_open_face_run(sf, latin_plan, dflt_plan, mut extra_plans, run_script, mut buf)
+            emit_fibrin_buffer_utf8(buf, text, run_slot, scale, mut out)
+        } else {
+            let shaped_ok = false
+            if run_slot.to_u64() < fs.faces.len() {
+                if fs.faces[run_slot.to_u64()] is .Some(face) {
+                    shaped_ok = shape_run_fibrin(
+                        face,
+                        run_slot,
+                        text,
+                        raw,
+                        run_start,
+                        run_end,
+                        pt,
+                        mut buf,
+                        mut out,
+                    )
+                    if !shaped_ok {
+                        shape_run_fallback(face, run_slot, raw, run_start, run_end, pt, mut out)
+                        shaped_ok = true
+                    }
+                }
+            }
+            if !shaped_ok {
+                let adv = pt * 0.52
+                for k in run_start..run_end {
+                    let g = raw[k]
+                    out.push(ShapedGlyph {
+                        gid: g.gid
+                        x_advance: adv
+                        x_offset: 0.0
+                        y_offset: 0.0
+                        byte_offset: g.byte_offset
+                        codepoint: g.codepoint
+                        face_slot: run_slot
+                    })
+                }
+            }
+        }
+        run_start = run_end
+    }
+    out
 }
 
 priv fn font_set_shape(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> Vec<ShapedGlyph> {
     if text.is_empty() { return [] }
-    let pt = if std.f32.is_finite(size_pt) && size_pt > 0.0 { size_pt } else { 16.0 }
+    let pt = effective_size_pt(size_pt)
 
     let .Some(primary_slot) = font_set_resolve_slot(fs, slot) else {
-        // Headless fallback when no TrueType font is loaded
-        let out: Vec<ShapedGlyph> = []
-        let adv = pt * 0.52
-        let byte_off: u32 = 0u32
-        for cp in text.chars() {
-            out.push(ShapedGlyph {
-                gid: 0u16
-                x_advance: adv
-                byte_offset: byte_off
-                codepoint: cp
-                face_slot: slot
-            })
-            byte_off += utf8_byte_len(cp)
+        return shape_headless_fallback(slot, text, pt)
+    }
+
+    // Fast path: pure ASCII mapped in primary face -> open shape.Face once without RawShapedGlyph allocation.
+    if primary_slot.to_u64() < fs.faces.len() {
+        if fs.faces[primary_slot.to_u64()] is .Some(primary_face) {
+            if primary_face.has_fibrin && primary_face.units_per_em > 0u16 {
+                let (ascii_ok, _) = scan_ascii_single_face(primary_face, text)
+                if ascii_ok {
+                    if (try shape.Face.open(primary_face.sfnt_bytes, primary_face.face_index)) is .Ok(sf) {
+                        let tlen = text.len()
+                        let buf = shape.Buffer.new()
+                        for i in 0..tlen {
+                            buf.push(text.byte(i).to_u32(), i.to_u32())
+                        }
+                        let _ = sf.shape(mut buf)
+                        let out: Vec<ShapedGlyph> = Vec.with_capacity(tlen)
+                        emit_fibrin_buffer_ascii(buf, text, primary_slot, pt / primary_face.units_per_em.to_f32(), mut out)
+                        return out
+                    }
+                }
+            }
         }
-        return out
     }
 
     // 1. Decode UTF-8 and resolve per-glyph face fallback
-    let raw: Vec<RawShapedGlyph> = []
+    let raw: Vec<RawShapedGlyph> = Vec.with_capacity(text.len())
     let byte_off: u32 = 0u32
     for cp in text.chars() {
         let mapped = lookup_codepoint_with_fallback(fs, primary_slot, cp)
@@ -362,6 +649,179 @@ priv fn font_set_shape(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> Vec<Sh
         run_start = run_end
     }
     out
+}
+
+// ── Bounded Shaped-Run Cache & Single-Open Batch Pre-Warmer ──────────────────
+
+priv fn glyph_cache_sync_generation(mut cache: GlyphCache, fs: FaceSet) {
+    if cache.face_generation != fs.generation {
+        cache.entries = Map.new()
+        cache.shaped_runs = Map.new()
+        cache.shaped_count = 0
+        cache.face_generation = fs.generation
+    }
+}
+
+priv fn make_shaped_bucket_key(fs: FaceSet, slot: u8, size_pt: f32) -> u64 {
+    let pt = effective_size_pt(size_pt)
+    let resolved = font_set_resolve_slot(fs, slot) ?? slot
+    (resolved.to_u64() << 32u64) | std.f32.to_bits(pt).to_u64()
+}
+
+priv fn shaped_cache_insert(
+    mut cache: GlyphCache,
+    bucket: u64,
+    text: str,
+    move glyphs: Vec<ShapedGlyph>,
+) {
+    if cache.shaped_count >= MAX_SHAPE_CACHE_ENTRIES {
+        cache.shaped_runs = Map.new()
+        cache.shaped_count = 0
+    }
+    let idx = cache.shaped_runs.ensure(bucket, Map.new())
+    let vals = cache.shaped_runs.values_view_mut()
+    if !vals[idx].contains(text) {
+        cache.shaped_count += 1
+    }
+    vals[idx].insert(text.clone(), move glyphs)
+}
+
+priv fn glyph_cache_prewarm_shaped(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    requests: [ShapeRequest],
+) {
+    if requests.is_empty() { return }
+    glyph_cache_sync_generation(mut cache, fs)
+
+    let by_slot: Map<u8, Vec<u64>> = Map.new()
+    let headless_idxs: Vec<u64> = []
+    let uncached_total: u64 = 0
+
+    for i in 0..requests.len() {
+        let req = requests[i]
+        if req.text.is_empty() { continue }
+        let bucket = make_shaped_bucket_key(fs, req.slot, req.size_pt)
+        if cache.has_shaped(bucket, req.text) { continue }
+        uncached_total += 1
+        if font_set_resolve_slot(fs, req.slot) is .Some(resolved) {
+            by_slot.push_entry(resolved, i)
+        } else {
+            headless_idxs.push(i)
+        }
+    }
+
+    if uncached_total == 0 { return }
+
+    // If adding this batch would overflow the cache, reset once up-front so the batch stays resident.
+    if cache.shaped_count + uncached_total > MAX_SHAPE_CACHE_ENTRIES && cache.shaped_count > 0 {
+        cache.shaped_runs = Map.new()
+        cache.shaped_count = 0
+    }
+
+    // 1. Headless fallback requests (no loaded TrueType faces)
+    for idx in headless_idxs {
+        if cache.shaped_count >= MAX_SHAPE_CACHE_ENTRIES { break }
+        let req = requests[idx]
+        let pt = effective_size_pt(req.size_pt)
+        let bucket = make_shaped_bucket_key(fs, req.slot, pt)
+        if cache.has_shaped(bucket, req.text) { continue }
+        let shaped = shape_headless_fallback(req.slot, req.text, pt)
+        shaped_cache_insert(mut cache, bucket, req.text, move shaped)
+    }
+
+    // 2. Loaded face slots: open `shape.Face` and compile default `shape.Plan`s ONCE per active slot!
+    let slots = by_slot.keys_view()
+    let lists = by_slot.values_view()
+    for si in 0..slots.len() {
+        let resolved_slot = slots[si]
+        let req_indices = lists[si].view_of()
+        let opened_fibrin = false
+        if resolved_slot.to_u64() < fs.faces.len() {
+            if fs.faces[resolved_slot.to_u64()] is .Some(primary_face) {
+                if primary_face.has_fibrin && primary_face.units_per_em > 0u16 {
+                    if (try shape.Face.open(primary_face.sfnt_bytes, primary_face.face_index)) is .Ok(sf) {
+                        opened_fibrin = true
+                        let latin_plan = sf.plan(.Ltr, shape.SCRIPT_LATIN, "")
+                        let dflt_plan = sf.plan(.Ltr, 0u32, "")
+                        let extra_plans: Map<u32, shape.Plan> = Map.new()
+                        let buf = shape.Buffer.new()
+                        for req_idx in req_indices {
+                            if cache.shaped_count >= MAX_SHAPE_CACHE_ENTRIES { break }
+                            let req = requests[req_idx]
+                            let pt = effective_size_pt(req.size_pt)
+                            let bucket = (resolved_slot.to_u64() << 32u64) | std.f32.to_bits(pt).to_u64()
+                            if cache.has_shaped(bucket, req.text) { continue }
+                            let shaped = shape_text_with_open_face(
+                                fs,
+                                resolved_slot,
+                                primary_face,
+                                sf,
+                                latin_plan,
+                                dflt_plan,
+                                mut extra_plans,
+                                req.text,
+                                pt,
+                                mut buf,
+                            )
+                            shaped_cache_insert(mut cache, bucket, req.text, move shaped)
+                        }
+                    }
+                }
+            }
+        }
+        if !opened_fibrin {
+            for req_idx in req_indices {
+                if cache.shaped_count >= MAX_SHAPE_CACHE_ENTRIES { break }
+                let req = requests[req_idx]
+                let pt = effective_size_pt(req.size_pt)
+                let bucket = (resolved_slot.to_u64() << 32u64) | std.f32.to_bits(pt).to_u64()
+                if cache.has_shaped(bucket, req.text) { continue }
+                let shaped = font_set_shape(fs, req.slot, req.text, pt)
+                shaped_cache_insert(mut cache, bucket, req.text, move shaped)
+            }
+        }
+    }
+}
+
+priv fn glyph_cache_shape_into(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    text: str,
+    size_pt: f32,
+    mut out: Vec<ShapedGlyph>,
+) {
+    out.clear()
+    if text.is_empty() { return }
+    glyph_cache_sync_generation(mut cache, fs)
+    let pt = effective_size_pt(size_pt)
+    let bucket = make_shaped_bucket_key(fs, slot, pt)
+    let hit = if cache.shaped_runs.get_view(bucket) is .Some(inner) {
+        if inner.get_view(text) is .Some(cached) {
+            let slice = cached.view_of()
+            out.reserve(slice.len())
+            for g in slice {
+                out.push(g)
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if hit {
+        cache.shape_hits += 1
+        return
+    }
+    cache.shape_misses += 1
+    let shaped = font_set_shape(fs, slot, text, pt)
+    out.reserve(shaped.len())
+    for g in shaped {
+        out.push(g)
+    }
+    shaped_cache_insert(mut cache, bucket, text, move shaped)
 }
 
 priv fn font_set_measure_width(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> f32 {
