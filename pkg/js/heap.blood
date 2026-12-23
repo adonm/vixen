@@ -225,6 +225,7 @@ pub struct Shape {
     pub prop_indices: Map<str, u32> = Map.new()
     pub prop_names: Vec<str> = []
     pub transitions: Map<str, ShapeId> = Map.new()
+    pub owned_shape: bool = false
 }
 
 pub struct SymbolData {
@@ -275,6 +276,9 @@ pub struct PropMeta {
 pub struct Object {
     pub alive: bool = true
     pub extensible: bool = true
+    pub is_proto: bool = false
+    pub is_exotic: bool = false
+    pub exotic_proto: bool = false
     pub proto: Option<ObjId> = .None
     pub proto_proxy: Option<ProxyId> = .None
     pub proto_arr: Option<ArrId> = .None
@@ -418,6 +422,7 @@ priv struct TryHandler {
     stack_len: u64
     env: EnvId
     is_finally: bool = false
+    frame_depth: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -531,6 +536,9 @@ pub struct Heap {
     pub suppressed_err_proto: Option<ObjId> = .None
     pub gen_proto: Option<ObjId> = .None
     pub async_gen_proto: Option<ObjId> = .None
+    pub env_epoch: u32 = 1
+    pub proto_epoch: u32 = 1
+    pub building_builtins: bool = false
     priv str_index: Map<str, StrId> = Map.new()
     pub str_real_unicode: Set<u32> = Set.new()
     priv sym_registry: Map<str, SymId> = Map.new()
@@ -555,7 +563,14 @@ pub struct Heap {
 }
 
 pub fn Heap.new() -> Heap {
-    Heap { shapes: [Shape {}] }
+    let shapes: Vec<Shape> = Vec.with_capacity(256)
+    shapes.push(Shape {})
+    Heap {
+        strings: Vec.with_capacity(512)
+        shapes: move shapes
+        objects: Vec.with_capacity(256)
+        functions: Vec.with_capacity(512)
+    }
 }
 
 priv fn Heap.ensure_root_shape(mut h: Heap) {
@@ -647,21 +662,36 @@ pub fn Heap.alloc_object(mut h: Heap) -> ObjId {
 
 pub fn Heap.alloc_object_with_proto(mut h: Heap, proto: Option<ObjId>) -> ObjId {
     h.ensure_root_shape()
+    let inherit_exotic = false
+    if proto is .Some(poid) {
+        let pidx = poid.raw.to_u64()
+        if pidx < h.objects.len() {
+            h.objects[pidx].is_proto = true
+            if h.objects[pidx].exotic_proto { inherit_exotic = true }
+        }
+    }
     if h.free_objects.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.objects[i].alive = true
         h.objects[i].extensible = true
+        h.objects[i].is_proto = false
+        h.objects[i].is_exotic = inherit_exotic
+        h.objects[i].exotic_proto = false
         h.objects[i].proto = proto
+        h.objects[i].proto_proxy = .None
+        h.objects[i].proto_arr = .None
         h.objects[i].shape = ROOT_SHAPE
         h.objects[i].slots.clear()
         h.objects[i].url_params = .None
         h.objects[i].date_ms = .None
         h.objects[i].headers_id = .None
+        h.objects[i].data_view = .None
+        h.objects[i].is_raw_json = false
         h.objects[i].prop_meta = .None
         return ObjId { raw }
     }
     let id = ObjId { raw: h.objects.len().to_u32() }
-    h.objects.push(Object { proto, shape: ROOT_SHAPE })
+    h.objects.push(Object { is_exotic: inherit_exotic, proto, shape: ROOT_SHAPE })
     id
 }
 
@@ -678,6 +708,16 @@ pub fn Heap.set_proto(mut h: Heap, obj: ObjId, proto: Option<ObjId>) {
     let idx = obj.raw.to_u64()
     if idx < h.objects.len() && h.objects[idx].alive {
         h.objects[idx].proto = proto
+        if proto is .Some(poid) {
+            let pidx = poid.raw.to_u64()
+            if pidx < h.objects.len() {
+                h.objects[pidx].is_proto = true
+                if h.objects[pidx].exotic_proto {
+                    h.objects[idx].is_exotic = true
+                }
+            }
+        }
+        h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
     }
 }
 
@@ -688,6 +728,12 @@ pub fn Heap.set_prop_with_slot(mut h: Heap, obj: ObjId, key: str, val: Value) ->
         return (ROOT_SHAPE, 0)
     }
     h.ensure_root_shape()
+    if key.starts_with("\0") && !key.starts_with("\0sym:") && !key.starts_with("\0priv:") {
+        h.objects[idx].is_exotic = true
+    }
+    if h.objects[idx].is_proto && !h.building_builtins {
+        h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
+    }
     let sid = h.objects[idx].shape
     let sidx = sid.raw.to_u64()
     if sidx < h.shapes.len() {
@@ -696,6 +742,35 @@ pub fn Heap.set_prop_with_slot(mut h: Heap, obj: ObjId, key: str, val: Value) ->
             if su < h.objects[idx].slots.len() {
                 h.objects[idx].slots[su] = val
                 return (sid, slot)
+            }
+        }
+        if h.building_builtins {
+            if h.shapes[sidx].owned_shape {
+                let slot = h.objects[idx].slots.len().to_u32()
+                h.shapes[sidx].prop_names.push(key.clone())
+                h.shapes[sidx].prop_indices.insert(key.clone(), slot)
+                h.objects[idx].slots.push(val)
+                return (sid, slot)
+            }
+            if h.shapes[sidx].prop_names.len() >= 3 {
+                let next_names = h.shapes[sidx].prop_names.clone()
+                let next_indices: Map<str, u32> = Map.with_capacity(next_names.len() + 8)
+                for i in 0..next_names.len() {
+                    next_indices.insert(next_names[i].clone(), i.to_u32())
+                }
+                let slot = next_names.len().to_u32()
+                next_names.push(key.clone())
+                next_indices.insert(key.clone(), slot)
+                let next_id = ShapeId { raw: h.shapes.len().to_u32() }
+                h.shapes.push(Shape {
+                    prop_indices: move next_indices
+                    prop_names: move next_names
+                    transitions: Map.new()
+                    owned_shape: true
+                })
+                h.objects[idx].shape = next_id
+                h.objects[idx].slots.push(val)
+                return (next_id, slot)
             }
         }
     }
@@ -756,6 +831,8 @@ pub fn Heap.has_prop(h: Heap, obj: ObjId, key: str) -> bool {
 pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
     let idx = obj.raw.to_u64()
     if idx >= h.objects.len() || !h.objects[idx].alive { return false }
+    h.env_epoch = h.env_epoch.wrapping_add(1u32)
+    h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
     let old_sid = h.objects[idx].shape
     let sidx = old_sid.raw.to_u64()
     if sidx >= h.shapes.len() || !h.shapes[sidx].prop_indices.contains(key) {
@@ -805,6 +882,10 @@ pub fn Heap.set_prop_meta(mut h: Heap, obj: ObjId, key: str, meta: PropMeta) {
     }
     pm.insert(key.clone(), meta)
     h.objects[idx].prop_meta = .Some(move pm)
+    if !h.building_builtins {
+        h.env_epoch = h.env_epoch.wrapping_add(1u32)
+        h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
+    }
 }
 
 priv fn heap_define_accessor(
@@ -844,6 +925,32 @@ pub fn Heap.proto_chain_has_meta(h: Heap, obj: ObjId) -> bool {
         let idx = oid.raw.to_u64()
         if idx >= h.objects.len() || !h.objects[idx].alive { return false }
         if h.objects[idx].prop_meta.is_some() { return true }
+        cur = h.objects[idx].proto
+        steps += 1
+    }
+    false
+}
+
+/// Returns true if `obj`'s prototype chain could intercept or block adding new property `key`.
+pub fn Heap.proto_chain_prop_blocks_set(h: Heap, obj: ObjId, key: str) -> bool {
+    let self_idx = obj.raw.to_u64()
+    if self_idx >= h.objects.len() || !h.objects[self_idx].alive { return true }
+    if h.objects[self_idx].proto_proxy.is_some() || h.objects[self_idx].proto_arr.is_some() {
+        return true
+    }
+    let cur = h.objects[self_idx].proto
+    let steps: u32 = 0
+    while cur is .Some(oid) && steps < 64 {
+        let idx = oid.raw.to_u64()
+        if idx >= h.objects.len() || !h.objects[idx].alive { return false }
+        if h.objects[idx].proto_proxy.is_some() || h.objects[idx].proto_arr.is_some() {
+            return true
+        }
+        if h.objects[idx].prop_meta is .Some(pm) {
+            if pm.lookup(key) is .Some(m) && (m.is_accessor || !m.writable) {
+                return true
+            }
+        }
         cur = h.objects[idx].proto
         steps += 1
     }
@@ -1248,8 +1355,12 @@ pub fn Heap.alloc_env(mut h: Heap, parent: Option<EnvId>) -> EnvId {
         let i = raw.to_u64()
         h.envs[i].alive = true
         h.envs[i].is_param_scope = false
+        h.envs[i].with_val = .None
         h.envs[i].parent = parent
-        h.envs[i].bindings = Map.new()
+        h.envs[i].bindings.clear()
+        h.envs[i].const_bindings.clear()
+        h.envs[i].sloppy_immut_bindings.clear()
+        h.env_epoch = h.env_epoch.wrapping_add(1u32)
         return EnvId { raw }
     }
     let id = EnvId { raw: h.envs.len().to_u32() }
@@ -1269,13 +1380,18 @@ pub fn Heap.env_parent(h: Heap, env: EnvId) -> Option<EnvId> {
 pub fn Heap.alloc_with_env(mut h: Heap, parent: Option<EnvId>, with_val: Value) -> EnvId {
     let eid = h.alloc_env(parent)
     h.envs[eid.raw.to_u64()].with_val = .Some(with_val)
+    h.env_epoch = h.env_epoch.wrapping_add(1u32)
     eid
 }
 
 pub fn Heap.env_define(mut h: Heap, env: EnvId, name: str, val: Value) {
     let idx = env.raw.to_u64()
     if idx < h.envs.len() && h.envs[idx].alive {
+        let prev_len = h.envs[idx].bindings.len()
         h.envs[idx].bindings.insert(name.clone(), val)
+        if !h.building_builtins && h.envs[idx].bindings.len() != prev_len {
+            h.env_epoch = h.env_epoch.wrapping_add(1u32)
+        }
     }
 }
 
@@ -1284,6 +1400,9 @@ pub fn Heap.env_define_const(mut h: Heap, env: EnvId, name: str, val: Value) {
     if idx < h.envs.len() && h.envs[idx].alive {
         h.envs[idx].bindings.insert(name.clone(), val)
         let _ = h.envs[idx].const_bindings.insert(name.clone())
+        if !h.building_builtins {
+            h.env_epoch = h.env_epoch.wrapping_add(1u32)
+        }
     }
 }
 
@@ -1292,6 +1411,9 @@ pub fn Heap.env_define_sloppy_immut(mut h: Heap, env: EnvId, name: str, val: Val
     if idx < h.envs.len() && h.envs[idx].alive {
         h.envs[idx].bindings.insert(name.clone(), val)
         let _ = h.envs[idx].sloppy_immut_bindings.insert(name.clone())
+        if !h.building_builtins {
+            h.env_epoch = h.env_epoch.wrapping_add(1u32)
+        }
     }
 }
 
@@ -2187,6 +2309,9 @@ pub fn Heap.collect_garbage_with_envs(
             } else {
                 h.objects[i].alive = false
                 h.objects[i].extensible = true
+                h.objects[i].is_proto = false
+                h.objects[i].is_exotic = false
+                h.objects[i].exotic_proto = false
                 h.objects[i].proto = .None
                 h.objects[i].shape = ROOT_SHAPE
                 h.objects[i].slots.clear()
@@ -2231,7 +2356,10 @@ pub fn Heap.collect_garbage_with_envs(
             } else {
                 h.envs[i].alive = false
                 h.envs[i].parent = .None
-                h.envs[i].bindings = Map.new()
+                h.envs[i].with_val = .None
+                h.envs[i].bindings.clear()
+                h.envs[i].const_bindings.clear()
+                h.envs[i].sloppy_immut_bindings.clear()
                 h.free_envs.push(i.to_u32())
                 reclaimed_envs += 1
             }
@@ -2239,6 +2367,8 @@ pub fn Heap.collect_garbage_with_envs(
             h.free_envs.push(i.to_u32())
         }
     }
+    h.env_epoch = h.env_epoch.wrapping_add(1u32)
+    h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
 
     let live_fns: u64 = 0
     h.free_functions.clear()
