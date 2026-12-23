@@ -338,11 +338,18 @@ pub enum PromiseState {
 }
 
 @derive(Copy)
+pub enum PromiseResume {
+    None
+    Frame(u32)
+    Gen(GeneratorId)
+}
+
+@derive(Copy)
 pub struct PromiseReaction {
     pub on_fulfilled: Option<Value> = .None
     pub on_rejected: Option<Value> = .None
     pub child: Option<PromiseId> = .None
-    pub resume_frame: Option<u32> = .None
+    pub resume: PromiseResume = .None
 }
 
 pub struct Promise {
@@ -410,6 +417,7 @@ priv struct TryHandler {
     catch_pc: u32
     stack_len: u64
     env: EnvId
+    is_finally: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -417,7 +425,22 @@ pub enum GeneratorState {
     SuspendedStart
     SuspendedYield
     Executing
+    AwaitingReturn
     Completed
+}
+
+@derive(Copy, Eq, Show)
+pub enum AsyncGenReqKind {
+    Next
+    Return
+    Throw
+}
+
+@derive(Copy)
+pub struct AsyncGenReq {
+    pub kind: AsyncGenReqKind
+    pub value: Value
+    pub promise: PromiseId
 }
 
 pub struct GeneratorData {
@@ -431,6 +454,8 @@ pub struct GeneratorData {
     pub cur_env: EnvId = EnvId { raw: 0 }
     pub fn_env: EnvId = EnvId { raw: 0 }
     pub proto_override: Option<ObjId> = .None
+    pub queue: Vec<AsyncGenReq> = []
+    pub await_mode: u8 = 0
 }
 
 pub struct WeakMapData {
@@ -503,7 +528,11 @@ pub struct Heap {
     pub uri_err_proto: Option<ObjId> = .None
     pub eval_err_proto: Option<ObjId> = .None
     pub agg_err_proto: Option<ObjId> = .None
+    pub suppressed_err_proto: Option<ObjId> = .None
+    pub gen_proto: Option<ObjId> = .None
+    pub async_gen_proto: Option<ObjId> = .None
     priv str_index: Map<str, StrId> = Map.new()
+    pub str_real_unicode: Set<u32> = Set.new()
     priv sym_registry: Map<str, SymId> = Map.new()
     priv free_objects: Vec<u32> = []
     priv free_arrays: Vec<u32> = []
@@ -597,6 +626,13 @@ pub fn Heap.alloc_str(mut h: Heap, s: str) -> StrId {
     let id = StrId { raw: h.strings.len().to_u32() }
     h.strings.push(s.clone())
     h.str_index.insert(s.clone(), id)
+    id
+}
+
+pub fn Heap.alloc_str_real_unicode(mut h: Heap, s: str) -> StrId {
+    let id = StrId { raw: h.strings.len().to_u32() }
+    h.strings.push(s.clone())
+    let _ = h.str_real_unicode.insert(id.raw)
     id
 }
 
@@ -1458,7 +1494,13 @@ pub fn Heap.ensure_fn_prototype(mut h: Heap, fid: FnId) -> ObjId {
     }
     let idx = fid.raw.to_u64()
     let is_gen = idx < h.functions.len() && h.functions[idx].is_generator
-    let proto_id = h.alloc_object()
+    let is_async = idx < h.functions.len() && h.functions[idx].is_async
+    let proto_id = if is_gen {
+        let gp = if is_async { h.async_gen_proto } else { h.gen_proto }
+        if gp.is_some() { h.alloc_object_with_proto(gp) } else { h.alloc_object() }
+    } else {
+        h.alloc_object()
+    }
     if !is_gen {
         h.set_prop(proto_id, "constructor", .Function(fid))
         h.set_prop_meta(proto_id, "constructor", PropMeta {
@@ -2055,6 +2097,10 @@ pub fn Heap.collect_garbage_with_envs(
                         if h.generators[idx].proto_override is .Some(po) { val_work.push(.Object(po)) }
                         for v in h.generators[idx].stack { val_work.push(v) }
                         for th in h.generators[idx].handlers { env_work.push(th.env) }
+                        for req in h.generators[idx].queue {
+                            val_work.push(req.value)
+                            val_work.push(.Promise(req.promise))
+                        }
                     }
                 }
                 .BigInt(biid) => {
@@ -2963,7 +3009,14 @@ priv fn to_display_depth(v: Value, heap: Heap, depth: u32) -> str {
         }
         .WeakMap(_) => "[object WeakMap]"
         .WeakSet(_) => "[object WeakSet]"
-        .Generator(_) => "[object Generator]"
+        .Generator(gid) => {
+            let gidx = gid.raw.to_u64()
+            if gidx < heap.generators.len() && heap.generators[gidx].is_async {
+                "[object AsyncGenerator]"
+            } else {
+                "[object Generator]"
+            }
+        }
         .BigInt(id) => heap.bigint_to_str(id)
         .Proxy(_) => "[object Object]"
         .Uninitialized => "undefined"

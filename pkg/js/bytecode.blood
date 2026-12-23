@@ -101,11 +101,28 @@ pub enum Op {
     GetIterator
     IterStep
     IterNextOrJump(u32)
+    AsyncIterNextCall
+    AsyncIterCheckDone(u32)
+    AsyncIterClosePrep(u32)
+    AsyncIterCloseCheck
+    JumpIfGenReturnSentinel(u32)
+    MakeGenReturnSentinel
     YieldStarNext(u32)
     YieldStarThrow(u32)
+    YieldStarNextPrep
+    YieldStarCheckDone(u32)
+    YieldStarCheckAbrupt(u32)
+    YieldStarThrowPrep(u32)
+    YieldStarReturnPrep(u32)
+    ThrowNoThrowMethod
     IterRest
     IterClose
     IterCloseOnThrow
+    NewDisposeScope
+    AddDisposable(bool)
+    DisposeScopeSync(bool)
+    DisposeScopeAsync(u32, bool)
+    PushFinally(u32)
     RequireObj
     MakeRegExp(u32, u32)
     GetProp(u32)
@@ -249,9 +266,18 @@ pub fn Chunk.patch_jump(mut c: Chunk, at: u32, target: u32) {
         .JumpIfNullishPop2(_) => c.ops[idx] = .JumpIfNullishPop2(target)
         .JumpIfNotNullishKeep(_) => c.ops[idx] = .JumpIfNotNullishKeep(target)
         .IterNextOrJump(_) => c.ops[idx] = .IterNextOrJump(target)
+        .AsyncIterCheckDone(_) => c.ops[idx] = .AsyncIterCheckDone(target)
+        .AsyncIterClosePrep(_) => c.ops[idx] = .AsyncIterClosePrep(target)
+        .JumpIfGenReturnSentinel(_) => c.ops[idx] = .JumpIfGenReturnSentinel(target)
         .YieldStarNext(_) => c.ops[idx] = .YieldStarNext(target)
         .YieldStarThrow(_) => c.ops[idx] = .YieldStarThrow(target)
+        .YieldStarCheckDone(_) => c.ops[idx] = .YieldStarCheckDone(target)
+        .YieldStarCheckAbrupt(_) => c.ops[idx] = .YieldStarCheckAbrupt(target)
+        .YieldStarThrowPrep(_) => c.ops[idx] = .YieldStarThrowPrep(target)
+        .YieldStarReturnPrep(_) => c.ops[idx] = .YieldStarReturnPrep(target)
         .PushTry(_) => c.ops[idx] = .PushTry(target)
+        .PushFinally(_) => c.ops[idx] = .PushFinally(target)
+        .DisposeScopeAsync(_, we) => c.ops[idx] = .DisposeScopeAsync(target, we)
         _ => {}
     }
 }
@@ -281,12 +307,21 @@ priv enum AssignOp {
 priv enum UpdateOp { Inc, Dec }
 
 @derive(Copy, Eq)
-priv enum VarKind { Let, Const, Var }
+priv enum VarKind { Let, Const, Var, Using, AwaitUsing }
+
+priv fn is_lex_var_kind(k: VarKind) -> bool {
+    k != .Var
+}
+
+priv fn is_const_var_kind(k: VarKind) -> bool {
+    k == .Const || k == .Using || k == .AwaitUsing
+}
 
 @derive(Copy)
 priv struct ArrayItem {
     expr: Option<ExprId>
     is_spread: bool
+    trailing_comma: bool = false
 }
 
 priv enum ObjEntry {
@@ -298,6 +333,7 @@ priv enum ObjEntry {
     Computed { key_expr: ExprId, val: ExprId }
     ShorthandInit { key: str, default_val: ExprId }
     Spread(ExprId)
+    SpreadTrailing(ExprId)
 }
 
 @derive(Copy)
@@ -476,6 +512,7 @@ priv enum Stmt {
         target: ForOfTarget
         iterable: ExprId
         body: StmtId
+        is_await: bool = false
     }
     ForIn {
         target: ForOfTarget
@@ -1631,9 +1668,46 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                     i += 2
                     let expr_start = i
                     let depth: u32 = 1
+                    let prev_non_ws: u8 = '{'
                     while i < n && depth > 0 {
                         let ch = src.byte(i)
                         if ch == '\n' { line += 1 }
+                        if ch == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+                            i += 2
+                            while i < n && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+                            continue
+                        }
+                        if ch == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+                            i += 2
+                            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') {
+                                if src.byte(i) == '\n' { line += 1 }
+                                i += 1
+                            }
+                            if i + 1 < n { i += 2 } else { i = n }
+                            continue
+                        }
+                        if ch == '/' && (prev_non_ws == '(' || prev_non_ws == '[' || prev_non_ws == '{'
+                            || prev_non_ws == ',' || prev_non_ws == ';' || prev_non_ws == ':'
+                            || prev_non_ws == '=' || prev_non_ws == '!' || prev_non_ws == '?'
+                            || prev_non_ws == '&' || prev_non_ws == '|' || prev_non_ws == '^'
+                            || prev_non_ws == '+' || prev_non_ws == '-' || prev_non_ws == '*'
+                            || prev_non_ws == '%' || prev_non_ws == '<' || prev_non_ws == '>'
+                            || prev_non_ws == '~')
+                        {
+                            i += 1
+                            let in_cls = false
+                            while i < n {
+                                let rc = src.byte(i)
+                                if rc == '\\' && i + 1 < n { i += 2; continue }
+                                if rc == '[' { in_cls = true; i += 1; continue }
+                                if rc == ']' { in_cls = false; i += 1; continue }
+                                if rc == '/' && !in_cls { i += 1; break }
+                                if rc == '\n' || rc == '\r' { break }
+                                i += 1
+                            }
+                            prev_non_ws = '/'
+                            continue
+                        }
                         if ch == '"' || ch == '\'' {
                             let sq = ch
                             i += 1
@@ -1641,6 +1715,7 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                                 if src.byte(i) == '\\' && i + 1 < n { i += 2 } else { i += 1 }
                             }
                             if i < n { i += 1 }
+                            prev_non_ws = sq
                             continue
                         }
                         if ch == '`' {
@@ -1654,10 +1729,12 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                                 if tc == '}' && inner_d > 0 { inner_d -= 1; i += 1; continue }
                                 i += 1
                             }
+                            prev_non_ws = '`'
                             continue
                         }
                         if ch == '{' { depth += 1 }
                         else if ch == '}' { depth -= 1 }
+                        if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' { prev_non_ws = ch }
                         if depth > 0 { i += 1 }
                     }
                     if depth != 0 { fail Error.Syntax("unterminated template expression") }
@@ -2088,12 +2165,15 @@ priv struct Parser {
     in_async: bool = false
     disallow_await_expr: bool = false
     in_generator: bool = false
+    disallow_yield_expr: bool = false
     in_strict: bool = false
     allow_super_call: bool = false
     allow_super_prop: bool = false
     in_field_init: bool = false
+    in_static_block: bool = false
     no_in: bool = false
     block_depth: u32 = 0
+    in_switch_clause: bool = false
 }
 
 priv fn peek_start(p: Parser) -> u32 {
@@ -2263,7 +2343,7 @@ priv fn validate_ident_ref(p: Parser, name: str, had_escape: bool) -> () fails {
     if p.in_strict && is_strict_reserved_word(name) {
         fail Error.Syntax("Unexpected strict mode reserved word `$name`")
     }
-    if p.in_async && name == "await" {
+    if (p.in_async || p.in_static_block) && name == "await" {
         fail Error.Syntax("`await` cannot be used as an identifier in an async function")
     }
     if p.in_generator && name == "yield" {
@@ -2377,26 +2457,32 @@ priv fn parse_checked_fn_body(
     let prev_async = p.in_async
     let prev_no_await = p.disallow_await_expr
     let prev_gen = p.in_generator
+    let prev_no_yield = p.disallow_yield_expr
     let prev_sc = p.allow_super_call
     let prev_sp = p.allow_super_prop
     let prev_fi = p.in_field_init
+    let prev_sb = p.in_static_block
     p.in_strict = eff_strict
     p.in_function = true
     p.in_async = is_async
     p.disallow_await_expr = false
     p.in_generator = is_generator
+    p.disallow_yield_expr = false
     p.allow_super_call = allow_super_call
     p.allow_super_prop = allow_super_prop
     if !keep_field_init { p.in_field_init = false }
+    p.in_static_block = false
     let body = parse_block_stmts(mut p, mut ast)?
     p.in_strict = prev_strict
     p.in_function = prev_fn
     p.in_async = prev_async
     p.disallow_await_expr = prev_no_await
     p.in_generator = prev_gen
+    p.disallow_yield_expr = prev_no_yield
     p.allow_super_call = prev_sc
     p.allow_super_prop = prev_sp
     p.in_field_init = prev_fi
+    p.in_static_block = prev_sb
     body
 }
 
@@ -2516,19 +2602,23 @@ priv fn parse_pattern(mut p: Parser, mut ast: AstArena) -> PatId fails { Error }
 }
 
 priv fn parse_var_decl(mut p: Parser, mut ast: AstArena, kind: VarKind, eat_end_semi: bool) -> StmtId fails { Error } {
-    let is_lexical = kind == .Let || kind == .Const
+    let is_lexical = is_lex_var_kind(kind)
+    let is_using = kind == .Using || kind == .AwaitUsing
     let decls: Vec<VarInit> = []
     loop {
+        if is_using && (peek(p) == .LBrace || peek(p) == .LBracket) {
+            fail Error.Syntax("Destructuring is not allowed in using declaration")
+        }
         let pat = parse_pattern(mut p, mut ast)?
-        if is_lexical {
-            validate_pat_bindings(ast, pat, p.in_strict, true, p.in_async, p.in_generator)?
+        if is_lexical || p.in_static_block {
+            validate_pat_bindings(ast, pat, p.in_strict, is_lexical, p.in_async || p.in_static_block, p.in_generator)?
         }
         let init: Option<ExprId> = if peek(p) == .Assign {
             let _ = bump(mut p)
             .Some(parse_expr(mut p, mut ast)?)
         } else {
-            if kind == .Const {
-                fail Error.Syntax("Missing initializer in const declaration")
+            if kind == .Const || is_using {
+                fail Error.Syntax("Missing initializer in const or using declaration")
             }
             if !(ast.pats[pat.raw.to_u64()] is .Ident(_)) {
                 fail Error.Syntax("destructuring declaration requires initializer")
@@ -2548,13 +2638,15 @@ priv fn parse_var_decl(mut p: Parser, mut ast: AstArena, kind: VarKind, eat_end_
 
 priv fn parse_param_list(mut p: Parser, mut ast: AstArena) -> Vec<Param> fails { Error } {
     expect(mut p, .LParen)?
+    let prev_sb = p.in_static_block
+    p.in_static_block = false
     let params: Vec<Param> = []
     while peek(p) != .RParen && peek(p) != .Eof {
         if peek(p) == .DotDotDot {
             let _ = bump(mut p)
             let pat = parse_pattern(mut p, mut ast)?
             params.push(Param { pat, is_rest: true })
-            if peek(p) == .Comma { fail Error.Syntax("rest parameter must be last") }
+            if peek(p) == .Comma { p.in_static_block = prev_sb; fail Error.Syntax("rest parameter must be last") }
             break
         }
         let pat = parse_pattern(mut p, mut ast)?
@@ -2567,6 +2659,7 @@ priv fn parse_param_list(mut p: Parser, mut ast: AstArena) -> Vec<Param> fails {
         params.push(Param { pat, default_val })
         if peek(p) == .Comma { let _ = bump(mut p) } else { break }
     }
+    p.in_static_block = prev_sb
     expect(mut p, .RParen)?
     params
 }
@@ -2696,17 +2789,20 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
             let prev_gen = p.in_generator
             let prev_sp = p.allow_super_prop
             let prev_fi = p.in_field_init
+            let prev_sb = p.in_static_block
             p.in_function = false
             p.in_async = false
             p.in_generator = false
             p.allow_super_prop = true
             p.in_field_init = false
+            p.in_static_block = true
             let sb = parse_block_stmts(mut p, mut ast)?
             p.in_function = prev_fn
             p.in_async = prev_async
             p.in_generator = prev_gen
             p.allow_super_prop = prev_sp
             p.in_field_init = prev_fi
+            p.in_static_block = prev_sb
             static_blocks.push(move sb)
             continue
         }
@@ -2760,12 +2856,14 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
             let prev_async = p.in_async
             let prev_no_await = p.disallow_await_expr
             let prev_gen = p.in_generator
+            let prev_no_yield = p.disallow_yield_expr
             let prev_sc = p.allow_super_call
             let prev_sp = p.allow_super_prop
             let prev_fi = p.in_field_init
             p.in_async = is_async
             p.disallow_await_expr = is_async
             p.in_generator = is_generator
+            p.disallow_yield_expr = is_generator
             p.allow_super_call = is_ctor && super_expr.is_some()
             p.allow_super_prop = true
             p.in_field_init = false
@@ -2792,6 +2890,7 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
+            p.disallow_yield_expr = prev_no_yield
             p.allow_super_call = prev_sc
             p.allow_super_prop = prev_sp
             p.in_field_init = prev_fi
@@ -2930,6 +3029,38 @@ priv fn is_let_decl_start_in_single_stmt(p: Parser) -> bool {
     false
 }
 
+priv fn peek_at_line(p: Parser, offset: u64) -> u32 {
+    let i = p.pos + offset
+    if i < p.tokens.len() { p.tokens[i].line } else { 0u32 }
+}
+
+priv fn is_using_decl_start(p: Parser) -> bool {
+    if !peek_kw(p, "using") || peek_had_escape(p) { return false }
+    if peek_line(p) != peek_at_line(p, 1) { return false }
+    let nxt = peek_at(p, 1)
+    if nxt is .Ident(nm) {
+        if is_reserved_word(nm) && !peek_at_had_escape(p, 1) { return false }
+        if nm == "of" && !peek_at_had_escape(p, 1) {
+            let t2 = peek_at(p, 2)
+            if t2 != .Assign && t2 != .Ident("of") { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_await_using_decl_start(p: Parser) -> bool {
+    if !peek_kw(p, "await") || peek_had_escape(p) { return false }
+    if peek_line(p) != peek_at_line(p, 1) { return false }
+    if !peek_at_kw(p, 1, "using") || peek_at_had_escape(p, 1) { return false }
+    if peek_at_line(p, 1) != peek_at_line(p, 2) { return false }
+    let nxt = peek_at(p, 2)
+    if nxt is .Ident(nm) {
+        return !is_reserved_word(nm) || peek_at_had_escape(p, 2)
+    }
+    false
+}
+
 priv fn parse_labeled_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: bool) -> StmtId fails { Error } {
     let .Ident(lbl) = bump(mut p) else { fail Error.Syntax("expected label") }
     validate_label_ident(p, lbl)?
@@ -2938,7 +3069,7 @@ priv fn parse_labeled_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: bo
         let body = parse_labeled_stmt(mut p, mut ast, allow_sloppy_fn)?
         return ast.add_stmt(.Labeled { label: move lbl, body })
     }
-    if peek_kw(p, "const") || peek_kw(p, "class") || is_let_decl_start_in_single_stmt(p) {
+    if peek_kw(p, "const") || peek_kw(p, "class") || is_let_decl_start_in_single_stmt(p) || is_using_decl_start(p) || is_await_using_decl_start(p) {
         fail Error.Syntax("Lexical declaration cannot appear in a labeled statement")
     }
     if peek_kw(p, "async") && peek_at_kw(p, 1, "function") {
@@ -2966,7 +3097,7 @@ priv fn parse_non_decl_stmt(mut p: Parser, mut ast: AstArena, allow_sloppy_fn: b
     if peek(p) is .Ident(_) && peek_at(p, 1) == .Colon {
         return parse_labeled_stmt(mut p, mut ast, false)?
     }
-    if peek_kw(p, "const") || peek_kw(p, "class") || is_let_decl_start_in_single_stmt(p) {
+    if peek_kw(p, "const") || peek_kw(p, "class") || is_let_decl_start_in_single_stmt(p) || is_using_decl_start(p) || is_await_using_decl_start(p) {
         fail Error.Syntax("Lexical declaration cannot appear in a single-statement context")
     }
     if peek_kw(p, "async") && peek_at_kw(p, 1, "function") {
@@ -3191,6 +3322,24 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
         if !had_esc && kw == "export" && !p.in_function && p.block_depth == 0 {
             return parse_export_decl(mut p, mut ast)?
         }
+        if !had_esc && is_await_using_decl_start(p) {
+            if !p.in_async {
+                fail Error.Syntax("'await using' declaration is only allowed in async functions")
+            }
+            if p.in_switch_clause || (!p.in_function && p.block_depth == 0) {
+                fail Error.Syntax("'await using' declaration is not allowed here")
+            }
+            let _ = bump(mut p)
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .AwaitUsing, true)?
+        }
+        if !had_esc && is_using_decl_start(p) {
+            if p.in_switch_clause || (!p.in_function && p.block_depth == 0) {
+                fail Error.Syntax("'using' declaration is not allowed here")
+            }
+            let _ = bump(mut p)
+            return parse_var_decl(mut p, mut ast, .Using, true)?
+        }
         if !had_esc && is_let_decl_start(p) {
             let _ = bump(mut p)
             return parse_var_decl(mut p, mut ast, .Let, true)?
@@ -3213,12 +3362,14 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             let prev_async = p.in_async
             let prev_no_await = p.disallow_await_expr
             let prev_gen = p.in_generator
+            let prev_no_yield = p.disallow_yield_expr
             let prev_sc = p.allow_super_call
             let prev_sp = p.allow_super_prop
             let prev_fi = p.in_field_init
             p.in_async = true
             p.disallow_await_expr = true
             p.in_generator = is_generator
+            p.disallow_yield_expr = is_generator
             p.allow_super_call = false
             p.allow_super_prop = false
             p.in_field_init = false
@@ -3227,6 +3378,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
+            p.disallow_yield_expr = prev_no_yield
             p.allow_super_call = prev_sc
             p.allow_super_prop = prev_sp
             p.in_field_init = prev_fi
@@ -3249,12 +3401,14 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             let prev_async = p.in_async
             let prev_no_await = p.disallow_await_expr
             let prev_gen = p.in_generator
+            let prev_no_yield = p.disallow_yield_expr
             let prev_sc = p.allow_super_call
             let prev_sp = p.allow_super_prop
             let prev_fi = p.in_field_init
             p.in_async = false
             p.disallow_await_expr = false
             p.in_generator = is_generator
+            p.disallow_yield_expr = is_generator
             p.allow_super_call = false
             p.allow_super_prop = false
             p.in_field_init = false
@@ -3263,6 +3417,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
+            p.disallow_yield_expr = prev_no_yield
             p.allow_super_call = prev_sc
             p.allow_super_prop = prev_sp
             p.in_field_init = prev_fi
@@ -3400,6 +3555,8 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                     fail Error.Syntax("expected `case` or `default` inside switch")
                 }
                 let stmts: Vec<StmtId> = []
+                let prev_sw = p.in_switch_clause
+                p.in_switch_clause = true
                 while peek(p) != .RBrace
                     && peek(p) != .Eof
                     && !peek_kw(p, "case")
@@ -3408,6 +3565,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                     if peek(p) == .Semi { let _ = bump(mut p); continue }
                     stmts.push(parse_stmt(mut p, mut ast)?)
                 }
+                p.in_switch_clause = prev_sw
                 cases.push(SwitchCase { match_expr, stmts: move stmts })
             }
             expect(mut p, .RBrace)?
@@ -3434,8 +3592,27 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
         }
         if !had_esc && kw == "for" {
             let _ = bump(mut p)
+            let is_await = if peek_kw(p, "await") {
+                if !p.in_async {
+                    fail Error.Syntax("for await...of is only valid in async functions and async generators")
+                }
+                let _ = bump(mut p)
+                true
+            } else {
+                false
+            }
             expect(mut p, .LParen)?
-            let decl_kind: Option<VarKind> = if is_let_decl_start(p) {
+            let decl_kind: Option<VarKind> = if is_await_using_decl_start(p) {
+                if !p.in_async {
+                    fail Error.Syntax("'await using' is only allowed in async functions")
+                }
+                let _ = bump(mut p)
+                let _ = bump(mut p)
+                .Some(.AwaitUsing)
+            } else if is_using_decl_start(p) {
+                let _ = bump(mut p)
+                .Some(.Using)
+            } else if is_let_decl_start(p) {
                 let _ = bump(mut p)
                 .Some(.Let)
             } else if peek_kw(p, "const") {
@@ -3448,14 +3625,36 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 .None
             }
             let init: Option<StmtId> = if decl_kind is .Some(kind) {
-                let is_lexical = kind == .Let || kind == .Const
+                let is_lexical = is_lex_var_kind(kind)
+                let is_using = kind == .Using || kind == .AwaitUsing
+                if is_using && (peek(p) == .LBrace || peek(p) == .LBracket) {
+                    fail Error.Syntax("Destructuring is not allowed in using declaration")
+                }
                 let first_pat = parse_pattern(mut p, mut ast)?
                 if is_lexical {
                     validate_pat_bindings(ast, first_pat, p.in_strict, true, p.in_async, p.in_generator)?
                 }
+                if is_await {
+                    if !peek_kw(p, "of") {
+                        fail Error.Syntax("for-await-of loop requires 'of'")
+                    }
+                    let _ = bump(mut p)
+                    let rhs_expr = parse_expr(mut p, mut ast)?
+                    expect(mut p, .RParen)?
+                    let body = parse_non_decl_stmt(mut p, mut ast, false)?
+                    return ast.add_stmt(.ForOf {
+                        target: .Decl { kind, pat: first_pat }
+                        iterable: rhs_expr
+                        body
+                        is_await: true
+                    })
+                }
                 if peek_kw(p, "of") || peek_kw(p, "in") {
                     let is_in = bump(mut p) == .Ident("in")
-                    let rhs_expr = parse_comma_expr(mut p, mut ast)?
+                    if is_in && is_using {
+                        fail Error.Syntax("'using' declaration is not allowed in for-in loop")
+                    }
+                    let rhs_expr = if is_in { parse_comma_expr(mut p, mut ast)? } else { parse_expr(mut p, mut ast)? }
                     expect(mut p, .RParen)?
                     let body = parse_non_decl_stmt(mut p, mut ast, false)?
                     return if is_in {
@@ -3469,6 +3668,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                             target: .Decl { kind, pat: first_pat }
                             iterable: rhs_expr
                             body
+                            is_await: false
                         })
                     }
                 }
@@ -3479,8 +3679,8 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                     let _ = bump(mut p)
                     .Some(parse_expr(mut p, mut ast)?)
                 } else {
-                    if kind == .Const {
-                        fail Error.Syntax("Missing initializer in const declaration")
+                    if kind == .Const || is_using {
+                        fail Error.Syntax("Missing initializer in const or using declaration")
                     }
                     if !(ast.pats[first_pat.raw.to_u64()] is .Ident(_)) {
                         fail Error.Syntax("destructuring declaration requires initializer")
@@ -3490,6 +3690,9 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 decls.push(VarInit { pat: first_pat, init: first_init })
                 while peek(p) == .Comma {
                     let _ = bump(mut p)
+                    if is_using && (peek(p) == .LBrace || peek(p) == .LBracket) {
+                        fail Error.Syntax("Destructuring is not allowed in using declaration")
+                    }
                     let pat = parse_pattern(mut p, mut ast)?
                     if is_lexical {
                         validate_pat_bindings(ast, pat, p.in_strict, true, p.in_async, p.in_generator)?
@@ -3498,8 +3701,8 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                         let _ = bump(mut p)
                         .Some(parse_expr(mut p, mut ast)?)
                     } else {
-                        if kind == .Const {
-                            fail Error.Syntax("Missing initializer in const declaration")
+                        if kind == .Const || is_using {
+                            fail Error.Syntax("Missing initializer in const or using declaration")
                         }
                         if !(ast.pats[pat.raw.to_u64()] is .Ident(_)) {
                             fail Error.Syntax("destructuring declaration requires initializer")
@@ -3510,7 +3713,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 }
                 p.no_in = prev_no_in
                 .Some(ast.add_stmt(.VarDecl { kind, decls: move decls }))
-            } else if peek(p) == .Semi {
+            } else if !is_await && peek(p) == .Semi {
                 .None
             } else {
                 let saved_pos = p.pos
@@ -3518,23 +3721,27 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 p.no_in = true
                 let e = parse_comma_expr(mut p, mut ast)?
                 p.no_in = prev_no_in
-                if peek_kw(p, "of") || peek_kw(p, "in") {
+                if peek_kw(p, "of") || (!is_await && peek_kw(p, "in")) {
                     let is_in = peek_kw(p, "in")
+                    if !is_in && !is_await && p.pos == saved_pos + 1 && p.tokens[saved_pos].kind == .Ident("async") {
+                        fail Error.Syntax("The left-hand side of a for-of loop may not be 'async'")
+                    }
                     let target: ForOfTarget = if is_assign_target(ast, e) {
                         if p.in_strict { validate_assign_target_strict(ast, e)? }
                         .Assign(e)
                     } else if ast.exprs[e.raw.to_u64()] is .ArrayLit(_)
                         || ast.exprs[e.raw.to_u64()] is .ObjectLit(_)
                     {
-                        p.pos = saved_pos
-                        let pat = parse_pattern(mut p, mut ast)?
+                        let .Some(pat) = expr_to_assign_pattern(mut ast, e) else {
+                            fail Error.Syntax("invalid left-hand side in for loop")
+                        }
                         if p.in_strict { validate_assign_pat_strict(ast, pat)? }
                         .AssignPat(pat)
                     } else {
                         fail Error.Syntax("invalid left-hand side in for loop")
                     }
                     let _ = bump(mut p)
-                    let rhs_expr = parse_comma_expr(mut p, mut ast)?
+                    let rhs_expr = if is_in { parse_comma_expr(mut p, mut ast)? } else { parse_expr(mut p, mut ast)? }
                     expect(mut p, .RParen)?
                     let body = parse_non_decl_stmt(mut p, mut ast, false)?
                     return if is_in {
@@ -3548,8 +3755,12 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                             target
                             iterable: rhs_expr
                             body
+                            is_await
                         })
                     }
+                }
+                if is_await {
+                    fail Error.Syntax("for-await-of loop requires 'of'")
                 }
                 .Some(ast.add_stmt(.Expr(e)))
             }
@@ -3619,11 +3830,14 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
 priv fn parse_block_stmts(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { Error } {
     expect(mut p, .LBrace)?
     p.block_depth += 1
+    let prev_sw = p.in_switch_clause
+    p.in_switch_clause = false
     let stmts: Vec<StmtId> = []
     while peek(p) != .RBrace && peek(p) != .Eof {
         if peek(p) == .Semi { let _ = bump(mut p); continue }
         stmts.push(parse_stmt(mut p, mut ast)?)
     }
+    p.in_switch_clause = prev_sw
     p.block_depth -= 1
     expect(mut p, .RBrace)?
     stmts
@@ -3695,7 +3909,7 @@ priv fn expr_to_assign_pattern(mut ast: AstArena, eid: ExprId) -> Option<PatId> 
             for i in 0..items.len() {
                 let it = items[i]
                 if it.is_spread {
-                    if i + 1 != items.len() { return .None }
+                    if i + 1 != items.len() || it.trailing_comma { return .None }
                     let .Some(se) = it.expr else { return .None }
                     if ast.exprs[se.raw.to_u64()] is .Assign { .. } { return .None }
                     let .Some(rpat) = expr_to_assign_pattern(mut ast, se) else { return .None }
@@ -3730,6 +3944,7 @@ priv fn expr_to_assign_pattern(mut ast: AstArena, eid: ExprId) -> Option<PatId> 
             for i in 0..entries.len() {
                 let ent = entries[i].clone()
                 match ent {
+                    .SpreadTrailing(_) => return .None
                     .Spread(se) => {
                         if i + 1 != entries.len() { return .None }
                         if ast.exprs[se.raw.to_u64()] is .Assign { .. } { return .None }
@@ -3803,6 +4018,9 @@ priv fn parse_comma_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Err
 
 priv fn parse_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
     if p.in_generator && peek_kw(p, "yield") {
+        if p.disallow_yield_expr {
+            fail Error.Syntax("Yield expression not allowed in formal parameters")
+        }
         let kw_line = peek_line(p)
         let _ = bump(mut p)
         let nxt = peek(p)
@@ -4372,12 +4590,14 @@ priv fn parse_fn_expr_after_kw(mut p: Parser, mut ast: AstArena, is_async: bool,
     let prev_async = p.in_async
     let prev_no_await = p.disallow_await_expr
     let prev_gen = p.in_generator
+    let prev_no_yield = p.disallow_yield_expr
     let prev_sc = p.allow_super_call
     let prev_sp = p.allow_super_prop
     let prev_fi = p.in_field_init
     p.in_async = is_async
     p.disallow_await_expr = is_async
     p.in_generator = is_generator
+    p.disallow_yield_expr = is_generator
     p.allow_super_call = false
     p.allow_super_prop = false
     p.in_field_init = false
@@ -4386,6 +4606,7 @@ priv fn parse_fn_expr_after_kw(mut p: Parser, mut ast: AstArena, is_async: bool,
     p.in_async = prev_async
     p.disallow_await_expr = prev_no_await
     p.in_generator = prev_gen
+    p.disallow_yield_expr = prev_no_yield
     p.allow_super_call = prev_sc
     p.allow_super_prop = prev_sp
     p.in_field_init = prev_fi
@@ -4552,8 +4773,10 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     false
                 }
                 let expr = parse_expr(mut p, mut ast)?
-                items.push(ArrayItem { expr: .Some(expr), is_spread })
-                if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+                let has_comma = peek(p) == .Comma
+                if has_comma { let _ = bump(mut p) }
+                items.push(ArrayItem { expr: .Some(expr), is_spread, trailing_comma: has_comma })
+                if !has_comma { break }
             }
             expect(mut p, .RBracket)?
             ast.add_expr(.ArrayLit(move items))
@@ -4564,8 +4787,14 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                 if peek(p) == .DotDotDot {
                     let _ = bump(mut p)
                     let expr = parse_expr(mut p, mut ast)?
-                    entries.push(.Spread(expr))
-                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+                    let has_comma = peek(p) == .Comma
+                    if has_comma {
+                        let _ = bump(mut p)
+                        entries.push(.SpreadTrailing(expr))
+                    } else {
+                        entries.push(.Spread(expr))
+                        break
+                    }
                     continue
                 }
                 if peek(p) == .LBracket {
@@ -4749,6 +4978,48 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     let _ = bump(mut p)
                     method_gen = true
                 }
+                if (method_async || method_gen) && peek(p) == .LBracket {
+                    let _ = bump(mut p)
+                    let prev_no_in = p.no_in
+                    p.no_in = false
+                    let key_expr = parse_comma_expr(mut p, mut ast)?
+                    p.no_in = prev_no_in
+                    expect(mut p, .RBracket)?
+                    let prev_async = p.in_async
+                    let prev_no_await = p.disallow_await_expr
+                    let prev_gen = p.in_generator
+                    let prev_no_yield = p.disallow_yield_expr
+                    let prev_sc = p.allow_super_call
+                    let prev_sp = p.allow_super_prop
+                    let prev_fi = p.in_field_init
+                    p.in_async = method_async
+                    p.disallow_await_expr = method_async
+                    p.in_generator = method_gen
+                    p.disallow_yield_expr = method_gen
+                    p.allow_super_call = false
+                    p.allow_super_prop = true
+                    p.in_field_init = false
+                    let params = parse_param_list(mut p, mut ast)?
+                    let body = parse_checked_fn_body(mut p, mut ast, "", params, false, true, method_async, method_gen, false, true, false)?
+                    p.in_async = prev_async
+                    p.disallow_await_expr = prev_no_await
+                    p.in_generator = prev_gen
+                    p.disallow_yield_expr = prev_no_yield
+                    p.allow_super_call = prev_sc
+                    p.allow_super_prop = prev_sp
+                    p.in_field_init = prev_fi
+                    let val = ast.add_expr(.FnExpr {
+                        name: ""
+                        params: move params
+                        body: move body
+                        is_arrow: false
+                        is_async: method_async
+                        is_generator: method_gen
+                    })
+                    entries.push(.Computed { key_expr, val })
+                    if peek(p) == .Comma { let _ = bump(mut p) } else { break }
+                    continue
+                }
                 let key_had_esc = peek_had_escape(p)
                 let key_has_oct = peek_has_legacy_octal(p)
                 let key_tok = bump(mut p)
@@ -4769,12 +5040,14 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     let prev_async = p.in_async
                     let prev_no_await = p.disallow_await_expr
                     let prev_gen = p.in_generator
+                    let prev_no_yield = p.disallow_yield_expr
                     let prev_sc = p.allow_super_call
                     let prev_sp = p.allow_super_prop
                     let prev_fi = p.in_field_init
                     p.in_async = method_async
                     p.disallow_await_expr = method_async
                     p.in_generator = method_gen
+                    p.disallow_yield_expr = method_gen
                     p.allow_super_call = false
                     p.allow_super_prop = true
                     p.in_field_init = false
@@ -4783,6 +5056,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     p.in_async = prev_async
                     p.disallow_await_expr = prev_no_await
                     p.in_generator = prev_gen
+                    p.disallow_yield_expr = prev_no_yield
                     p.allow_super_call = prev_sc
                     p.allow_super_prop = prev_sp
                     p.in_field_init = prev_fi
@@ -4848,6 +5122,9 @@ priv struct FinallyContext {
     outer_try_depth: u32
     outer_env_depth: u32
     iter_close_var: Option<u32> = .None
+    is_async_iter_close: bool = false
+    dispose_var: Option<u32> = .None
+    is_async_dispose: bool = false
 }
 
 priv struct Compiler {
@@ -4859,6 +5136,7 @@ priv struct Compiler {
     temp_seq: u32 = 0
     loops: Vec<LoopContext> = []
     finally_stack: Vec<FinallyContext> = []
+    dispose_scope_stack: Vec<u32> = []
     priv_scopes: Vec<ClassPrivScope> = []
 }
 
@@ -5409,7 +5687,7 @@ priv fn for_let_needs_per_iter_env(
                     if fu is .Some(e) { exprs.push(e) }
                     stmts.push(fb)
                 }
-                .ForOf { target, iterable, body: fb } => {
+                .ForOf { target, iterable, body: fb, .. } => {
                     match target {
                         .Decl { pat, .. } | .AssignPat(pat) => push_pat_exprs(ast, pat, mut exprs)
                         .Assign(e) => exprs.push(e)
@@ -5453,7 +5731,7 @@ priv fn for_let_needs_per_iter_env(
                                 exprs.push(val)
                             }
                             .ShorthandInit { default_val, .. } => exprs.push(default_val)
-                            .Spread(e) => exprs.push(e)
+                            .Spread(e) | .SpreadTrailing(e) => exprs.push(e)
                         }
                     }
                 }
@@ -5576,7 +5854,7 @@ priv fn validate_scope_decls(
     for sid in stmts {
         match ast.stmts[sid.raw.to_u64()] {
             .VarDecl { kind, decls } => {
-                if kind == .Let || kind == .Const {
+                if is_lex_var_kind(kind) {
                     let bnames: Vec<str> = []
                     for d in decls { collect_pat_names(ast, d.pat, mut bnames) }
                     for nm in bnames {
@@ -6030,11 +6308,15 @@ priv fn compile_stmt_list(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { Error } {
-    // Pre-bind lexical declarations (let/const/class) in TDZ before hoisting/execution.
+    let has_using = false
+    let has_await_using = false
+    // Pre-bind lexical declarations (let/const/using/await using/class) in TDZ before hoisting/execution.
     for sid in stmts {
         match ast.stmts[sid.raw.to_u64()] {
             .VarDecl { kind, decls } => {
-                if kind == .Let || kind == .Const {
+                if kind == .Using { has_using = true }
+                if kind == .AwaitUsing { has_using = true; has_await_using = true }
+                if is_lex_var_kind(kind) {
                     let names: Vec<str> = []
                     for d in decls { collect_pat_names(ast, d.pat, mut names) }
                     for nm in names {
@@ -6050,7 +6332,9 @@ priv fn compile_stmt_list(
             .ExportDecl { stmt, .. } => {
                 match ast.stmts[stmt.raw.to_u64()] {
                     .VarDecl { kind, decls } => {
-                        if kind == .Let || kind == .Const {
+                        if kind == .Using { has_using = true }
+                        if kind == .AwaitUsing { has_using = true; has_await_using = true }
+                        if is_lex_var_kind(kind) {
                             let names: Vec<str> = []
                             for d in decls { collect_pat_names(ast, d.pat, mut names) }
                             for nm in names {
@@ -6069,6 +6353,28 @@ priv fn compile_stmt_list(
             _ => {}
         }
     }
+    let disp_ni: u32 = 0
+    let disp_try: u32 = 0
+    let disp_seq: u32 = 0
+    if has_using {
+        disp_seq = comp.temp_seq
+        comp.temp_seq += 1
+        disp_ni = comp.chunk.add_name("\0ds_$disp_seq")
+        let _ = comp.chunk.emit(.NewDisposeScope)
+        let _ = comp.chunk.emit(.DefineLet(disp_ni))
+        comp.dispose_scope_stack.push(disp_ni)
+        let outer_try_depth = comp.try_depth
+        let outer_env_depth = comp.env_depth
+        disp_try = comp.chunk.emit(.PushFinally(0))
+        comp.try_depth += 1
+        comp.finally_stack.push(FinallyContext {
+            fin_stmts: []
+            outer_try_depth
+            outer_env_depth
+            dispose_var: .Some(disp_ni)
+            is_async_dispose: has_await_using
+        })
+    }
     // Execute import declarations first (ES module binding phase).
     for sid in stmts {
         if ast.stmts[sid.raw.to_u64()] is .ImportDecl { .. } {
@@ -6084,6 +6390,44 @@ priv fn compile_stmt_list(
     for sid in stmts {
         if ast.stmts[sid.raw.to_u64()] is .FnDecl { .. } || ast.stmts[sid.raw.to_u64()] is .ImportDecl { .. } { continue }
         compile_stmt(mut comp, sid, ast, mut chunks, mut heap)?
+    }
+    if has_using {
+        let _ = comp.dispose_scope_stack.try_pop()
+        let _ = comp.finally_stack.try_pop()
+        let _ = comp.chunk.emit(.PopTry)
+        comp.try_depth -= 1
+        if has_await_using {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
+            let _ = comp.chunk.emit(.Await)
+            let _ = comp.chunk.emit(.Pop)
+            let after_a = comp.chunk.ops.len().to_u32()
+            comp.chunk.patch_jump(sk, after_a)
+        } else {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let _ = comp.chunk.emit(.DisposeScopeSync(false))
+        }
+        let skip_catch = comp.chunk.emit(.Jump(0))
+        let catch_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(disp_try, catch_pc)
+        let err_ni = comp.chunk.add_name("\0dse_$disp_seq")
+        let _ = comp.chunk.emit(.DefineLet(err_ni))
+        if has_await_using {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let _ = comp.chunk.emit(.LoadVar(err_ni))
+            let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
+            let _ = comp.chunk.emit(.Await)
+            let after_e = comp.chunk.ops.len().to_u32()
+            comp.chunk.patch_jump(sk2, after_e)
+            let _ = comp.chunk.emit(.Throw)
+        } else {
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            let _ = comp.chunk.emit(.LoadVar(err_ni))
+            let _ = comp.chunk.emit(.DisposeScopeSync(true))
+            let _ = comp.chunk.emit(.Throw)
+        }
+        let end_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip_catch, end_pc)
     }
 }
 
@@ -6115,12 +6459,36 @@ priv fn emit_unwind_with_finally(
         let top_idx = comp.finally_stack.len() - 1
         if comp.finally_stack[top_idx].outer_try_depth < target_try { break }
         let fc = comp.finally_stack.try_pop() ?? FinallyContext { fin_stmts: [], outer_try_depth: 0, outer_env_depth: 0 }
+        if fc.dispose_var is .Some(disp_ni) {
+            emit_unwind_pops(mut comp, fc.outer_try_depth, fc.outer_env_depth)
+            comp.try_depth = fc.outer_try_depth
+            comp.env_depth = fc.outer_env_depth
+            let _ = comp.chunk.emit(.LoadVar(disp_ni))
+            if fc.is_async_dispose {
+                let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
+                let _ = comp.chunk.emit(.Await)
+                let _ = comp.chunk.emit(.Pop)
+                let after_a = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(sk, after_a)
+            } else {
+                let _ = comp.chunk.emit(.DisposeScopeSync(false))
+            }
+            continue
+        }
         if fc.iter_close_var is .Some(iter_ni) {
             emit_unwind_pops(mut comp, fc.outer_try_depth, fc.outer_env_depth)
             comp.try_depth = fc.outer_try_depth
             comp.env_depth = fc.outer_env_depth
             let _ = comp.chunk.emit(.LoadVar(iter_ni))
-            let _ = comp.chunk.emit(.IterClose)
+            if fc.is_async_iter_close {
+                let skip_close = comp.chunk.emit(.AsyncIterClosePrep(0))
+                let _ = comp.chunk.emit(.Await)
+                let _ = comp.chunk.emit(.AsyncIterCloseCheck)
+                let after_close = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(skip_close, after_close)
+            } else {
+                let _ = comp.chunk.emit(.IterClose)
+            }
             continue
         }
         emit_unwind_pops(mut comp, fc.outer_try_depth, fc.outer_env_depth)
@@ -6147,7 +6515,7 @@ priv fn emit_unwind_with_finally(
 priv fn block_needs_env(ast: AstArena, stmts: Vec<StmtId>) -> bool {
     for sid in stmts {
         match ast.stmts[sid.raw.to_u64()] {
-            .VarDecl { kind, .. } => if kind == .Let || kind == .Const { return true }
+            .VarDecl { kind, .. } => if is_lex_var_kind(kind) { return true }
             .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
             | .ImportDecl { .. } | .ExportDecl { .. } | .ExportDefault { .. } => return true
             _ => {}
@@ -6305,7 +6673,8 @@ priv fn compile_stmt_labeled(
             }
         }
         .VarDecl { kind, decls } => {
-            let mode: BindMode = if kind == .Var { .Var } else if kind == .Const { .Const } else { .Let }
+            let is_using = kind == .Using || kind == .AwaitUsing
+            let mode: BindMode = if kind == .Var { .Var } else if is_const_var_kind(kind) { .Const } else { .Let }
             for d in decls {
                 match d.init {
                     .Some(eid) => {
@@ -6354,6 +6723,11 @@ priv fn compile_stmt_labeled(
                         }
                     }
                     .None => { let _ = comp.chunk.emit(.Undefined) }
+                }
+                if is_using && !comp.dispose_scope_stack.is_empty() {
+                    let disp_ni = comp.dispose_scope_stack[comp.dispose_scope_stack.len() - 1]
+                    let _ = comp.chunk.emit(.LoadVar(disp_ni))
+                    let _ = comp.chunk.emit(.AddDisposable(kind == .AwaitUsing))
                 }
                 compile_pattern_bind(mut comp, d.pat, mode, ast, mut chunks, mut heap)?
             }
@@ -6425,7 +6799,12 @@ priv fn compile_stmt_labeled(
                 return
             }
             match opt_e {
-                .Some(eid) => compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
+                .Some(eid) => {
+                    compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
+                    if comp.chunk.is_async && comp.chunk.is_generator {
+                        let _ = comp.chunk.emit(.Await)
+                    }
+                }
                 .None => { let _ = comp.chunk.emit(.Undefined) }
             }
             if !comp.finally_stack.is_empty() {
@@ -6633,16 +7012,20 @@ priv fn compile_stmt_labeled(
         .For { init, cond, update, body } => {
             let let_names: Vec<str> = []
             let let_is_const = false
+            let head_using = false
+            let head_await_using = false
             if init is .Some(init_sid) {
                 if ast.stmts[init_sid.raw.to_u64()] is .VarDecl { kind, decls } {
-                    if kind == .Let || kind == .Const {
-                        let_is_const = kind == .Const
+                    if is_lex_var_kind(kind) {
+                        let_is_const = is_const_var_kind(kind)
+                        head_using = kind == .Using || kind == .AwaitUsing
+                        head_await_using = kind == .AwaitUsing
                         for d in decls { collect_pat_names(ast, d.pat, mut let_names) }
                     }
                 }
             }
             let has_let = !let_names.is_empty()
-            let needs_per_iter = has_let && for_let_needs_per_iter_env(ast, init, cond, update, body)
+            let needs_per_iter = has_let && !head_using && for_let_needs_per_iter_env(ast, init, cond, update, body)
             if has_let {
                 validate_no_dup_names(let_names)?
                 let body_vars: Vec<str> = []
@@ -6654,9 +7037,40 @@ priv fn compile_stmt_labeled(
                 }
                 let _ = comp.chunk.emit(.PushEnv)
                 comp.env_depth += 1
+                if head_using {
+                    for nm in let_names {
+                        let ni = comp.chunk.add_name(nm)
+                        let _ = comp.chunk.emit(.DefineLetUninit(ni))
+                    }
+                }
+            }
+            let for_disp_ni: u32 = 0
+            let for_disp_try: u32 = 0
+            let for_disp_seq: u32 = 0
+            let for_outer_try = comp.try_depth
+            if head_using {
+                for_disp_seq = comp.temp_seq
+                comp.temp_seq += 1
+                for_disp_ni = comp.chunk.add_name("\0fds_$for_disp_seq")
+                let _ = comp.chunk.emit(.NewDisposeScope)
+                let _ = comp.chunk.emit(.DefineLet(for_disp_ni))
+                comp.dispose_scope_stack.push(for_disp_ni)
+                let outer_env_depth = comp.env_depth
+                for_disp_try = comp.chunk.emit(.PushFinally(0))
+                comp.try_depth += 1
+                comp.finally_stack.push(FinallyContext {
+                    fin_stmts: []
+                    outer_try_depth: for_outer_try
+                    outer_env_depth
+                    dispose_var: .Some(for_disp_ni)
+                    is_async_dispose: head_await_using
+                })
             }
             if init is .Some(init_sid) {
                 compile_stmt(mut comp, init_sid, ast, mut chunks, mut heap)?
+            }
+            if head_using {
+                let _ = comp.dispose_scope_stack.try_pop()
             }
             if comp.is_script {
                 let _ = comp.chunk.emit(.Undefined)
@@ -6694,7 +7108,8 @@ priv fn compile_stmt_labeled(
             comp.loops.push(LoopContext {
                 break_env_depth: break_depth
                 continue_env_depth: comp.env_depth
-                try_depth: comp.try_depth
+                try_depth: for_outer_try
+                continue_try_depth: if head_using { .Some(comp.try_depth) } else { .None }
                 labels: labels.clone()
             })
             compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
@@ -6731,6 +7146,43 @@ priv fn compile_stmt_labeled(
             if exit_jump is .Some(ej) {
                 comp.chunk.patch_jump(ej, cond_exit_pc)
             }
+            if head_using {
+                let _ = comp.finally_stack.try_pop()
+                let _ = comp.chunk.emit(.PopTry)
+                comp.try_depth -= 1
+                if head_await_using {
+                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
+                    let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
+                    let _ = comp.chunk.emit(.Await)
+                    let _ = comp.chunk.emit(.Pop)
+                    let after_a = comp.chunk.ops.len().to_u32()
+                    comp.chunk.patch_jump(sk, after_a)
+                } else {
+                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
+                    let _ = comp.chunk.emit(.DisposeScopeSync(false))
+                }
+                let skip_fcatch = comp.chunk.emit(.Jump(0))
+                let fcatch_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(for_disp_try, fcatch_pc)
+                let err_ni = comp.chunk.add_name("\0fdse_$for_disp_seq")
+                let _ = comp.chunk.emit(.DefineLet(err_ni))
+                if head_await_using {
+                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
+                    let _ = comp.chunk.emit(.LoadVar(err_ni))
+                    let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
+                    let _ = comp.chunk.emit(.Await)
+                    let after_e = comp.chunk.ops.len().to_u32()
+                    comp.chunk.patch_jump(sk2, after_e)
+                    let _ = comp.chunk.emit(.Throw)
+                } else {
+                    let _ = comp.chunk.emit(.LoadVar(for_disp_ni))
+                    let _ = comp.chunk.emit(.LoadVar(err_ni))
+                    let _ = comp.chunk.emit(.DisposeScopeSync(true))
+                    let _ = comp.chunk.emit(.Throw)
+                }
+                let fdone_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(skip_fcatch, fdone_pc)
+            }
             if needs_per_iter {
                 let _ = comp.chunk.emit(.PopEnv)
                 let _ = comp.chunk.emit(.PopEnv)
@@ -6744,12 +7196,12 @@ priv fn compile_stmt_labeled(
                 comp.chunk.patch_jump(bp, after_pc)
             }
         }
-        .ForOf { target, iterable, body } => {
+        .ForOf { target, iterable, body, is_await } => {
             if comp.is_script {
                 let _ = comp.chunk.emit(.Undefined)
                 let _ = comp.chunk.emit(.StoreResult)
             }
-            compile_for_of_lazy(mut comp, target, iterable, body, labels, ast, mut chunks, mut heap)?
+            compile_for_of_lazy(mut comp, target, iterable, body, is_await, labels, ast, mut chunks, mut heap)?
         }
         .ForIn { target, object, body } => {
             if comp.is_script {
@@ -6782,7 +7234,7 @@ priv fn compile_stmt_labeled(
             if finally_body is .Some(fin_stmts) {
                 let outer_try_depth = comp.try_depth
                 let outer_env_depth = comp.env_depth
-                let outer_try = comp.chunk.emit(.PushTry(0))
+                let outer_try = comp.chunk.emit(.PushFinally(0))
                 comp.try_depth += 1
                 comp.finally_stack.push(FinallyContext {
                     fin_stmts: fin_stmts.clone()
@@ -6897,13 +7349,18 @@ priv fn compile_for_of_lazy(
     target: ForOfTarget,
     source_expr: ExprId,
     body: StmtId,
+    is_await: bool,
     labels: Vec<str>,
     ast: AstArena,
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { Error } {
     let head_lex_names: Vec<str> = []
-    if target is .Decl { kind, pat } && (kind == .Let || kind == .Const) {
+    let iter_using = false
+    let iter_await_using = false
+    if target is .Decl { kind, pat } && is_lex_var_kind(kind) {
+        iter_using = kind == .Using || kind == .AwaitUsing
+        iter_await_using = kind == .AwaitUsing
         collect_pat_names(ast, pat, mut head_lex_names)
         validate_no_dup_names(head_lex_names)?
         let body_vars: Vec<str> = []
@@ -6929,7 +7386,7 @@ priv fn compile_for_of_lazy(
         let _ = comp.chunk.emit(.PopEnv)
         comp.env_depth -= 1
     }
-    let _ = comp.chunk.emit(.GetIterator)
+    let _ = if is_await { comp.chunk.emit(.GetAsyncIterator) } else { comp.chunk.emit(.GetIterator) }
     let _ = comp.chunk.emit(.PushEnv)
     comp.env_depth += 1
     let seq = comp.temp_seq
@@ -6942,32 +7399,61 @@ priv fn compile_for_of_lazy(
     let outer_env_depth = comp.env_depth
     let cond_pc = comp.chunk.ops.len().to_u32()
     let _ = comp.chunk.emit(.LoadVar(iter_ni))
-    let exit_jump = comp.chunk.emit(.IterNextOrJump(0))
+    let exit_jump = if is_await {
+        let _ = comp.chunk.emit(.AsyncIterNextCall)
+        let _ = comp.chunk.emit(.Await)
+        comp.chunk.emit(.AsyncIterCheckDone(0))
+    } else {
+        comp.chunk.emit(.IterNextOrJump(0))
+    }
     // Stack now has [iter, val] — store val, pop iter
     let _ = comp.chunk.emit(.DefineLet(val_ni))
     let _ = comp.chunk.emit(.Pop)
 
-    let try_patch = comp.chunk.emit(.PushTry(0))
+    let try_patch = comp.chunk.emit(.PushFinally(0))
     comp.try_depth += 1
     comp.finally_stack.push(FinallyContext {
         fin_stmts: []
         outer_try_depth
         outer_env_depth
         iter_close_var: .Some(iter_ni)
+        is_async_iter_close: is_await
     })
 
     let has_iter_env = match target {
-        .Decl { kind, .. } => kind == .Let || kind == .Const
+        .Decl { kind, .. } => is_lex_var_kind(kind)
         _ => false
     }
     if has_iter_env {
         let _ = comp.chunk.emit(.PushEnv)
         comp.env_depth += 1
     }
+    let iter_disp_ni: u32 = 0
+    let iter_disp_try: u32 = 0
+    let iter_disp_outer_try = comp.try_depth
+    if iter_using {
+        iter_disp_ni = comp.chunk.add_name("\0ids_$seq")
+        let _ = comp.chunk.emit(.NewDisposeScope)
+        let _ = comp.chunk.emit(.DefineLet(iter_disp_ni))
+        let outer_iter_env = comp.env_depth
+        iter_disp_try = comp.chunk.emit(.PushFinally(0))
+        comp.try_depth += 1
+        comp.finally_stack.push(FinallyContext {
+            fin_stmts: []
+            outer_try_depth: iter_disp_outer_try
+            outer_env_depth: outer_iter_env
+            dispose_var: .Some(iter_disp_ni)
+            is_async_dispose: iter_await_using
+        })
+    }
     match target {
         .Decl { kind, pat } => {
             let _ = comp.chunk.emit(.LoadVar(val_ni))
-            let mode: BindMode = if kind == .Var { .Var } else if kind == .Const { .Const } else { .Let }
+            if iter_using {
+                let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
+                let _ = comp.chunk.emit(.AddDisposable(iter_await_using))
+            }
+            let mode: BindMode = if kind == .Var { .Var } else if is_const_var_kind(kind) { .Const } else { .Let }
             compile_pattern_bind(mut comp, pat, mode, ast, mut chunks, mut heap)?
         }
         .AssignPat(pat) => {
@@ -7008,7 +7494,7 @@ priv fn compile_for_of_lazy(
         break_env_depth: break_depth
         continue_env_depth: comp.env_depth
         try_depth: outer_try_depth
-        continue_try_depth: .Some(outer_try_depth + 1)
+        continue_try_depth: .Some(if iter_using { outer_try_depth + 2 } else { outer_try_depth + 1 })
         labels: labels.clone()
     })
     compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
@@ -7017,6 +7503,43 @@ priv fn compile_for_of_lazy(
     let continue_pc = comp.chunk.ops.len().to_u32()
     for cp in ctx.continue_patches {
         comp.chunk.patch_jump(cp, continue_pc)
+    }
+    if iter_using {
+        let _ = comp.finally_stack.try_pop()
+        let _ = comp.chunk.emit(.PopTry)
+        comp.try_depth -= 1
+        if iter_await_using {
+            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
+            let sk = comp.chunk.emit(.DisposeScopeAsync(0, false))
+            let _ = comp.chunk.emit(.Await)
+            let _ = comp.chunk.emit(.Pop)
+            let after_a = comp.chunk.ops.len().to_u32()
+            comp.chunk.patch_jump(sk, after_a)
+        } else {
+            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
+            let _ = comp.chunk.emit(.DisposeScopeSync(false))
+        }
+        let skip_icatch = comp.chunk.emit(.Jump(0))
+        let icatch_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(iter_disp_try, icatch_pc)
+        let err_ni = comp.chunk.add_name("\0idse_$seq")
+        let _ = comp.chunk.emit(.DefineLet(err_ni))
+        if iter_await_using {
+            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
+            let _ = comp.chunk.emit(.LoadVar(err_ni))
+            let sk2 = comp.chunk.emit(.DisposeScopeAsync(0, true))
+            let _ = comp.chunk.emit(.Await)
+            let after_e = comp.chunk.ops.len().to_u32()
+            comp.chunk.patch_jump(sk2, after_e)
+            let _ = comp.chunk.emit(.Throw)
+        } else {
+            let _ = comp.chunk.emit(.LoadVar(iter_disp_ni))
+            let _ = comp.chunk.emit(.LoadVar(err_ni))
+            let _ = comp.chunk.emit(.DisposeScopeSync(true))
+            let _ = comp.chunk.emit(.Throw)
+        }
+        let idone_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip_icatch, idone_pc)
     }
     if has_iter_env {
         let _ = comp.chunk.emit(.PopEnv)
@@ -7029,9 +7552,42 @@ priv fn compile_for_of_lazy(
 
     let catch_pc = comp.chunk.ops.len().to_u32()
     comp.chunk.patch_jump(try_patch, catch_pc)
-    let _ = comp.chunk.emit(.LoadVar(iter_ni))
-    let _ = comp.chunk.emit(.IterCloseOnThrow)
-    let _ = comp.chunk.emit(.Throw)
+    if is_await {
+        let err_ni = comp.chunk.add_name("\0forawait_e_$seq")
+        let _ = comp.chunk.emit(.DefineLet(err_ni))
+        let _ = comp.chunk.emit(.LoadVar(err_ni))
+        let is_ret_jump = comp.chunk.emit(.JumpIfGenReturnSentinel(0))
+        let swallow_try = comp.chunk.emit(.PushTry(0))
+        let _ = comp.chunk.emit(.LoadVar(iter_ni))
+        let skip_close_1 = comp.chunk.emit(.AsyncIterClosePrep(0))
+        let _ = comp.chunk.emit(.Await)
+        let _ = comp.chunk.emit(.Pop)
+        let done_close_1 = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip_close_1, done_close_1)
+        let _ = comp.chunk.emit(.PopTry)
+        let jump_rethrow = comp.chunk.emit(.Jump(0))
+        let swallow_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(swallow_try, swallow_pc)
+        let _ = comp.chunk.emit(.Pop)
+        let rethrow_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(jump_rethrow, rethrow_pc)
+        let _ = comp.chunk.emit(.LoadVar(err_ni))
+        let _ = comp.chunk.emit(.Throw)
+        let ret_close_pc = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(is_ret_jump, ret_close_pc)
+        let _ = comp.chunk.emit(.LoadVar(iter_ni))
+        let skip_close_2 = comp.chunk.emit(.AsyncIterClosePrep(0))
+        let _ = comp.chunk.emit(.Await)
+        let _ = comp.chunk.emit(.AsyncIterCloseCheck)
+        let done_close_2 = comp.chunk.ops.len().to_u32()
+        comp.chunk.patch_jump(skip_close_2, done_close_2)
+        let _ = comp.chunk.emit(.LoadVar(err_ni))
+        let _ = comp.chunk.emit(.Throw)
+    } else {
+        let _ = comp.chunk.emit(.LoadVar(iter_ni))
+        let _ = comp.chunk.emit(.IterCloseOnThrow)
+        let _ = comp.chunk.emit(.Throw)
+    }
 
     let cond_exit_pc = comp.chunk.ops.len().to_u32()
     comp.chunk.patch_jump(exit_jump, cond_exit_pc)
@@ -7660,7 +8216,7 @@ priv fn compile_expr(
                     .ShorthandInit { .. } => {
                         fail Error.Syntax("Invalid shorthand property initializer")
                     }
-                    .Spread(se) => {
+                    .Spread(se) | .SpreadTrailing(se) => {
                         compile_expr(mut comp, se, ast, mut chunks, mut heap)?
                         let _ = comp.chunk.emit(.ObjectSpread)
                     }
@@ -7725,7 +8281,8 @@ priv fn compile_expr(
                     .Some(yeid) => compile_expr(mut comp, yeid, ast, mut chunks, mut heap)?
                     .None => { let _ = comp.chunk.emit(.Undefined) }
                 }
-                if comp.chunk.is_async {
+                let is_async_g = comp.chunk.is_async
+                if is_async_g {
                     let _ = comp.chunk.emit(.GetAsyncIterator)
                 } else {
                     let _ = comp.chunk.emit(.GetIterator)
@@ -7739,20 +8296,72 @@ priv fn compile_expr(
                 let _ = comp.chunk.emit(.Undefined)
                 let loop_next_pc = comp.chunk.ops.len().to_u32()
                 let _ = comp.chunk.emit(.LoadVar(it_ni))
-                let next_done_jump = comp.chunk.emit(.YieldStarNext(0))
-                let try_next = comp.chunk.emit(.PushTry(0))
-                let _ = comp.chunk.emit(.Yield)
-                let _ = comp.chunk.emit(.PopTry)
-                let _ = comp.chunk.emit(.Jump(loop_next_pc))
-                let on_throw_pc = comp.chunk.ops.len().to_u32()
-                comp.chunk.patch_jump(try_next, on_throw_pc)
+                let _ = comp.chunk.emit(.YieldStarNextPrep)
+                if is_async_g {
+                    let _ = comp.chunk.emit(.Await)
+                }
                 let _ = comp.chunk.emit(.LoadVar(it_ni))
-                let throw_done_jump = comp.chunk.emit(.YieldStarThrow(0))
-                let try_throw = comp.chunk.emit(.PushTry(on_throw_pc))
-                let _ = try_throw
+                let next_done_jump = comp.chunk.emit(.YieldStarCheckDone(0))
+
+                let yield_step_pc = comp.chunk.ops.len().to_u32()
+                if is_async_g {
+                    let _ = comp.chunk.emit(.Await)
+                }
+                let try_yield = comp.chunk.emit(.PushFinally(0))
                 let _ = comp.chunk.emit(.Yield)
                 let _ = comp.chunk.emit(.PopTry)
                 let _ = comp.chunk.emit(.Jump(loop_next_pc))
+
+                let on_abrupt_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(try_yield, on_abrupt_pc)
+                let _ = comp.chunk.emit(.LoadVar(it_ni))
+                let on_ret_jump = comp.chunk.emit(.YieldStarCheckAbrupt(0))
+
+                // Throw path: stack has [thrown_val, w]
+                let no_throw_jump = comp.chunk.emit(.YieldStarThrowPrep(0))
+                if is_async_g {
+                    let _ = comp.chunk.emit(.Await)
+                }
+                let _ = comp.chunk.emit(.LoadVar(it_ni))
+                let throw_done_jump = comp.chunk.emit(.YieldStarCheckDone(0))
+                let _ = comp.chunk.emit(.Jump(yield_step_pc))
+
+                let no_throw_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(no_throw_jump, no_throw_pc)
+                // Stack has [w]
+                if is_async_g {
+                    let skip_cl = comp.chunk.emit(.AsyncIterClosePrep(0))
+                    let _ = comp.chunk.emit(.Await)
+                    let _ = comp.chunk.emit(.AsyncIterCloseCheck)
+                    let after_cl = comp.chunk.ops.len().to_u32()
+                    comp.chunk.patch_jump(skip_cl, after_cl)
+                } else {
+                    let _ = comp.chunk.emit(.IterClose)
+                }
+                let _ = comp.chunk.emit(.ThrowNoThrowMethod)
+
+                // Return path: stack has [ret_val, w]
+                let on_ret_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(on_ret_jump, on_ret_pc)
+                let no_ret_jump = comp.chunk.emit(.YieldStarReturnPrep(0))
+                if is_async_g {
+                    let _ = comp.chunk.emit(.Await)
+                }
+                let _ = comp.chunk.emit(.LoadVar(it_ni))
+                let ret_done_jump = comp.chunk.emit(.YieldStarCheckDone(0))
+                let _ = comp.chunk.emit(.Jump(yield_step_pc))
+
+                let ret_done_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(ret_done_jump, ret_done_pc)
+                if is_async_g {
+                    let _ = comp.chunk.emit(.Await)
+                }
+                let finish_ret_pc = comp.chunk.ops.len().to_u32()
+                comp.chunk.patch_jump(no_ret_jump, finish_ret_pc)
+                let _ = comp.chunk.emit(.PopEnv)
+                let _ = comp.chunk.emit(.MakeGenReturnSentinel)
+                let _ = comp.chunk.emit(.Throw)
+
                 let done_pc = comp.chunk.ops.len().to_u32()
                 comp.chunk.patch_jump(next_done_jump, done_pc)
                 comp.chunk.patch_jump(throw_done_jump, done_pc)
@@ -7762,6 +8371,9 @@ priv fn compile_expr(
                 match value {
                     .Some(yeid) => compile_expr(mut comp, yeid, ast, mut chunks, mut heap)?
                     .None => { let _ = comp.chunk.emit(.Undefined) }
+                }
+                if comp.chunk.is_async && comp.chunk.is_generator {
+                    let _ = comp.chunk.emit(.Await)
                 }
                 let _ = comp.chunk.emit(.Yield)
             }
@@ -8074,6 +8686,7 @@ priv fn compile_expr(
                         if op == .Set {
                             compile_expr(mut comp, value, ast, mut chunks, mut heap)?
                         } else {
+                            let _ = comp.chunk.emit(.CheckIndexBase)
                             let _ = comp.chunk.emit(.ToPropKey)
                             let _ = comp.chunk.emit(.Dup2)
                             let _ = comp.chunk.emit(.GetIndex)

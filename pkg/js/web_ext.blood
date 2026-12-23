@@ -697,7 +697,7 @@ priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
                 && idx < vm.heap.functions.len()
                 && vm.heap.functions[idx].native_id == 0
                 && !vm.heap.functions[idx].is_arrow
-                && !vm.heap.functions[idx].is_async
+                && (!vm.heap.functions[idx].is_async || vm.heap.functions[idx].is_generator)
                 && !vm.heap.has_prop(pid, "prototype")
             {
                 let _ = vm.heap.ensure_fn_prototype(fid)
@@ -755,7 +755,7 @@ priv fn string_from_char_code(
         let u = js_to_uint32(n) & 0xFFFFu32
         let out = ""
         if u >= 0xD800 && u <= 0xDFFF {
-            std.text.push_scalar(mut out, 0xFFFD)
+            std.text.push_scalar(mut out, 0x10F000 + (u - 0xD800))
         } else {
             std.text.push_scalar(mut out, u)
         }
@@ -767,6 +767,8 @@ priv fn string_from_char_code(
         units.push(js_to_uint32(n) & 0xFFFFu32)
     }
     let out = ""
+    let has_lone_surr = false
+    let has_real_pua = false
     let i: u64 = 0
     while i < units.len() {
         let u = units[i]
@@ -774,17 +776,22 @@ priv fn string_from_char_code(
             let lo = units[i + 1]
             if lo >= 0xDC00 && lo <= 0xDFFF {
                 let cp = 0x10000 + ((u - 0xD800) * 1024) + (lo - 0xDC00)
+                if cp >= 0x10F000 && cp <= 0x10F7FF { has_real_pua = true }
                 std.text.push_scalar(mut out, cp)
                 i += 2
                 continue
             }
         }
         if u >= 0xD800 && u <= 0xDFFF {
-            std.text.push_scalar(mut out, 0xFFFD)
+            has_lone_surr = true
+            std.text.push_scalar(mut out, 0x10F000 + (u - 0xD800))
         } else {
             std.text.push_scalar(mut out, u)
         }
         i += 1
+    }
+    if has_real_pua && !has_lone_surr {
+        return .Str(vm.heap.alloc_str_real_unicode(out))
     }
     .Str(vm.heap.alloc_str(out))
 }
@@ -827,6 +834,7 @@ priv fn generator_step(
     gid: GeneratorId,
     sent: Value,
     is_throw: bool,
+    is_return: bool,
     mut dom: vixen.dom.Arena,
     has_dom: bool,
 ) -> (Value, bool) needs { Fetch } fails { ExecError } {
@@ -835,14 +843,17 @@ priv fn generator_step(
         return (.Undefined, true)
     }
     let state = vm.heap.generators[idx].state
+    if state == .Executing {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Generator is already running"))
+    }
     if state == .Completed {
         if is_throw {
             fail ExecError.JsThrow(sent)
         }
+        if is_return {
+            return (sent, true)
+        }
         return (.Undefined, true)
-    }
-    if state == .Executing {
-        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Generator is already running"))
     }
 
     let chunk_id = vm.heap.generators[idx].chunk_id
@@ -853,7 +864,27 @@ priv fn generator_step(
     let fn_env = vm.heap.generators[idx].fn_env
     vm.heap.generators[idx].state = .Executing
 
-    if is_throw {
+    if is_return {
+        if state == .SuspendedStart {
+            vm.heap.generators[idx].state = .Completed
+            return (sent, true)
+        }
+        let found_fin = false
+        while handlers.try_pop() is .Some(h) {
+            if h.is_finally {
+                stack.truncate(h.stack_len)
+                cur_env = h.env
+                stack.push(make_gen_return_sentinel(mut vm.heap, sent))
+                pc = h.catch_pc.to_u64()
+                found_fin = true
+                break
+            }
+        }
+        if !found_fin {
+            vm.heap.generators[idx].state = .Completed
+            return (sent, true)
+        }
+    } else if is_throw {
         if state == .SuspendedStart {
             vm.heap.generators[idx].state = .Completed
             fail ExecError.JsThrow(sent)
@@ -912,6 +943,281 @@ priv fn generator_step(
     }
 }
 
+priv fn async_gen_enqueue(
+    mut vm: Vm,
+    gid: GeneratorId,
+    kind: AsyncGenReqKind,
+    val: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let gidx = gid.raw.to_u64()
+    let pid = vm.heap.alloc_promise()
+    if gidx >= vm.heap.generators.len() || !vm.heap.generators[gidx].alive {
+        reject_promise(mut vm, pid, make_js_error(mut vm.heap, "TypeError", "Invalid AsyncGenerator"))
+        return .Promise(pid)
+    }
+    vm.heap.generators[gidx].queue.push(AsyncGenReq { kind, value: val, promise: pid })
+    let st = vm.heap.generators[gidx].state
+    if st != .Executing && st != .AwaitingReturn {
+        async_gen_resume_next(mut vm, gid, mut dom, has_dom)?
+    }
+    .Promise(pid)
+}
+
+priv fn async_gen_resolve(
+    mut vm: Vm,
+    gid: GeneratorId,
+    val: Value,
+    done: bool,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let gidx = gid.raw.to_u64()
+    if gidx >= vm.heap.generators.len() || !vm.heap.generators[gidx].alive { return }
+    let .Some(req) = vm.heap.generators[gidx].queue.try_remove(0) else { return }
+    let ir = make_iter_result(mut vm.heap, val, done)
+    fulfill_promise(mut vm, req.promise, ir)
+    async_gen_resume_next(mut vm, gid, mut dom, has_dom)?
+}
+
+priv fn async_gen_reject(
+    mut vm: Vm,
+    gid: GeneratorId,
+    reason: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let gidx = gid.raw.to_u64()
+    if gidx >= vm.heap.generators.len() || !vm.heap.generators[gidx].alive { return }
+    let .Some(req) = vm.heap.generators[gidx].queue.try_remove(0) else { return }
+    reject_promise(mut vm, req.promise, reason)
+    async_gen_resume_next(mut vm, gid, mut dom, has_dom)?
+}
+
+priv fn async_gen_await_value(
+    mut vm: Vm,
+    gid: GeneratorId,
+    awaited: Value,
+    mode: u8,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let gidx = gid.raw.to_u64()
+    let p_res = try promise_resolve_intrinsic_vm(mut vm, awaited, mut dom, has_dom)
+    match move p_res {
+        .Ok(apid) => {
+            vm.heap.generators[gidx].await_mode = mode
+            let reaction = PromiseReaction { resume: .Gen(gid) }
+            let aidx = apid.raw.to_u64()
+            if aidx < vm.heap.promises.len() && vm.heap.promises[aidx].alive {
+                match vm.heap.promises[aidx].state {
+                    .Pending => vm.heap.promises[aidx].reactions.push(move reaction)
+                    .Fulfilled => enqueue_reaction(mut vm, reaction, false, vm.heap.promises[aidx].value)
+                    .Rejected => enqueue_reaction(mut vm, reaction, true, vm.heap.promises[aidx].value)
+                }
+            }
+        }
+        .Err(.JsThrow(thrown)) => {
+            if mode == 2u8 {
+                vm.heap.generators[gidx].state = .Completed
+                async_gen_reject(mut vm, gid, thrown, mut dom, has_dom)?
+            } else {
+                async_gen_run_step(mut vm, gid, .Some(thrown), true, false, mut dom, has_dom)?
+            }
+        }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn async_gen_resume_next(
+    mut vm: Vm,
+    gid: GeneratorId,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let gidx = gid.raw.to_u64()
+    while gidx < vm.heap.generators.len()
+        && vm.heap.generators[gidx].alive
+        && !vm.heap.generators[gidx].queue.is_empty()
+    {
+        let st = vm.heap.generators[gidx].state
+        if st == .Executing || st == .AwaitingReturn { return }
+        let req = vm.heap.generators[gidx].queue[0]
+        if st == .SuspendedStart {
+            if req.kind == .Return {
+                vm.heap.generators[gidx].state = .AwaitingReturn
+                async_gen_await_value(mut vm, gid, req.value, 2u8, mut dom, has_dom)?
+                return
+            }
+            if req.kind == .Throw {
+                vm.heap.generators[gidx].state = .Completed
+                let _ = vm.heap.generators[gidx].queue.try_remove(0)
+                reject_promise(mut vm, req.promise, req.value)
+                continue
+            }
+            async_gen_run_step(mut vm, gid, .None, false, false, mut dom, has_dom)?
+            return
+        }
+        if st == .Completed {
+            if req.kind == .Return {
+                vm.heap.generators[gidx].state = .AwaitingReturn
+                async_gen_await_value(mut vm, gid, req.value, 2u8, mut dom, has_dom)?
+                return
+            }
+            let _ = vm.heap.generators[gidx].queue.try_remove(0)
+            if req.kind == .Throw {
+                reject_promise(mut vm, req.promise, req.value)
+            } else {
+                let ir = make_iter_result(mut vm.heap, .Undefined, true)
+                fulfill_promise(mut vm, req.promise, ir)
+            }
+            continue
+        }
+        // SuspendedYield
+        if req.kind == .Return {
+            vm.heap.generators[gidx].state = .Executing
+            async_gen_await_value(mut vm, gid, req.value, 1u8, mut dom, has_dom)?
+            return
+        }
+        if req.kind == .Throw {
+            async_gen_run_step(mut vm, gid, .Some(req.value), true, false, mut dom, has_dom)?
+            return
+        }
+        async_gen_run_step(mut vm, gid, .Some(req.value), false, false, mut dom, has_dom)?
+        return
+    }
+}
+
+priv fn async_gen_run_step(
+    mut vm: Vm,
+    gid: GeneratorId,
+    sent_opt: Option<Value>,
+    is_throw: bool,
+    is_return: bool,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let idx = gid.raw.to_u64()
+    if idx >= vm.heap.generators.len() || !vm.heap.generators[idx].alive { return }
+    let chunk_id = vm.heap.generators[idx].chunk_id
+    let pc = vm.heap.generators[idx].pc
+    let stack = std.mem.take(mut vm.heap.generators[idx].stack)
+    let handlers = std.mem.take(mut vm.heap.generators[idx].handlers)
+    let cur_env = vm.heap.generators[idx].cur_env
+    let fn_env = vm.heap.generators[idx].fn_env
+    vm.heap.generators[idx].state = .Executing
+
+    if is_return {
+        let ret_val = sent_opt ?? .Undefined
+        let found_fin = false
+        while handlers.try_pop() is .Some(h) {
+            if h.is_finally {
+                stack.truncate(h.stack_len)
+                cur_env = h.env
+                stack.push(make_gen_return_sentinel(mut vm.heap, ret_val))
+                pc = h.catch_pc.to_u64()
+                found_fin = true
+                break
+            }
+        }
+        if !found_fin {
+            vm.heap.generators[idx].state = .Completed
+            async_gen_resolve(mut vm, gid, ret_val, true, mut dom, has_dom)?
+            return
+        }
+    } else if is_throw {
+        let err = sent_opt ?? .Undefined
+        if handlers.try_pop() is .Some(h) {
+            stack.truncate(h.stack_len)
+            cur_env = h.env
+            stack.push(err)
+            pc = h.catch_pc.to_u64()
+        } else {
+            vm.heap.generators[idx].state = .Completed
+            async_gen_reject(mut vm, gid, err, mut dom, has_dom)?
+            return
+        }
+    } else if sent_opt is .Some(v) {
+        stack.push(v)
+    }
+
+    let outcome = try run_chunk_from(
+        mut vm,
+        chunk_id,
+        pc,
+        move stack,
+        move handlers,
+        cur_env,
+        fn_env,
+        true,
+        true,
+        mut dom,
+        has_dom,
+    )
+    match move outcome {
+        .Ok(.Suspended { awaited, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
+            vm.heap.generators[idx].pc = next_pc
+            vm.heap.generators[idx].stack = move next_stack
+            vm.heap.generators[idx].handlers = move next_handlers
+            vm.heap.generators[idx].cur_env = next_env
+            vm.heap.generators[idx].state = .Executing
+            async_gen_await_value(mut vm, gid, awaited, 0u8, mut dom, has_dom)?
+        }
+        .Ok(.Yielded { value, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
+            vm.heap.generators[idx].pc = next_pc
+            vm.heap.generators[idx].stack = move next_stack
+            vm.heap.generators[idx].handlers = move next_handlers
+            vm.heap.generators[idx].cur_env = next_env
+            vm.heap.generators[idx].state = .SuspendedYield
+            async_gen_resolve(mut vm, gid, value, false, mut dom, has_dom)?
+        }
+        .Ok(.Returned(v)) => {
+            vm.heap.generators[idx].state = .Completed
+            async_gen_resolve(mut vm, gid, v, true, mut dom, has_dom)?
+        }
+        .Err(.JsThrow(thrown)) => {
+            vm.heap.generators[idx].state = .Completed
+            async_gen_reject(mut vm, gid, thrown, mut dom, has_dom)?
+        }
+        .Err(.VmError(e)) => {
+            vm.heap.generators[idx].state = .Completed
+            fail ExecError.VmError(e)
+        }
+    }
+}
+
+priv fn async_gen_on_settled(
+    mut vm: Vm,
+    gid: GeneratorId,
+    val: Value,
+    is_reject: bool,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let idx = gid.raw.to_u64()
+    if idx >= vm.heap.generators.len() || !vm.heap.generators[idx].alive { return }
+    let mode = vm.heap.generators[idx].await_mode
+    if mode == 2u8 {
+        vm.heap.generators[idx].state = .Completed
+        if is_reject {
+            async_gen_reject(mut vm, gid, val, mut dom, has_dom)?
+        } else {
+            async_gen_resolve(mut vm, gid, val, true, mut dom, has_dom)?
+        }
+        return
+    }
+    if mode == 1u8 {
+        if is_reject {
+            async_gen_run_step(mut vm, gid, .Some(val), true, false, mut dom, has_dom)?
+        } else {
+            async_gen_run_step(mut vm, gid, .Some(val), false, true, mut dom, has_dom)?
+        }
+        return
+    }
+    async_gen_run_step(mut vm, gid, .Some(val), is_reject, false, mut dom, has_dom)?
+}
+
 priv fn call_generator_method(
     mut vm: Vm,
     gid: GeneratorId,
@@ -923,51 +1229,25 @@ priv fn call_generator_method(
     let gidx = gid.raw.to_u64()
     let is_async = gidx < vm.heap.generators.len() && vm.heap.generators[gidx].alive && vm.heap.generators[gidx].is_async
     if is_async && (method == "next" || method == "return" || method == "throw") {
-        let out_pid = vm.heap.alloc_promise()
-        let step_res: Result<Value, ExecError> = try {
-            if method == "next" {
-                let sent = if args.is_empty() { Value.Undefined } else { args[0] }
-                let (val, done) = generator_step(mut vm, gid, sent, false, mut dom, has_dom)?
-                make_iter_result(mut vm.heap, val, done)
-            } else if method == "return" {
-                if gidx < vm.heap.generators.len() && vm.heap.generators[gidx].alive {
-                    vm.heap.generators[gidx].state = .Completed
-                    vm.heap.generators[gidx].stack.clear()
-                    vm.heap.generators[gidx].handlers.clear()
-                }
-                let v = if args.is_empty() { Value.Undefined } else { args[0] }
-                make_iter_result(mut vm.heap, v, true)
-            } else {
-                let err = if args.is_empty() { Value.Undefined } else { args[0] }
-                let (val, done) = generator_step(mut vm, gid, err, true, mut dom, has_dom)?
-                make_iter_result(mut vm.heap, val, done)
-            }
-        }
-        match move step_res {
-            .Ok(rv) => resolve_promise(mut vm, out_pid, rv)
-            .Err(.JsThrow(thrown)) => reject_promise(mut vm, out_pid, thrown)
-            .Err(.VmError(ve)) => fail ExecError.VmError(ve)
-        }
-        return .Promise(out_pid)
+        let kind: AsyncGenReqKind = if method == "next" { .Next }
+            else if method == "return" { .Return }
+            else { .Throw }
+        let v = if args.is_empty() { Value.Undefined } else { args[0] }
+        return async_gen_enqueue(mut vm, gid, kind, v, mut dom, has_dom)?
     }
     if method == "next" {
         let sent = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (val, done) = generator_step(mut vm, gid, sent, false, mut dom, has_dom)?
+        let (val, done) = generator_step(mut vm, gid, sent, false, false, mut dom, has_dom)?
         return make_iter_result(mut vm.heap, val, done)
     }
     if method == "return" {
-        let idx = gid.raw.to_u64()
-        if idx < vm.heap.generators.len() && vm.heap.generators[idx].alive {
-            vm.heap.generators[idx].state = .Completed
-            vm.heap.generators[idx].stack.clear()
-            vm.heap.generators[idx].handlers.clear()
-        }
         let v = if args.is_empty() { Value.Undefined } else { args[0] }
-        return make_iter_result(mut vm.heap, v, true)
+        let (val, done) = generator_step(mut vm, gid, v, false, true, mut dom, has_dom)?
+        return make_iter_result(mut vm.heap, val, done)
     }
     if method == "throw" {
         let err = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (val, done) = generator_step(mut vm, gid, err, true, mut dom, has_dom)?
+        let (val, done) = generator_step(mut vm, gid, err, true, false, mut dom, has_dom)?
         return make_iter_result(mut vm.heap, val, done)
     }
     if method == "toString" {

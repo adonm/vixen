@@ -704,13 +704,24 @@ priv fn enqueue_reaction(
     is_reject: bool,
     settled_val: Value,
 ) {
-    if r.resume_frame is .Some(frame_id) {
-        vm.microtasks.push(.ResumeAsync {
-            frame_id
-            value: settled_val
-            is_throw: is_reject
-        })
-        return
+    match r.resume {
+        .Frame(frame_id) => {
+            vm.microtasks.push(.ResumeAsync {
+                frame_id
+                value: settled_val
+                is_throw: is_reject
+            })
+            return
+        }
+        .Gen(gid) => {
+            vm.microtasks.push(.ResumeAsyncGen {
+                gid
+                value: settled_val
+                is_throw: is_reject
+            })
+            return
+        }
+        .None => {}
     }
     if r.child is .Some(child_pid) {
         let handler = if is_reject { r.on_rejected } else { r.on_fulfilled }
@@ -748,8 +759,10 @@ priv fn reject_promise(mut vm: Vm, pid: PromiseId, reason: Value) {
 }
 
 priv fn enqueue_thenable_resolution(mut vm: Vm, pid: PromiseId, thenable: Value, then_fn: Value) {
-    let res_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_RESOLVE_BOUND, "resolve", .Some(.Promise(pid)))
-    let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_REJECT_BOUND, "reject", .Some(.Promise(pid)))
+    let res_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_RESOLVE_BOUND, "", .Some(.Promise(pid)))
+    let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_REJECT_BOUND, "", .Some(.Promise(pid)))
+    vm.heap.functions[res_fn.raw.to_u64()].arity = .Some(1)
+    vm.heap.functions[rej_fn.raw.to_u64()].arity = .Some(1)
     let job_oid = vm.heap.alloc_object()
     vm.heap.set_prop(job_oid, "thenable", thenable)
     vm.heap.set_prop(job_oid, "then", then_fn)
@@ -802,6 +815,26 @@ priv fn resolve_promise(mut vm: Vm, pid: PromiseId, val: Value) {
         }
     }
     fulfill_promise(mut vm, pid, val)
+}
+
+priv fn promise_resolve_intrinsic_vm(
+    mut vm: Vm,
+    val: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> PromiseId needs { Fetch } fails { ExecError } {
+    if val is .Promise(pid) {
+        let ctor = get_member(mut vm, val, "constructor", mut dom, has_dom)?
+        if ctor.strict_eq(.Function(vm.promise_ctor), vm.heap) {
+            return pid
+        }
+        let new_pid = vm.heap.alloc_promise()
+        resolve_promise_vm(mut vm, new_pid, val, mut dom, has_dom)?
+        return new_pid
+    }
+    let pid = vm.heap.alloc_promise()
+    resolve_promise_vm(mut vm, pid, val, mut dom, has_dom)?
+    pid
 }
 
 priv fn promise_resolve_value(mut vm: Vm, val: Value) -> PromiseId {
@@ -1157,7 +1190,7 @@ priv fn iterable_to_values(
         .Generator(gid) => {
             loop {
                 tick(mut vm)?
-                let (v, done) = generator_step(mut vm, gid, .Undefined, false, mut dom, has_dom)?
+                let (v, done) = generator_step(mut vm, gid, .Undefined, false, false, mut dom, has_dom)?
                 if done { break }
                 items.push(v)
             }
@@ -1180,11 +1213,24 @@ priv fn iterable_to_values(
             } else {
                 get_member(mut vm, val, iter_key, mut dom, has_dom)?
             }
-            if iter_v is .Function(ifid) {
-                let iter_obj = call_fn(mut vm, ifid, val, [], mut dom, has_dom)?
+            if !(iter_v is .Undefined) && !(iter_v is .Null) {
+                if !is_callable_value(vm, iter_v) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Symbol.iterator is not a function"))
+                }
+                let iter_obj = invoke_value(mut vm, iter_v, val, [], mut dom, has_dom)?
+                if !is_js_object_like(iter_obj) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+                }
+                let next_fn = get_member(mut vm, iter_obj, "next", mut dom, has_dom)?
+                if !is_callable_value(vm, next_fn) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator next is not a function"))
+                }
                 loop {
                     tick(mut vm)?
-                    let step = call_method(mut vm, iter_obj, "next", [], mut dom, has_dom)?
+                    let step = invoke_value(mut vm, next_fn, iter_obj, [], mut dom, has_dom)?
+                    if !is_js_object_like(step) {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+                    }
                     let done = get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap)
                     if done { break }
                     let step_val = get_member(mut vm, step, "value", mut dom, has_dom)?
@@ -1619,28 +1665,46 @@ priv fn run_async_frame(
         has_dom,
     )
     match move outcome {
-        .Ok(.Returned(v)) => resolve_promise(mut vm, promise_id, v)
-        .Ok(.Yielded { value, .. }) => resolve_promise(mut vm, promise_id, value)
+        .Ok(.Returned(v)) => resolve_promise_vm(mut vm, promise_id, v, mut dom, has_dom)?
+        .Ok(.Yielded { value, .. }) => resolve_promise_vm(mut vm, promise_id, value, mut dom, has_dom)?
         .Ok(.Suspended { awaited, pc, stack, handlers, cur_env }) => {
-            let fid_u32 = alloc_async_frame(mut vm, AsyncFrame {
-                alive: true
-                chunk_id
-                pc
-                stack: move stack
-                handlers: move handlers
-                cur_env
-                fn_env
-                promise: promise_id
-            })
-            let apid = promise_resolve_value(mut vm, awaited)
-            let aidx = apid.raw.to_u64()
-            let reaction = PromiseReaction { resume_frame: .Some(fid_u32) }
-            if aidx < vm.heap.promises.len() && vm.heap.promises[aidx].alive {
-                match vm.heap.promises[aidx].state {
-                    .Pending => vm.heap.promises[aidx].reactions.push(move reaction)
-                    .Fulfilled => enqueue_reaction(mut vm, reaction, false, vm.heap.promises[aidx].value)
-                    .Rejected => enqueue_reaction(mut vm, reaction, true, vm.heap.promises[aidx].value)
+            let p_res = try promise_resolve_intrinsic_vm(mut vm, awaited, mut dom, has_dom)
+            match move p_res {
+                .Ok(apid) => {
+                    let fid_u32 = alloc_async_frame(mut vm, AsyncFrame {
+                        alive: true
+                        chunk_id
+                        pc
+                        stack: move stack
+                        handlers: move handlers
+                        cur_env
+                        fn_env
+                        promise: promise_id
+                    })
+                    let aidx = apid.raw.to_u64()
+                    let reaction = PromiseReaction { resume: .Frame(fid_u32) }
+                    if aidx < vm.heap.promises.len() && vm.heap.promises[aidx].alive {
+                        match vm.heap.promises[aidx].state {
+                            .Pending => vm.heap.promises[aidx].reactions.push(move reaction)
+                            .Fulfilled => enqueue_reaction(mut vm, reaction, false, vm.heap.promises[aidx].value)
+                            .Rejected => enqueue_reaction(mut vm, reaction, true, vm.heap.promises[aidx].value)
+                        }
+                    }
                 }
+                .Err(.JsThrow(thrown)) => {
+                    let next_frame = AsyncFrame {
+                        alive: true
+                        chunk_id
+                        pc
+                        stack: move stack
+                        handlers: move handlers
+                        cur_env
+                        fn_env
+                        promise: promise_id
+                    }
+                    run_async_frame(mut vm, move next_frame, .Some(thrown), true, mut dom, has_dom)?
+                }
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
             }
         }
         .Err(.JsThrow(thrown)) => reject_promise(mut vm, promise_id, thrown)
@@ -1681,7 +1745,14 @@ priv fn drain_microtasks_fetch(
                     .Some(cb) => {
                         let res = try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
                         match move res {
-                            .Ok(v) => resolve_promise(mut vm, child, v)
+                            .Ok(v) => {
+                                let rres = try resolve_promise_vm(mut vm, child, v, mut dom, has_dom)
+                                match move rres {
+                                    .Ok(_) => {}
+                                    .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown)
+                                    .Err(.VmError(e)) => fail e
+                                }
+                            }
                             .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown)
                             .Err(.VmError(e)) => fail e
                         }
@@ -1690,7 +1761,12 @@ priv fn drain_microtasks_fetch(
                         if is_reject {
                             reject_promise(mut vm, child, settled_val)
                         } else {
-                            resolve_promise(mut vm, child, settled_val)
+                            let rres = try resolve_promise_vm(mut vm, child, settled_val, mut dom, has_dom)
+                            match move rres {
+                                .Ok(_) => {}
+                                .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown)
+                                .Err(.VmError(e)) => fail e
+                            }
                         }
                     }
                 }
@@ -1712,6 +1788,14 @@ priv fn drain_microtasks_fetch(
                         .Err(.VmError(e)) => fail e
                         .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
                     }
+                }
+            }
+            .ResumeAsyncGen { gid, value, is_throw } => {
+                let res = try async_gen_on_settled(mut vm, gid, value, is_throw, mut dom, has_dom)
+                match move res {
+                    .Ok(_) => {}
+                    .Err(.VmError(e)) => fail e
+                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
                 }
             }
             .DeliverMutationObserver(obs_id) => {
@@ -11029,6 +11113,86 @@ priv fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop(r_fn_proto, "constructor", .Function(fn_ctor))
     vm.heap.set_prop(goid, "Function", .Function(fn_ctor))
     vm.heap.env_define(renv, "Function", .Function(fn_ctor))
+    let r_throw_te_fn = make_throw_type_error_fn(mut vm.heap, r_fn_proto, .Some(goid))
+    vm.heap.functions[r_throw_te_fn.raw.to_u64()].fn_proto_override = .Some(.Object(r_fn_proto))
+    vm.heap.set_prop(goid, "\0ThrowTypeError", .Function(r_throw_te_fn))
+    heap_define_accessor(mut vm.heap, r_fn_proto, "caller", false, .Function(r_throw_te_fn), false)
+    heap_define_accessor(mut vm.heap, r_fn_proto, "caller", true, .Function(r_throw_te_fn), false)
+    heap_define_accessor(mut vm.heap, r_fn_proto, "arguments", false, .Function(r_throw_te_fn), false)
+    heap_define_accessor(mut vm.heap, r_fn_proto, "arguments", true, .Function(r_throw_te_fn), false)
+
+    // Per-realm AsyncFunction, GeneratorFunction, AsyncGeneratorFunction intrinsics
+    let r_iter_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_iter_self = vm.heap.alloc_native_fn_meta(NAT_ITER_SELF, "[Symbol.iterator]", 0, false)
+    vm.heap.set_prop(r_iter_proto, "\0sym:${vm.sym_iterator.raw}", .Function(r_iter_self))
+    let r_iter_ctor = vm.heap.alloc_native_fn_meta(NAT_ITERATOR_CTOR, "Iterator", 0, true)
+    let r_iter_cprops = vm.heap.ensure_fn_props(r_iter_ctor)
+    vm.heap.set_prop(r_iter_cprops, "prototype", .Object(r_iter_proto))
+    vm.heap.set_prop_meta(r_iter_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(goid, "Iterator", .Function(r_iter_ctor))
+    vm.heap.env_define(renv, "Iterator", .Function(r_iter_ctor))
+    let r_async_iter_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_async_iter_self = vm.heap.alloc_native_fn_meta(NAT_ITER_SELF, "[Symbol.asyncIterator]", 0, false)
+    vm.heap.set_prop(r_async_iter_proto, "\0sym:${vm.sym_async_iterator.raw}", .Function(r_async_iter_self))
+
+    let r_async_fn_proto = vm.heap.alloc_object_with_proto(.Some(r_fn_proto))
+    let r_async_fn_ctor = vm.heap.alloc_bound_native_fn(NAT_ASYNC_FUNCTION_CTOR, "AsyncFunction", .Some(.Object(goid)))
+    vm.heap.functions[r_async_fn_ctor.raw.to_u64()].is_constructor = true
+    vm.heap.functions[r_async_fn_ctor.raw.to_u64()].arity = .Some(1)
+    vm.heap.functions[r_async_fn_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(fn_ctor))
+    let r_async_fn_props = vm.heap.ensure_fn_props(r_async_fn_ctor)
+    vm.heap.set_prop(r_async_fn_props, "prototype", .Object(r_async_fn_proto))
+    vm.heap.set_prop_meta(r_async_fn_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_async_fn_proto, "constructor", .Function(r_async_fn_ctor))
+    vm.heap.set_prop_meta(r_async_fn_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    set_to_string_tag(mut vm.heap, r_async_fn_proto, vm.sym_to_string_tag, "AsyncFunction")
+    vm.heap.set_prop(goid, "\0AsyncFunctionProto", .Object(r_async_fn_proto))
+
+    let r_gen_proto = vm.heap.alloc_object_with_proto(.Some(r_iter_proto))
+    let r_gen_fn_proto = vm.heap.alloc_object_with_proto(.Some(r_fn_proto))
+    let r_gen_fn_ctor = vm.heap.alloc_bound_native_fn(NAT_GENERATOR_FUNCTION_CTOR, "GeneratorFunction", .Some(.Object(goid)))
+    vm.heap.functions[r_gen_fn_ctor.raw.to_u64()].is_constructor = true
+    vm.heap.functions[r_gen_fn_ctor.raw.to_u64()].arity = .Some(1)
+    vm.heap.functions[r_gen_fn_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(fn_ctor))
+    let r_gen_fn_props = vm.heap.ensure_fn_props(r_gen_fn_ctor)
+    vm.heap.set_prop(r_gen_fn_props, "prototype", .Object(r_gen_fn_proto))
+    vm.heap.set_prop_meta(r_gen_fn_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_gen_fn_proto, "constructor", .Function(r_gen_fn_ctor))
+    vm.heap.set_prop_meta(r_gen_fn_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    vm.heap.set_prop(r_gen_fn_proto, "prototype", .Object(r_gen_proto))
+    vm.heap.set_prop_meta(r_gen_fn_proto, "prototype", PropMeta { writable: false, enumerable: false, configurable: true })
+    set_to_string_tag(mut vm.heap, r_gen_fn_proto, vm.sym_to_string_tag, "GeneratorFunction")
+    vm.heap.set_prop(r_gen_proto, "constructor", .Object(r_gen_fn_proto))
+    vm.heap.set_prop_meta(r_gen_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    bind_builtin_method(mut vm.heap, r_gen_proto, "next", NAT_GEN_NEXT, 1)
+    bind_builtin_method(mut vm.heap, r_gen_proto, "return", NAT_GEN_RETURN, 1)
+    bind_builtin_method(mut vm.heap, r_gen_proto, "throw", NAT_GEN_THROW, 1)
+    set_to_string_tag(mut vm.heap, r_gen_proto, vm.sym_to_string_tag, "Generator")
+    vm.heap.set_prop(goid, "\0GeneratorFunctionProto", .Object(r_gen_fn_proto))
+    vm.heap.set_prop(goid, "\0GeneratorProto", .Object(r_gen_proto))
+
+    let r_agen_proto = vm.heap.alloc_object_with_proto(.Some(r_async_iter_proto))
+    let r_agen_fn_proto = vm.heap.alloc_object_with_proto(.Some(r_fn_proto))
+    let r_agen_fn_ctor = vm.heap.alloc_bound_native_fn(NAT_ASYNC_GENERATOR_FUNCTION_CTOR, "AsyncGeneratorFunction", .Some(.Object(goid)))
+    vm.heap.functions[r_agen_fn_ctor.raw.to_u64()].is_constructor = true
+    vm.heap.functions[r_agen_fn_ctor.raw.to_u64()].arity = .Some(1)
+    vm.heap.functions[r_agen_fn_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(fn_ctor))
+    let r_agen_fn_props = vm.heap.ensure_fn_props(r_agen_fn_ctor)
+    vm.heap.set_prop(r_agen_fn_props, "prototype", .Object(r_agen_fn_proto))
+    vm.heap.set_prop_meta(r_agen_fn_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_agen_fn_proto, "constructor", .Function(r_agen_fn_ctor))
+    vm.heap.set_prop_meta(r_agen_fn_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    vm.heap.set_prop(r_agen_fn_proto, "prototype", .Object(r_agen_proto))
+    vm.heap.set_prop_meta(r_agen_fn_proto, "prototype", PropMeta { writable: false, enumerable: false, configurable: true })
+    set_to_string_tag(mut vm.heap, r_agen_fn_proto, vm.sym_to_string_tag, "AsyncGeneratorFunction")
+    vm.heap.set_prop(r_agen_proto, "constructor", .Object(r_agen_fn_proto))
+    vm.heap.set_prop_meta(r_agen_proto, "constructor", PropMeta { writable: false, enumerable: false, configurable: true })
+    bind_builtin_method(mut vm.heap, r_agen_proto, "next", NAT_ASYNC_GEN_NEXT, 1)
+    bind_builtin_method(mut vm.heap, r_agen_proto, "return", NAT_ASYNC_GEN_RETURN, 1)
+    bind_builtin_method(mut vm.heap, r_agen_proto, "throw", NAT_ASYNC_GEN_THROW, 1)
+    set_to_string_tag(mut vm.heap, r_agen_proto, vm.sym_to_string_tag, "AsyncGenerator")
+    vm.heap.set_prop(goid, "\0AsyncGeneratorFunctionProto", .Object(r_agen_fn_proto))
+    vm.heap.set_prop(goid, "\0AsyncGeneratorProto", .Object(r_agen_proto))
 
     let r_err_proto = bind_realm_error_ctor(mut vm, goid, renv, "Error", r_obj_proto)
     bind_builtin_method(mut vm.heap, r_err_proto, "toString", NAT_ERROR_TO_STRING, 0)
@@ -11043,6 +11207,43 @@ priv fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     let _ = bind_realm_error_ctor(mut vm, goid, renv, "URIError", r_err_proto)
     let _ = bind_realm_error_ctor(mut vm, goid, renv, "EvalError", r_err_proto)
     let _ = bind_realm_error_ctor(mut vm, goid, renv, "AggregateError", r_err_proto)
+    let _ = bind_realm_error_ctor(mut vm, goid, renv, "SuppressedError", r_err_proto)
+
+    let r_ds_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_ds_ctor = vm.heap.alloc_native_fn_meta(NAT_DISP_STACK_CTOR, "DisposableStack", 0, true)
+    let r_ds_cprops = vm.heap.ensure_fn_props(r_ds_ctor)
+    vm.heap.set_prop(r_ds_cprops, "prototype", .Object(r_ds_proto))
+    vm.heap.set_prop_meta(r_ds_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_ds_proto, "constructor", .Function(r_ds_ctor))
+    vm.heap.set_prop(goid, "DisposableStack", .Function(r_ds_ctor))
+    vm.heap.env_define(renv, "DisposableStack", .Function(r_ds_ctor))
+
+    let r_ads_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_ads_ctor = vm.heap.alloc_native_fn_meta(NAT_ADISP_STACK_CTOR, "AsyncDisposableStack", 0, true)
+    let r_ads_cprops = vm.heap.ensure_fn_props(r_ads_ctor)
+    vm.heap.set_prop(r_ads_cprops, "prototype", .Object(r_ads_proto))
+    vm.heap.set_prop_meta(r_ads_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_ads_proto, "constructor", .Function(r_ads_ctor))
+    vm.heap.set_prop(goid, "AsyncDisposableStack", .Function(r_ads_ctor))
+    vm.heap.env_define(renv, "AsyncDisposableStack", .Function(r_ads_ctor))
+
+    let r_wr_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_wr_ctor = vm.heap.alloc_native_fn_meta(NAT_WEAK_REF_CTOR, "WeakRef", 1, true)
+    let r_wr_cprops = vm.heap.ensure_fn_props(r_wr_ctor)
+    vm.heap.set_prop(r_wr_cprops, "prototype", .Object(r_wr_proto))
+    vm.heap.set_prop_meta(r_wr_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_wr_proto, "constructor", .Function(r_wr_ctor))
+    vm.heap.set_prop(goid, "WeakRef", .Function(r_wr_ctor))
+    vm.heap.env_define(renv, "WeakRef", .Function(r_wr_ctor))
+
+    let r_fr_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_fr_ctor = vm.heap.alloc_native_fn_meta(NAT_FIN_REG_CTOR, "FinalizationRegistry", 1, true)
+    let r_fr_cprops = vm.heap.ensure_fn_props(r_fr_ctor)
+    vm.heap.set_prop(r_fr_cprops, "prototype", .Object(r_fr_proto))
+    vm.heap.set_prop_meta(r_fr_cprops, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_fr_proto, "constructor", .Function(r_fr_ctor))
+    vm.heap.set_prop(goid, "FinalizationRegistry", .Function(r_fr_ctor))
+    vm.heap.env_define(renv, "FinalizationRegistry", .Function(r_fr_ctor))
 
     let r_re_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
     vm.heap.set_prop(r_re_proto, "\0realm_global", .Object(goid))
