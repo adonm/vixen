@@ -1249,7 +1249,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv const VERSION: str = "1.3.1"
+priv const VERSION: str = "0.5.0"
 
 priv fn version_line() -> str {
     "vixen $VERSION"
@@ -1408,46 +1408,254 @@ pub fn parse_paint_args(args: Vec<str>) -> Result<(str, bool), str> {
     .Ok((move t, light_mode))
 }
 
+priv fn is_network_url(url: vixen.cap.Url) -> bool {
+    if url.scheme == "http" || url.scheme == "https" {
+        return true
+    }
+    if url.scheme == "view-source" {
+        let low = vixen.cap.to_ascii_lower(url.path.trim())
+        return low.starts_with("http://") || low.starts_with("https://")
+    }
+    if url.scheme == "vixen" && url.host == "view-source" {
+        let inner = url.query_param("url") ?? (url.query_param("target") ?? "")
+        let low = vixen.cap.to_ascii_lower(inner.trim())
+        return low.starts_with("http://") || low.starts_with("https://")
+    }
+    false
+}
+
+priv fn target_needs_network(target: str) -> bool {
+    match (try vixen.browser.resolve_omnibox(target)).ok() {
+        .Some(url) => is_network_url(url)
+        .None => false
+    }
+}
+
+priv fn dom_has_script_element(dom: html.Arena) -> bool {
+    for node in dom.nodes {
+        if node.kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn fetch_local_stylesheets(
+    base_url: vixen.cap.Url,
+    dom: html.Arena,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> Vec<str> needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    let hrefs = dom.stylesheet_links()
+    if hrefs.is_empty() { return [] }
+    let sheets: Vec<str> = []
+    let limit = std.num.min(hrefs.len(), vixen.browser.MAX_EXTERNAL_STYLESHEETS)
+    for i in 0..limit {
+        if (try base_url.resolve(hrefs[i])).ok() is .Some(css_url) {
+            if (try vixen.browser.fetch_url(css_url, mut policy)).ok() is .Some(css_resp) {
+                if css_resp.status >= 200 && css_resp.status < 300 && !css_resp.body.is_empty() {
+                    sheets.push(move css_resp.body)
+                }
+            }
+        }
+    }
+    sheets
+}
+
+priv fn w3c_light_palette() -> css.Palette {
+    let base_light = css.Palette.light()
+    css.Palette {
+        bg: css.Rgba.rgb(255, 255, 255)
+        text: css.Rgba.rgb(0, 0, 0)
+        ..base_light
+    }
+}
+
 /// Build and print a deterministic `DisplayList` JSON for `target` (default dark theme, or W3C
 /// CSS standard light canvas `#ffffff` / text `#000000` when `light_mode` is `true`).
 pub fn run_paint_cli(
     target: str,
     light_mode: bool,
 ) -> u8 needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let browser = vixen.browser.State.new(900.0, !light_mode)
-    let err = try {
-        navigate_cli_target(mut browser, target)?
-        ""
-    } catch {
-        e => e.message()
+    let url_res = try vixen.browser.resolve_omnibox(target)
+    let url = match move url_res {
+        .Ok(u) => u
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return 1u8
+        }
     }
-    if !err.is_empty() {
-        std.sys.Stdio.eprintln("vixen: $err")
-        return 1u8
+    let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
+    let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
+    let policy = vixen.cap.PermissionPolicy.reading_default()
+
+    // Single-pass local fast path: avoids State.new (vixen://welcome), triple html.parse_html,
+    // redundant Vm.new on script-free pages, and double layout on --light!
+    if !is_network_url(url) {
+        let resp_res = try vixen.browser.fetch_url(url, mut policy)
+        let resp = match move resp_res {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen: ${e.message()}")
+                return 1u8
+            }
+        }
+        let dom = html.parse_html(resp.body)
+        if !dom_has_script_element(dom) {
+            let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
+            let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
+            let doc = layout.build_display_doc_with_metrics(
+                dom,
+                styles,
+                resp.final_url.to_std_url(),
+                900.0,
+                layout.FontMetricsSpec {},
+            )
+            let dl = vixen.paint.build_display_list(doc, palette)
+            write_stdout("${dl.to_json()}\n")
+            return 0u8
+        }
     }
-    let tab = browser.tabs[browser.active_tab]
+
+    let page_res = try {
+        if is_network_url(url) {
+            fetch_page_concurrent(target, mut policy)?
+        } else {
+            vixen.browser.fetch_page(target, mut policy)?
+        }
+    }
+    let page = match move page_res {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return 1u8
+        }
+    }
+    let origin_storage: Map<str, Map<str, str>> = Map.new()
+    let built = vixen.browser.run_pipeline_live(
+        page.final_url,
+        page.html,
+        page.external_sheets,
+        page.external_scripts,
+        900.0,
+        !light_mode,
+        layout.FontMetricsSpec {},
+        mut policy,
+        mut origin_storage,
+        page.load_ms,
+    )
     if !light_mode {
-        write_stdout("${tab.display_list.to_json()}\n")
+        write_stdout("${built.display_list.to_json()}\n")
         return 0u8
     }
-    let base_light = css.Palette.light()
-    let w3c_light = css.Palette {
-        bg: css.Rgba.rgb(255, 255, 255)
-        text: css.Rgba.rgb(0, 0, 0)
-        ..base_light
-    }
-    let media = css.MediaContext { viewport_width: browser.viewport_width, dark_mode: false }
-    let styles = css.resolve_styles_with_context(tab.dom, tab.external_sheets, w3c_light, media)
+    let styles = css.resolve_styles_with_context(built.dom, page.external_sheets, palette, media)
     let doc = layout.build_display_doc_with_metrics(
-        tab.dom,
+        built.dom,
         styles,
-        tab.url.to_std_url(),
-        browser.viewport_width,
-        browser.font_metrics,
+        page.final_url.to_std_url(),
+        900.0,
+        layout.FontMetricsSpec {},
     )
-    let dl = vixen.paint.build_display_list_with_canvas(doc, w3c_light, tab.canvas_cmds)
+    let dl = vixen.paint.build_display_list_with_canvas(doc, palette, built.canvas_cmds)
     write_stdout("${dl.to_json()}\n")
     0u8
+}
+
+priv fn run_paint_local_no_net(
+    target: str,
+    light_mode: bool,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let url_res = try vixen.browser.resolve_omnibox(target)
+    let url = match move url_res {
+        .Ok(u) => u
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return .Some(1u8)
+        }
+    }
+    if is_network_url(url) { return .None }
+    provide { vixen.cap.Net.Offline } {
+        let policy = vixen.cap.PermissionPolicy.reading_default()
+        let resp_res = try vixen.browser.fetch_url(url, mut policy)
+        let resp = match move resp_res {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen: ${e.message()}")
+                return .Some(1u8)
+            }
+        }
+        let dom = html.parse_html(resp.body)
+        if dom_has_script_element(dom) {
+            return .None
+        }
+        let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
+        let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
+        let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
+        let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
+        let doc = layout.build_display_doc_with_metrics(
+            dom,
+            styles,
+            resp.final_url.to_std_url(),
+            900.0,
+            layout.FontMetricsSpec {},
+        )
+        let dl = vixen.paint.build_display_list(doc, palette)
+        write_stdout("${dl.to_json()}\n")
+        .Some(0u8)
+    }
+}
+
+priv fn run_dump_local_no_net(
+    format: str,
+    target: str,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if format != "json" && format != "text" {
+        std.sys.Stdio.eprintln("vixen: unknown dump format `$format` (expected `text` or `json`)")
+        return .Some(2u8)
+    }
+    let url_res = try vixen.browser.resolve_omnibox(target)
+    let url = match move url_res {
+        .Ok(u) => u
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return .Some(1u8)
+        }
+    }
+    if is_network_url(url) { return .None }
+    provide { vixen.cap.Net.Offline } {
+        let policy = vixen.cap.PermissionPolicy.reading_default()
+        let resp_res = try vixen.browser.fetch_url(url, mut policy)
+        let resp = match move resp_res {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen: ${e.message()}")
+                return .Some(1u8)
+            }
+        }
+        let dom = html.parse_html(resp.body)
+        if dom_has_script_element(dom) {
+            return .None
+        }
+        let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
+        let palette = css.Palette.dark()
+        let media = css.MediaContext { viewport_width: 900.0, dark_mode: true }
+        let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
+        let doc = layout.build_display_doc_with_metrics(
+            dom,
+            styles,
+            resp.final_url.to_std_url(),
+            900.0,
+            layout.FontMetricsSpec {},
+        )
+        if format == "json" {
+            let json = inject_js_telemetry_json(doc.dump_json(), 0, [], [])
+            write_stdout("$json\n")
+        } else {
+            write_stdout(doc.dump_text())
+        }
+        .Some(0u8)
+    }
 }
 
 priv fn run_webidl_cli() -> u8 needs { std.sys.Stdio } {
@@ -1470,31 +1678,56 @@ priv fn run_dump(
     format: str,
     target: str,
 ) -> u8 needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let browser = vixen.browser.State.new(900.0, true)
-    let err = try {
-        navigate_cli_target(mut browser, target)?
-        ""
-    } catch {
-        e => e.message()
-    }
-    if !err.is_empty() {
-        std.sys.Stdio.eprintln("vixen: $err")
-        return 1u8
-    }
-    let tab = browser.tabs[browser.active_tab]
-    if format == "json" {
-        let json = inject_js_telemetry_json(
-            tab.doc.dump_json(),
-            tab.metrics.js_instructions,
-            tab.metrics.js_logs,
-            tab.metrics.js_errors,
-        )
-        write_stdout("$json\n")
-    } else if format == "text" {
-        write_stdout(tab.doc.dump_text())
-    } else {
+    if format != "json" && format != "text" {
         std.sys.Stdio.eprintln("vixen: unknown dump format `$format` (expected `text` or `json`)")
         return 2u8
+    }
+    let url_res = try vixen.browser.resolve_omnibox(target)
+    let url = match move url_res {
+        .Ok(u) => u
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return 1u8
+        }
+    }
+    let policy = vixen.cap.PermissionPolicy.reading_default()
+    let page_res = try {
+        if is_network_url(url) {
+            fetch_page_concurrent(target, mut policy)?
+        } else {
+            vixen.browser.fetch_page(target, mut policy)?
+        }
+    }
+    let page = match move page_res {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return 1u8
+        }
+    }
+    let origin_storage: Map<str, Map<str, str>> = Map.new()
+    let built = vixen.browser.run_pipeline_live(
+        page.final_url,
+        page.html,
+        page.external_sheets,
+        page.external_scripts,
+        900.0,
+        true,
+        layout.FontMetricsSpec {},
+        mut policy,
+        mut origin_storage,
+        page.load_ms,
+    )
+    if format == "json" {
+        let json = inject_js_telemetry_json(
+            built.doc.dump_json(),
+            built.metrics.js_instructions,
+            built.metrics.js_logs,
+            built.metrics.js_errors,
+        )
+        write_stdout("$json\n")
+    } else {
+        write_stdout(built.doc.dump_text())
     }
     0u8
 }
@@ -1956,16 +2189,321 @@ pub fn save_configured_settings(settings: vixen.storage.Settings) needs { std.sy
     }
 }
 
+priv fn load_first_font_checked(paths: Vec<str>) -> Option<(str, font_raster.Font)> needs { std.sys.Fs } {
+    for p in paths {
+        if (try std.sys.Fs.read(p)).ok() is .Some(bytes) {
+            if (try font_raster.Font.parse_owned(move bytes, 0u32)).ok() is .Some(font) {
+                return .Some((p.clone(), move font))
+            }
+        }
+    }
+    .None
+}
+
+/// Fast matched system font loader for CLI screenshots: prefers compact Liberation TTFs (1.1 MB
+/// total vs 4.1 MB Adwaita), skips unused MonoBold slot 7 (aliases to `FACE_MONO`), and falls
+/// back to full `font_raster.default_*_paths()` on macOS/Windows/minimal Linux.
+pub fn load_fast_font_set() -> font_raster.FaceSet needs { std.sys.Fs } {
+    let fs = font_raster.FaceSet.new()
+    let loaded_paths: Map<str, u8> = Map.new()
+
+    let sans_candidates: Vec<str> = [
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for p in font_raster.default_sans_paths() {
+        if !sans_candidates.contains(p) { sans_candidates.push(p.clone()) }
+    }
+    if load_first_font_checked(sans_candidates) is .Some((path, font)) {
+        fs.set_face_owned(ui.FACE_REGULAR, move font)
+        fs.alias_slot(ui.FACE_MEDIUM, ui.FACE_REGULAR)
+        fs.alias_slot(ui.FACE_LIGHT, ui.FACE_REGULAR)
+        loaded_paths.insert(move path, ui.FACE_REGULAR)
+    }
+
+    let bold_candidates = font_raster.default_bold_paths()
+    let bold_aliased = false
+    for p in bold_candidates {
+        if (try std.sys.Fs.exists(p)).ok() ?? false {
+            if loaded_paths.lookup(p) is .Some(existing) {
+                fs.alias_slot(ui.FACE_BOLD, existing)
+                fs.alias_slot(ui.FACE_SEMIBOLD, existing)
+                bold_aliased = true
+            }
+            break
+        }
+    }
+    if !bold_aliased {
+        if load_first_font_checked(bold_candidates) is .Some((path, font)) {
+            fs.set_face_owned(ui.FACE_BOLD, move font)
+            fs.alias_slot(ui.FACE_SEMIBOLD, ui.FACE_BOLD)
+            loaded_paths.insert(move path, ui.FACE_BOLD)
+        }
+    }
+
+    let mono_candidates: Vec<str> = [
+        "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ]
+    for p in font_raster.default_mono_paths() {
+        if !mono_candidates.contains(p) { mono_candidates.push(p.clone()) }
+    }
+    let mono_aliased = false
+    for p in mono_candidates {
+        if (try std.sys.Fs.exists(p)).ok() ?? false {
+            if loaded_paths.lookup(p) is .Some(existing) {
+                fs.alias_slot(ui.FACE_MONO, existing)
+                fs.alias_slot(ui.FACE_TABULAR_MONO, existing)
+                fs.alias_slot(7u8, existing)
+                mono_aliased = true
+            }
+            break
+        }
+    }
+    if !mono_aliased {
+        if load_first_font_checked(mono_candidates) is .Some((_, font)) {
+            fs.set_face_owned(ui.FACE_MONO, move font)
+            fs.alias_slot(ui.FACE_TABULAR_MONO, ui.FACE_MONO)
+            fs.alias_slot(7u8, ui.FACE_MONO)
+        }
+    }
+
+    fs
+}
+
+/// Open a headless `WaylandWindow` using `load_fast_font_set()` for low-latency offscreen rendering.
+pub fn open_fast_headless_window(
+    w: u32,
+    h: u32,
+    theme: ui.tokens.Theme,
+) -> wayland_shm.WaylandWindow needs { std.sys.Fs } {
+    let fonts = load_fast_font_set()
+    let text = wayland_shm.FontText.from_font_set(fonts)
+    wayland_shm.WaylandWindow {
+        core: ui.engine.ShellCore.new(0u64, theme)
+        wl_handle: 0u64
+        headless: true
+        width: w
+        height: h
+        ui_scale: 1.0
+        fb: []
+        fonts: move fonts
+        text
+        glyph_cache: font_raster.GlyphCache.new()
+        images: Map.new()
+        next_image_id: 1u64
+        inbox: []
+        clipboard: []
+        open_flag: true
+    }
+}
+
+/// Write raw bytes directly to `path` (`O_WRONLY|O_CREAT|O_TRUNC`) without double-`fsync` stalls.
+pub fn write_bytes_fast(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Truncate)).ok() {
+        .Some(f) => f
+        .None => return false
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+priv fn render_headless_window_frame(
+    mut sh: wayland_shm.WaylandWindow,
+    scene: ui.Scene<Msg>,
+) {
+    let frame_text: [u8] = if sh.core.fb.text.len() > 0u64 {
+        sh.core.fb.text.view_of()
+    } else {
+        scene.slab.v.decl.bytes.view_of()
+    }
+    let fb = std.mem.replace(mut sh.fb, [])
+    wayland_shm.render_frame(
+        mut fb,
+        sh.width,
+        sh.height,
+        sh.ui_scale,
+        sh.core.fb.quads.view_of(),
+        sh.core.fb.tris.view_of(),
+        sh.core.fb.runs.view_of(),
+        frame_text,
+        sh.core.fb.strokes.view_of(),
+        sh.core.fb.images.view_of(),
+        sh.core.fb.clips.view_of(),
+        sh.images,
+        sh.fonts,
+        mut sh.glyph_cache,
+    )
+    sh.fb = move fb
+    sh.core.clear_submit(0u64)
+}
+
+priv fn build_script_free_screenshot_model(
+    target: str,
+    viewport_width: f32,
+    font_metrics: layout.FontMetricsSpec,
+    host_font_summary: str,
+) -> Option<AppModel> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let url = (try vixen.browser.resolve_omnibox(target)).ok() ?? return .None
+    if is_network_url(url) { return .None }
+    if url.scheme == "vixen" && (url.host == "processes" || url.host == "settings") {
+        return .None
+    }
+    provide { vixen.cap.Net.Offline, vixen.cap.AssetNet.Offline } {
+        let policy = vixen.cap.PermissionPolicy.reading_default()
+        let resp = (try vixen.browser.fetch_url(url, mut policy)).ok() ?? return .None
+        let dom = html.parse_html(resp.body)
+        if dom_has_script_element(dom) {
+            return .None
+        }
+        let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
+        let palette = css.Palette.dark()
+        let media = css.MediaContext { viewport_width, dark_mode: true }
+        let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
+        let doc = layout.build_display_doc_with_metrics(
+            dom,
+            styles,
+            resp.final_url.to_std_url(),
+            viewport_width,
+            font_metrics,
+        )
+        let display_list = vixen.paint.build_display_list(doc, palette)
+        let font_faces: Vec<vixen.browser.ResolvedFontFace> = []
+        if resp.body.contains("@font-face") || !external_sheets.is_empty() {
+            let rules = css.collect_font_faces_with_context(dom, external_sheets, media)
+            for rule in rules {
+                let family = rule.family.trim()
+                if family.is_empty() { continue }
+                for raw in rule.src_urls {
+                    if (try resp.final_url.resolve(raw)).ok() is .Some(resolved) {
+                        if resolved.scheme == "file" {
+                            let entry = vixen.browser.ResolvedFontFace {
+                                family: family.clone()
+                                bold: rule.weight_bold
+                                italic: rule.italic
+                                url: resolved.without_fragment()
+                            }
+                            if !font_faces.contains(entry) {
+                                font_faces.push(move entry)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let metrics = vixen.browser.PageMetrics {
+            dom_nodes: doc.dom_nodes
+            layout_blocks: doc.blocks.len()
+            links: doc.links.len()
+            stylesheets_loaded: external_sheets.len()
+            scripts_loaded: 0
+            images_found: doc.images.len()
+        }
+        let image_info: Map<str, str> = Map.new()
+        let pending_textures: Vec<PendingTexture> = []
+        let pending_fonts: Vec<PendingFontFace> = []
+        let img_urls = doc.image_urls()
+        if !img_urls.is_empty() {
+            fetch_and_decode_images(img_urls, mut image_info, mut pending_textures)
+        }
+        if !font_faces.is_empty() {
+            fetch_and_parse_webfonts(font_faces, mut pending_fonts)
+        }
+        let svg_info: Map<u64, str> = Map.new()
+        rasterize_tab_svgs(doc, mut svg_info, mut pending_textures)
+
+        let omnibox_text = resp.final_url.to_string()
+        let tab = vixen.browser.TabState {
+            id: vixen.browser.TabId { raw: 1 }
+            url: resp.final_url.clone()
+            title: doc.title.clone()
+            raw_html: move resp.body
+            external_sheets
+            dom: move dom
+            doc
+            display_list
+            font_faces
+            metrics
+            history: [resp.final_url]
+        }
+        let settings = vixen.storage.Settings.default()
+        settings.dark_mode = true
+        settings.default_scripting = policy.default_scripting
+        let browser = vixen.browser.State {
+            tabs: [move tab]
+            viewport_width
+            dark_mode: true
+            font_metrics
+            bookmarks: vixen.browser.default_bookmarks()
+            policy
+            settings
+        }
+        seed_coordinator_process(mut browser)
+        .Some(AppModel {
+            browser
+            omnibox_text
+            host_font_summary: host_font_summary.clone()
+            image_info
+            svg_info
+            pending_textures
+            pending_fonts
+            show_csd: true
+        })
+    }
+}
+
+/// Fast local script-free screenshot path avoiding network reactor, double layout, and double fsync.
+priv fn run_screenshot_local_fast(
+    out_path: str,
+    target: str,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if target_needs_network(target) { return .None }
+    let sh = open_fast_headless_window(1220u32, 820u32, .Dark)
+    let host_summary = probe_host_font_summary(sh)
+    let calibrated = probe_host_font_metrics_spec(sh)
+    let vp_w = compute_content_viewport_width(1220u32, false)
+    let .Some(model) = build_script_free_screenshot_model(target, vp_w, calibrated, host_summary) else {
+        return .None
+    }
+    let _ = sync_wayland_fonts(mut model, mut sh)
+    let _ = sync_wayland_textures(mut model, mut sh)
+    let scene = ui.Scene.open<Msg>(16384, 1220.0, 820.0)
+    let _ = sh.step_with(mut scene, model, draw_app)
+    render_headless_window_frame(mut sh, scene)
+    let png = wayland_shm.encode_bgra_png(sh.fb.view_of(), sh.width, sh.height)
+    let ok = !png.is_empty() && write_bytes_fast(out_path, png.view_of())
+    release_all_wayland_textures(mut model, mut sh)
+    if !ok {
+        std.sys.Stdio.eprintln("vixen: failed to write screenshot `$out_path`")
+        return .Some(1u8)
+    }
+    write_stdout("wrote $out_path (1220x820)\n")
+    .Some(0u8)
+}
+
 /// Render a full 1220x820 browser frame (chrome + page + pure-Blood OpenType text) to a PNG file.
 priv fn run_screenshot_cli(
     out_path: str,
     target: str,
-) -> u8 needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, wayland_shm.WaylandShm } {
+) -> u8 needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let sh = open_fast_headless_window(1220u32, 820u32, .Dark)
     let (tz_name, tz_offset) = detect_system_timezone()
     let is_http = target.starts_with("http://") || target.starts_with("https://")
     let model = AppModel.new(.None, true)
     model.browser.set_timezone(tz_name, tz_offset)
     seed_coordinator_process(mut model.browser)
+    model.show_csd = true
+    model.host_font_summary = probe_host_font_summary(sh)
+    model.browser.font_metrics = probe_host_font_metrics_spec(sh)
+    model.browser.viewport_width = compute_content_viewport_width(1220u32, model.browser.inspector_open)
     if is_http {
         let nav_ok = try { navigate_cli_target(mut model.browser, target)?; true } catch {
             e => {
@@ -1977,32 +2515,18 @@ priv fn run_screenshot_cli(
         sync_active_tab_ui(mut model, false)
     } else if target != "vixen://welcome" {
         navigate_model(mut model, target, true)
-    }
-    let sh = wayland_shm.WaylandWindow.open_headless(1220.0, 820.0, .Dark)
-    model.show_csd = true
-    model.host_font_summary = probe_host_font_summary(sh)
-    let calibrated = probe_host_font_metrics_spec(sh)
-    let metrics_changed = calibrated != model.browser.font_metrics
-    if metrics_changed {
-        model.browser.font_metrics = calibrated
-    }
-    let vp_changed = model.browser.set_viewport_width(
-        compute_content_viewport_width(1220u32, model.browser.inspector_open),
-    )
-    if metrics_changed && !vp_changed {
+    } else {
         model.browser.relayout_active()
-    }
-    if metrics_changed || vp_changed {
         sync_active_tab_ui(mut model, false)
     }
     let _ = sync_wayland_fonts(mut model, mut sh)
     let _ = sync_wayland_textures(mut model, mut sh)
     let scene = ui.Scene.open<Msg>(16384, 1220.0, 820.0)
     let _ = sh.step_with(mut scene, model, draw_app)
-    let _ = sh.present(scene)
-    let ok = sh.screenshot(out_path)
+    render_headless_window_frame(mut sh, scene)
+    let png = wayland_shm.encode_bgra_png(sh.fb.view_of(), sh.width, sh.height)
+    let ok = !png.is_empty() && write_bytes_fast(out_path, png.view_of())
     release_all_wayland_textures(mut model, mut sh)
-    sh.close()
     if !ok {
         std.sys.Stdio.eprintln("vixen: failed to write screenshot `$out_path`")
         return 1u8
@@ -2496,18 +3020,7 @@ priv fn run_native_ui_window(
 
 /// Entry point: dispatches CLI modes (`--help`, `--remote`, `--serve`, `--dump`, `--conformance`, `--js`) or opens native GPU window.
 pub fn main() -> u8 {
-    provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
-        http.DnsLookup,
-        http.Client.Reactor(
-            http.ClientReactorConfig.default()
-                .with_allow_http(true)
-                .with_allow_private_ips(true),
-        ),
-        LiveNet,
-        LiveAssetNet,
-    } {
+    provide { std.sys.Host } {
         let args = std.os.args()
         if !args.is_empty() {
             let cmd = args[0]
@@ -2530,25 +3043,6 @@ pub fn main() -> u8 {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
                 return run_conformance_cli(fmt)
             }
-            if cmd == "--paint" {
-                return match parse_paint_args(args) {
-                    .Ok((target, light_mode)) => run_paint_cli(target, light_mode)
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln(msg)
-                        2u8
-                    }
-                }
-            }
-            if cmd == "--screenshot" {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("vixen: --screenshot requires <out.png> [target]")
-                    return 2u8
-                }
-                let target = if args.len() >= 3 { args[2] } else { "vixen://welcome" }
-                return provide { wayland_shm.WaylandShm } {
-                    run_screenshot_cli(args[1], target)
-                }
-            }
             if cmd == "--processes" {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
                 return run_processes_cli(fmt)
@@ -2566,16 +3060,6 @@ pub fn main() -> u8 {
             if cmd == "--webidl" {
                 return run_webidl_cli()
             }
-            if cmd == "--dump" {
-                if args.len() == 2 {
-                    return run_dump("text", args[1])
-                }
-                if args.len() >= 3 {
-                    return run_dump(args[1], args[2])
-                }
-                std.sys.Stdio.eprintln("vixen: --dump requires [text|json] <target>")
-                return 2u8
-            }
             if cmd == "--js" {
                 if args.len() < 2 {
                     std.sys.Stdio.eprintln("vixen: --js requires a JavaScript expression")
@@ -2592,16 +3076,102 @@ pub fn main() -> u8 {
                     }
                 }
             }
+            if cmd == "--paint" {
+                let (target, light_mode) = match parse_paint_args(args) {
+                    .Ok(pair) => pair
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    }
+                }
+                if run_paint_local_no_net(target, light_mode) is .Some(rc) {
+                    return rc
+                }
+                return provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client.Reactor(
+                        http.ClientReactorConfig.default()
+                            .with_allow_http(true)
+                            .with_allow_private_ips(true),
+                    ),
+                    LiveNet,
+                    LiveAssetNet,
+                } {
+                    run_paint_cli(target, light_mode)
+                }
+            }
+            if cmd == "--dump" {
+                let (fmt, target) = if args.len() == 2 {
+                    ("text", args[1].clone())
+                } else if args.len() >= 3 {
+                    (args[1].clone(), args[2].clone())
+                } else {
+                    std.sys.Stdio.eprintln("vixen: --dump requires [text|json] <target>")
+                    return 2u8
+                }
+                if run_dump_local_no_net(fmt, target) is .Some(rc) {
+                    return rc
+                }
+                return provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client.Reactor(
+                        http.ClientReactorConfig.default()
+                            .with_allow_http(true)
+                            .with_allow_private_ips(true),
+                    ),
+                    LiveNet,
+                    LiveAssetNet,
+                } {
+                    run_dump(fmt, target)
+                }
+            }
+            if cmd == "--screenshot" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("vixen: --screenshot requires <out.png> [target]")
+                    return 2u8
+                }
+                let target = if args.len() >= 3 { args[2] } else { "vixen://welcome" }
+                if run_screenshot_local_fast(args[1], target) is .Some(rc) {
+                    return rc
+                }
+                return provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client.Reactor(
+                        http.ClientReactorConfig.default()
+                            .with_allow_http(true)
+                            .with_allow_private_ips(true),
+                    ),
+                    LiveNet,
+                    LiveAssetNet,
+                } {
+                    run_screenshot_cli(args[1], target)
+                }
+            }
         }
 
         let initial: Option<str> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
-        if std.os.linux() {
-            provide { wayland_shm.WaylandShm } {
-                run_gpu_window(initial)
-            }
-        } else {
-            provide { ui.WindowHost } {
-                run_native_ui_window(initial)
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(
+                http.ClientReactorConfig.default()
+                    .with_allow_http(true)
+                    .with_allow_private_ips(true),
+            ),
+            LiveNet,
+            LiveAssetNet,
+        } {
+            if std.os.linux() {
+                provide { wayland_shm.WaylandShm } {
+                    run_gpu_window(initial)
+                }
+            } else {
+                provide { ui.WindowHost } {
+                    run_native_ui_window(initial)
+                }
             }
         }
     }
