@@ -1723,6 +1723,9 @@ priv fn make_response_object(
     headers_oid: ObjId,
     body: str,
 ) -> ObjId {
+    let guard_sid = vm.heap.alloc_str("response")
+    vm.heap.set_prop(headers_oid, "\0guard", .Str(guard_sid))
+    filter_forbidden_response_headers(mut vm.heap, headers_oid)
     let res_oid = vm.heap.alloc_object_with_proto(.Some(vm.response_proto))
     let ok = status >= 200 && status <= 299
     let st_sid = vm.heap.alloc_str(status_text)
@@ -1770,10 +1773,88 @@ priv fn construct_response(mut vm: Vm, args: Vec<Value>) -> Value {
 priv fn construct_abort_signal(mut vm: Vm, aborted: bool, reason: Value) -> ObjId {
     let sig_oid = vm.heap.alloc_object_with_proto(.Some(vm.abort_signal_proto))
     let listeners_aid = vm.heap.alloc_array()
+    let deps_aid = vm.heap.alloc_array()
     vm.heap.set_prop(sig_oid, "aborted", .Bool(aborted))
     vm.heap.set_prop(sig_oid, "reason", reason)
+    vm.heap.set_prop(sig_oid, "onabort", .Null)
     vm.heap.set_prop(sig_oid, "\0abort_listeners", .Array(listeners_aid))
+    vm.heap.set_prop(sig_oid, "\0dependents", .Array(deps_aid))
     sig_oid
+}
+
+priv fn abort_signal_collect_dependents(vm: Vm, root_oid: ObjId) -> Vec<ObjId> {
+    let out: Vec<ObjId> = [root_oid]
+    let i: u64 = 0
+    while i < out.len() {
+        let cur = out[i]
+        i += 1
+        if vm.heap.get_own_prop(cur, "\0dependents") is .Some(.Array(daid)) {
+            let dlen = vm.heap.array_len(daid)
+            for j in 0..dlen {
+                if vm.heap.array_get(daid, j) is .Object(dep_oid) {
+                    if vm.heap.get_prop(dep_oid, "aborted").is_truthy(vm.heap) { continue }
+                    let seen = for ex in out {
+                        if ex.raw == dep_oid.raw { break true }
+                    } else {
+                        false
+                    }
+                    if !seen { out.push(dep_oid) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn abort_signal_fire(
+    mut vm: Vm,
+    sig_oid: ObjId,
+    reason: Value,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    if vm.heap.get_prop(sig_oid, "aborted").is_truthy(vm.heap) { return }
+    let to_abort = abort_signal_collect_dependents(vm, sig_oid)
+    // Mark all signals aborted with reason before dispatching any abort events (WHATWG DOM)
+    for soid in to_abort {
+        vm.heap.set_prop(soid, "aborted", .Bool(true))
+        vm.heap.set_prop(soid, "reason", reason)
+    }
+    for soid in to_abort {
+        let ev_oid = make_event_object(mut vm, "abort", false, false, false, false, .Undefined, true)
+        vm.heap.set_prop(ev_oid, "isTrusted", .Bool(true))
+        vm.heap.set_prop(ev_oid, "target", .Object(soid))
+        vm.heap.set_prop(ev_oid, "currentTarget", .Object(soid))
+        vm.heap.set_prop(ev_oid, "srcElement", .Object(soid))
+        let onabort = vm.heap.get_prop(soid, "onabort")
+        if onabort is .Function(_) {
+            let _ = invoke_value(mut vm, onabort, .Object(soid), [.Object(ev_oid)], mut dom, has_dom)?
+        }
+        let _ = obj_dispatch_event(mut vm, soid, [.Object(ev_oid)], mut dom, has_dom)?
+    }
+}
+
+priv fn encode_utf8_replace_surrogates(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for c: u32 in s.chars() {
+        let cp = if c >= 0x10F000u32 && c <= 0x10F7FFu32 { 0xFFFDu32 } else { c }
+        if cp < 0x80u32 {
+            out.push(cp.to_u8())
+        } else if cp < 0x800u32 {
+            out.push((0xC0u32 | (cp / 64u32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x10000u32 {
+            out.push((0xE0u32 | (cp / 4096u32)).to_u8())
+            out.push((0x80u32 | ((cp / 64u32) & 0x3Fu32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            out.push((0xF0u32 | (cp / 262144u32)).to_u8())
+            out.push((0x80u32 | ((cp / 4096u32) & 0x3Fu32)).to_u8())
+            out.push((0x80u32 | ((cp / 64u32) & 0x3Fu32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    }
+    out
 }
 
 priv fn construct_abort_controller(mut vm: Vm) -> Value {
@@ -2818,75 +2899,30 @@ priv fn call_ext_native(
                     return .Some(.Undefined)
                 }
                 let reason = if args.is_empty() || args[0] is .Undefined {
-                    make_js_error(mut vm.heap, "AbortError", "The operation was aborted.")
+                    make_dom_exception(mut vm, "AbortError", "The operation was aborted.")
                 } else {
                     args[0]
                 }
-                vm.heap.set_prop(sig_oid, "aborted", .Bool(true))
-                vm.heap.set_prop(sig_oid, "reason", reason)
-                let ev_oid = vm.heap.alloc_object_with_proto(.Some(vm.event_proto))
-                let type_sid = vm.heap.alloc_str("abort")
-                vm.heap.set_prop(ev_oid, "type", .Str(type_sid))
-                vm.heap.set_prop(ev_oid, "target", .Object(sig_oid))
-                vm.heap.set_prop(ev_oid, "currentTarget", .Object(sig_oid))
-                if vm.heap.get_prop(sig_oid, "onabort") is .Function(_) {
-                    let onabort = vm.heap.get_prop(sig_oid, "onabort")
-                    let _ = invoke_value(mut vm, onabort, .Object(sig_oid), [.Object(ev_oid)], mut dom, has_dom)?
-                }
-                if vm.heap.get_prop(sig_oid, "\0abort_listeners") is .Array(laid) {
-                    let len = vm.heap.array_len(laid)
-                    let snap: Vec<Value> = Vec.with_capacity(len)
-                    for i in 0..len { snap.push(vm.heap.array_get(laid, i)) }
-                    for cb in snap {
-                        let _ = invoke_value(mut vm, cb, .Object(sig_oid), [.Object(ev_oid)], mut dom, has_dom)?
-                    }
-                }
+                abort_signal_fire(mut vm, sig_oid, reason, mut dom, has_dom)?
             }
         }
         return .Some(.Undefined)
     }
     if native_id == NAT_ABORT_SIGNAL_ADD_LISTENER {
-        if receiver is .Object(sig_oid) && args.len() >= 2 {
-            let ev_type = args[0].to_display(vm.heap)
-            if ev_type == "abort" && args[1] is .Function(_) {
-                if vm.heap.get_prop(sig_oid, "\0abort_listeners") is .Array(laid) {
-                    let len = vm.heap.array_len(laid)
-                    let exists = for i in 0..len {
-                        if vm.heap.array_get(laid, i).strict_eq(args[1], vm.heap) { break true }
-                    } else {
-                        false
-                    }
-                    if !exists {
-                        let _ = vm.heap.array_push(laid, args[1])
-                    }
-                }
-            }
+        if receiver is .Object(sig_oid) {
+            obj_add_event_listener(mut vm, sig_oid, args, mut dom, has_dom)?
         }
         return .Some(.Undefined)
     }
     if native_id == NAT_ABORT_SIGNAL_REMOVE_LISTENER {
-        if receiver is .Object(sig_oid) && args.len() >= 2 {
-            let ev_type = args[0].to_display(vm.heap)
-            if ev_type == "abort" {
-                if vm.heap.get_prop(sig_oid, "\0abort_listeners") is .Array(laid) {
-                    let len = vm.heap.array_len(laid)
-                    let kept: Vec<Value> = []
-                    for i in 0..len {
-                        let item = vm.heap.array_get(laid, i)
-                        if !item.strict_eq(args[1], vm.heap) { kept.push(item) }
-                    }
-                    let idx = laid.raw.to_u64()
-                    if idx < vm.heap.arrays.len() && vm.heap.arrays[idx].alive {
-                        vm.heap.arrays[idx].items = move kept
-                    }
-                }
-            }
+        if receiver is .Object(sig_oid) {
+            obj_remove_event_listener(mut vm, sig_oid, args, mut dom, has_dom)?
         }
         return .Some(.Undefined)
     }
     if native_id == NAT_ABORT_SIGNAL_ABORT_STATIC {
         let reason = if args.is_empty() || args[0] is .Undefined {
-            make_js_error(mut vm.heap, "AbortError", "The operation was aborted.")
+            make_dom_exception(mut vm, "AbortError", "The operation was aborted.")
         } else {
             args[0]
         }
@@ -2896,8 +2932,8 @@ priv fn call_ext_native(
         return .Some(construct_text_encoder(mut vm))
     }
     if native_id == NAT_TEXT_ENCODER_ENCODE {
-        let s = if args.is_empty() || args[0] is .Undefined { "" } else { args[0].to_display(vm.heap) }
-        let bytes = std.bytes.of_str(s)
+        let s = if args.is_empty() || args[0] is .Undefined { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        let bytes = encode_utf8_replace_surrogates(s)
         let len = bytes.len()
         let buf = vm.heap.alloc_array_buffer_with(move bytes)
         return .Some(.Uint8Array(vm.heap.alloc_uint8_array(buf, 0, len)))
