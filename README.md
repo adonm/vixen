@@ -150,19 +150,33 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 | Path | Namespace | Role | External deps |
 |---|---|---|---|
 | `pkg/cap` | `vixen.cap` | WHATWG `Url`, `Error`, `service Net` & `AssetNet`, `std.compress` gzip/deflate/zstd decompression, `PermissionPolicy` + audit log | None (`std` only) |
-| `pkg/dom` | `vixen.dom` | Flat `Arena` (`NodeId(u32)`), HTML5 RCDATA/RAWTEXT tokenizer, implicit closing, adoption agency, 100+ entities + `U+FFFD`, DOM mutations & `query_selector_all` | None (`std` only) |
-| `pkg/style` | `vixen.style` | CSS Selectors L4 (`:has`/`:is`/`:where`/`:not`/`:nth-child(An+B of S)` + exported `matches_selector`/`query_selector_all`), CSS Color 4 (`oklab`/`oklch`/`lab`/`lch`/`hwb`/`color-mix`), `@layer`/`revert-layer`, `--var`, `calc()`/`clamp()`, `@media`, `::before`/`::after`, Grid/Flex/Sizing props | None (`std` only) |
-| `pkg/layout` | `vixen.layout` | `DisplayDoc`, BFC margin collapsing, full Flexbox (`flex-shrink`/`flex-basis`/`align-self`/`align-content`/`*-reverse`), full 2D CSS Grid (`fr`/`minmax`/`auto-fit`/spans/areas/named lines), intrinsic `min/max/fit-content`, `position: relative/absolute/fixed/sticky`, floats, tables, `<svg>`/`<canvas>`/forms | None (`std` only) |
-| `pkg/paint` | `vixen.paint` | Flat GPU `DisplayList` (`FillRect`, `BorderRect`, `Text`, `Rule`, `Image`, `Svg`, `CanvasDraw`, `box-shadow`, `line-through`, `InlineBgBox`, `PushClip`/`PushOpacity`, JSON dump) + `pkg/svg` RGBA8 rasterizer | `svg` |
-| `pkg/js` | `vixen.js` | Bytecode compiler + stack VM, `ShapeId`/ICs, ES2024/2025 (**90.8%** on 2,415 Test262: `DataView`, 12 `TypedArray`s, resizable `ArrayBuffer`, `BigInt`, `Proxy`, `Reflect`, `"use strict"`, TDZ, destructuring, tagged templates), full WHATWG DOM (**96.6%** WPT `dom/`, **99.0%** WPT `css/` JS Selectors), `fetch()`/`MutationObserver`/`Canvas2D` | `regex` |
-| `pkg/storage` | `vixen.storage` | RFC 6265 `CookieJar`, `bsqlite` `BrowserDb` (`localStorage`/history/cookies), HTML `<form>` extraction + `GET`/`POST` submission | `bsqlite` |
+| `pkg/paint` | `vixen.paint` | Flat GPU `DisplayList` (`FillRect`, `BorderRect`, `Text`, `Rule`, `Image`, `Svg`, `CanvasDraw`, `box-shadow`, `line-through`, `InlineBgBox`, `PushClip`/`PushOpacity`, JSON dump) + `pkg/svg` RGBA8 rasterizer | `html`, `css`, `layout`, `svg` |
+| `pkg/js` | `vixen.js` | Bytecode compiler + stack VM, `ShapeId`/ICs, ES2024/2025 (**90.8%** on 2,415 Test262: `DataView`, 12 `TypedArray`s, resizable `ArrayBuffer`, `BigInt`, `Proxy`, `Reflect`, `"use strict"`, TDZ, destructuring, tagged templates), full WHATWG DOM (**96.6%** WPT `dom/`, **99.0%** WPT `css/` JS Selectors), `fetch()`/`MutationObserver`/`Canvas2D` | `html`, `css`, `layout`, `regex`, `xml` |
+| `pkg/storage` | `vixen.storage` | RFC 6265 `CookieJar`, `bsqlite` `BrowserDb` (`localStorage`/history/cookies), HTML `<form>` extraction + `GET`/`POST` submission | `html`, `bsqlite`, `kv`, `toml` |
 | `pkg/webidl` | `vixen.webidl` | WebIDL parser, Blood binding generator (`--webidl`, `vixen://webidl`), 12 embedded WHATWG core interfaces | None (`std` only) |
 | `pkg/ipc` | `vixen.ipc` | Zero-capability (`caps: []`) length-prefixed JSON IPC codec (`NetReq`/`NetResp`, `TabReq`/`TabResp`, `SubFetchReq`/`SubFetchResp`), Base64 asset codec, strict `site_key_for_url` origin isolation & `ProcessTable` | None (`std` + `vixen_cap`) |
-| `pkg/conformance` | `vixen.conformance` | 430-case 6-suite scoreboard (`WHATWG URL`, `HTML5`, `CSS3`, `Layout`, `ECMA-262`, `Web APIs` incl. IPC, site isolation & real-site regressions; `--conformance`, `vixen://conformance`) | None (`std` only) |
-| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, external CSS & `<script src>`, `BrowserJsFetch` live `fetch()`, `MediaContext`, `FontMetricsSpec`, `CookieJar`, per-origin `localStorage`, forms, `DisplayList`, `CanvasDrawCmd`, `ProcessTable`, `vixen://` pages incl. `vixen://canvas-demo` & `vixen://processes`) | None (`std` + workspace pkgs) |
-| `bin/vixen-tab` | `vixen_tab` | **Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI)** running HTML5/DOM/JS/CSS/Layout/Paint + bidirectional `IpcTabFetch` | None (`std` + pure `pkg/*`) |
+| `pkg/conformance` | `vixen.conformance` | 430-case 6-suite scoreboard (`WHATWG URL`, `HTML5`, `CSS3`, `Layout`, `ECMA-262`, `Web APIs` incl. IPC, site isolation & real-site regressions; `--conformance`, `vixen://conformance`) | `html`, `css`, `layout` |
+| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, external CSS & `<script src>`, `BrowserJsFetch` live `fetch()`, `MediaContext`, `FontMetricsSpec`, `CookieJar`, per-origin `localStorage`, forms, `DisplayList`, `CanvasDrawCmd`, `ProcessTable`, `vixen://` pages incl. `vixen://canvas-demo` & `vixen://processes`) | `html`, `css`, `layout`, `syntax`, `pdf`, `fuzzy`, `toml` |
+| `bin/vixen-tab` | `vixen_tab` | **Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI)** running HTML5/DOM/JS/CSS/Layout/Paint + bidirectional `IpcTabFetch` | `html`, `css`, `layout` + pure `pkg/*` |
 | `bin/vixen-net` | `vixen_net` | Isolated network/cookie/cache service (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`, zero UI/JS/DOM/Paint/FFI) | `http`, `brotli`, `cache` |
-| `app/` | `vixen` | UI coordinator + `ProcessSupervisor` (`std.sys.PipeChild`), `LiveNet` + `pkg/image`, `pkg/ui` GPU chrome + Canvas2D/SVG/form UI, CLI (`--processes`, `--isolated`, `--dump`, `--paint`, `--webidl`, `--conformance`, `--js`, `--js-file`) | `ui`, `ui.app`, `http`, `brotli`, `image`, `cache`, `svg`, `bsqlite`, `ui.inbox` |
+| `bin/vixen-server` | `vixen_server` | Authenticated remote HTTP/IPC browser server with QR pairing | `http`, `brotli`, `cache`, `qr` |
+| `bin/vixen-wasm` | `vixen_wasm` | Zero-capability (`caps: []`, 0 WASM imports) browser client compiled to `wasm32` | `html`, `css`, `layout`, `font_raster`, `ui`, `ui.web` |
+| `app/` | `vixen` | UI coordinator + `ProcessSupervisor` (`std.sys.PipeChild`), `LiveNet` + `pkg/image`, `pkg/ui` GPU chrome + `wayland_shm` Linux host + Canvas2D/SVG/form UI, CLI (`--processes`, `--isolated`, `--dump`, `--paint`, `--webidl`, `--conformance`, `--js`, `--js-file`) | `html`, `css`, `layout`, `font_raster`, `wayland_shm`, `ui`, `ui.app`, `http`, `brotli`, `image`, `cache`, `svg`, `bsqlite`, `ui.inbox` |
+
+## Extracted Standalone Packages
+
+Core engine and platform layers originally built for Vixen are published and maintained as independent Apache-2.0 Blood packages:
+
+| Repository | Package / Namespace | Role |
+|---|---|---|
+| [`adonm/blood-html`](https://github.com/adonm/blood-html) | `html` | Flat-arena DOM (`NodeId(u32)`), HTML5 tokenizer & tree builder, adoption agency, 100+ entities, `query_selector_all` |
+| [`adonm/blood-css`](https://github.com/adonm/blood-css) | `css` | CSS Selectors L4 (`:has`/`:is`/`:where`/`:not`/`:nth-child`), CSS Color 4, `@layer`, `--var`, `calc()`/`clamp()`, `@media`, specificity cascade |
+| [`adonm/blood-layout`](https://github.com/adonm/blood-layout) | `layout` | Pure `DisplayDoc` engine: BFC margin collapsing, Flexbox, 2D CSS Grid, intrinsic sizing, positioning, floats, tables |
+| [`adonm/blood-woff`](https://github.com/adonm/blood-woff) | `woff` | Pure-Blood WOFF1 / WOFF2 webfont container decoder |
+| [`adonm/blood-font-raster`](https://github.com/adonm/blood-font-raster) | `font_raster` | Pure-Blood OpenType/TrueType font parser, shaping, metrics & alpha glyph rasterizer |
+| [`adonm/blood-wayland-shm`](https://github.com/adonm/blood-wayland-shm) | `wayland_shm` | Native Linux Wayland `wl_shm` + `xkbcommon` `dlopen` window host & pure-Blood 2D software compositor |
+| [`adonm/blood-qr`](https://github.com/adonm/blood-qr) | `qr` | Pure-Blood QR code encoder (used by `vixen-server` remote pairing) |
+| [`adonm/blood-js`](https://github.com/adonm/blood-js) | `js` | Standalone pure-Blood bytecode ES2024/2025 JavaScript VM |
 
 ## Documentation
 
