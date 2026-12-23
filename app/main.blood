@@ -59,6 +59,51 @@ pub fn release_all_gpu_textures(mut s: AppModel, mut sh: ui.Window) needs { ui.W
     }
 }
 
+/// Release stale textures and upload decoded `PendingTexture` buffers into `WaylandWindow`.
+pub fn sync_wayland_textures(mut s: AppModel, mut sh: vixen.linux_host.WaylandWindow) -> bool {
+    if !s.release_gpu_images.is_empty() {
+        let to_release = std.mem.replace(mut s.release_gpu_images, [])
+        for id in to_release {
+            sh.release_image(id)
+        }
+    }
+    if !sh.is_open() || s.pending_textures.is_empty() {
+        return false
+    }
+    let pending = std.mem.replace(mut s.pending_textures, [])
+    let uploaded = false
+    for i in 0..pending.len() {
+        let tex = pending[i]
+        if tex.width == 0u32 || tex.height == 0u32 { continue }
+        let expected = tex.width.to_u64() * tex.height.to_u64() * 4
+        if tex.rgba.len() != expected { continue }
+        let id = sh.upload_image(tex.rgba.view_of(), tex.width.to_u64(), tex.height.to_u64())
+        if !id.is_none() {
+            if s.gpu_images.lookup(tex.key) is .Some(prev) {
+                if !prev.id.is_none() {
+                    sh.release_image(prev.id)
+                }
+            }
+            s.gpu_images.insert(tex.key.clone(), UploadedImage {
+                id
+                w: tex.width.to_f32()
+                h: tex.height.to_f32()
+            })
+            uploaded = true
+        }
+    }
+    uploaded
+}
+
+/// Release all live and queued textures before closing `WaylandWindow`.
+pub fn release_all_wayland_textures(mut s: AppModel, mut sh: vixen.linux_host.WaylandWindow) {
+    s.queue_release_gpu_images()
+    let to_release = std.mem.replace(mut s.release_gpu_images, [])
+    for id in to_release {
+        sh.release_image(id)
+    }
+}
+
 /// Format the dynamic native OS window title from the active tab's state.
 pub fn format_window_title(s: AppModel) -> str {
     let tab = s.browser.tabs[s.browser.active_tab]
@@ -841,6 +886,12 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
+priv const VERSION: str = "1.1.0"
+
+priv fn version_line() -> str {
+    "vixen $VERSION"
+}
+
 priv fn usage_text() -> str {
     """
     Vixen — 100% Blood capability-gated web browser
@@ -849,6 +900,8 @@ priv fn usage_text() -> str {
       vixen [TARGET]                 Launch native GPU browser window (default: vixen://welcome)
       vixen --dump [text|json] URL   Fetch, execute scripts, lay out, and dump text or JSON
       vixen --paint <TARGET>         Build flat GPU DisplayList and print deterministic JSON
+      vixen --screenshot <OUT.png> [TARGET]
+                                     Render full browser window with pure-Blood fonts to PNG
       vixen --processes [json]       Verify live OS multi-process isolation (vixen-net + vixen-tab)
       vixen --isolated [text|json|paint] <TARGET>
                                      Render target inside an origin-isolated vixen-tab ([.Stdio]) process
@@ -856,6 +909,7 @@ priv fn usage_text() -> str {
       vixen --conformance [json]     Run WHATWG URL, HTML5, CSS3, Layout, Test262, Web APIs suite
       vixen --js <SOURCE>            Evaluate JS in Vixen's handle-based Blood bytecode VM
       vixen --js-file <file...>      Evaluate JS file(s) in order (supports --js-prelude <path>)
+      vixen --version                Show Vixen version
       vixen --help                   Show this help message
     """
 }
@@ -1107,21 +1161,284 @@ pub fn calibrate_font_metrics(opt: Option<ui.FontMetrics>) -> vixen.layout.FontM
     }
 }
 
-/// Probe live host 16pt regular font metrics and return a calibrated `vixen.layout.FontMetricsSpec`.
-pub fn probe_host_font_metrics_spec(sh: ui.Window) -> vixen.layout.FontMetricsSpec needs { ui.WindowHost } {
-    calibrate_font_metrics(sh.font_metrics(16.0, ui.FACE_REGULAR))
+priv fn layout_sample_unit_width(sample: str) -> f32 {
+    let units: f32 = 0.0
+    for cp in sample.chars() {
+        if cp == 32u32 || cp == 9u32 {
+            units += 0.577
+        } else if cp == 105u32 || cp == 108u32 || cp == 73u32 || cp == 49u32 || cp == 46u32
+            || cp == 44u32 || cp == 58u32 || cp == 59u32 || cp == 33u32 || cp == 124u32 || cp == 39u32
+        {
+            units += 0.615
+        } else if cp == 109u32 || cp == 119u32 || cp == 77u32 || cp == 87u32 {
+            units += 1.48
+        } else if cp >= 0x1100u32 {
+            units += 1.82
+        } else {
+            units += 1.0
+        }
+    }
+    units
 }
 
-/// Probe live host font metrics for 16pt regular and monospace faces via `ui.Window.font_metrics`.
-pub fn probe_host_font_summary(sh: ui.Window) -> str needs { ui.WindowHost } {
+/// Probe live 16pt font metrics & advance ratios from pure-Blood `pkg/font` via `WaylandWindow`.
+pub fn probe_host_font_metrics_spec(sh: vixen.linux_host.WaylandWindow) -> vixen.layout.FontMetricsSpec {
+    let spec = calibrate_font_metrics(sh.font_metrics(16.0, ui.FACE_REGULAR))
+    let prop_sample = "A minimal, zero-unsafe web browser written 100% in Blood: HTML5, CSS3, Layout & JS VM (0123456789)."
+    let prop_units = layout_sample_unit_width(prop_sample)
+    if prop_units > 0.0 {
+        let reg_w = sh.measure_text(prop_sample, 16.0, ui.FACE_REGULAR)
+        let bold_w = sh.measure_text(prop_sample, 16.0, ui.FACE_BOLD)
+        let eff_w = if bold_w * 0.98 > reg_w { bold_w * 0.98 } else { reg_w }
+        if std.f32.is_finite(eff_w) && eff_w > 0.0 {
+            let ratio = (eff_w / (16.0 * prop_units)) * 1.04
+            spec.char_width_ratio = std.num.clamp(ratio, 0.35, 0.90)
+        }
+    }
+    let mono_sample = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let mono_w = sh.measure_text(mono_sample, 16.0, ui.FACE_MONO)
+    if std.f32.is_finite(mono_w) && mono_w > 0.0 {
+        let mratio = mono_w / (16.0 * 36.0)
+        spec.mono_width_ratio = std.num.clamp(mratio, 0.40, 0.90)
+    }
+    spec
+}
+
+/// Probe live 16pt font metrics & advance ratios from native `ui.Window` (macOS CoreText / Windows DirectWrite).
+priv fn probe_ui_font_metrics_spec(sh: ui.Window) -> vixen.layout.FontMetricsSpec needs { ui.WindowHost } {
+    let spec = calibrate_font_metrics(sh.font_metrics(16.0, ui.FACE_REGULAR))
+    let prop_sample = "A minimal, zero-unsafe web browser written 100% in Blood: HTML5, CSS3, Layout & JS VM (0123456789)."
+    let prop_units = layout_sample_unit_width(prop_sample)
+    if prop_units > 0.0 {
+        let reg_w = sh.measure_text(prop_sample, 16.0, ui.FACE_REGULAR, "")
+        let bold_w = sh.measure_text(prop_sample, 16.0, ui.FACE_BOLD, "")
+        let eff_w = if bold_w * 0.98 > reg_w { bold_w * 0.98 } else { reg_w }
+        if std.f32.is_finite(eff_w) && eff_w > 0.0 {
+            let ratio = (eff_w / (16.0 * prop_units)) * 1.04
+            spec.char_width_ratio = std.num.clamp(ratio, 0.35, 0.90)
+        }
+    }
+    let mono_sample = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let mono_w = sh.measure_text(mono_sample, 16.0, ui.FACE_MONO, "monospace")
+    if std.f32.is_finite(mono_w) && mono_w > 0.0 {
+        let mratio = mono_w / (16.0 * 36.0)
+        spec.mono_width_ratio = std.num.clamp(mratio, 0.40, 0.90)
+    }
+    spec
+}
+
+/// Probe live 16pt regular and monospace font metrics from native `ui.Window`.
+priv fn probe_ui_font_summary(sh: ui.Window) -> str needs { ui.WindowHost } {
     let reg = sh.font_metrics(16.0, ui.FACE_REGULAR)
     let mono = sh.font_metrics(16.0, ui.FACE_MONO)
     "Regular(16pt): ${format_host_font_metrics(reg)} | Mono(16pt): ${format_host_font_metrics(mono)}"
 }
 
-/// Run the direct native `ui.Window` + `ui.Scene` GPU event loop with live texture uploads,
-/// dynamic OS window title sync, SQLite persistence, and off-UI-thread async page navigation.
+/// Probe live 16pt regular and monospace font metrics from pure-Blood `pkg/font` via `WaylandWindow`.
+pub fn probe_host_font_summary(sh: vixen.linux_host.WaylandWindow) -> str {
+    let reg = sh.font_metrics(16.0, ui.FACE_REGULAR)
+    let mono = sh.font_metrics(16.0, ui.FACE_MONO)
+    "Regular(16pt): ${format_host_font_metrics(reg)} | Mono(16pt): ${format_host_font_metrics(mono)}"
+}
+
+/// Render a full 1220x820 browser frame (chrome + page + pure-Blood OpenType text) to a PNG file.
+priv fn run_screenshot_cli(
+    out_path: str,
+    target: str,
+) -> u8 needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, vixen.linux_host.WaylandShm } {
+    let is_http = target.starts_with("http://") || target.starts_with("https://")
+    let model = AppModel.new(if is_http { .None } else { .Some(target.clone()) }, true)
+    seed_coordinator_process(mut model.browser)
+    if is_http {
+        let nav_ok = try { navigate_cli_target(mut model.browser, target)?; true } catch {
+            e => {
+                std.sys.Stdio.eprintln("vixen: ${e.message()}")
+                false
+            }
+        }
+        if !nav_ok { return 1u8 }
+        sync_active_tab_ui(mut model, false)
+    } else if model.browser.tabs[model.browser.active_tab].url.scheme == "vixen"
+        && model.browser.tabs[model.browser.active_tab].url.host == "processes"
+    {
+        model.browser.relayout_active()
+        sync_active_tab_ui(mut model, false)
+    }
+    let sh = vixen.linux_host.WaylandWindow.open_headless(1220.0, 820.0, .Dark)
+    model.host_font_summary = probe_host_font_summary(sh)
+    let calibrated = probe_host_font_metrics_spec(sh)
+    if calibrated != model.browser.font_metrics {
+        model.browser.font_metrics = calibrated
+        model.browser.relayout_active()
+        sync_active_tab_ui(mut model, false)
+    }
+    let _ = sync_wayland_textures(mut model, mut sh)
+    let scene = ui.Scene.open<Msg>(16384, 1220.0, 820.0)
+    let _ = sh.step_with(mut scene, model, draw_app)
+    let _ = sh.present(scene)
+    let ok = sh.screenshot(out_path)
+    release_all_wayland_textures(mut model, mut sh)
+    sh.close()
+    if !ok {
+        std.sys.Stdio.eprintln("vixen: failed to write screenshot `$out_path`")
+        return 1u8
+    }
+    write_stdout("wrote $out_path (1220x820)\n")
+    0u8
+}
+
+/// Run the native Linux Wayland `wl_shm` + pure-Blood `pkg/font` + pure-Blood 2D compositor loop
+/// with live texture uploads, dynamic OS window title sync, SQLite persistence, and async navigation.
 priv fn run_gpu_window(
+    initial: Option<str>,
+) -> u8 needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, vixen.linux_host.WaylandShm } {
+    let db_opt: Option<vixen.storage.BrowserDb> = open_configured_db()
+    let defer_async = match initial {
+        .Some(ref_u) => ref_u.starts_with("http://") || ref_u.starts_with("https://")
+        .None => false
+    }
+    let sync_target: Option<str> = if defer_async { .None } else { initial.clone() }
+    let model = AppModel.new(sync_target, true)
+    seed_coordinator_process(mut model.browser)
+    if model.browser.tabs[model.browser.active_tab].url.scheme == "vixen"
+        && model.browser.tabs[model.browser.active_tab].url.host == "processes"
+    {
+        model.browser.relayout_active()
+    }
+    let cur_db = std.mem.replace(mut db_opt, .None)
+    if move cur_db is .Some(db) {
+        let _ = try { load_browser_from_db(mut db, mut model.browser)?; true } catch {
+            e => {
+                std.sys.Stdio.eprintln("vixen: db load failed: ${e.message()}")
+                false
+            }
+        }
+        close_optional_db(std.mem.replace(mut db_opt, .Some(move db)))
+    }
+
+    let initial_title = format_window_title(model)
+    let sh = vixen.linux_host.WaylandWindow.open(1220.0, 820.0, initial_title, .Dark)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("vixen: unable to open Wayland window (is WAYLAND_DISPLAY set?)")
+        close_optional_db(move db_opt)
+        return 2u8
+    }
+    model.host_font_summary = probe_host_font_summary(sh)
+    let calibrated_metrics = probe_host_font_metrics_spec(sh)
+    if calibrated_metrics != model.browser.font_metrics {
+        model.browser.font_metrics = calibrated_metrics
+        model.browser.relayout_active()
+        sync_active_tab_ui(mut model, false)
+    }
+
+    let scene = ui.Scene.open<Msg>(16384, 1220.0, 820.0)
+    let req_ch = std.sync.Channel.unbounded<NavRequest>()
+    let res_ch = std.sync.Channel.unbounded<NavResult>()
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+
+    scope {
+        let worker = fork {
+            run_nav_worker(req_ch, res_ch)
+        }
+        if defer_async {
+            if initial is .Some(url_target) {
+                let _ = dispatch_async_nav(mut model, url_target, true, req_ch)
+            }
+        }
+        let last_title = initial_title
+        let last_dark = model.browser.dark_mode
+        let last_presented_active = false
+
+        loop {
+            if poll_async_nav_results(mut model, res_ch) {
+                let visit_db = std.mem.replace(mut db_opt, .None)
+                if move visit_db is .Some(db) {
+                    let now_ms = std.sys.Clock.now() / 1_000_000
+                    let _ = try { record_active_visit_in_db(mut db, model.browser, now_ms)?; true } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("vixen: db visit write failed: ${e.message()}")
+                            false
+                        }
+                    }
+                    close_optional_db(std.mem.replace(mut db_opt, .Some(move db)))
+                }
+                scene.invalidate()
+            }
+            if sync_wayland_textures(mut model, mut sh) {
+                scene.invalidate()
+            }
+            let next_title = format_window_title(model)
+            if next_title != last_title {
+                let _ = sh.set_title(next_title)
+                last_title = move next_title
+            }
+            if model.browser.dark_mode != last_dark {
+                let _ = sh.set_theme(if model.browser.dark_mode { .Dark } else { .Light })
+                last_dark = model.browser.dark_mode
+            }
+
+            let kind = sh.step_with(mut scene, model, draw_app)
+            let active = scene.wants_frame() || model.nav_tracker.has_in_flight()
+            if !(kind is ui.engine.FrameKind.Idle)
+                || sh.has_pending_submit()
+                || (last_presented_active && !active)
+            {
+                let _ = sh.present(scene)
+                last_presented_active = active
+            }
+
+            if scene.quit || !sh.is_open() { break }
+
+            let alive = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                sh.poll_inputs_with(
+                    16u64,
+                    mut into,
+                    mut scene,
+                    mut model,
+                    draw_app,
+                    |mut st: AppModel, move msg: Msg, move cmds: ui.Cmds<Msg>| {
+                        handle_msg_live(mut st, move msg, mut cmds, req_ch)
+                        cmds
+                    },
+                )
+            }
+            if !alive || scene.quit || !sh.is_open() { break }
+            if !model.deferred_msgs.is_empty() {
+                let pending_msgs = std.mem.replace(mut model.deferred_msgs, [])
+                let fallback_cmds = ui.Cmds.new<Msg>()
+                for i in 0..pending_msgs.len() {
+                    handle_msg(mut model, pending_msgs[i].clone(), mut fallback_cmds)
+                }
+                scene.invalidate()
+            }
+        }
+
+        std.sync.Channel.close(req_ch)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
+    let fin_db = std.mem.replace(mut db_opt, .None)
+    if move fin_db is .Some(db) {
+        let _ = try { save_browser_to_db(mut db, model.browser)?; true } catch {
+            e => {
+                std.sys.Stdio.eprintln("vixen: db shutdown save failed: ${e.message()}")
+                false
+            }
+        }
+        vixen.storage.BrowserDb.close(move db)
+    }
+    close_optional_db(move db_opt)
+    release_all_wayland_textures(mut model, mut sh)
+    sh.close()
+    0u8
+}
+
+/// Run the native `pkg/ui` GPU window loop (AppKit/Metal on macOS, Win32/D3D12 on Windows).
+priv fn run_native_ui_window(
     initial: Option<str>,
 ) -> u8 needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
     let db_opt: Option<vixen.storage.BrowserDb> = open_configured_db()
@@ -1154,8 +1471,8 @@ priv fn run_gpu_window(
         close_optional_db(move db_opt)
         return 2u8
     }
-    model.host_font_summary = probe_host_font_summary(sh)
-    let calibrated_metrics = probe_host_font_metrics_spec(sh)
+    model.host_font_summary = probe_ui_font_summary(sh)
+    let calibrated_metrics = probe_ui_font_metrics_spec(sh)
     if calibrated_metrics != model.browser.font_metrics {
         model.browser.font_metrics = calibrated_metrics
         model.browser.relayout_active()
@@ -1291,6 +1608,10 @@ pub fn main() -> u8 {
                 write_stdout("${usage_text()}\n")
                 return 0u8
             }
+            if cmd == "--version" || cmd == "-V" {
+                write_stdout("${version_line()}\n")
+                return 0u8
+            }
             if cmd == "--conformance" {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
                 return run_conformance_cli(fmt)
@@ -1301,6 +1622,16 @@ pub fn main() -> u8 {
                     return 2u8
                 }
                 return run_paint_cli(args[1])
+            }
+            if cmd == "--screenshot" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("vixen: --screenshot requires <out.png> [target]")
+                    return 2u8
+                }
+                let target = if args.len() >= 3 { args[2] } else { "vixen://welcome" }
+                return provide { vixen.linux_host.WaylandShm } {
+                    run_screenshot_cli(args[1], target)
+                }
             }
             if cmd == "--processes" {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
@@ -1348,8 +1679,14 @@ pub fn main() -> u8 {
         }
 
         let initial: Option<str> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
-        provide { ui.WindowHost } {
-            run_gpu_window(initial)
+        if std.os.linux() {
+            provide { vixen.linux_host.WaylandShm } {
+                run_gpu_window(initial)
+            }
+        } else {
+            provide { ui.WindowHost } {
+                run_native_ui_window(initial)
+            }
         }
     }
 }

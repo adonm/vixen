@@ -20,6 +20,13 @@ priv fn format_ipc_io_error(e: std.sys.IoError) -> str {
     "$path: ${kind.message()}"
 }
 
+priv fn is_abs_exe_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") {
+        return true
+    }
+    p.len() >= 2 && p.byte(1) == ':'
+}
+
 priv fn find_sibling_bin(exe_path: str, sibling_name: str) -> Option<str> needs { std.sys.Fs } {
     let trimmed = exe_path.trim()
     if trimmed.is_empty() { return .None }
@@ -34,12 +41,65 @@ priv fn find_sibling_bin(exe_path: str, sibling_name: str) -> Option<str> needs 
     .None
 }
 
-/// Discover a worker binary path (`vixen-net` or `vixen-tab`) in deterministic priority order:
+priv fn find_sibling_following_links(start_path: str, sibling_name: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start_path.trim()
+    if cur.is_empty() { return .None }
+    if find_sibling_bin(cur, sibling_name) is .Some(found) {
+        return .Some(move found)
+    }
+    if std.os.macos() {
+        if std.sys.pal_watch_darwin_canonical(cur) is .Some(canon) {
+            if find_sibling_bin(canon, sibling_name) is .Some(found) {
+                return .Some(move found)
+            }
+        }
+    }
+    for _ in 0..8 {
+        let .Some(target) = (try std.sys.Fs.read_link(cur)).ok() else { break }
+        let next = if is_abs_exe_path(target) {
+            move target
+        } else if (try std.path.parent(cur)).ok() is .Some(parent) && !parent.is_empty() {
+            std.path.join(parent, target)
+        } else {
+            move target
+        }
+        cur = std.path.normalize(next)
+        if find_sibling_bin(cur, sibling_name) is .Some(found) {
+            return .Some(move found)
+        }
+    }
+    .None
+}
+
+priv fn find_sibling_via_path(cmd_name: str, sibling_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    let sep = if std.os.windows() { ";" } else { ":" }
+    let dirs = path_env.split(sep)
+    let want_cmd = if std.os.windows() && !cmd_name.ends_with(".exe") {
+        "$cmd_name.exe"
+    } else {
+        cmd_name.clone()
+    }
+    for dir in dirs {
+        let clean = dir.trim()
+        if clean.is_empty() { continue }
+        let candidate = std.path.join(clean, want_cmd)
+        if std.sys.Fs.exists(candidate) ?? false {
+            if find_sibling_following_links(candidate, sibling_name) is .Some(found) {
+                return .Some(move found)
+            }
+        }
+    }
+    .None
+}
+
+/// Discover a worker binary path (`vixen-net` or `vixen-tab`, with `.exe` on Windows) in deterministic order:
 /// 1. Explicit environment variable override (`VIXEN_NET_BIN` / `VIXEN_TAB_BIN`).
-/// 2. Sibling next to `/proc/self/exe` (works from any working directory without env vars).
-/// 3. `.tmp/<sibling_name>` build output directory.
-/// 4. Sibling next to `$_`.
-/// 5. `./<sibling_name>` fallback.
+/// 2. Sibling next to `/proc/self/exe` (Linux).
+/// 3. Sibling next to `argv[0]` (following symlinks, macOS canonical path, or `PATH` lookup).
+/// 4. `.tmp/<sibling_name>` build output directory.
+/// 5. Sibling next to `$_`.
+/// 6. `./<sibling_name>` fallback.
 pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var(env_var) is .Some(raw) {
         let trimmed = raw.trim()
@@ -47,21 +107,41 @@ pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sy
             return trimmed
         }
     }
-    if (try std.sys.Fs.read_link("/proc/self/exe")).ok() is .Some(exe_path) {
-        if find_sibling_bin(exe_path, sibling_name) is .Some(sibling) {
-            return sibling
+    let exe_name = if !std.os.EXE_SUFFIX.is_empty() && !sibling_name.ends_with(std.os.EXE_SUFFIX) {
+        "$sibling_name${std.os.EXE_SUFFIX}"
+    } else {
+        sibling_name.clone()
+    }
+    if std.os.linux() {
+        if (try std.sys.Fs.read_link("/proc/self/exe")).ok() is .Some(exe_path) {
+            if find_sibling_bin(exe_path, exe_name) is .Some(sibling) {
+                return sibling
+            }
         }
     }
-    let tmp_candidate = ".tmp/$sibling_name"
+    if std.os.argv0_bytes() is .Some(raw_argv0) {
+        let argv0 = (try raw_argv0.to_str()).ok() ?? ""
+        if !argv0.is_empty() {
+            if find_sibling_following_links(argv0, exe_name) is .Some(sibling) {
+                return sibling
+            }
+            if !argv0.contains("/") && !argv0.contains("\\") {
+                if find_sibling_via_path(argv0, exe_name) is .Some(sibling) {
+                    return sibling
+                }
+            }
+        }
+    }
+    let tmp_candidate = std.path.join(".tmp", exe_name)
     if std.sys.Fs.exists(tmp_candidate) ?? false {
         return tmp_candidate
     }
     if std.sys.Env.var("_") is .Some(invoked) {
-        if find_sibling_bin(invoked, sibling_name) is .Some(sibling) {
+        if find_sibling_following_links(invoked, exe_name) is .Some(sibling) {
             return sibling
         }
     }
-    let local_candidate = "./$sibling_name"
+    let local_candidate = std.path.join(".", exe_name)
     if std.sys.Fs.exists(local_candidate) ?? false {
         return local_candidate
     }

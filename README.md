@@ -32,6 +32,43 @@ Every component in `pkg/*` is pure, zero-`unsafe`, flat-arena Blood with zero th
   app/         Native `pkg/ui` GPU chrome + `pkg/http` `LiveNet` layer + CLI
 ```
 
+## Install (Linux, macOS & Windows)
+
+### Linux (`x86_64` / `aarch64`) & macOS (`arm64`)
+
+Install the latest tagged release into `~/.local/share/vixen` (atomic versioned layout, `~/.local/bin/vixen` symlink, desktop launcher / `~/Applications/Vixen.app`, SHA-256 verified):
+
+```sh
+curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh
+```
+
+Pin a specific release or uninstall cleanly (preserving any user data under `~/.local/share/vixen`):
+
+```sh
+# Pin a tagged release
+curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v1.1.0 sh
+
+# Uninstall
+curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh -s -- uninstall
+```
+
+### Windows (`x86_64`)
+
+Per-user, zero-UAC install into `%LOCALAPPDATA%\Programs\Vixen` (versioned junction, user `PATH`, Start Menu shortcut, SHA-256 verified):
+
+```powershell
+# Install latest release
+irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
+
+# Pin a tagged release
+$env:VIXEN_VERSION = "v1.1.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
+
+# Uninstall (preserves user data)
+& ([scriptblock]::Create((irm https://github.com/adonm/vixen/releases/latest/download/install.ps1))) -Uninstall
+```
+
+Every tagged `v*` release also publishes portable Linux AppImages (`Vixen-<tag>-linux-{x86_64,aarch64}.AppImage`), `SHA256SUMS.txt`, and Sigstore GitHub build provenance attestations (`gh attestation verify <asset> --repo adonm/vixen`).
+
 ## Prerequisites & Toolchain
 
 - **[Blood](https://github.com/anomalyco/blood)** `0.0.19+` (`blood` on `PATH`)
@@ -105,7 +142,8 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 | Blood `v0.7.0` (+ 98.9% official Test262 ES2024 built-ins/BigInt/Proxy/strict/TDZ/eval, live GPU Canvas2D, live `fetch()` transport, live `FontMetricsSpec`) | 12.6 MB (12.0 MiB) | `libc.so.6`, `libm.so.6` only |
 | Blood `v0.8.0` (+ 90.8% on 2,415 official Test262, 96.6% WPT `dom/`, 97.9% WPT `css/`, real 2D CSS Grid, CSS Color 4, Selectors L4, `@layer`) | 14.1 MB (13.5 MiB) | `libc.so.6`, `libm.so.6` only |
 | Blood `v0.9.0` (Multi-Process Site Isolation) | `vixen` 14.6 MB · `vixen-tab` 4.53 MB (`caps: [.Stdio]`) · `vixen-net` 2.26 MB | `libc.so.6`, `libm.so.6` (`vixen-net`: `libc.so.6` only) |
-| **Blood `v1.0.0` (Real-Site Top-20 Polish + Multiplexed `http.Client.Reactor` + Exact Multi-Process Parity)** | **`vixen` 16.4 MB · `vixen-tab` 4.55 MB (`caps: [.Stdio]`) · `vixen-net` 2.26 MB** | **`libc.so.6`, `libm.so.6` (`vixen-net`: `libc.so.6` only)** |
+| Blood `v1.0.0` (Real-Site Top-20 Polish + Multiplexed `http.Client.Reactor` + Exact Multi-Process Parity) | `vixen` 16.4 MB · `vixen-tab` 4.55 MB (`caps: [.Stdio]`) · `vixen-net` 2.26 MB | `libc.so.6`, `libm.so.6` (`vixen-net`: `libc.so.6` only) |
+| **Blood `v1.1.0` (Pure-Blood OpenType `pkg/font` + Native Wayland `wl_shm` & Pure-Blood 2D Compositor + Tagged Release CI)** | **`vixen` 16 MB · `vixen-tab` 4.4 MB (`caps: [.Stdio]`) · `vixen-net` 2.2 MB · AppImage 11.2 MB** | **`libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps)** |
 
 ## Workspace layout
 

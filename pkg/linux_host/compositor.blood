@@ -1,0 +1,1736 @@
+/// Pure Blood 2D BGRA8 framebuffer compositor for Vixen's Linux Wayland host.
+/// Renders Blood `ui` GPU instances (`QuadInst`, `TriInst`, `StrokeInst`, `ImageInst`, `TextRun`,
+/// and `ClipRect`) directly into a reusable `Vec<u8>` BGRA8 (`WL_SHM_FORMAT_ARGB8888`) surface
+/// with pure-Blood text shaping & glyph rasterization via `vixen.font`.
+namespace vixen.linux_host
+
+/// Uploaded straight-alpha sRGB RGBA8 texture retained for `ImageInst` rendering.
+pub struct UploadedImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Convert linear-premultiplied sRGB `(r_lin, g_lin, b_lin, a)` into straight sRGB `[r, g, b, a]` bytes.
+pub fn lin_premul_to_srgb_u8(r_lin: f32, g_lin: f32, b_lin: f32, a: f32) -> [u8; 4] {
+    let alpha = ui.clamp01(a)
+    if alpha <= 0.0005 {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let inv_a = 1.0 / alpha
+    let r = ui.linear_to_srgb_u8(ui.clamp01(r_lin * inv_a))
+    let g = ui.linear_to_srgb_u8(ui.clamp01(g_lin * inv_a))
+    let b = ui.linear_to_srgb_u8(ui.clamp01(b_lin * inv_a))
+    let a8 = (alpha * 255.0 + 0.5).to_u8()
+    [r, g, b, a8]
+}
+
+@inline(always)
+priv fn unpack_f16x4(v: simd<f16, 4>) -> [f32; 4] {
+    let a = std.simd.f16x4.to_array(v)
+    [a[0u64].to_f32(), a[1u64].to_f32(), a[2u64].to_f32(), a[3u64].to_f32()]
+}
+
+@inline(always)
+priv fn clamp_i32_range(v: f32, lo: i32, hi: i32) -> i32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v <= lo.to_f32() { return lo }
+    if v >= hi.to_f32() { return hi }
+    v.to_i32()
+}
+
+@inline(always)
+priv fn floor_px(v: f32, lo: i32, hi: i32) -> i32 {
+    clamp_i32_range(std.f32.floor(v), lo, hi)
+}
+
+@inline(always)
+priv fn ceil_px(v: f32, lo: i32, hi: i32) -> i32 {
+    clamp_i32_range(std.f32.ceil(v), lo, hi)
+}
+
+@inline(always)
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v > lo) { lo } else if v >= hi { hi } else { v }
+}
+
+@inline(always)
+priv fn blend_bgra(mut fb: Vec<u8>, idx: u64, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0u8 { return }
+    if a == 255u8 {
+        fb[idx] = b
+        fb[idx + 1u64] = g
+        fb[idx + 2u64] = r
+        fb[idx + 3u64] = 255u8
+        return
+    }
+    let sa = a.to_u32()
+    let inv = 255u32 - sa
+    let db = fb[idx].to_u32()
+    let dg = fb[idx + 1u64].to_u32()
+    let dr = fb[idx + 2u64].to_u32()
+    let da = fb[idx + 3u64].to_u32()
+    fb[idx] = ((b.to_u32() * sa + db * inv + 127u32) / 255u32).to_u8()
+    fb[idx + 1u64] = ((g.to_u32() * sa + dg * inv + 127u32) / 255u32).to_u8()
+    fb[idx + 2u64] = ((r.to_u32() * sa + dr * inv + 127u32) / 255u32).to_u8()
+    let out_a = sa + (da * inv + 127u32) / 255u32
+    fb[idx + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
+}
+
+@inline(always)
+priv fn scale_u8_cov(a: u8, cov: f32) -> u8 {
+    if a == 0u8 || !(cov > 0.0) { return 0u8 }
+    if cov >= 1.0 { return a }
+    let v = a.to_f32() * cov + 0.5
+    if v >= 255.0 { 255u8 } else if v <= 0.0 { 0u8 } else { v.to_u8() }
+}
+
+// --- Clip resolution (parity with shaders.wgsl.inc & ui_clips.h) ---
+
+@derive(Copy)
+priv struct ResolvedClip {
+    valid: bool
+    active: bool
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    px0: i32
+    py0: i32
+    px1: i32
+    py1: i32
+    has_radii: bool
+    r_tl: f32
+    r_tr: f32
+    r_br: f32
+    r_bl: f32
+}
+
+priv fn clip_empty() -> ResolvedClip {
+    ResolvedClip {
+        valid: false
+        active: true
+        x0: 0.0
+        y0: 0.0
+        x1: 0.0
+        y1: 0.0
+        px0: 0
+        py0: 0
+        px1: 0
+        py1: 0
+        has_radii: false
+        r_tl: 0.0
+        r_tr: 0.0
+        r_br: 0.0
+        r_bl: 0.0
+    }
+}
+
+priv fn clip_full(fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
+    ResolvedClip {
+        valid: fb_w > 0 && fb_h > 0
+        active: false
+        x0: 0.0
+        y0: 0.0
+        x1: fb_w.to_f32() / scale
+        y1: fb_h.to_f32() / scale
+        px0: 0
+        py0: 0
+        px1: fb_w
+        py1: fb_h
+        has_radii: false
+        r_tl: 0.0
+        r_tr: 0.0
+        r_br: 0.0
+        r_bl: 0.0
+    }
+}
+
+priv fn resolve_clip_rect(cr: ui.engine.ClipRect, fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
+    let c = std.simd.f32x4.to_array(cr.rect)
+    let x = c[0u64]
+    let y = c[1u64]
+    let w = c[2u64]
+    let h = c[3u64]
+    if x == 0.0 && y == 0.0 && w == 0.0 && h == 0.0 {
+        return clip_full(fb_w, fb_h, scale)
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return clip_empty()
+    }
+    if !(w > 0.0 && h > 0.0 && w < 1.0e9 && h < 1.0e9) {
+        return clip_empty()
+    }
+    let x1 = x + w
+    let y1 = y + h
+    let px0 = floor_px(x * scale, 0, fb_w)
+    let py0 = floor_px(y * scale, 0, fb_h)
+    let px1 = ceil_px(x1 * scale, 0, fb_w)
+    let py1 = ceil_px(y1 * scale, 0, fb_h)
+    if px0 >= px1 || py0 >= py1 {
+        return clip_empty()
+    }
+    let rr = std.simd.f32x4.to_array(cr.radii)
+    let tl = if rr[0u64] > 0.01 && rr[0u64] < 1.0e9 { rr[0u64] } else { 0.0 }
+    let tr = if rr[1u64] > 0.01 && rr[1u64] < 1.0e9 { rr[1u64] } else { 0.0 }
+    let br = if rr[2u64] > 0.01 && rr[2u64] < 1.0e9 { rr[2u64] } else { 0.0 }
+    let bl = if rr[3u64] > 0.01 && rr[3u64] < 1.0e9 { rr[3u64] } else { 0.0 }
+    let has_radii = tl > 0.01 || tr > 0.01 || br > 0.01 || bl > 0.01
+    ResolvedClip {
+        valid: true
+        active: true
+        x0: x
+        y0: y
+        x1
+        y1
+        px0
+        py0
+        px1
+        py1
+        has_radii
+        r_tl: tl
+        r_tr: tr
+        r_br: br
+        r_bl: bl
+    }
+}
+
+priv fn resolve_inline_clip(clip_v: simd<f32, 4>, fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
+    let cr = ui.engine.ClipRect {
+        rect: clip_v
+        radii: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    }
+    resolve_clip_rect(cr, fb_w, fb_h, scale)
+}
+
+priv fn resolve_indexed_clip(slot: u32, clips: [ui.engine.ClipRect], fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
+    if slot == ui.engine.NO_CLIP {
+        return clip_full(fb_w, fb_h, scale)
+    }
+    if slot.to_u64() >= clips.len {
+        return clip_empty()
+    }
+    resolve_clip_rect(clips[slot.to_u64()], fb_w, fb_h, scale)
+}
+
+priv fn resolve_flagged_clip(
+    flags: u32,
+    inline_clip: simd<f32, 4>,
+    clips: [ui.engine.ClipRect],
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+) -> ResolvedClip {
+    if (flags & ui.engine.QUAD_CLIP_INDEX) != 0u32 {
+        let slot = flags >> 16u32
+        if slot.to_u64() >= clips.len {
+            return clip_empty()
+        }
+        return resolve_clip_rect(clips[slot.to_u64()], fb_w, fb_h, scale)
+    }
+    resolve_inline_clip(inline_clip, fb_w, fb_h, scale)
+}
+
+priv fn intersect_clip_aabb(rc: ResolvedClip, x0: f32, y0: f32, x1: f32, y1: f32, fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
+    if !rc.valid { return rc }
+    let nx0 = if rc.active { max_f32(rc.x0, x0) } else { x0 }
+    let ny0 = if rc.active { max_f32(rc.y0, y0) } else { y0 }
+    let nx1 = if rc.active { min_f32(rc.x1, x1) } else { x1 }
+    let ny1 = if rc.active { min_f32(rc.y1, y1) } else { y1 }
+    if !(nx1 > nx0 && ny1 > ny0) {
+        return clip_empty()
+    }
+    let px0 = floor_px(nx0 * scale, 0, fb_w)
+    let py0 = floor_px(ny0 * scale, 0, fb_h)
+    let px1 = ceil_px(nx1 * scale, 0, fb_w)
+    let py1 = ceil_px(ny1 * scale, 0, fb_h)
+    if px0 >= px1 || py0 >= py1 {
+        return clip_empty()
+    }
+    ResolvedClip {
+        valid: true
+        active: true
+        x0: nx0
+        y0: ny0
+        x1: nx1
+        y1: ny1
+        px0
+        py0
+        px1
+        py1
+        has_radii: rc.has_radii
+        r_tl: rc.r_tl
+        r_tr: rc.r_tr
+        r_br: rc.r_br
+        r_bl: rc.r_bl
+    }
+}
+
+@inline(always)
+priv fn clip_cov_at(rc: ResolvedClip, pt_x: f32, pt_y: f32, aa: f32) -> f32 {
+    if !rc.active { return 1.0 }
+    if pt_x < rc.x0 || pt_x > rc.x1 || pt_y < rc.y0 || pt_y > rc.y1 {
+        return 0.0
+    }
+    if !rc.has_radii { return 1.0 }
+    let qx = max_f32(rc.x0 - pt_x, pt_x - rc.x1)
+    let qy = max_f32(rc.y0 - pt_y, pt_y - rc.y1)
+    let ox = max_f32(qx, 0.0)
+    let oy = max_f32(qy, 0.0)
+    let d = std.f32.sqrt(ox * ox + oy * oy) + min_f32(max_f32(qx, qy), 0.0)
+    if rc.r_tl > 0.0 && pt_x < rc.x0 + rc.r_tl && pt_y < rc.y0 + rc.r_tl {
+        let dx = pt_x - (rc.x0 + rc.r_tl)
+        let dy = pt_y - (rc.y0 + rc.r_tl)
+        d = max_f32(d, std.f32.sqrt(dx * dx + dy * dy) - rc.r_tl)
+    }
+    if rc.r_tr > 0.0 && pt_x > rc.x1 - rc.r_tr && pt_y < rc.y0 + rc.r_tr {
+        let dx = pt_x - (rc.x1 - rc.r_tr)
+        let dy = pt_y - (rc.y0 + rc.r_tr)
+        d = max_f32(d, std.f32.sqrt(dx * dx + dy * dy) - rc.r_tr)
+    }
+    if rc.r_br > 0.0 && pt_x > rc.x1 - rc.r_br && pt_y > rc.y1 - rc.r_br {
+        let dx = pt_x - (rc.x1 - rc.r_br)
+        let dy = pt_y - (rc.y1 - rc.r_br)
+        d = max_f32(d, std.f32.sqrt(dx * dx + dy * dy) - rc.r_br)
+    }
+    if rc.r_bl > 0.0 && pt_x < rc.x0 + rc.r_bl && pt_y > rc.y1 - rc.r_bl {
+        let dx = pt_x - (rc.x0 + rc.r_bl)
+        let dy = pt_y - (rc.y1 - rc.r_bl)
+        d = max_f32(d, std.f32.sqrt(dx * dx + dy * dy) - rc.r_bl)
+    }
+    ui.clamp01(0.5 - d / (2.0 * aa))
+}
+
+// --- SDF & Shadow helpers ---
+
+@inline(always)
+priv fn corner_radius_at(px: f32, py: f32, r_tl: f32, r_tr: f32, r_br: f32, r_bl: f32) -> f32 {
+    let r = if px > 0.0 {
+        if py > 0.0 { r_br } else { r_tr }
+    } else {
+        if py > 0.0 { r_bl } else { r_tl }
+    }
+    max_f32(r, 0.0)
+}
+
+@inline(always)
+priv fn sdf_rrect(px: f32, py: f32, hx: f32, hy: f32, r: f32, squircle: bool) -> f32 {
+    let min_half = min_f32(hx, hy)
+    let rad = min_f32(r, min_half)
+    let qx = std.f32.abs(px) - (hx - rad)
+    let qy = std.f32.abs(py) - (hy - rad)
+    let qpx = max_f32(qx, 0.0)
+    let qpy = max_f32(qy, 0.0)
+    let outer: f32 = if squircle && rad > 1.5 && rad < min_half * 0.95 && qpx > 0.0 && qpy > 0.0 {
+        let ratio = rad / max_f32(min_half, 1.0e-4)
+        let t = std.f32.smoothstep(0.55, 0.95, ratio)
+        let exp_p = 2.7 + (2.0 - 2.7) * t
+        let nx = qpx / rad
+        let ny = qpy / rad
+        std.f32.pow(std.f32.pow(nx, exp_p) + std.f32.pow(ny, exp_p), 1.0 / exp_p) * rad
+    } else {
+        std.f32.sqrt(qpx * qpx + qpy * qpy)
+    }
+    outer + min_f32(max_f32(qx, qy), 0.0) - rad
+}
+
+priv fn shadow_box_alpha(px: f32, py: f32, hx: f32, hy: f32, rad: f32, sigma: f32, sharp: bool) -> f32 {
+    let s = max_f32(sigma * 0.5, 0.5)
+    let inv_s = 1.0 / (1.41421356 * s)
+    let ax = std.f32.abs(px)
+    let ay = std.f32.abs(py)
+    if sharp {
+        let gx = 0.5 * (std.f32.erf((hx - ax) * inv_s) + std.f32.erf((hx + ax) * inv_s))
+        let gy = 0.5 * (std.f32.erf((hy - ay) * inv_s) + std.f32.erf((hy + ay) * inv_s))
+        return ui.clamp01(gx * gy)
+    }
+    let cr = clamp_f32(rad, 0.0, min_f32(hx, hy))
+    let qx = ax - (hx - cr)
+    let qy = ay - (hy - cr)
+    let qpx = max_f32(qx, 0.0)
+    let qpy = max_f32(qy, 0.0)
+    let d = std.f32.sqrt(qpx * qpx + qpy * qpy) + min_f32(max_f32(qx, qy), 0.0) - cr
+    ui.clamp01(0.5 * (1.0 - std.f32.erf(d * inv_s)))
+}
+
+// --- QuadInst rasterizer ---
+
+priv fn fill_solid_rect_fast(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    if a == 0u8 || x0 >= x1 || y0 >= y1 { return }
+    let stride = fb_w.to_u64() * 4u64
+    let ux0 = x0.to_u64()
+    let ux1 = x1.to_u64()
+    let uy0 = y0.to_u64()
+    let uy1 = y1.to_u64()
+    if a == 255u8 {
+        for py in uy0..uy1 {
+            let row = py * stride
+            for px in ux0..ux1 {
+                let idx = row + px * 4u64
+                fb[idx] = b
+                fb[idx + 1u64] = g
+                fb[idx + 2u64] = r
+                fb[idx + 3u64] = 255u8
+            }
+        }
+    } else {
+        for py in uy0..uy1 {
+            let row = py * stride
+            for px in ux0..ux1 {
+                blend_bgra(mut fb, row + px * 4u64, r, g, b, a)
+            }
+        }
+    }
+}
+
+priv fn draw_quad(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    q: ui.engine.QuadInst,
+    clips: [ui.engine.ClipRect],
+) {
+    let rect = std.simd.f32x4.to_array(q.rect)
+    let rx = rect[0u64]
+    let ry = rect[1u64]
+    let rw = rect[2u64]
+    let rh = rect[3u64]
+    if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rw) || !std.f32.is_finite(rh) {
+        return
+    }
+    if !(rw > 0.0 && rh > 0.0) { return }
+
+    let rc = resolve_flagged_clip(q.flags, q.clip, clips, fb_w, fb_h, scale)
+    if !rc.valid { return }
+
+    let fill_lin = unpack_f16x4(q.fill)
+    let sec_lin = unpack_f16x4(q.second_ink)
+    let r4 = unpack_f16x4(q.radii)
+    let b4 = unpack_f16x4(q.border)
+    let sh4 = unpack_f16x4(q.shadow)
+
+    let max_rad = max_f32(max_f32(r4[0u64], r4[1u64]), max_f32(r4[2u64], r4[3u64]))
+    let has_shadow = q.kind == ui.engine.QUAD_RECT && sh4[0u64] > 0.01 && sh4[3u64] > 0.001
+    let bw = max_f32(b4[0u64], 0.0)
+    let has_border = bw > 0.01 && sec_lin[3u64] > 0.001
+    let squircle = (q.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
+    let aa = 0.5 / max_f32(scale, 1.0)
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+
+    // Fast path for sharp axis-aligned solid/bordered rectangles without shadow or rounded clip.
+    if q.kind == ui.engine.QUAD_RECT && max_rad <= 0.01 && !has_shadow && !rc.has_radii {
+        let fill_srgb = lin_premul_to_srgb_u8(fill_lin[0u64], fill_lin[1u64], fill_lin[2u64], fill_lin[3u64])
+        let x0 = floor_px(rx * scale + 0.5, rc.px0, rc.px1)
+        let y0 = floor_px(ry * scale + 0.5, rc.py0, rc.py1)
+        let x1 = floor_px((rx + rw) * scale + 0.5, rc.px0, rc.px1)
+        let y1 = floor_px((ry + rh) * scale + 0.5, rc.py0, rc.py1)
+        if x0 >= x1 || y0 >= y1 { return }
+        if !has_border {
+            fill_solid_rect_fast(mut fb, fb_w, x0, y0, x1, y1, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fill_srgb[3u64])
+            return
+        }
+        let bpx_f = std.f32.round(bw * scale)
+        let bpx = if bpx_f < 1.0 { 1 } else { clamp_i32_range(bpx_f, 1, 4096) }
+        let brd_srgb = lin_premul_to_srgb_u8(sec_lin[0u64], sec_lin[1u64], sec_lin[2u64], sec_lin[3u64])
+        let rx0 = floor_px(rx * scale + 0.5, -100000, 100000)
+        let ry0 = floor_px(ry * scale + 0.5, -100000, 100000)
+        let rx1 = floor_px((rx + rw) * scale + 0.5, -100000, 100000)
+        let ry1 = floor_px((ry + rh) * scale + 0.5, -100000, 100000)
+        let ix0 = if rx0 + bpx > x0 { if rx0 + bpx < x1 { rx0 + bpx } else { x1 } } else { x0 }
+        let iy0 = if ry0 + bpx > y0 { if ry0 + bpx < y1 { ry0 + bpx } else { y1 } } else { y0 }
+        let ix1 = if rx1 - bpx < x1 { if rx1 - bpx > ix0 { rx1 - bpx } else { ix0 } } else { x1 }
+        let iy1 = if ry1 - bpx < y1 { if ry1 - bpx > iy0 { ry1 - bpx } else { iy0 } } else { y1 }
+        // Fill interior first, then 4 border strips (border covers outer bpx edge cleanly).
+        fill_solid_rect_fast(mut fb, fb_w, ix0, iy0, ix1, iy1, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fill_srgb[3u64])
+        // Top strip
+        fill_solid_rect_fast(mut fb, fb_w, x0, y0, x1, iy0, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
+        // Bottom strip
+        fill_solid_rect_fast(mut fb, fb_w, x0, iy1, x1, y1, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
+        // Left strip
+        fill_solid_rect_fast(mut fb, fb_w, x0, iy0, ix0, iy1, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
+        // Right strip
+        fill_solid_rect_fast(mut fb, fb_w, ix1, iy0, x1, iy1, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
+        return
+    }
+
+    let pad: f32 = if has_shadow {
+        sh4[0u64] * 2.4 + std.f32.abs(sh4[1u64]) + 2.0
+    } else {
+        1.5
+    }
+    let px0 = floor_px((rx - pad) * scale, rc.px0, rc.px1)
+    let py0 = floor_px((ry - pad) * scale, rc.py0, rc.py1)
+    let px1 = ceil_px((rx + rw + pad) * scale, rc.px0, rc.px1)
+    let py1 = ceil_px((ry + rh + pad) * scale, rc.py0, rc.py1)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let hx = rw * 0.5
+    let hy = rh * 0.5
+    let cx = rx + hx
+    let cy = ry + hy
+    let fill_srgb = lin_premul_to_srgb_u8(fill_lin[0u64], fill_lin[1u64], fill_lin[2u64], fill_lin[3u64])
+    let brd_srgb = lin_premul_to_srgb_u8(sec_lin[0u64], sec_lin[1u64], sec_lin[2u64], sec_lin[3u64])
+    let stride = fb_w.to_u64() * 4u64
+
+    // Optional fast center-strip fill for large opaque rounded rects without shadows/gradients/glass/rounded-clips.
+    let fast_mid = q.kind == ui.engine.QUAD_RECT && !has_shadow && !rc.has_radii && !has_border && fill_srgb[3u64] == 255u8
+    let mid_y0 = if fast_mid {
+        ceil_px((ry + max_f32(r4[0u64], r4[1u64]) + 1.0) * scale, py0, py1)
+    } else {
+        py1
+    }
+    let mid_y1 = if fast_mid {
+        floor_px((ry + rh - max_f32(r4[2u64], r4[3u64]) - 1.0) * scale, mid_y0, py1)
+    } else {
+        py1
+    }
+    let mid_x0 = floor_px((rx + 0.5) * scale, px0, px1)
+    let mid_x1 = floor_px((rx + rw - 0.5) * scale, mid_x0, px1)
+
+    let py = py0
+    while py < py1 {
+        if fast_mid && py >= mid_y0 && py < mid_y1 && mid_x0 < mid_x1 {
+            fill_solid_rect_fast(mut fb, fb_w, mid_x0, py, mid_x1, mid_y1, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], 255u8)
+            py = mid_y1
+            continue
+        }
+        let pt_y = (py.to_f32() + 0.5) * inv_scale
+        let rel_y = pt_y - cy
+        let row = py.to_u64() * stride
+        let px = px0
+        while px < px1 {
+            let pt_x = (px.to_f32() + 0.5) * inv_scale
+            let ccov = clip_cov_at(rc, pt_x, pt_y, aa)
+            if ccov <= 0.0005 {
+                px += 1
+                continue
+            }
+            let rel_x = pt_x - cx
+            let idx = row + px.to_u64() * 4u64
+
+            if q.kind == ui.engine.QUAD_GLOW {
+                let ux = rel_x / max_f32(hx, 1.0e-4)
+                let uy = rel_y / max_f32(hy, 1.0e-4)
+                let d2 = ux * ux + uy * uy
+                if d2 < 1.0 {
+                    let sigma = if sh4[0u64] > 0.01 { sh4[0u64] } else { 0.45 }
+                    let k = 0.5 / (sigma * sigma)
+                    let edge = std.f32.exp(-k)
+                    let fall = ui.clamp01((std.f32.exp(-k * d2) - edge) / max_f32(1.0 - edge, 1.0e-5)) * (1.0 - d2)
+                    let a8 = scale_u8_cov(fill_srgb[3u64], fall * ccov)
+                    blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], a8)
+                }
+                px += 1
+                continue
+            }
+
+            let rad = corner_radius_at(rel_x, rel_y, r4[0u64], r4[1u64], r4[2u64], r4[3u64])
+            let d = sdf_rrect(rel_x, rel_y, hx, hy, rad, squircle)
+            let fill_cov: f32 = if max_rad <= 0.01 {
+                if std.f32.abs(rel_x) <= hx && std.f32.abs(rel_y) <= hy { 1.0 } else { 0.0 }
+            } else {
+                ui.clamp01(0.5 - d / (2.0 * aa))
+            }
+
+            if q.kind == ui.engine.QUAD_GRADIENT {
+                if fill_cov > 0.0005 {
+                    let t: f32 = if sh4[0u64] > 0.5 {
+                        ui.clamp01((pt_y - ry) / max_f32(rh, 1.0))
+                    } else {
+                        ui.clamp01((pt_x - rx) / max_f32(rw, 1.0))
+                    }
+                    let lr = fill_lin[0u64] + (sec_lin[0u64] - fill_lin[0u64]) * t
+                    let lg = fill_lin[1u64] + (sec_lin[1u64] - fill_lin[1u64]) * t
+                    let lb = fill_lin[2u64] + (sec_lin[2u64] - fill_lin[2u64]) * t
+                    let la = fill_lin[3u64] + (sec_lin[3u64] - fill_lin[3u64]) * t
+                    let gs = lin_premul_to_srgb_u8(lr, lg, lb, la)
+                    let a8 = scale_u8_cov(gs[3u64], fill_cov * ccov)
+                    blend_bgra(mut fb, idx, gs[0u64], gs[1u64], gs[2u64], a8)
+                }
+                px += 1
+                continue
+            }
+
+            if q.kind == ui.engine.QUAD_GLASS || q.kind == ui.engine.QUAD_GLASS_PILL {
+                if fill_cov > 0.0005 {
+                    let a8 = scale_u8_cov(fill_srgb[3u64], fill_cov * ccov)
+                    blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], a8)
+                    if bw > 0.01 && brd_srgb[3u64] > 0u8 {
+                        let inner = ui.clamp01(0.5 - (d + max_f32(bw, 0.5)) / (2.0 * aa))
+                        let ring = ui.clamp01(fill_cov - inner)
+                        if ring > 0.0005 {
+                            let ba8 = scale_u8_cov(brd_srgb[3u64], ring * ccov)
+                            blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], ba8)
+                        }
+                    }
+                }
+                px += 1
+                continue
+            }
+
+            // Standard QUAD_RECT / QUAD_VIBRANCY: shadow behind box, then fill, then inner border ring.
+            if has_shadow {
+                let sa_f = shadow_box_alpha(rel_x, rel_y - sh4[1u64], hx, hy, rad, sh4[0u64], max_rad <= 0.01) * sh4[3u64] * ccov
+                let sa8 = scale_u8_cov(255u8, sa_f)
+                if sa8 > 0u8 {
+                    blend_bgra(mut fb, idx, 0u8, 0u8, 0u8, sa8)
+                }
+            }
+            if fill_cov > 0.0005 {
+                if has_border {
+                    let inner_cov = ui.clamp01(0.5 - (d + bw) / (2.0 * aa))
+                    let ring_cov = ui.clamp01(fill_cov - inner_cov)
+                    let body_cov = max_f32(fill_cov - ring_cov, 0.0)
+                    if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 {
+                        blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(fill_srgb[3u64], body_cov * ccov))
+                    }
+                    if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 {
+                        blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], scale_u8_cov(brd_srgb[3u64], ring_cov * ccov))
+                    }
+                } else if fill_srgb[3u64] > 0u8 {
+                    blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(fill_srgb[3u64], fill_cov * ccov))
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// --- TriInst barycentric rasterizer (top-left fill rule for seamless Canvas2D geometry) ---
+
+@inline(always)
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+@inline(always)
+priv fn is_top_left_edge(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    (by < ay) || (by == ay && bx < ax)
+}
+
+priv fn draw_tri(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    t: ui.engine.TriInst,
+    clips: [ui.engine.ClipRect],
+) {
+    let meta = std.simd.u32x4.to_array(t.meta)
+    let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale)
+    if !rc.valid { return }
+
+    let a_arr = std.simd.f32x2.to_array(t.a)
+    let b_arr = std.simd.f32x2.to_array(t.b)
+    let c_arr = std.simd.f32x2.to_array(t.c)
+    let ax = a_arr[0u64]
+    let ay = a_arr[1u64]
+    let bx = b_arr[0u64]
+    let by = b_arr[1u64]
+    let cx = c_arr[0u64]
+    let cy = c_arr[1u64]
+    if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) || !std.f32.is_finite(bx)
+        || !std.f32.is_finite(by) || !std.f32.is_finite(cx) || !std.f32.is_finite(cy) {
+        return
+    }
+
+    let ia = unpack_f16x4(t.ink_a)
+    let ib = unpack_f16x4(t.ink_b)
+    let ic = unpack_f16x4(t.ink_c)
+
+    let area = edge_fn(ax, ay, bx, by, cx, cy)
+    if std.f32.abs(area) < 1.0e-5 { return }
+    if area < 0.0 {
+        let tx = bx
+        let ty = by
+        bx = cx
+        by = cy
+        cx = tx
+        cy = ty
+        let ti = ib
+        ib = ic
+        ic = ti
+        area = -area
+    }
+
+    let min_x = min_f32(ax, min_f32(bx, cx))
+    let min_y = min_f32(ay, min_f32(by, cy))
+    let max_x = max_f32(ax, max_f32(bx, cx))
+    let max_y = max_f32(ay, max_f32(by, cy))
+
+    let px0 = floor_px(min_x * scale, rc.px0, rc.px1)
+    let py0 = floor_px(min_y * scale, rc.py0, rc.py1)
+    let px1 = ceil_px(max_x * scale, rc.px0, rc.px1)
+    let py1 = ceil_px(max_y * scale, rc.py0, rc.py1)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let flat = ia[0u64] == ib[0u64] && ia[1u64] == ib[1u64] && ia[2u64] == ib[2u64] && ia[3u64] == ib[3u64]
+        && ia[0u64] == ic[0u64] && ia[1u64] == ic[1u64] && ia[2u64] == ic[2u64] && ia[3u64] == ic[3u64]
+    let flat_srgb = lin_premul_to_srgb_u8(ia[0u64], ia[1u64], ia[2u64], ia[3u64])
+    if flat && flat_srgb[3u64] == 0u8 { return }
+
+    let tl0 = is_top_left_edge(bx, by, cx, cy)
+    let tl1 = is_top_left_edge(cx, cy, ax, ay)
+    let tl2 = is_top_left_edge(ax, ay, bx, by)
+    let inv_area = 1.0 / area
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+    let aa = 0.5 / max_f32(scale, 1.0)
+    let stride = fb_w.to_u64() * 4u64
+
+    let py = py0
+    while py < py1 {
+        let pt_y = (py.to_f32() + 0.5) * inv_scale
+        let row = py.to_u64() * stride
+        let px = px0
+        while px < px1 {
+            let pt_x = (px.to_f32() + 0.5) * inv_scale
+            let w0 = edge_fn(bx, by, cx, cy, pt_x, pt_y)
+            let w1 = edge_fn(cx, cy, ax, ay, pt_x, pt_y)
+            let w2 = edge_fn(ax, ay, bx, by, pt_x, pt_y)
+            let inside = (w0 > 0.0 || (w0 == 0.0 && tl0))
+                && (w1 > 0.0 || (w1 == 0.0 && tl1))
+                && (w2 > 0.0 || (w2 == 0.0 && tl2))
+            if inside {
+                let ccov = clip_cov_at(rc, pt_x, pt_y, aa)
+                if ccov > 0.0005 {
+                    let idx = row + px.to_u64() * 4u64
+                    if flat {
+                        blend_bgra(mut fb, idx, flat_srgb[0u64], flat_srgb[1u64], flat_srgb[2u64], scale_u8_cov(flat_srgb[3u64], ccov))
+                    } else {
+                        let u = w0 * inv_area
+                        let v = w1 * inv_area
+                        let w = w2 * inv_area
+                        let lr = ia[0u64] * u + ib[0u64] * v + ic[0u64] * w
+                        let lg = ia[1u64] * u + ib[1u64] * v + ic[1u64] * w
+                        let lb = ia[2u64] * u + ib[2u64] * v + ic[2u64] * w
+                        let la = ia[3u64] * u + ib[3u64] * v + ic[3u64] * w
+                        let cs = lin_premul_to_srgb_u8(lr, lg, lb, la)
+                        blend_bgra(mut fb, idx, cs[0u64], cs[1u64], cs[2u64], scale_u8_cov(cs[3u64], ccov))
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// --- StrokeInst rasterizer (line, quadratic Bezier, and circular arc) ---
+
+@inline(always)
+priv fn bezier_eval(p0x: f32, p0y: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32, t: f32) -> (f32, f32) {
+    let m = 1.0 - t
+    let mm = m * m
+    let mt2 = 2.0 * m * t
+    let tt = t * t
+    (mm * p0x + mt2 * p1x + tt * p2x, mm * p0y + mt2 * p1y + tt * p2y)
+}
+
+@inline(always)
+priv fn bezier_nearest_t(px: f32, py: f32, p0x: f32, p0y: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32) -> f32 {
+    let t: f32 = 0.5
+    for _ in 0u64..5u64 {
+        let m = 1.0 - t
+        let (bx, by) = bezier_eval(p0x, p0y, p1x, p1y, p2x, p2y, t)
+        let dbx = 2.0 * m * (p1x - p0x) + 2.0 * t * (p2x - p1x)
+        let dby = 2.0 * m * (p1y - p0y) + 2.0 * t * (p2y - p1y)
+        let num = (bx - px) * dbx + (by - py) * dby
+        let den = dbx * dbx + dby * dby + 1.0e-5
+        t = ui.clamp01(t - num / den)
+    }
+    t
+}
+
+priv fn draw_stroke(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    s: ui.engine.StrokeInst,
+    clips: [ui.engine.ClipRect],
+) {
+    let meta = std.simd.u32x4.to_array(s.meta)
+    let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale)
+    if !rc.valid { return }
+
+    let ctrl = std.simd.f32x4.to_array(s.ctrl)
+    let end_w = std.simd.f32x4.to_array(s.end_w)
+    let arc = unpack_f16x4(s.arc)
+    let ink_lin = unpack_f16x4(s.ink)
+    let ink_srgb = lin_premul_to_srgb_u8(ink_lin[0u64], ink_lin[1u64], ink_lin[2u64], ink_lin[3u64])
+    if ink_srgb[3u64] == 0u8 { return }
+
+    let hw = end_w[2u64]
+    if !(hw > 0.0) || !std.f32.is_finite(hw) { return }
+    let total_len = end_w[3u64]
+    let s0 = arc[0u64]
+    let s1 = arc[1u64]
+    let feather = arc[2u64]
+    let period = arc[3u64]
+    let caps = meta[2u64]
+    let kind = meta[3u64]
+    let is_arc = kind == ui.engine.STROKE_ARC
+    let is_line = kind == ui.engine.STROKE_LINE
+    let round_cap = (caps & ui.CAP_ROUND) != 0u32
+    let dashed = (caps & ui.CAP_DASH) != 0u32 && period > 0.01
+    let duty = meta[1u64].to_f32() / 255.0
+
+    let pad = hw + 2.0
+    let lo_x: f32 = 0.0
+    let lo_y: f32 = 0.0
+    let hi_x: f32 = 0.0
+    let hi_y: f32 = 0.0
+    if is_arc {
+        let r = end_w[0u64] + pad
+        lo_x = ctrl[0u64] - r
+        lo_y = ctrl[1u64] - r
+        hi_x = ctrl[0u64] + r
+        hi_y = ctrl[1u64] + r
+    } else {
+        lo_x = min_f32(ctrl[0u64], min_f32(ctrl[2u64], end_w[0u64])) - pad
+        lo_y = min_f32(ctrl[1u64], min_f32(ctrl[3u64], end_w[1u64])) - pad
+        hi_x = max_f32(ctrl[0u64], max_f32(ctrl[2u64], end_w[0u64])) + pad
+        hi_y = max_f32(ctrl[1u64], max_f32(ctrl[3u64], end_w[1u64])) + pad
+    }
+
+    let px0 = floor_px(lo_x * scale, rc.px0, rc.px1)
+    let py0 = floor_px(lo_y * scale, rc.py0, rc.py1)
+    let px1 = ceil_px(hi_x * scale, rc.px0, rc.px1)
+    let py1 = ceil_px(hi_y * scale, rc.py0, rc.py1)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let aa = 0.75 / max_f32(scale, 1.0)
+    let clip_aa = 0.5 / max_f32(scale, 1.0)
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+    let stride = fb_w.to_u64() * 4u64
+
+    let p0x = ctrl[0u64]
+    let p0y = ctrl[1u64]
+    let p1x = ctrl[2u64]
+    let p1y = ctrl[3u64]
+    let p2x = end_w[0u64]
+    let p2y = end_w[1u64]
+    let ldx = p2x - p0x
+    let ldy = p2y - p0y
+    let lden = ldx * ldx + ldy * ldy
+    let a0 = ctrl[2u64]
+    let sweep = ctrl[3u64] - a0
+    let arc_r = end_w[0u64]
+
+    let e0x: f32 = 0.0
+    let e0y: f32 = 0.0
+    let e1x: f32 = 0.0
+    let e1y: f32 = 0.0
+    if is_arc {
+        e0x = p0x + arc_r * std.f32.cos(a0 + sweep * s0)
+        e0y = p0y + arc_r * std.f32.sin(a0 + sweep * s0)
+        e1x = p0x + arc_r * std.f32.cos(a0 + sweep * s1)
+        e1y = p0y + arc_r * std.f32.sin(a0 + sweep * s1)
+    } else if is_line {
+        e0x = p0x + ldx * s0
+        e0y = p0y + ldy * s0
+        e1x = p0x + ldx * s1
+        e1y = p0y + ldy * s1
+    } else {
+        let (x0b, y0b) = bezier_eval(p0x, p0y, p1x, p1y, p2x, p2y, s0)
+        let (x1b, y1b) = bezier_eval(p0x, p0y, p1x, p1y, p2x, p2y, s1)
+        e0x = x0b
+        e0y = y0b
+        e1x = x1b
+        e1y = y1b
+    }
+
+    let py = py0
+    while py < py1 {
+        let pt_y = (py.to_f32() + 0.5) * inv_scale
+        let row = py.to_u64() * stride
+        let px = px0
+        while px < px1 {
+            let pt_x = (px.to_f32() + 0.5) * inv_scale
+            let ccov = clip_cov_at(rc, pt_x, pt_y, clip_aa)
+            if ccov <= 0.0005 {
+                px += 1
+                continue
+            }
+
+            let d: f32 = 0.0
+            let t: f32 = 0.0
+            if is_arc {
+                let vx = pt_x - p0x
+                let vy = pt_y - p0y
+                let dist_c = std.f32.sqrt(vx * vx + vy * vy)
+                d = std.f32.abs(dist_c - arc_r)
+                let ang = if vx * vx + vy * vy >= 1.0e-12 { std.f32.atan2(vy, vx) } else { a0 }
+                let rel = (ang - a0) % std.f32.TAU
+                if sweep >= 0.0 {
+                    if rel < 0.0 { rel += std.f32.TAU }
+                } else if rel > 0.0 {
+                    rel -= std.f32.TAU
+                }
+                t = if sweep != 0.0 { rel / sweep } else { 0.0 }
+            } else if is_line {
+                let raw_t = if lden > 1.0e-8 { ((pt_x - p0x) * ldx + (pt_y - p0y) * ldy) / lden } else { 0.0 }
+                t = ui.clamp01(raw_t)
+                let qx = p0x + ldx * t
+                let qy = p0y + ldy * t
+                let dx = pt_x - qx
+                let dy = pt_y - qy
+                d = std.f32.sqrt(dx * dx + dy * dy)
+                if !round_cap && (raw_t < s0 || raw_t > s1) {
+                    px += 1
+                    continue
+                }
+            } else {
+                t = bezier_nearest_t(pt_x, pt_y, p0x, p0y, p1x, p1y, p2x, p2y)
+                let (qx, qy) = bezier_eval(p0x, p0y, p1x, p1y, p2x, p2y, t)
+                let dx = pt_x - qx
+                let dy = pt_y - qy
+                d = std.f32.sqrt(dx * dx + dy * dy)
+            }
+
+            if round_cap {
+                let d0 = std.f32.hypot(pt_x - e0x, pt_y - e0y)
+                let d1 = std.f32.hypot(pt_x - e1x, pt_y - e1y)
+                let cap_d = min_f32(d0, d1)
+                if t < s0 || t > s1 {
+                    if cap_d > hw + aa {
+                        px += 1
+                        continue
+                    }
+                    d = cap_d
+                    t = if d0 <= d1 { s0 } else { s1 }
+                } else {
+                    d = min_f32(d, cap_d)
+                }
+            } else if t < s0 || t > s1 {
+                px += 1
+                continue
+            }
+
+            let cov = ui.clamp01((hw + 0.5 * aa - d) / max_f32(aa, 1.0e-4)) * ccov
+            if cov <= 0.002 {
+                px += 1
+                continue
+            }
+            if dashed && std.f32.fract(t * total_len / period) > duty {
+                px += 1
+                continue
+            }
+            let fade: f32 = if feather > 0.01 {
+                let span = max_f32(total_len * scale, 1.0e-3)
+                let f = ui.clamp01((t - s0) * span / feather)
+                f * f
+            } else {
+                1.0
+            }
+            let a8 = scale_u8_cov(ink_srgb[3u64], cov * fade)
+            if a8 > 0u8 {
+                blend_bgra(mut fb, row + px.to_u64() * 4u64, ink_srgb[0u64], ink_srgb[1u64], ink_srgb[2u64], a8)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// --- ImageInst rasterizer (uploaded RGBA8 texture with UV rect & tint) ---
+
+priv fn draw_image(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    im: ui.engine.ImageInst,
+    clips: [ui.engine.ClipRect],
+    uploaded_images: Map<u64, UploadedImage>,
+) {
+    if im.image == 0u32 || (im.image & ui.IMAGE_EXTERNAL) != 0u32 { return }
+    let .Some(img) = uploaded_images.get_view(im.image.to_u64()) else { return }
+    if img.width == 0u32 || img.height == 0u32 { return }
+    let expected = img.width.to_u64() * img.height.to_u64() * 4u64
+    if img.rgba.len() < expected { return }
+
+    let rect = std.simd.f32x4.to_array(im.rect)
+    let rx = rect[0u64]
+    let ry = rect[1u64]
+    let rw = rect[2u64]
+    let rh = rect[3u64]
+    if !(rw > 0.0 && rh > 0.0) || !std.f32.is_finite(rx) || !std.f32.is_finite(ry) { return }
+
+    let rc = resolve_flagged_clip(im.flags, im.clip, clips, fb_w, fb_h, scale)
+    if !rc.valid { return }
+
+    let tint_lin = unpack_f16x4(im.tint)
+    let tint_srgb = lin_premul_to_srgb_u8(tint_lin[0u64], tint_lin[1u64], tint_lin[2u64], tint_lin[3u64])
+    if tint_srgb[3u64] == 0u8 { return }
+    let tr_f = tint_srgb[0u64].to_f32() / 255.0
+    let tg_f = tint_srgb[1u64].to_f32() / 255.0
+    let tb_f = tint_srgb[2u64].to_f32() / 255.0
+    let ta_f = tint_srgb[3u64].to_f32() / 255.0
+
+    let uv = std.simd.f32x4.to_array(im.uv)
+    let u0 = uv[0u64]
+    let v0 = uv[1u64]
+    let du = uv[2u64] - u0
+    let dv = uv[3u64] - v0
+
+    let px0 = floor_px(rx * scale, rc.px0, rc.px1)
+    let py0 = floor_px(ry * scale, rc.py0, rc.py1)
+    let px1 = ceil_px((rx + rw) * scale, rc.px0, rc.px1)
+    let py1 = ceil_px((ry + rh) * scale, rc.py0, rc.py1)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let iw = img.width.to_i32()
+    let ih = img.height.to_i32()
+    let iw_f = img.width.to_f32()
+    let ih_f = img.height.to_f32()
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+    let aa = 0.5 / max_f32(scale, 1.0)
+    let stride = fb_w.to_u64() * 4u64
+    let img_stride = img.width.to_u64() * 4u64
+
+    let py = py0
+    while py < py1 {
+        let pt_y = (py.to_f32() + 0.5) * inv_scale
+        let fy = ui.clamp01((pt_y - ry) / rh)
+        let tv = clamp_f32(v0 + fy * dv, 0.0, 0.999999)
+        let sy = clamp_i32_range(std.f32.floor(tv * ih_f), 0, ih - 1)
+        let srow = sy.to_u64() * img_stride
+        let drow = py.to_u64() * stride
+        let px = px0
+        while px < px1 {
+            let pt_x = (px.to_f32() + 0.5) * inv_scale
+            let ccov = clip_cov_at(rc, pt_x, pt_y, aa)
+            if ccov > 0.0005 {
+                let fx = ui.clamp01((pt_x - rx) / rw)
+                let tu = clamp_f32(u0 + fx * du, 0.0, 0.999999)
+                let sx = clamp_i32_range(std.f32.floor(tu * iw_f), 0, iw - 1)
+                let si = srow + sx.to_u64() * 4u64
+                let sr = (img.rgba[si].to_f32() * tr_f + 0.5).to_u8()
+                let sg = (img.rgba[si + 1u64].to_f32() * tg_f + 0.5).to_u8()
+                let sb = (img.rgba[si + 2u64].to_f32() * tb_f + 0.5).to_u8()
+                let sa = scale_u8_cov(img.rgba[si + 3u64], ta_f * ccov)
+                blend_bgra(mut fb, drow + px.to_u64() * 4u64, sr, sg, sb, sa)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// --- Built-in 5x7 ASCII fallback bitmap (used ONLY if vixen.font returns an empty RasterGlyph) ---
+
+priv fn fallback_ascii_rows(cp: u32) -> [u8; 7] {
+    match cp {
+        33u32 => [4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 4u8] // !
+        34u32 => [10u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8] // "
+        35u32 => [10u8, 31u8, 10u8, 10u8, 31u8, 10u8, 0u8] // #
+        36u32 => [4u8, 15u8, 20u8, 14u8, 5u8, 30u8, 4u8] // $
+        37u32 => [25u8, 26u8, 4u8, 4u8, 11u8, 19u8, 0u8] // %
+        38u32 => [12u8, 18u8, 20u8, 8u8, 21u8, 18u8, 13u8] // &
+        39u32 => [4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8] // '
+        40u32 => [2u8, 4u8, 8u8, 8u8, 8u8, 4u8, 2u8] // (
+        41u32 => [8u8, 4u8, 2u8, 2u8, 2u8, 4u8, 8u8] // )
+        42u32 => [0u8, 4u8, 21u8, 14u8, 21u8, 4u8, 0u8] // *
+        43u32 => [0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8] // +
+        44u32 => [0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 8u8] // ,
+        45u32 => [0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8] // -
+        46u32 => [0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8] // .
+        47u32 => [1u8, 2u8, 2u8, 4u8, 8u8, 8u8, 16u8] // /
+        48u32 => [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] // 0
+        49u32 => [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8] // 1
+        50u32 => [14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8] // 2
+        51u32 => [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8] // 3
+        52u32 => [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8] // 4
+        53u32 => [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8] // 5
+        54u32 => [6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8] // 6
+        55u32 => [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8] // 7
+        56u32 => [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8] // 8
+        57u32 => [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8] // 9
+        58u32 => [0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 0u8] // :
+        59u32 => [0u8, 4u8, 4u8, 0u8, 4u8, 4u8, 8u8] // ;
+        60u32 => [2u8, 4u8, 8u8, 16u8, 8u8, 4u8, 2u8] // <
+        61u32 => [0u8, 0u8, 31u8, 0u8, 31u8, 0u8, 0u8] // =
+        62u32 => [8u8, 4u8, 2u8, 1u8, 2u8, 4u8, 8u8] // >
+        63u32 => [14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8] // ?
+        64u32 => [14u8, 17u8, 23u8, 21u8, 23u8, 16u8, 14u8] // @
+        65u32 => [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // A
+        66u32 => [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] // B
+        67u32 => [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8] // C
+        68u32 => [28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8] // D
+        69u32 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] // E
+        70u32 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] // F
+        71u32 => [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8] // G
+        72u32 => [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // H
+        73u32 => [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8] // I
+        74u32 => [7u8, 2u8, 2u8, 2u8, 18u8, 18u8, 12u8] // J
+        75u32 => [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8] // K
+        76u32 => [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8] // L
+        77u32 => [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8] // M
+        78u32 => [17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8] // N
+        79u32 => [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // O
+        80u32 => [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8] // P
+        81u32 => [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8] // Q
+        82u32 => [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8] // R
+        83u32 => [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8] // S
+        84u32 => [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8] // T
+        85u32 => [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // U
+        86u32 => [17u8, 17u8, 17u8, 17u8, 10u8, 10u8, 4u8] // V
+        87u32 => [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8] // W
+        88u32 => [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8] // X
+        89u32 => [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8] // Y
+        90u32 => [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8] // Z
+        91u32 => [14u8, 8u8, 8u8, 8u8, 8u8, 8u8, 14u8] // [
+        92u32 => [16u8, 8u8, 8u8, 4u8, 2u8, 2u8, 1u8] // \
+        93u32 => [14u8, 2u8, 2u8, 2u8, 2u8, 2u8, 14u8] // ]
+        94u32 => [4u8, 10u8, 17u8, 0u8, 0u8, 0u8, 0u8] // ^
+        95u32 => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8] // _
+        96u32 => [8u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8] // `
+        97u32 => [0u8, 0u8, 14u8, 1u8, 15u8, 17u8, 15u8] // a
+        98u32 => [16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 30u8] // b
+        99u32 => [0u8, 0u8, 14u8, 16u8, 16u8, 17u8, 14u8] // c
+        100u32 => [1u8, 1u8, 13u8, 19u8, 17u8, 17u8, 15u8] // d
+        101u32 => [0u8, 0u8, 14u8, 17u8, 31u8, 16u8, 14u8] // e
+        102u32 => [6u8, 9u8, 8u8, 28u8, 8u8, 8u8, 8u8] // f
+        103u32 => [0u8, 15u8, 17u8, 17u8, 15u8, 1u8, 14u8] // g
+        104u32 => [16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 17u8] // h
+        105u32 => [4u8, 0u8, 12u8, 4u8, 4u8, 4u8, 14u8] // i
+        106u32 => [2u8, 0u8, 6u8, 2u8, 2u8, 18u8, 12u8] // j
+        107u32 => [16u8, 16u8, 18u8, 20u8, 24u8, 20u8, 18u8] // k
+        108u32 => [12u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8] // l
+        109u32 => [0u8, 0u8, 26u8, 21u8, 21u8, 17u8, 17u8] // m
+        110u32 => [0u8, 0u8, 22u8, 25u8, 17u8, 17u8, 17u8] // n
+        111u32 => [0u8, 0u8, 14u8, 17u8, 17u8, 17u8, 14u8] // o
+        112u32 => [0u8, 0u8, 30u8, 17u8, 30u8, 16u8, 16u8] // p
+        113u32 => [0u8, 0u8, 13u8, 19u8, 15u8, 1u8, 1u8] // q
+        114u32 => [0u8, 0u8, 22u8, 25u8, 16u8, 16u8, 16u8] // r
+        115u32 => [0u8, 0u8, 14u8, 16u8, 14u8, 1u8, 30u8] // s
+        116u32 => [8u8, 8u8, 28u8, 8u8, 8u8, 9u8, 6u8] // t
+        117u32 => [0u8, 0u8, 17u8, 17u8, 17u8, 19u8, 13u8] // u
+        118u32 => [0u8, 0u8, 17u8, 17u8, 17u8, 10u8, 4u8] // v
+        119u32 => [0u8, 0u8, 17u8, 17u8, 21u8, 21u8, 10u8] // w
+        120u32 => [0u8, 0u8, 17u8, 10u8, 4u8, 10u8, 17u8] // x
+        121u32 => [0u8, 0u8, 17u8, 17u8, 15u8, 1u8, 14u8] // y
+        122u32 => [0u8, 0u8, 31u8, 2u8, 4u8, 8u8, 31u8] // z
+        123u32 => [2u8, 4u8, 4u8, 8u8, 4u8, 4u8, 2u8] // {
+        124u32 => [4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8] // |
+        125u32 => [8u8, 4u8, 4u8, 2u8, 4u8, 4u8, 8u8] // }
+        126u32 => [0u8, 0u8, 8u8, 21u8, 2u8, 0u8, 0u8] // ~
+        _ => [31u8, 17u8, 17u8, 17u8, 17u8, 17u8, 31u8] // .notdef box
+    }
+}
+
+priv fn blit_fallback_glyph(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    scale: f32,
+    rc: ResolvedClip,
+    cp: u32,
+    pen_x: f32,
+    base_y: f32,
+    size_px: f32,
+    rgba: [u8; 4],
+) {
+    if cp <= 32u32 || cp == 127u32 { return }
+    let rows = fallback_ascii_rows(cp)
+    let cell = max_f32(std.f32.floor(size_px / 9.0), 1.0).to_i32()
+    let gx0 = clamp_i32_range(std.f32.floor(pen_x * scale), -100000, 100000)
+    let gy0 = clamp_i32_range(std.f32.round(base_y * scale), -100000, 100000) - 7 * cell
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+    let aa = 0.5 / max_f32(scale, 1.0)
+    let stride = fb_w.to_u64() * 4u64
+    for ry in 0u64..7u64 {
+        let bits = rows[ry]
+        if bits == 0u8 { continue }
+        for rx in 0u64..5u64 {
+            let shift = (4u64 - rx).to_u8()
+            if ((bits >> shift) & 1u8) == 0u8 { continue }
+            let bx0 = gx0 + rx.to_i32() * cell
+            let by0 = gy0 + ry.to_i32() * cell
+            let py = by0
+            while py < by0 + cell {
+                if py >= rc.py0 && py < rc.py1 {
+                    let pt_y = (py.to_f32() + 0.5) * inv_scale
+                    let drow = py.to_u64() * stride
+                    let px = bx0
+                    while px < bx0 + cell {
+                        if px >= rc.px0 && px < rc.px1 {
+                            let pt_x = (px.to_f32() + 0.5) * inv_scale
+                            let ccov = clip_cov_at(rc, pt_x, pt_y, aa)
+                            if ccov > 0.0005 {
+                                blend_bgra(mut fb, drow + px.to_u64() * 4u64, rgba[0u64], rgba[1u64], rgba[2u64], scale_u8_cov(rgba[3u64], ccov))
+                            }
+                        }
+                        px += 1
+                    }
+                }
+                py += 1
+            }
+        }
+    }
+}
+
+priv fn blit_raster_glyph(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    scale: f32,
+    rc: ResolvedClip,
+    rg: vixen.font.RasterGlyph,
+    pen_x: f32,
+    base_y: f32,
+    x_off: f32,
+    y_off: f32,
+    rgba: [u8; 4],
+) {
+    let gw = rg.width.to_i32()
+    let gh = rg.height.to_i32()
+    if gw <= 0 || gh <= 0 { return }
+    let need = rg.width.to_u64() * rg.height.to_u64()
+    if rg.alpha.len() < need { return }
+
+    let gx0 = clamp_i32_range(std.f32.floor((pen_x + x_off) * scale), -100000, 100000) + rg.bearing_x
+    let gy0 = clamp_i32_range(std.f32.round((base_y - y_off) * scale), -100000, 100000) - rg.bearing_y
+
+    let x_start = if gx0 < rc.px0 { rc.px0 - gx0 } else { 0 }
+    let y_start = if gy0 < rc.py0 { rc.py0 - gy0 } else { 0 }
+    let x_end = if gx0 + gw > rc.px1 { rc.px1 - gx0 } else { gw }
+    let y_end = if gy0 + gh > rc.py1 { rc.py1 - gy0 } else { gh }
+    if x_start >= x_end || y_start >= y_end { return }
+
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+    let aa = 0.5 / max_f32(scale, 1.0)
+    let stride = fb_w.to_u64() * 4u64
+    let g_stride = rg.width.to_u64()
+    let base_a = rgba[3u64].to_u32()
+
+    let row_i = y_start
+    while row_i < y_end {
+        let py = gy0 + row_i
+        let pt_y = (py.to_f32() + 0.5) * inv_scale
+        let drow = py.to_u64() * stride
+        let srow = row_i.to_u64() * g_stride
+        let col_i = x_start
+        while col_i < x_end {
+            let cov_u8 = rg.alpha[srow + col_i.to_u64()]
+            if cov_u8 > 0u8 {
+                let px = gx0 + col_i
+                let eff_a = ((cov_u8.to_u32() * base_a + 127u32) / 255u32).to_u8()
+                if rc.has_radii {
+                    let pt_x = (px.to_f32() + 0.5) * inv_scale
+                    let ccov = clip_cov_at(rc, pt_x, pt_y, aa)
+                    if ccov > 0.0005 {
+                        blend_bgra(mut fb, drow + px.to_u64() * 4u64, rgba[0u64], rgba[1u64], rgba[2u64], scale_u8_cov(eff_a, ccov))
+                    }
+                } else {
+                    blend_bgra(mut fb, drow + px.to_u64() * 4u64, rgba[0u64], rgba[1u64], rgba[2u64], eff_a)
+                }
+            }
+            col_i += 1
+        }
+        row_i += 1
+    }
+}
+
+priv fn draw_glyph_slice(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    scale: f32,
+    rc: ResolvedClip,
+    glyphs: Vec<vixen.font.ShapedGlyph>,
+    start_ix: u64,
+    end_ix: u64,
+    start_x: f32,
+    base_y: f32,
+    size_px: f32,
+    rgba: [u8; 4],
+    fonts: vixen.font.FaceSet,
+    mut glyph_cache: vixen.font.GlyphCache,
+) {
+    let pen = start_x
+    for i in start_ix..end_ix {
+        let g = glyphs[i]
+        let rg = glyph_cache.rasterize(fonts, g.face_slot, g.gid, g.codepoint, size_px)
+        if rg.width > 0u32 && rg.height > 0u32 {
+            blit_raster_glyph(mut fb, fb_w, scale, rc, rg, pen, base_y, g.x_offset, g.y_offset, rgba)
+        } else if g.codepoint > 32u32 && g.codepoint < 127u32 {
+            blit_fallback_glyph(mut fb, fb_w, scale, rc, g.codepoint, pen + g.x_offset, base_y - g.y_offset, size_px, rgba)
+        }
+        pen += g.x_advance
+    }
+}
+
+priv fn resolve_text_clip(tr: ui.engine.TextRun, clips: [ui.engine.ClipRect], fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    let sh = std.simd.f32x2.to_array(tr.shift)
+    let sx = if std.f32.is_finite(sh[0u64]) { sh[0u64] } else { 0.0 }
+    let sy = if std.f32.is_finite(sh[1u64]) { sh[1u64] } else { 0.0 }
+    let tx0 = rect[0u64] + sx
+    let ty0 = rect[1u64] + sy
+    let tx1 = tx0 + rect[2u64]
+    let ty1 = ty0 + rect[3u64]
+
+    let clip_arr = std.simd.f32x4.to_array(tr.clip)
+    let base: ResolvedClip = if (tr.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let slot = std.f32.to_bits(clip_arr[0u64])
+        let banded = (tr.align & ui.engine.RUN_BANDED) != 0u8
+        if banded && slot == ui.engine.NO_CLIP {
+            clip_full(fb_w, fb_h, scale)
+        } else {
+            resolve_indexed_clip(slot, clips, fb_w, fb_h, scale)
+        }
+    } else {
+        resolve_inline_clip(tr.clip, fb_w, fb_h, scale)
+    }
+    intersect_clip_aabb(base, tx0, ty0, tx1, ty1, fb_w, fb_h, scale)
+}
+
+priv fn draw_text_run(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    tr: ui.engine.TextRun,
+    text_bytes: [u8],
+    clips: [ui.engine.ClipRect],
+    fonts: vixen.font.FaceSet,
+    mut glyph_cache: vixen.font.GlyphCache,
+) {
+    if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.rgba[3u64] == 0u8 { return }
+    let off = tr.byte_off.to_u64()
+    let len = tr.byte_len.to_u64()
+    if off + len > text_bytes.len { return }
+
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    let rx = rect[0u64]
+    let ry = rect[1u64]
+    let rw = rect[2u64]
+    let rh = rect[3u64]
+    if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rw) || !std.f32.is_finite(rh) {
+        return
+    }
+    if !(rw > 1.0 && rh > 1.0) { return }
+
+    let rc = resolve_text_clip(tr, clips, fb_w, fb_h, scale)
+    if !rc.valid { return }
+
+    let sh = std.simd.f32x2.to_array(tr.shift)
+    let sx = if std.f32.is_finite(sh[0u64]) { sh[0u64] } else { 0.0 }
+    let sy = if std.f32.is_finite(sh[1u64]) { sh[1u64] } else { 0.0 }
+    let box_x = rx + sx
+    let box_y = ry + sy
+
+    let raw_pt = tr.size_milli.to_f32() / 16.0
+    let size_pt = if raw_pt < 6.0 { 6.0 } else { raw_pt }
+    let size_px = size_pt * scale
+    let m = fonts.metrics(tr.face, size_pt)
+    let line_h = max_f32(m.line_height, m.ascent + m.descent)
+    let align = tr.align & 3u8
+    let text = std.text.from_utf8_lossy(text_bytes[off..off + len])
+
+    let wrapped = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && (rh > line_h * 1.5 || text.contains("\n"))
+    if !wrapped {
+        let glyphs = fonts.shape(tr.face, text, size_pt)
+        let tw: f32 = 0.0
+        for g in glyphs { tw += g.x_advance }
+
+        let keep = glyphs.len()
+        let draw_ell = false
+        let ell_glyphs: Vec<vixen.font.ShapedGlyph> = []
+        if tw > rw + 1.0 && rw > 20.0 {
+            ell_glyphs = fonts.shape(tr.face, "...", size_pt)
+            let ell_w: f32 = 0.0
+            for eg in ell_glyphs { ell_w += eg.x_advance }
+            let w: f32 = 0.0
+            keep = 0u64
+            while keep < glyphs.len() && w + glyphs[keep].x_advance <= rw - ell_w {
+                w += glyphs[keep].x_advance
+                keep += 1u64
+            }
+            tw = w + ell_w
+            draw_ell = true
+        }
+
+        let ox = box_x
+        if align == 1u8 && tw < rw {
+            ox += (rw - tw) * 0.5
+        } else if align == 2u8 && tw < rw {
+            ox += rw - tw
+        }
+        let base_y: f32 = if (tr.align & ui.engine.RUN_TRIM_CAP) != 0u8 && m.cap_height > 0.0 {
+            box_y + (rh + m.cap_height) * 0.5
+        } else {
+            box_y + (rh + m.ascent - m.descent) * 0.5
+        }
+
+        draw_glyph_slice(mut fb, fb_w, scale, rc, glyphs, 0u64, keep, ox, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
+        if draw_ell {
+            let ell_x = ox
+            for i in 0u64..keep { ell_x += glyphs[i].x_advance }
+            draw_glyph_slice(mut fb, fb_w, scale, rc, ell_glyphs, 0u64, ell_glyphs.len(), ell_x, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
+        }
+        return
+    }
+
+    // Multi-line greedy word wrap (matching text_linux.c).
+    let bottom = box_y + rh
+    let base_y = box_y + line_h - m.descent
+    let lines_drawn: u32 = 0u32
+    let paras = text.split("\n")
+    for para in paras {
+        let glyphs = fonts.shape(tr.face, para, size_pt)
+        let n = glyphs.len()
+        if n == 0u64 {
+            base_y += line_h
+            lines_drawn += 1u32
+            if base_y + m.descent > bottom + 0.5 || lines_drawn >= 64u32 { return }
+            continue
+        }
+        let start: u64 = 0u64
+        while start < n {
+            if base_y + m.descent > bottom + 0.5 || lines_drawn >= 64u32 { return }
+            let w: f32 = 0.0
+            let i = start
+            let brk = n
+            while i < n {
+                let adv = glyphs[i].x_advance
+                if w + adv > rw && i > start { break }
+                if glyphs[i].codepoint == 32u32 { brk = i }
+                w += adv
+                i += 1u64
+            }
+            let end_i = i
+            let next_i = i
+            if i < n && brk < n && brk > start {
+                end_i = brk
+                next_i = brk + 1u64
+            }
+            let line_w: f32 = 0.0
+            for k in start..end_i { line_w += glyphs[k].x_advance }
+            let ox = box_x
+            if align == 1u8 && line_w < rw {
+                ox += (rw - line_w) * 0.5
+            } else if align == 2u8 && line_w < rw {
+                ox += rw - line_w
+            }
+            draw_glyph_slice(mut fb, fb_w, scale, rc, glyphs, start, end_i, ox, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
+            lines_drawn += 1u32
+            base_y += line_h
+            start = next_i
+        }
+    }
+}
+
+// --- Band helpers (base layer first, then overlay layer, ascending draw bands 0..=255) ---
+
+@inline(always)
+priv fn quad_band(q: ui.engine.QuadInst) -> u32 {
+    (q.flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & ui.engine.MAX_DRAW_BAND
+}
+
+@inline(always)
+priv fn tri_band(t: ui.engine.TriInst) -> u32 {
+    let m = std.simd.u32x4.to_array(t.meta)
+    (m[1u64] >> ui.engine.TRI_BAND_SHIFT) & ui.engine.MAX_DRAW_BAND
+}
+
+@inline(always)
+priv fn image_band(im: ui.engine.ImageInst) -> u32 {
+    (im.flags >> ui.engine.IMAGE_DRAW_BAND_SHIFT) & ui.engine.MAX_DRAW_BAND
+}
+
+@inline(always)
+priv fn stroke_band(s: ui.engine.StrokeInst) -> u32 {
+    let m = std.simd.u32x4.to_array(s.meta)
+    (m[2u64] >> ui.engine.STROKE_BAND_SHIFT) & ui.engine.MAX_DRAW_BAND
+}
+
+@inline(always)
+priv fn run_band(tr: ui.engine.TextRun) -> u32 {
+    let need = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX
+    if (tr.align & need) != need { return 0u32 }
+    let c = std.simd.f32x4.to_array(tr.clip)
+    std.f32.to_bits(c[1u64]) & ui.engine.MAX_DRAW_BAND
+}
+
+priv fn render_layer(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    overlay: bool,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    runs: [ui.engine.TextRun],
+    text_bytes: [u8],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+    uploaded_images: Map<u64, UploadedImage>,
+    fonts: vixen.font.FaceSet,
+    mut glyph_cache: vixen.font.GlyphCache,
+) {
+    let mask: [u32; 8] = [0u32; 8]
+    let max_b: u32 = 0u32
+    let any = false
+
+    for q in quads {
+        if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay {
+            let b = quad_band(q)
+            mask[(b >> 5u32).to_u64()] |= (1u32 << (b & 31u32))
+            if b > max_b { max_b = b }
+            any = true
+        }
+    }
+    for t in tris {
+        let m = std.simd.u32x4.to_array(t.meta)
+        if ((m[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay {
+            let b = tri_band(t)
+            mask[(b >> 5u32).to_u64()] |= (1u32 << (b & 31u32))
+            if b > max_b { max_b = b }
+            any = true
+        }
+    }
+    for im in images {
+        if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay {
+            let b = image_band(im)
+            mask[(b >> 5u32).to_u64()] |= (1u32 << (b & 31u32))
+            if b > max_b { max_b = b }
+            any = true
+        }
+    }
+    for s in strokes {
+        let m = std.simd.u32x4.to_array(s.meta)
+        if ((m[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay {
+            let b = stroke_band(s)
+            mask[(b >> 5u32).to_u64()] |= (1u32 << (b & 31u32))
+            if b > max_b { max_b = b }
+            any = true
+        }
+    }
+    for tr in runs {
+        if ((tr.align & 128u8) != 0u8) == overlay {
+            let b = run_band(tr)
+            mask[(b >> 5u32).to_u64()] |= (1u32 << (b & 31u32))
+            if b > max_b { max_b = b }
+            any = true
+        }
+    }
+
+    if !any { return }
+
+    let band: u32 = 0u32
+    while band <= max_b {
+        if (mask[(band >> 5u32).to_u64()] & (1u32 << (band & 31u32))) != 0u32 {
+            for q in quads {
+                if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && quad_band(q) == band {
+                    draw_quad(mut fb, fb_w, fb_h, scale, q, clips)
+                }
+            }
+            for t in tris {
+                let m = std.simd.u32x4.to_array(t.meta)
+                if ((m[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && tri_band(t) == band {
+                    draw_tri(mut fb, fb_w, fb_h, scale, t, clips)
+                }
+            }
+            for im in images {
+                if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && image_band(im) == band {
+                    draw_image(mut fb, fb_w, fb_h, scale, im, clips, uploaded_images)
+                }
+            }
+            for s in strokes {
+                let m = std.simd.u32x4.to_array(s.meta)
+                if ((m[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && stroke_band(s) == band {
+                    draw_stroke(mut fb, fb_w, fb_h, scale, s, clips)
+                }
+            }
+            for tr in runs {
+                if ((tr.align & 128u8) != 0u8) == overlay && run_band(tr) == band {
+                    draw_text_run(mut fb, fb_w, fb_h, scale, tr, text_bytes, clips, fonts, mut glyph_cache)
+                }
+            }
+        }
+        band += 1u32
+    }
+}
+
+/// Render an entire `ui` frame into `fb` as tight BGRA8 (`[B, G, R, A]`, `WL_SHM_FORMAT_ARGB8888`).
+/// Resizes and clears `fb` to opaque black `[0, 0, 0, 255]` before drawing base and overlay layers.
+pub fn render_frame(
+    mut fb: Vec<u8>,
+    width: u32,
+    height: u32,
+    scale: f32,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    runs: [ui.engine.TextRun],
+    text_bytes: [u8],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+    uploaded_images: Map<u64, UploadedImage>,
+    fonts: vixen.font.FaceSet,
+    mut glyph_cache: vixen.font.GlyphCache,
+) {
+    if width == 0u32 || height == 0u32 { return }
+    let eff_scale = if std.f32.is_finite(scale) && scale > 0.1 { scale } else { 1.0 }
+    let need = width.to_u64() * height.to_u64() * 4u64
+    if fb.len() != need {
+        fb.clear()
+        for _ in 0u64..(width.to_u64() * height.to_u64()) {
+            fb.push(0u8)
+            fb.push(0u8)
+            fb.push(0u8)
+            fb.push(255u8)
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < need {
+            fb[i] = 0u8
+            fb[i + 1u64] = 0u8
+            fb[i + 2u64] = 0u8
+            fb[i + 3u64] = 255u8
+            i += 4u64
+        }
+    }
+    let fb_w = width.to_i32()
+    let fb_h = height.to_i32()
+    render_layer(mut fb, fb_w, fb_h, eff_scale, false, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache)
+    render_layer(mut fb, fb_w, fb_h, eff_scale, true, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache)
+}
+
+// --- Pure-Blood uncompressed PNG encoder for `WindowHost.screenshot` ---
+
+@overflow(wrap)
+priv fn png_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for b in data {
+        crc ^= b.to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len.to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len)
+    for b in tag {
+        out.push_byte(b)
+        crc_buf.push_byte(b)
+    }
+    out.push_bytes(payload)
+    crc_buf.push_bytes(payload)
+    out.push_u32_be(png_crc32(crc_buf.view_of()))
+}
+
+/// Encode a BGRA8 framebuffer into a standard uncompressed RGBA8 PNG byte buffer.
+pub fn encode_bgra_png(bgra: [u8], width: u32, height: u32) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let need = width.to_u64() * height.to_u64() * 4u64
+    if bgra.len < need { return [] }
+
+    let raw_row = width.to_u64() * 4u64 + 1u64
+    let raw_total = raw_row * height.to_u64()
+    let raw = std.bytes.Bytes.with_capacity(raw_total)
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    let stride = width.to_u64() * 4u64
+
+    for y in 0u64..height.to_u64() {
+        raw.push_byte(0u8)
+        s1 = (s1 + 0u32) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+        let row = y * stride
+        for x in 0u64..width.to_u64() {
+            let idx = row + x * 4u64
+            let b = bgra[idx]
+            let g = bgra[idx + 1u64]
+            let r = bgra[idx + 2u64]
+            let a = bgra[idx + 3u64]
+            raw.push_byte(r)
+            s1 = (s1 + r.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            raw.push_byte(g)
+            s1 = (s1 + g.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            raw.push_byte(b)
+            s1 = (s1 + b.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            raw.push_byte(a)
+            s1 = (s1 + a.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+        }
+    }
+    let adler = (s2 << 16u32) | s1
+
+    let zlib = std.bytes.Bytes.with_capacity(raw_total + 64u64)
+    zlib.push_byte(0x78u8)
+    zlib.push_byte(0x01u8)
+    let raw_slice = raw.view_of()
+    let pos: u64 = 0u64
+    while pos < raw_slice.len {
+        let rem = raw_slice.len - pos
+        let blk = if rem > 65535u64 { 65535u64 } else { rem }
+        let last = pos + blk >= raw_slice.len
+        zlib.push_byte(if last { 0x01u8 } else { 0x00u8 })
+        let blen = blk.to_u16()
+        let nlen = blen ^ 0xFFFFu16
+        zlib.push_u16_le(blen)
+        zlib.push_u16_le(nlen)
+        zlib.push_bytes(raw_slice[pos..pos + blk])
+        pos += blk
+    }
+    zlib.push_u32_be(adler)
+
+    let png = std.bytes.Bytes.with_capacity(zlib.len() + 64u64)
+    png.push_byte(137u8)
+    png.push_byte(80u8)
+    png.push_byte(78u8)
+    png.push_byte(71u8)
+    png.push_byte(13u8)
+    png.push_byte(10u8)
+    png.push_byte(26u8)
+    png.push_byte(10u8)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8) // bit depth
+    ihdr.push_byte(6u8) // RGBA
+    ihdr.push_byte(0u8) // deflate
+    ihdr.push_byte(0u8) // adaptive filter
+    ihdr.push_byte(0u8) // no interlace
+    push_png_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+    push_png_chunk(mut png, [73u8, 68u8, 65u8, 84u8], zlib.view_of())
+    let empty: [u8; 0] = []
+    push_png_chunk(mut png, [73u8, 69u8, 78u8, 68u8], empty)
+    std.bytes.Bytes.into_vec(move png)
+}

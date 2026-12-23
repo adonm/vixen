@@ -1,0 +1,481 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version label for dry-run build (publishes GitHub Release only on tag push)'
+        required: false
+        default: 'v0.0.0-dryrun'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-unix:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            os: linux
+            blood_cpu: ''
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
+            os: linux
+            blood_cpu: 'generic'
+          - runner: macos-15
+            target: macos-arm64
+            os: macos
+            blood_cpu: ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build, font, packaging, and lint tools
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld \
+            libxkbcommon0 libwayland-client0 \
+            fonts-liberation fonts-dejavu-core \
+            librsvg2-bin squashfs-tools desktop-file-utils \
+            shellcheck jq
+
+      - name: Verify macOS build tools
+        if: matrix.os == 'macos'
+        run: |
+          clang --version
+          command -v shellcheck >/dev/null || brew install shellcheck
+          command -v jq >/dev/null || brew install jq
+          command -v rsvg-convert >/dev/null || brew install librsvg
+
+      - name: Lint release and installer scripts
+        run: |
+          shellcheck -s sh scripts/install.sh
+          shellcheck scripts/package-release.sh scripts/build-appimage.sh
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Run Blood check, lint, and unit tests
+        run: |
+          blood check --all-errors
+          blood lint pkg bin app
+          blood test
+
+      - name: Build and package release artifacts (${{ matrix.target }})
+        env:
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
+        run: |
+          if [[ -z "${BLOOD_CPU}" ]]; then
+            unset BLOOD_CPU
+          fi
+          bash scripts/package-release.sh \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --out-dir dist
+
+      - name: End-to-end installer and uninstaller smoke test (${{ matrix.target }})
+        run: |
+          TEST_HOME="${RUNNER_TEMP}/vixen-install-test"
+          rm -rf "$TEST_HOME"
+          mkdir -p "$TEST_HOME"
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+
+          # Negative checksum check (must fail closed)
+          echo "0000000000000000000000000000000000000000000000000000000000000000  vixen-${TAG}-${TARGET}.tar.gz" > "$TEST_HOME/bad.sums"
+          if HOME="$TEST_HOME" XDG_DATA_HOME="$TEST_HOME/.local/share" \
+            sh scripts/install.sh \
+              --archive "dist/vixen-${TAG}-${TARGET}.tar.gz" \
+              --checksums "$TEST_HOME/bad.sums" \
+              --version "$TAG" 2>/dev/null; then
+            echo "error: bad checksum was not rejected!" >&2
+            exit 1
+          fi
+          test ! -e "$TEST_HOME/.local/bin/vixen"
+
+          # Clean install
+          HOME="$TEST_HOME" XDG_DATA_HOME="$TEST_HOME/.local/share" \
+            sh scripts/install.sh \
+              --archive "dist/vixen-${TAG}-${TARGET}.tar.gz" \
+              --checksums "dist/SHA256SUMS-${TARGET}.txt" \
+              --version "$TAG"
+
+          test -L "$TEST_HOME/.local/bin/vixen"
+          test -x "$TEST_HOME/.local/bin/vixen"
+          if [[ "${{ matrix.os }}" == "linux" ]]; then
+            desktop-file-validate "$TEST_HOME/.local/share/applications/vixen.desktop"
+          else
+            test -x "$TEST_HOME/Applications/Vixen.app/Contents/MacOS/vixen-launch"
+          fi
+
+          # Verify installed binary discovers sibling vixen-net + vixen-tab cleanly
+          "$TEST_HOME/.local/bin/vixen" --version
+          "$TEST_HOME/.local/bin/vixen" --conformance json | jq -e '.pass_percent == 100 and .total_passed == .total_tests' >/dev/null
+          "$TEST_HOME/.local/bin/vixen" --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
+          grep -q 'sum(1..10) = 55' < <("$TEST_HOME/.local/bin/vixen" --isolated text corpus/script.html)
+
+          # Clean uninstall
+          HOME="$TEST_HOME" XDG_DATA_HOME="$TEST_HOME/.local/share" \
+            sh scripts/install.sh uninstall
+
+          test ! -e "$TEST_HOME/.local/bin/vixen"
+          test ! -e "$TEST_HOME/.local/share/vixen/current"
+          if [[ "${{ matrix.os }}" == "linux" ]]; then
+            test ! -e "$TEST_HOME/.local/share/applications/vixen.desktop"
+          else
+            test ! -e "$TEST_HOME/Applications/Vixen.app"
+          fi
+
+      - name: Upload release artifacts (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: vixen-${{ matrix.target }}
+          path: |
+            dist/vixen-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz
+            dist/Vixen-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.AppImage
+          if-no-files-found: warn
+
+  prepare-windows-ir:
+    name: Prepare Blood Windows Bootstrap IR
+    runs-on: ubuntu-24.04
+    outputs:
+      blood_tag: ${{ steps.blood.outputs.tag }}
+      blood_ver: ${{ steps.blood.outputs.ver }}
+      has_prebuilt: ${{ steps.blood.outputs.has_prebuilt }}
+    steps:
+      - name: Resolve latest Blood toolchain tag & check for Windows zip
+        id: blood
+        run: |
+          EFF="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/anomalyco/blood/releases/latest)"
+          BTAG="${EFF##*/}"
+          BVER="${BTAG#v}"
+          echo "tag=${BTAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${BVER}" >> "$GITHUB_OUTPUT"
+          if curl -fsSI "https://github.com/anomalyco/blood/releases/download/${BTAG}/blood-${BVER}-windows-x86_64.zip" >/dev/null 2>&1; then
+            echo "has_prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux Blood toolchain (for Windows IR cross-emit)
+        if: steps.blood.outputs.has_prebuilt == 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${{ steps.blood.outputs.ver }}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cross-emit Blood Windows compiler IR (x86_64-pc-windows-msvc)
+        if: steps.blood.outputs.has_prebuilt == 'false'
+        run: |
+          git clone --depth 1 --branch "${{ steps.blood.outputs.tag }}" https://github.com/anomalyco/blood.git /tmp/blood-src
+          cd /tmp/blood-src
+          blood load .
+          blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o "${RUNNER_TEMP}/ir-win"
+
+      - name: Upload Windows bootstrap IR
+        if: steps.blood.outputs.has_prebuilt == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-win-ir-${{ steps.blood.outputs.tag }}
+          path: ${{ runner.temp }}/ir-win
+          retention-days: 1
+
+  build-windows:
+    name: Build & Verify (windows-x86_64)
+    needs: prepare-windows-ir
+    runs-on: windows-latest
+    # Blood's Windows x86_64 backend is experimental in 0.x: fail loudly on dry-run dispatch,
+    # but don't block Linux/macOS tagged releases if upstream Blood Windows hits a regression.
+    continue-on-error: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          eol: lf
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $tag = $env:GITHUB_REF.Substring("refs/tags/".Length)
+          } else {
+            $tag = "${{ inputs.tag }}"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Set up MSVC C++ Build Tools & LLVM environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Clang & LLD are on PATH
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path -LiteralPath $llvmBin) {
+            $llvmBin >> $env:GITHUB_PATH
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - name: Install prebuilt Blood Windows toolchain (if released)
+        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare-windows-ir.outputs.blood_tag }}"
+          $ver = $tag.TrimStart('v')
+          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/$tag/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          pwsh -File "$env:RUNNER_TEMP\install-blood.ps1" -Version $ver -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - name: Restore cached bootstrapped Blood Windows toolchain
+        id: win-blood-cache
+        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false'
+        uses: actions/cache@v4
+        with:
+          path: C:\blood-win
+          key: blood-win-toolchain-${{ needs.prepare-windows-ir.outputs.blood_tag }}
+
+      - name: Download Blood Windows bootstrap IR (on cache miss)
+        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false' && steps.win-blood-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: blood-win-ir-${{ needs.prepare-windows-ir.outputs.blood_tag }}
+          path: ${{ runner.temp }}\ir-win
+
+      - name: Bootstrap Blood compiler & std-store on Windows (cached by Blood tag)
+        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false' && steps.win-blood-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare-windows-ir.outputs.blood_tag }}"
+          $irDir = "$env:RUNNER_TEMP\ir-win"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$irDir\bootstrap.ps1"
+          $seed = (Resolve-Path "$irDir\blood0.exe").Path
+
+          $srcDir = "$env:RUNNER_TEMP\blood-src"
+          git clone --depth 1 --branch $tag -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/anomalyco/blood.git $srcDir
+          New-Item -ItemType Directory -Force -Path "C:\blood-win" | Out-Null
+          Push-Location $srcDir
+          try {
+            & $seed load .
+            if ($LASTEXITCODE -ne 0) { throw "seed load failed" }
+            & $seed build blood.drive.main -o "C:\blood-win\blood.exe"
+            if ($LASTEXITCODE -ne 0) { throw "seed build blood.exe failed" }
+            & "C:\blood-win\blood.exe" build --std-store "C:\blood-win\std-store"
+            if ($LASTEXITCODE -ne 0) { throw "blood build --std-store failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Configure bootstrapped Blood on PATH
+        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false'
+        shell: pwsh
+        run: |
+          "C:\blood-win" >> $env:GITHUB_PATH
+          "BLOOD_STD_STORE=C:\blood-win\std-store" >> $env:GITHUB_ENV
+
+      - name: Fetch locked Blood packages, check, lint, and test
+        shell: pwsh
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check --all-errors
+          blood lint pkg bin app
+          blood test
+
+      - name: Build and package Windows x86_64 release artifacts
+        shell: pwsh
+        run: |
+          pwsh -File scripts/package-windows.ps1 -Tag "${{ steps.meta.outputs.tag }}" -OutDir dist
+
+      - name: End-to-end Windows installer and uninstaller smoke test
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $testRoot = Join-Path $env:RUNNER_TEMP "vixen-win-install-test"
+          if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+
+          # Negative checksum check (must fail closed)
+          $badSums = Join-Path $env:RUNNER_TEMP "bad-win.sums"
+          Set-Content -Path $badSums -Value "0000000000000000000000000000000000000000000000000000000000000000  vixen-$tag-windows-x86_64.zip"
+          $failed = $false
+          try {
+            pwsh -File scripts/install.ps1 -ArchivePath "dist\vixen-$tag-windows-x86_64.zip" -ChecksumsPath $badSums -Version $tag -InstallRoot $testRoot -NoPathUpdate -NoShortcut
+          } catch {
+            $failed = $true
+          }
+          if (-not $failed) { throw "Bad checksum was not rejected!" }
+
+          # Clean install
+          pwsh -File scripts/install.ps1 -ArchivePath "dist\vixen-$tag-windows-x86_64.zip" -ChecksumsPath "dist\SHA256SUMS-windows-x86_64.txt" -Version $tag -InstallRoot $testRoot -NoPathUpdate -NoShortcut
+          $vixenExe = Join-Path $testRoot "current\vixen.exe"
+          & $vixenExe --version
+          if ($LASTEXITCODE -ne 0) { throw "Installed vixen.exe --version failed" }
+          $procJson = (& $vixenExe --processes json) | ConvertFrom-Json
+          if (@($procJson.records | Where-Object { $_.role -eq "vixen-tab" } | Select-Object -ExpandProperty pid -Unique).Count -lt 2) {
+            throw "Installed vixen.exe multi-process check failed"
+          }
+
+          # Clean uninstall
+          pwsh -File scripts/install.ps1 -Uninstall -InstallRoot $testRoot -NoPathUpdate -NoShortcut
+          if (Test-Path -LiteralPath (Join-Path $testRoot "current")) {
+            throw "current junction was not removed by uninstall"
+          }
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vixen-windows-x86_64
+          path: dist/vixen-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: [build-unix, build-windows]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-unix.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vixen-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble installers and canonical SHA256SUMS.txt
+        id: dist
+        run: |
+          install -m 0755 scripts/install.sh dist/install.sh
+          install -m 0644 scripts/install.ps1 dist/install.ps1
+          (
+            cd dist
+            shopt -s nullglob
+            files=(vixen-*.tar.gz vixen-*.zip Vixen-*.AppImage install.sh install.ps1)
+            LC_ALL=C sha256sum "${files[@]}" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+          ls -lh dist
+          {
+            echo "subjects<<EOF"
+            shopt -s nullglob
+            for f in dist/vixen-*.tar.gz dist/vixen-*.zip dist/Vixen-*.AppImage dist/SHA256SUMS.txt; do
+              echo "$f"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate Sigstore build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.dist.outputs.subjects }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          WIN_SECTION=""
+          if ls dist/vixen-*-windows-x86_64.zip >/dev/null 2>&1; then
+            WIN_SECTION=$(cat <<WINEOF
+
+          ## Install (Windows x86_64)
+
+          \`\`\`powershell
+          irm https://github.com/${REPO}/releases/latest/download/install.ps1 | iex
+          \`\`\`
+
+          Uninstall (preserves user data):
+
+          \`\`\`powershell
+          & ([scriptblock]::Create((irm https://github.com/${REPO}/releases/latest/download/install.ps1))) -Uninstall
+          \`\`\`
+          WINEOF
+          )
+          fi
+
+          cat > /tmp/release-notes.md <<EOF
+          ## Install (Linux x86_64/arm64 & macOS arm64)
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | sh
+          \`\`\`
+
+          Pin this exact release:
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${REPO}/releases/download/${TAG}/install.sh | VIXEN_VERSION=${TAG} sh
+          \`\`\`
+
+          Uninstall (preserves user data):
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | sh -s -- uninstall
+          \`\`\`
+          ${WIN_SECTION}
+
+          ## Artifacts & Verification
+
+          - **Linux:** versioned tarballs (\`vixen-${TAG}-linux-{x86_64,aarch64}.tar.gz\`) + portable single-file AppImages (\`Vixen-${TAG}-linux-{x86_64,aarch64}.AppImage\`) — pure-Blood OpenType font engine + pure-Blood 2D compositor + \`dlopen\` Wayland \`wl_shm\`/\`xkbcommon\` (links solely against \`libc\` and \`libm\`).
+          - **macOS:** \`vixen-${TAG}-macos-arm64.tar.gz\` — native AppKit + Metal + CoreText GPU host (links Apple system frameworks only).
+          - **Checksums & Sigstore provenance:** \`SHA256SUMS.txt\` attached below. Verify with GitHub CLI:
+
+          \`\`\`sh
+          gh attestation verify vixen-${TAG}-linux-x86_64.tar.gz --repo ${REPO}
+          \`\`\`
+          EOF
+
+          EXTRA_FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-notes.md "${EXTRA_FLAGS[@]}"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "Vixen ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi
