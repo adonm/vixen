@@ -172,4 +172,4 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+Apache-2.0 — see [`LICENSE`](LICENSE).
