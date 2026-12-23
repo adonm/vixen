@@ -162,8 +162,6 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 | `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, external CSS & `<script src>`, `BrowserJsFetch` live `fetch()`, `MediaContext`, `FontMetricsSpec`, `CookieJar`, per-origin `localStorage`, forms, `DisplayList`, `CanvasDrawCmd`, `ProcessTable`, `vixen://` pages incl. `vixen://canvas-demo` & `vixen://processes`) | `html`, `css`, `layout`, `syntax`, `pdf`, `fuzzy`, `toml` |
 | `bin/vixen-tab` | `vixen_tab` | **Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI)** running HTML5/DOM/JS/CSS/Layout/Paint + bidirectional `IpcTabFetch` | `html`, `css`, `layout` + pure `pkg/*` |
 | `bin/vixen-net` | `vixen_net` | Isolated network/cookie/cache service (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`, zero UI/JS/DOM/Paint/FFI) | `http`, `brotli`, `cache` |
-| `bin/vixen-server` | `vixen_server` | Authenticated remote HTTP/IPC browser server with QR pairing | `http`, `brotli`, `cache`, `qr` |
-| `bin/vixen-wasm` | `vixen_wasm` | Zero-capability (`caps: []`, 0 WASM imports) browser client compiled to `wasm32` | `html`, `css`, `layout`, `font_raster`, `ui`, `ui.web` |
 | `app/` | `vixen` | UI coordinator + `ProcessSupervisor` (`std.sys.PipeChild`), `LiveNet` + `pkg/image`, `pkg/ui` GPU chrome + `wayland_shm` Linux host + Canvas2D/SVG/form UI, CLI (`--processes`, `--isolated`, `--dump`, `--paint`, `--webidl`, `--conformance`, `--js`, `--js-file`) | `html`, `css`, `layout`, `font_raster`, `wayland_shm`, `ui`, `ui.app`, `http`, `brotli`, `image`, `cache`, `svg`, `bsqlite`, `ui.inbox` |
 
 ## Extracted Standalone Packages
@@ -178,7 +176,7 @@ Core engine and platform layers originally built for Vixen are published and mai
 | [`adonm/blood-woff`](https://github.com/adonm/blood-woff) | `woff` | Pure-Blood WOFF1 / WOFF2 webfont container decoder |
 | [`adonm/blood-font-raster`](https://github.com/adonm/blood-font-raster) | `font_raster` | Pure-Blood OpenType/TrueType font parser, shaping, metrics & alpha glyph rasterizer |
 | [`adonm/blood-wayland-shm`](https://github.com/adonm/blood-wayland-shm) | `wayland_shm` | Native Linux Wayland `wl_shm` + `xkbcommon` `dlopen` window host & pure-Blood 2D software compositor |
-| [`adonm/blood-qr`](https://github.com/adonm/blood-qr) | `qr` | Pure-Blood QR code encoder (used by `vixen-server` remote pairing) |
+| [`adonm/blood-qr`](https://github.com/adonm/blood-qr) | `qr` | Standalone pure-Blood QR code encoder (`caps: []`, `deps: []`) |
 | [`adonm/blood-js`](https://github.com/adonm/blood-js) | `js` | Standalone pure-Blood bytecode ES2024/2025 JavaScript VM |
 
 ## Documentation
