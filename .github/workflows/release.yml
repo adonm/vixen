@@ -163,60 +163,50 @@ jobs:
             dist/Vixen-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.AppImage
           if-no-files-found: warn
 
-  prepare-windows-ir:
-    name: Prepare Blood Windows Bootstrap IR
+  emit-windows-ir:
+    name: Cross-Emit Windows x86_64 IR (Linux)
     runs-on: ubuntu-24.04
-    outputs:
-      blood_tag: ${{ steps.blood.outputs.tag }}
-      blood_ver: ${{ steps.blood.outputs.ver }}
-      has_prebuilt: ${{ steps.blood.outputs.has_prebuilt }}
     steps:
-      - name: Resolve latest Blood toolchain tag & check for Windows zip
-        id: blood
-        run: |
-          EFF="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/anomalyco/blood/releases/latest)"
-          BTAG="${EFF##*/}"
-          BVER="${BTAG#v}"
-          echo "tag=${BTAG}" >> "$GITHUB_OUTPUT"
-          echo "ver=${BVER}" >> "$GITHUB_OUTPUT"
-          if curl -fsSI "https://github.com/anomalyco/blood/releases/download/${BTAG}/blood-${BVER}-windows-x86_64.zip" >/dev/null 2>&1; then
-            echo "has_prebuilt=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_prebuilt=false" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/checkout@v4
 
-      - name: Install Linux Blood toolchain (for Windows IR cross-emit)
-        if: steps.blood.outputs.has_prebuilt == 'false'
+      - name: Install Clang, LLD, and Blood toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version "${{ steps.blood.outputs.ver }}"
+          sh /tmp/install-blood.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Cross-emit Blood Windows compiler IR (x86_64-pc-windows-msvc)
-        if: steps.blood.outputs.has_prebuilt == 'false'
-        run: |
-          git clone --depth 1 --branch "${{ steps.blood.outputs.tag }}" https://github.com/anomalyco/blood.git /tmp/blood-src
-          cd /tmp/blood-src
-          blood load .
-          blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o "${RUNNER_TEMP}/ir-win"
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
 
-      - name: Upload Windows bootstrap IR
-        if: steps.blood.outputs.has_prebuilt == 'false'
+      - name: Emit x86_64-pc-windows-msvc LLVM IR for vixen, vixen-net, and vixen-tab
+        run: |
+          OUT="${RUNNER_TEMP}/vixen-win-ir"
+          mkdir -p "$OUT"
+          blood build vixen_net.main --emit-ir --target x86_64-pc-windows-msvc -o "$OUT/net"
+          blood build vixen_tab.main --emit-ir --target x86_64-pc-windows-msvc -o "$OUT/tab"
+          blood build vixen.main --emit-ir --target x86_64-pc-windows-msvc -o "$OUT/vixen"
+          tar -czf "${RUNNER_TEMP}/vixen-win-ir.tar.gz" -C "$OUT" net tab vixen
+          ls -lh "${RUNNER_TEMP}/vixen-win-ir.tar.gz"
+
+      - name: Upload Windows IR bundle
         uses: actions/upload-artifact@v4
         with:
-          name: blood-win-ir-${{ steps.blood.outputs.tag }}
-          path: ${{ runner.temp }}/ir-win
+          name: vixen-win-ir
+          path: ${{ runner.temp }}/vixen-win-ir.tar.gz
           retention-days: 1
 
   build-windows:
     name: Build & Verify (windows-x86_64)
-    needs: prepare-windows-ir
+    needs: emit-windows-ir
     runs-on: windows-latest
     # Blood's Windows x86_64 backend is experimental in 0.x: fail loudly on dry-run dispatch,
     # but don't block Linux/macOS tagged releases if upstream Blood Windows hits a regression.
     continue-on-error: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    env:
+      LLVM_VERSION: "21.1.8"
+      LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -233,91 +223,69 @@ jobs:
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
-      - name: Set up MSVC C++ Build Tools & LLVM environment
+      - name: Add Windows Defender exclusions for build directories
+        shell: pwsh
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\vixen-ci-tools")) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch {}
+          }
+
+      - name: Set up MSVC C++ Build Tools environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Ensure Clang & LLD are on PATH
-        shell: pwsh
-        run: |
-          $llvmBin = "C:\Program Files\LLVM\bin"
-          if (Test-Path -LiteralPath $llvmBin) {
-            $llvmBin >> $env:GITHUB_PATH
-            $env:PATH = "$llvmBin;$env:PATH"
-          }
-          clang --version
-          lld-link --version
-
-      - name: Install prebuilt Blood Windows toolchain (if released)
-        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'true'
-        shell: pwsh
-        run: |
-          $tag = "${{ needs.prepare-windows-ir.outputs.blood_tag }}"
-          $ver = $tag.TrimStart('v')
-          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/$tag/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
-          pwsh -File "$env:RUNNER_TEMP\install-blood.ps1" -Version $ver -NoPathUpdate
-          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-
-      - name: Restore cached bootstrapped Blood Windows toolchain
-        id: win-blood-cache
-        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false'
+      - name: Cache LLVM ${{ env.LLVM_VERSION }} (matches Blood 0.0.19 IR)
         uses: actions/cache@v4
         with:
-          path: C:\blood-win
-          key: blood-win-toolchain-${{ needs.prepare-windows-ir.outputs.blood_tag }}
+          path: C:\vixen-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-v1
 
-      - name: Download Blood Windows bootstrap IR (on cache miss)
-        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false' && steps.win-blood-cache.outputs.cache-hit != 'true'
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
+        shell: pwsh
+        run: |
+          $llvmRoot = "C:\vixen-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin >> $env:GITHUB_PATH
+          $env:PATH = "$llvmBin;$env:PATH"
+          clang.exe --version
+          lld-link.exe --version
+
+      - name: Download & extract Windows IR bundle
         uses: actions/download-artifact@v4
         with:
-          name: blood-win-ir-${{ needs.prepare-windows-ir.outputs.blood_tag }}
-          path: ${{ runner.temp }}\ir-win
+          name: vixen-win-ir
+          path: ${{ runner.temp }}
 
-      - name: Bootstrap Blood compiler & std-store on Windows (cached by Blood tag)
-        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false' && steps.win-blood-cache.outputs.cache-hit != 'true'
+      - name: Compile and link vixen.exe, vixen-net.exe, and vixen-tab.exe in parallel
         shell: pwsh
         run: |
-          $tag = "${{ needs.prepare-windows-ir.outputs.blood_tag }}"
-          $irDir = "$env:RUNNER_TEMP\ir-win"
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$irDir\bootstrap.ps1"
-          $seed = (Resolve-Path "$irDir\blood0.exe").Path
+          $irRoot = Join-Path $env:RUNNER_TEMP "vixen-win-ir"
+          New-Item -ItemType Directory -Force -Path $irRoot | Out-Null
+          tar.exe -xzf (Join-Path $env:RUNNER_TEMP "vixen-win-ir.tar.gz") -C $irRoot
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Windows IR archive" }
 
-          $srcDir = "$env:RUNNER_TEMP\blood-src"
-          git clone --depth 1 --branch $tag -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/anomalyco/blood.git $srcDir
-          New-Item -ItemType Directory -Force -Path "C:\blood-win" | Out-Null
-          Push-Location $srcDir
-          try {
-            & $seed load .
-            if ($LASTEXITCODE -ne 0) { throw "seed load failed" }
-            & $seed build blood.drive.main -o "C:\blood-win\blood.exe"
-            if ($LASTEXITCODE -ne 0) { throw "seed build blood.exe failed" }
-            & "C:\blood-win\blood.exe" build --std-store "C:\blood-win\std-store"
-            if ($LASTEXITCODE -ne 0) { throw "blood build --std-store failed" }
-          } finally {
-            Pop-Location
-          }
+          $uiLibs = @('d3d12', 'dxgi', 'dwrite', 'dcomp', 'dwmapi', 'imm32', 'ole32', 'oleaut32', 'dxguid', 'user32', 'gdi32')
+          pwsh -File scripts/build-windows-ir.ps1 -IrDir "$irRoot\net" -OutExe ".tmp\vixen-net.exe"
+          pwsh -File scripts/build-windows-ir.ps1 -IrDir "$irRoot\tab" -OutExe ".tmp\vixen-tab.exe"
+          pwsh -File scripts/build-windows-ir.ps1 -IrDir "$irRoot\vixen" -OutExe ".tmp\vixen.exe" -ExtraLibs $uiLibs
 
-      - name: Configure bootstrapped Blood on PATH
-        if: needs.prepare-windows-ir.outputs.has_prebuilt == 'false'
+      - name: Smoke-test and package Windows x86_64 release artifacts
         shell: pwsh
         run: |
-          "C:\blood-win" >> $env:GITHUB_PATH
-          "BLOOD_STD_STORE=C:\blood-win\std-store" >> $env:GITHUB_ENV
-
-      - name: Fetch locked Blood packages, check, lint, and test
-        shell: pwsh
-        run: |
-          blood --version
-          blood pkg fetch
-          blood check --all-errors
-          blood lint pkg bin app
-          blood test
-
-      - name: Build and package Windows x86_64 release artifacts
-        shell: pwsh
-        run: |
-          pwsh -File scripts/package-windows.ps1 -Tag "${{ steps.meta.outputs.tag }}" -OutDir dist
+          pwsh -File scripts/package-windows.ps1 -Tag "${{ steps.meta.outputs.tag }}" -OutDir dist -SkipBuild
 
       - name: End-to-end Windows installer and uninstaller smoke test
         shell: pwsh
