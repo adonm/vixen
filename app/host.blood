@@ -485,13 +485,333 @@ pub fn NavTracker.has_in_flight(tr: NavTracker) -> bool {
     !tr.active_by_tab.is_empty()
 }
 
-/// Execute a single `NavRequest` (page + external CSS/JS + decoded `<img>` RGBA textures).
+priv const SUBRESOURCE_MAX_IN_FLIGHT: u64 = 8
+
+priv fn subresource_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 8_000
+        headers_ms: 12_000
+        total_ms: 20_000
+        idle_ms: 8_000
+    }
+}
+
+priv fn has_rel_token(rel: str, wanted: str) -> bool {
+    let n = rel.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (rel.byte(i) == ' ' || rel.byte(i) == '\t' || rel.byte(i) == '\n' || rel.byte(i) == '\r' || rel.byte(i) == 12u8) {
+            i += 1
+        }
+        let start = i
+        while i < n && !(rel.byte(i) == ' ' || rel.byte(i) == '\t' || rel.byte(i) == '\n' || rel.byte(i) == '\r' || rel.byte(i) == 12u8) {
+            i += 1
+        }
+        if i > start {
+            let tok_v: view str = rel[start..i]
+            if vixen.cap.eq_ignore_ascii_case(tok_v.to_owned(), wanted) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_non_screen_media_branch(branch: str) -> bool {
+    let b = vixen.cap.to_ascii_lower(branch.trim())
+    if b.is_empty() { return false }
+    b == "print"
+        || b == "only print"
+        || b == "speech"
+        || b == "only speech"
+        || b == "not screen"
+        || b == "braille"
+        || b == "embossed"
+        || b == "tty"
+        || b == "projection"
+        || b == "handheld"
+        || b == "aural"
+        || b == "tv"
+        || b.starts_with("print ")
+        || b.starts_with("only print ")
+        || b.starts_with("speech ")
+        || b.starts_with("only speech ")
+        || b.starts_with("not screen ")
+}
+
+/// Return `true` if a `<link media="...">` query list exclusively targets non-screen devices
+/// (e.g. `media="print"`, `media="only print"`, `media="speech"`).
+pub fn is_non_screen_media(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let saw_branch = false
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        saw_branch = true
+        if !is_non_screen_media_branch(p) {
+            return false
+        }
+    }
+    saw_branch
+}
+
+/// Collect active screen `<link rel="stylesheet" href="...">` URLs in document order,
+/// skipping `media="print"` (and other non-screen media), `disabled`, and `alternate` stylesheets.
+pub fn collect_screen_stylesheet_hrefs(dom: vixen.dom.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    if dom.nodes.is_empty() { return out }
+    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "link") {
+                if el.attr("disabled").is_none() {
+                    if el.attr("rel") is .Some(rel) {
+                        if has_rel_token(rel, "stylesheet") && !has_rel_token(rel, "alternate") {
+                            let skip_media = match el.attr("media") {
+                                .Some(m) => is_non_screen_media(m)
+                                .None => false
+                            }
+                            if !skip_media {
+                                if el.attr("href") is .Some(href) {
+                                    let trimmed = href.trim()
+                                    if !trimmed.is_empty() {
+                                        out.push(move trimmed)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}
+
+/// Return `true` if a `<script type="...">` attribute represents executable JavaScript.
+pub fn is_js_script_type(raw_type: str) -> bool {
+    let base = match (try raw_type.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = raw_type[0..semi]
+            v.to_owned().trim()
+        }
+        .None => raw_type.trim()
+    }
+    if base.is_empty() { return true }
+    vixen.cap.eq_ignore_ascii_case(base, "text/javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/x-javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "text/ecmascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/ecmascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "module")
+}
+
+/// Collect up to `MAX_EXTERNAL_SCRIPTS` unique executable `<script src="...">` URLs in document order.
+pub fn collect_external_script_srcs(dom: vixen.dom.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if dom.nodes.is_empty() { return out }
+    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
+    while !stack.is_empty() && out.len() < vixen.browser.MAX_EXTERNAL_SCRIPTS {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
+                let ty = el.attr("type") ?? ""
+                if is_js_script_type(ty) {
+                    if el.attr("src") is .Some(raw_src) {
+                        let trimmed = raw_src.trim()
+                        if !trimmed.is_empty() && !seen.contains(trimmed) {
+                            let _ = seen.insert(trimmed.clone())
+                            out.push(move trimmed)
+                        }
+                    }
+                }
+            }
+        }
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}
+
+priv struct ResolvedScriptRef {
+    raw_src: str
+    url: vixen.cap.Url
+    dedup_key: str
+}
+
+/// Fetch an HTTP(S) page via `LiveNet` and concurrently batch-fetch all deduplicated external
+/// screen stylesheets and external scripts via `http.Client.execute_all` (falling back to
+/// `LiveNet` on 3xx/401/403 so redirects and cookies work seamlessly).
+pub fn fetch_page_concurrent(
+    input: str,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> vixen.browser.FetchedPage needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let url = vixen.browser.resolve_omnibox(input)?
+    if url.scheme != "http" && url.scheme != "https" {
+        return vixen.browser.fetch_page(input, mut policy)?
+    }
+
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let resp = vixen.browser.fetch_url(url, mut policy)?
+    let probe = vixen.dom.parse_html(resp.body)
+
+    let css_urls: Vec<vixen.cap.Url> = []
+    let css_seen: Set<str> = Set.new()
+    for raw_href in collect_screen_stylesheet_hrefs(probe) {
+        if css_urls.len() >= vixen.browser.MAX_EXTERNAL_STYLESHEETS { break }
+        if (try resp.final_url.resolve(raw_href)).ok() is .Some(css_url) {
+            if css_url.scheme == "http" || css_url.scheme == "https" {
+                let key = css_url.without_fragment()
+                if !css_seen.contains(key) {
+                    let _ = css_seen.insert(move key)
+                    css_urls.push(move css_url)
+                }
+            }
+        }
+    }
+
+    let script_refs: Vec<ResolvedScriptRef> = []
+    let raw_script_srcs = collect_external_script_srcs(probe)
+    let allow_js = if raw_script_srcs.is_empty() {
+        false
+    } else {
+        policy.check(resp.final_url.origin(), .Scripting, start_ms) == .Allow
+    }
+    if allow_js {
+        for raw_src in raw_script_srcs {
+            if (try resp.final_url.resolve(raw_src)).ok() is .Some(js_url) {
+                if js_url.scheme == "http" || js_url.scheme == "https" {
+                    let dedup_key = js_url.without_fragment()
+                    script_refs.push(ResolvedScriptRef {
+                        raw_src: raw_src.clone()
+                        url: move js_url
+                        dedup_key
+                    })
+                }
+            }
+        }
+    }
+
+    let batch_keys: Vec<str> = []
+    let batch_urls: Vec<vixen.cap.Url> = []
+    let batch_reqs: Vec<http.ClientRequest> = []
+    let batch_seen: Set<str> = Set.new()
+    let sub_timeout = subresource_timeout()
+
+    for css_url in css_urls {
+        let key = css_url.without_fragment()
+        if !batch_seen.contains(key) {
+            if policy.check(css_url.origin(), .Network, start_ms) == .Allow {
+                let _ = batch_seen.insert(key.clone())
+                batch_keys.push(move key)
+                batch_urls.push(css_url.clone())
+                batch_reqs.push(
+                    build_http_get_request(css_url.to_string(), true, .None).with_timeout(sub_timeout),
+                )
+            }
+        }
+    }
+    for sref in script_refs {
+        if !batch_seen.contains(sref.dedup_key) {
+            if policy.check(sref.url.origin(), .Network, start_ms) == .Allow {
+                let _ = batch_seen.insert(sref.dedup_key.clone())
+                batch_keys.push(sref.dedup_key.clone())
+                batch_urls.push(sref.url.clone())
+                batch_reqs.push(
+                    build_http_get_request(sref.url.to_string(), true, .None).with_timeout(sub_timeout),
+                )
+            }
+        }
+    }
+
+    let fetched_by_key: Map<str, str> = Map.new()
+    if !batch_reqs.is_empty() {
+        let results = http.Client.execute_all(batch_reqs.view_of(), SUBRESOURCE_MAX_IN_FLIGHT)
+        let idx: u64 = 0
+        for res in move results {
+            if idx >= batch_keys.len() { break }
+            match move res {
+                .Ok(r) => {
+                    if r.status >= 200u16 && r.status < 300u16 {
+                        let enc = r.headers.get("content-encoding") ?? ""
+                        if (try decode_http_body(r.body.view_of(), enc, 16 * 1024 * 1024)).ok() is .Some(dec) {
+                            let body = std.text.from_utf8_lossy(dec.view_of())
+                            if !body.is_empty() {
+                                fetched_by_key.insert(batch_keys[idx].clone(), move body)
+                            }
+                        }
+                    } else if r.status == 301u16
+                        || r.status == 302u16
+                        || r.status == 303u16
+                        || r.status == 307u16
+                        || r.status == 308u16
+                        || r.status == 401u16
+                        || r.status == 403u16
+                    {
+                        if (try vixen.browser.fetch_url(batch_urls[idx], mut policy)).ok() is .Some(fb) {
+                            if fb.status >= 200u16 && fb.status < 300u16 && !fb.body.is_empty() {
+                                fetched_by_key.insert(batch_keys[idx].clone(), move fb.body)
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+            idx += 1
+        }
+    }
+
+    let external_sheets: Vec<str> = []
+    for css_url in css_urls {
+        if fetched_by_key.lookup(css_url.without_fragment()) is .Some(css) {
+            external_sheets.push(move css)
+        }
+    }
+
+    let external_scripts: Map<str, str> = Map.new()
+    for sref in script_refs {
+        if fetched_by_key.lookup(sref.dedup_key) is .Some(code) {
+            external_scripts.insert(sref.raw_src.clone(), move code)
+        }
+    }
+
+    let end_ms = std.sys.Clock.now() / 1_000_000
+    let elapsed = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
+    vixen.browser.FetchedPage {
+        final_url: resp.final_url
+        html: move resp.body
+        external_sheets
+        external_scripts
+        load_ms: elapsed
+    }
+}
+
+/// Execute a single `NavRequest` (page + concurrent external CSS/JS + decoded `<img>` RGBA textures).
 pub fn execute_nav_request(
     req: NavRequest,
-) -> NavResult needs { vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+) -> NavResult needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
     let policy = vixen.cap.PermissionPolicy.reading_default()
     policy.default_scripting = req.allow_scripting
-    let fetched = try vixen.browser.fetch_page(req.target, mut policy)
+    let fetched = try fetch_page_concurrent(req.target, mut policy)
     match move fetched {
         .Ok(page) => {
             let image_info: Map<str, str> = Map.new()

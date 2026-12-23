@@ -20,10 +20,26 @@ priv fn format_ipc_io_error(e: std.sys.IoError) -> str {
     "$path: ${kind.message()}"
 }
 
+priv fn find_sibling_bin(exe_path: str, sibling_name: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = exe_path.trim()
+    if trimmed.is_empty() { return .None }
+    if (try std.path.parent(trimmed)).ok() is .Some(dir) {
+        if !dir.is_empty() {
+            let sibling = std.path.join(dir, sibling_name)
+            if std.sys.Fs.exists(sibling) ?? false {
+                return .Some(move sibling)
+            }
+        }
+    }
+    .None
+}
+
 /// Discover a worker binary path (`vixen-net` or `vixen-tab`) in deterministic priority order:
 /// 1. Explicit environment variable override (`VIXEN_NET_BIN` / `VIXEN_TAB_BIN`).
-/// 2. `.tmp/<sibling_name>` build output directory.
-/// 3. Sibling next to the invoked executable (`$_`) or `./<sibling_name>`.
+/// 2. Sibling next to `/proc/self/exe` (works from any working directory without env vars).
+/// 3. `.tmp/<sibling_name>` build output directory.
+/// 4. Sibling next to `$_`.
+/// 5. `./<sibling_name>` fallback.
 pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var(env_var) is .Some(raw) {
         let trimmed = raw.trim()
@@ -31,21 +47,18 @@ pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sy
             return trimmed
         }
     }
+    if (try std.sys.Fs.read_link("/proc/self/exe")).ok() is .Some(exe_path) {
+        if find_sibling_bin(exe_path, sibling_name) is .Some(sibling) {
+            return sibling
+        }
+    }
     let tmp_candidate = ".tmp/$sibling_name"
     if std.sys.Fs.exists(tmp_candidate) ?? false {
         return tmp_candidate
     }
     if std.sys.Env.var("_") is .Some(invoked) {
-        let trimmed = invoked.trim()
-        if !trimmed.is_empty() {
-            if (try std.path.parent(trimmed)).ok() is .Some(dir) {
-                if !dir.is_empty() {
-                    let sibling = std.path.join(dir, sibling_name)
-                    if std.sys.Fs.exists(sibling) ?? false {
-                        return sibling
-                    }
-                }
-            }
+        if find_sibling_bin(invoked, sibling_name) is .Some(sibling) {
+            return sibling
         }
     }
     let local_candidate = "./$sibling_name"
@@ -53,6 +66,36 @@ pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sy
         return local_candidate
     }
     local_candidate
+}
+
+/// Inject top-level JS VM telemetry (`js_instructions`, `js_logs`, `js_errors`) into a
+/// `DisplayDoc.dump_json()` object while preserving every existing field unchanged.
+pub fn inject_js_telemetry_json(
+    base_json: str,
+    js_instructions: u64,
+    js_logs: Vec<str>,
+    js_errors: Vec<str>,
+) -> str {
+    let trimmed = base_json.trim()
+    if !trimmed.ends_with("}") {
+        return base_json.clone()
+    }
+    let prefix_v: view str = trimmed[0..(trimmed.len() - 1)]
+    let prefix = std.text.trim_end(prefix_v.to_owned())
+    let is_empty_obj = prefix == "{"
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 128)
+    out.push_str(prefix)
+    if !is_empty_obj {
+        out.push_byte(',')
+    }
+    out.push_str("\n  \"js_instructions\": ")
+    out.push_u64(js_instructions)
+    out.push_str(",\n  \"js_logs\": ")
+    out.push_str(std.json.encode(js_logs))
+    out.push_str(",\n  \"js_errors\": ")
+    out.push_str(std.json.encode(js_errors))
+    out.push_str("\n}")
+    out.to_str() ?? base_json.clone()
 }
 
 /// Encode `msg` as a 4-byte length-prefixed JSON IPC frame and write it to `child`'s stdin pipe.
@@ -610,57 +653,6 @@ priv fn read_local_file_for_url(url: vixen.cap.Url) -> str needs { std.sys.Fs } 
     }
 }
 
-priv fn is_js_script_type(raw_type: str) -> bool {
-    let base = match (try raw_type.find(";")).ok() {
-        .Some(semi) => {
-            let v: view str = raw_type[0..semi]
-            v.to_owned().trim()
-        }
-        .None => raw_type.trim()
-    }
-    if base.is_empty() { return true }
-    vixen.cap.eq_ignore_ascii_case(base, "text/javascript")
-        || vixen.cap.eq_ignore_ascii_case(base, "application/javascript")
-        || vixen.cap.eq_ignore_ascii_case(base, "application/x-javascript")
-        || vixen.cap.eq_ignore_ascii_case(base, "text/ecmascript")
-        || vixen.cap.eq_ignore_ascii_case(base, "application/ecmascript")
-        || vixen.cap.eq_ignore_ascii_case(base, "module")
-}
-
-priv fn collect_external_script_srcs(dom: vixen.dom.Arena) -> Vec<str> {
-    let out: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    if dom.nodes.is_empty() { return out }
-    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
-    while !stack.is_empty() && out.len() < vixen.browser.MAX_EXTERNAL_SCRIPTS {
-        let last = stack.len() - 1
-        let id = stack[last]
-        stack.truncate(last)
-        if dom.nodes[id.index()].kind is .Element(el) {
-            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
-                let ty = el.attr("type") ?? ""
-                if is_js_script_type(ty) {
-                    if el.attr("src") is .Some(raw_src) {
-                        let trimmed = raw_src.trim()
-                        if !trimmed.is_empty() && !seen.contains(trimmed) {
-                            let _ = seen.insert(trimmed.clone())
-                            out.push(move trimmed)
-                        }
-                    }
-                }
-            }
-        }
-        let kids = dom.children_ids(id)
-        loop (i: u64 = kids.len()) {
-            if i == 0 { break }
-            let idx = i - 1
-            stack.push(kids[idx])
-            continue(idx)
-        }
-    }
-    out
-}
-
 priv fn fetch_subresource_text(
     mut sup: ProcessSupervisor,
     res_url: vixen.cap.Url,
@@ -727,12 +719,16 @@ pub fn fetch_and_render_isolated(
     }
 
     let probe = vixen.dom.parse_html(html)
-    let external_sheets: Vec<str> = []
-    let hrefs = probe.stylesheet_links()
-    let sheet_limit = std.num.min(hrefs.len(), vixen.browser.MAX_EXTERNAL_STYLESHEETS)
     let page_origin = final_url.origin()
-    for i in 0..sheet_limit {
-        if (try final_url.resolve(hrefs[i])).ok() is .Some(css_url) {
+
+    let external_sheets: Vec<str> = []
+    let seen_sheets: Set<str> = Set.new()
+    for raw_href in collect_screen_stylesheet_hrefs(probe) {
+        if seen_sheets.len() >= vixen.browser.MAX_EXTERNAL_STYLESHEETS { break }
+        if (try final_url.resolve(raw_href)).ok() is .Some(css_url) {
+            let key = css_url.without_fragment()
+            if seen_sheets.contains(key) { continue }
+            let _ = seen_sheets.insert(move key)
             if fetch_subresource_text(mut sup, css_url, page_origin) is .Some(css) {
                 external_sheets.push(move css)
             }
@@ -740,10 +736,23 @@ pub fn fetch_and_render_isolated(
     }
 
     let external_scripts: Vec<vixen.ipc.KeyValue> = []
+    let fetched_scripts: Map<str, str> = Map.new()
+    let attempted_scripts: Set<str> = Set.new()
     let script_srcs = collect_external_script_srcs(probe)
     for raw_src in script_srcs {
         if (try final_url.resolve(raw_src)).ok() is .Some(js_url) {
-            if fetch_subresource_text(mut sup, js_url, page_origin) is .Some(code) {
+            let key = js_url.without_fragment()
+            let code_opt = if attempted_scripts.contains(key) {
+                fetched_scripts.lookup(key)
+            } else {
+                let _ = attempted_scripts.insert(key.clone())
+                let fetched = fetch_subresource_text(mut sup, js_url, page_origin)
+                if fetched is .Some(ref_code) {
+                    fetched_scripts.insert(key.clone(), ref_code.clone())
+                }
+                fetched
+            }
+            if move code_opt is .Some(code) {
                 external_scripts.push(vixen.ipc.KeyValue {
                     key: raw_src.clone()
                     value: move code
@@ -949,11 +958,20 @@ pub fn run_isolated_cli(
             std.sys.Stdio.eprintln("vixen --isolated: ${e.message()}")
             1u8
         }
-        .Ok(.RenderResult { layout_text, layout_json, display_list_json, .. }) => {
+        .Ok(.RenderResult {
+            layout_text,
+            layout_json,
+            display_list_json,
+            js_instructions,
+            js_logs,
+            js_errors,
+            ..
+        }) => {
             if format == "text" {
                 write_mp_stdout(layout_text)
             } else if format == "json" {
-                write_mp_stdout("$layout_json\n")
+                let enriched = inject_js_telemetry_json(layout_json, js_instructions, js_logs, js_errors)
+                write_mp_stdout("$enriched\n")
             } else {
                 write_mp_stdout("$display_list_json\n")
             }
