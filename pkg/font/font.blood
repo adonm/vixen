@@ -124,8 +124,24 @@ pub fn decode_woff2(bytes: [u8]) -> Vec<u8> fails { Error } {
     }
 }
 
+priv fn sfnt_supports_fibrin(bytes: [u8], face_index: u32) -> bool {
+    if bytes.len() < 12 { return false }
+    let m0 = try_u32_be(bytes, 0) ?? 0u32
+    let dir: u64 = 0
+    if m0 == TAG_TTCF {
+        let num_fonts = try_u32_be(bytes, 8) ?? 0u32
+        if face_index >= num_fonts { return false }
+        let .Some(off) = try_u32_be(bytes, 12 + face_index.to_u64() * 4) else { return false }
+        dir = off.to_u64()
+    } else if face_index != 0u32 {
+        return false
+    }
+    let kind = try_u32_be(bytes, dir) ?? 0u32
+    kind == TAG_SFNT_TRUETYPE || kind == TAG_SFNT_OTTO || kind == TAG_SFNT_TRUE || kind == 0x74797031u32
+}
+
 priv fn finalize_parsed_font(move font: Font, move sfnt: Vec<u8>, face_index: u32) -> Font {
-    let has_fibrin = (try shape.Face.open(sfnt, face_index)).is_ok()
+    let has_fibrin = sfnt_supports_fibrin(sfnt, face_index)
     font.sfnt_bytes = move sfnt
     font.face_index = face_index
     font.has_fibrin = has_fibrin
@@ -148,6 +164,22 @@ pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
     copy_buf.push_bytes(bytes)
     let sfnt = std.bytes.Bytes.into_vec(move copy_buf)
     finalize_parsed_font(move font, move sfnt, face_index)
+}
+
+/// Parse a TrueType/OpenType/WOFF font taking ownership of `bytes` to avoid copying raw SFNT data.
+pub fn Font.parse_owned(move bytes: Vec<u8>, face_index: u32) -> Font fails { Error } {
+    if is_woff2(bytes) {
+        let sfnt = decode_woff2(bytes)?
+        let font = parse_sfnt(sfnt, face_index)?
+        return finalize_parsed_font(move font, move sfnt, face_index)
+    }
+    if is_woff1(bytes) {
+        let sfnt = decode_woff1(bytes)?
+        let font = parse_sfnt(sfnt, face_index)?
+        return finalize_parsed_font(move font, move sfnt, face_index)
+    }
+    let font = parse_sfnt(bytes, face_index)?
+    finalize_parsed_font(move font, move bytes, face_index)
 }
 
 /// Look up glyph ID for a Unicode scalar value (`0` if unmapped).
@@ -173,7 +205,9 @@ pub fn Font.kerning(f: Font, left_gid: u16, right_gid: u16) -> i16 {
 /// Collection of font face slots matching `ui.FACE_*` (`0=Regular`, `1=Medium`, `2=Semibold`, `3=Bold`, `4=Mono`, `7=MonoBold`, `8+` custom `@font-face`).
 pub struct FaceSet {
     pub loaded_count: u32 = 0u32
+    priv generation: u64 = 0u64
     priv faces: Vec<Option<Font>> = []
+    priv slot_aliases: Vec<Option<u8>> = []
     priv family_slots: Map<str, u8> = Map.new()
     priv next_custom_slot: u16 = 8u16
 }
@@ -183,7 +217,17 @@ pub fn FaceSet.new() -> FaceSet {
 }
 
 pub fn FaceSet.set_face(mut fs: FaceSet, slot: u8, font: Font) {
-    font_set_put_face(mut fs, slot, font)
+    font_set_put_face(mut fs, slot, font.clone())
+}
+
+/// Insert an owned `Font` into `slot` without cloning its SFNT buffer or OpenType tables.
+pub fn FaceSet.set_face_owned(mut fs: FaceSet, slot: u8, move font: Font) {
+    font_set_put_face(mut fs, slot, move font)
+}
+
+/// Alias `slot` to an already-loaded `target` slot so both share font data, shaping, and glyph caches.
+pub fn FaceSet.alias_slot(mut fs: FaceSet, slot: u8, target: u8) {
+    font_set_alias_slot(mut fs, slot, target)
 }
 
 /// Register a custom `@font-face` family into an extended face slot (`>= 8`) and return its slot.
@@ -195,16 +239,16 @@ pub fn FaceSet.register_family(mut fs: FaceSet, family: str, bold: bool, font: F
 
     let key = family_slot_key(norm, bold)
     if fs.family_slots.lookup(key) is .Some(existing) {
-        font_set_put_face(mut fs, existing, font)
+        font_set_put_face(mut fs, existing, font.clone())
         return existing
     }
 
     let slot_u16 = if fs.next_custom_slot < 8u16 { 8u16 } else { fs.next_custom_slot }
-    while slot_u16 < 256u16 && font_set_has_slot(fs, slot_u16.to_u8()) {
+    while slot_u16 < 256u16 && font_set_slot_occupied(fs, slot_u16.to_u8()) {
         slot_u16 += 1u16
     }
     let slot = if slot_u16 < 256u16 { slot_u16.to_u8() } else { 255u8 }
-    font_set_put_face(mut fs, slot, font)
+    font_set_put_face(mut fs, slot, font.clone())
     fs.family_slots.insert(move key, slot)
     if slot_u16 < 256u16 {
         fs.next_custom_slot = slot_u16 + 1u16
@@ -387,6 +431,11 @@ pub fn FaceSet.metrics(fs: FaceSet, slot: u8, size_pt: f32) -> Metrics {
     font_set_metrics(fs, slot, size_pt)
 }
 
+/// Fast single-codepoint horizontal advance in logical points (no full-run shaping overhead).
+pub fn FaceSet.char_advance(fs: FaceSet, slot: u8, cp: u32, size_pt: f32) -> f32 {
+    font_set_char_advance(fs, slot, cp, size_pt)
+}
+
 pub fn FaceSet.shape(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> Vec<ShapedGlyph> {
     font_set_shape(fs, slot, text, size_pt)
 }
@@ -399,15 +448,98 @@ pub fn FaceSet.caret_offsets(fs: FaceSet, slot: u8, text: str, size_pt: f32, byt
     font_set_caret_offsets(fs, slot, text, size_pt, byte_offsets)
 }
 
-/// Bounded LRU cache of rasterized anti-aliased glyph bitmaps.
+/// One text-shaping request passed to `GlyphCache.prewarm_shaped` for single-open batch shaping.
+pub struct ShapeRequest {
+    pub slot: u8
+    pub size_pt: f32
+    pub text: str
+}
+
+/// Bounded cache of rasterized anti-aliased glyph bitmaps and shaped OpenType text runs.
 pub struct GlyphCache {
     pub hits: u64 = 0
     pub misses: u64 = 0
+    pub shape_hits: u64 = 0
+    pub shape_misses: u64 = 0
     priv entries: Map<u64, RasterGlyph> = Map.new()
+    priv shaped_runs: Map<u64, Map<str, Vec<ShapedGlyph>>> = Map.new()
+    priv shaped_count: u64 = 0
+    priv face_generation: u64 = 0
 }
 
 pub fn GlyphCache.new() -> GlyphCache {
     GlyphCache {}
+}
+
+/// Synchronize cache generation against `fs`, evicting stale entries when loaded faces change.
+pub fn GlyphCache.sync_face_set(mut cache: GlyphCache, fs: FaceSet) {
+    glyph_cache_sync_generation(mut cache, fs)
+}
+
+/// Compute the raster glyph cache key for `(slot, gid, codepoint, size_px)`.
+pub fn GlyphCache.raster_key(slot: u8, gid: u16, codepoint: u32, size_px: f32) -> u64 {
+    make_cache_key(slot, gid, codepoint, size_px)
+}
+
+/// Look up an already-rasterized glyph bitmap by cache key without cloning its alpha buffer.
+pub fn GlyphCache.get_raster_view(cache: GlyphCache, key: u64) -> Option<view RasterGlyph> {
+    cache.entries.get_view(key)
+}
+
+/// Compute the shaped-run cache bucket key for `(fs, slot, size_pt)`.
+pub fn GlyphCache.shaped_bucket_key(fs: FaceSet, slot: u8, size_pt: f32) -> u64 {
+    make_shaped_bucket_key(fs, slot, size_pt)
+}
+
+/// Return `true` when `(bucket, text)` is already present in the shaped-run cache.
+pub fn GlyphCache.has_shaped(cache: GlyphCache, bucket: u64, text: str) -> bool {
+    if cache.shaped_runs.get_view(bucket) is .Some(m) {
+        return m.contains(text)
+    }
+    false
+}
+
+/// Return `true` when `(bucket, utf8_bytes)` is already present in the shaped-run cache without allocating a `str`.
+pub fn GlyphCache.has_shaped_bytes(cache: GlyphCache, bucket: u64, text: [u8]) -> bool {
+    if cache.shaped_runs.get_view(bucket) is .Some(m) {
+        return m.contains_bytes(text)
+    }
+    false
+}
+
+/// Pre-warm the shaped-run cache for a batch of text runs, opening each referenced `shape.Face`
+/// at most once and reusing compiled `shape.Plan`s and a single `shape.Buffer` across all runs.
+pub fn GlyphCache.prewarm_shaped(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    requests: [ShapeRequest],
+) {
+    glyph_cache_prewarm_shaped(mut cache, fs, requests)
+}
+
+/// Shape `text` through `cache`'s bounded shaped-run cache and return an owned `Vec<ShapedGlyph>`.
+pub fn GlyphCache.shape_cached(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    text: str,
+    size_pt: f32,
+) -> Vec<ShapedGlyph> {
+    let out: Vec<ShapedGlyph> = []
+    glyph_cache_shape_into(mut cache, fs, slot, text, size_pt, mut out)
+    out
+}
+
+/// Shape `text` through `cache`'s bounded shaped-run cache into a reusable output `Vec` (zero alloc on hits).
+pub fn GlyphCache.shape_cached_into(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    text: str,
+    size_pt: f32,
+    mut out: Vec<ShapedGlyph>,
+) {
+    glyph_cache_shape_into(mut cache, fs, slot, text, size_pt, mut out)
 }
 
 pub fn GlyphCache.rasterize(

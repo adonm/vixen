@@ -34,6 +34,7 @@ priv fn glyph_cache_rasterize(
     codepoint: u32,
     size_px: f32,
 ) -> RasterGlyph {
+    glyph_cache_sync_generation(mut cache, fs)
     let key = make_cache_key(slot, gid, codepoint, size_px)
     if cache.entries.get_view(key) is .Some(hit) {
         cache.hits += 1
@@ -63,30 +64,40 @@ priv fn push_quad_edges(
 ) {
     let ddx = x0 - 2.0 * cx + x1
     let ddy = y0 - 2.0 * cy + y1
-    let dev = std.f32.sqrt(ddx * ddx + ddy * ddy) * 0.25
-    if dev <= 0.05 {
+    let d2 = ddx * ddx + ddy * ddy
+    if d2 <= 0.04 {
         edges.push(LineEdge { x0, y0, x1, y1 })
         return
     }
 
+    let dev = std.f32.sqrt(d2) * 0.25
     let raw_steps = std.f32.ceil(std.f32.sqrt(dev / FLATNESS_TOLERANCE)).to_u64()
     let steps = std.num.clamp(raw_steps, 2, 32)
     let inv_n = 1.0 / steps.to_f32()
+    // Quadratic polynomial: P(t) = a*t^2 + b*t + P0, forward-differenced in O(1) adds per step.
+    let bx = 2.0 * (cx - x0)
+    let by = 2.0 * (cy - y0)
+    let dt2 = inv_n * inv_n
+    let step_dx = bx * inv_n + ddx * dt2
+    let step_dy = by * inv_n + ddy * dt2
+    let d2x = 2.0 * ddx * dt2
+    let d2y = 2.0 * ddy * dt2
     let px = x0
     let py = y0
-    for k in 1..=steps {
-        let t = k.to_f32() * inv_n
-        let mt = 1.0 - t
-        let nx = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1
-        let ny = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1
+    for _ in 1..steps {
+        let nx = px + step_dx
+        let ny = py + step_dy
         edges.push(LineEdge { x0: px, y0: py, x1: nx, y1: ny })
         px = nx
         py = ny
+        step_dx += d2x
+        step_dy += d2y
     }
+    edges.push(LineEdge { x0: px, y0: py, x1, y1 })
 }
 
 priv fn flatten_outline_edges(outline: GlyphOutline, scale: f32) -> Vec<LineEdge> {
-    let edges: Vec<LineEdge> = []
+    let edges: Vec<LineEdge> = Vec.with_capacity(outline.points.len() * 2 + 8)
     let start_idx: u64 = 0
     for end_u32 in outline.contour_ends {
         let end_idx = end_u32.to_u64()
@@ -200,10 +211,7 @@ priv fn rasterize_edges(edges: [LineEdge]) -> RasterGlyph {
     let w = w_i32.to_u64()
     let h = h_i32.to_u64()
     let stride = w + 1
-    let cov: Vec<f32> = Vec.with_capacity(h * stride)
-    for _ in 0..(h * stride) {
-        cov.push(0.0)
-    }
+    let cov: Vec<f32> = Vec.filled(h * stride, 0.0)
 
     let ox = ix0.to_f32()
     let oy = iy0.to_f32()
@@ -236,19 +244,23 @@ priv fn rasterize_edges(edges: [LineEdge]) -> RasterGlyph {
         let row_end = std.num.min(h_i32 - 1, std.f32.floor(by).to_i32())
         if row_start > row_end { continue }
 
+        let row_base = row_start.to_u64() * stride
         for row_i in row_start..=row_end {
             let row_f = row_i.to_f32()
-            let y_top = std.f32.max(ay, row_f)
-            let y_bot = std.f32.min(by, row_f + 1.0)
+            let y_top = if ay > row_f { ay } else { row_f }
+            let row_next = row_f + 1.0
+            let y_bot = if by < row_next { by } else { row_next }
             let seg_dy = y_bot - y_top
-            if seg_dy <= 0.0 { continue }
+            if seg_dy <= 0.0 {
+                row_base += stride
+                continue
+            }
 
             let signed_h = dir * seg_dy
             let xt = ax + (y_top - ay) * dx_dy
             let xb = ax + (y_bot - ay) * dx_dy
-            let xl = std.f32.min(xt, xb)
-            let xr = std.f32.max(xt, xb)
-            let row_base = row_i.to_u64() * stride
+            let xl = if xt < xb { xt } else { xb }
+            let xr = if xt > xb { xt } else { xb }
 
             let c0 = std.f32.floor(xl).to_i32()
             let c1 = std.f32.floor(xr).to_i32()
@@ -265,30 +277,32 @@ priv fn rasterize_edges(edges: [LineEdge]) -> RasterGlyph {
                 }
             } else {
                 let inv_dx = 1.0 / (xr - xl)
-                let col_lo = std.num.max(-1, c0)
-                let col_hi = std.num.min(w_i32, c1)
+                let col_lo = if c0 > -1 { c0 } else { -1 }
+                let col_hi = if c1 < w_i32 { c1 } else { w_i32 }
                 // Any portion strictly left of x = 0 adds full winding at col 0
                 if xl < 0.0 {
-                    let left_end = std.f32.min(xr, 0.0)
+                    let left_end = if xr < 0.0 { xr } else { 0.0 }
                     let left_h = signed_h * ((left_end - xl) * inv_dx)
                     cov[row_base] += left_h
                 }
-                let start_c = std.num.max(0, col_lo)
-                let end_c = std.num.min(w_i32 - 1, col_hi)
+                let start_c = if col_lo > 0 { col_lo } else { 0 }
+                let end_c = if col_hi < w_i32 - 1 { col_hi } else { w_i32 - 1 }
                 if start_c <= end_c {
                     for c in start_c..=end_c {
                         let cf = c.to_f32()
-                        let sx0 = std.f32.max(xl, cf)
-                        let sx1 = std.f32.min(xr, cf + 1.0)
+                        let sx0 = if xl > cf { xl } else { cf }
+                        let c_next = cf + 1.0
+                        let sx1 = if xr < c_next { xr } else { c_next }
                         if sx1 <= sx0 { continue }
                         let seg_h = signed_h * ((sx1 - sx0) * inv_dx)
-                        let area = seg_h * ((c + 1).to_f32() - 0.5 * (sx0 + sx1))
+                        let area = seg_h * (c_next - 0.5 * (sx0 + sx1))
                         let cu = c.to_u64()
                         cov[row_base + cu] += area
                         cov[row_base + cu + 1] += seg_h - area
                     }
                 }
             }
+            row_base += stride
         }
     }
 
@@ -299,8 +313,9 @@ priv fn rasterize_edges(edges: [LineEdge]) -> RasterGlyph {
         let acc: f32 = 0.0
         for col in 0..w {
             acc += cov[row_base + col]
-            let a = std.f32.clamp(std.f32.abs(acc), 0.0, 1.0)
-            alpha.push(std.f32.round(a * 255.0).to_u8())
+            let mag = if acc < 0.0 { -acc } else { acc }
+            let a = if mag > 1.0 { 1.0 } else { mag }
+            alpha.push((a * 255.0 + 0.5).to_u8())
         }
     }
 
