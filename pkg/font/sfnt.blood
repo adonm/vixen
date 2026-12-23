@@ -317,7 +317,8 @@ priv fn parse_sfnt(bytes: [u8], face_index: u32) -> Font fails { Error } {
 
     // 7. Optional (required for TrueType outlines): loca + glyf
     let loca_offsets: Vec<u32> = []
-    let glyf_data: Vec<u8> = []
+    let glyf_offset: u64 = 0
+    let glyf_length: u64 = 0
     if find_table(dir, TAG_LOCA) is .Some(loca_span) && find_table(dir, TAG_GLYF) is .Some(glyf_span) {
         if !has_bytes(bytes, loca_span.offset, loca_span.length) {
             fail .Truncated("loca")
@@ -326,9 +327,8 @@ priv fn parse_sfnt(bytes: [u8], face_index: u32) -> Font fails { Error } {
             fail .Truncated("glyf")
         }
         parse_loca(bytes, loca_span, num_glyphs, index_to_loc_format, mut loca_offsets)?
-        let gbuf = std.bytes.Bytes.with_capacity(glyf_span.length)
-        gbuf.push_bytes(bytes[glyf_span.offset..glyf_span.offset + glyf_span.length])
-        glyf_data = std.bytes.Bytes.into_vec(move gbuf)
+        glyf_offset = glyf_span.offset
+        glyf_length = glyf_span.length
     }
 
     // 8. Optional: kern (Format 0)
@@ -375,7 +375,8 @@ priv fn parse_sfnt(bytes: [u8], face_index: u32) -> Font fails { Error } {
         advance_widths
         left_side_bearings
         loca_offsets
-        glyf_data
+        glyf_offset
+        glyf_length
         kern_pairs
         gpos_lookups
         ligatures
@@ -390,7 +391,11 @@ priv fn parse_sfnt(bytes: [u8], face_index: u32) -> Font fails { Error } {
     // Cap-height fallback: inspect 'H' glyph bbox yMax, else 0.72 * units_per_em
     if font.cap_height <= 0 {
         let h_gid = font.ascii_gids['H']
-        let h_ymax: Option<i16> = if h_gid != 0u16 { glyf_header_ymax(font, h_gid) } else { .None }
+        let h_ymax: Option<i16> = if h_gid != 0u16 && glyf_length > 0 {
+            glyf_header_ymax_slice(bytes[glyf_offset..glyf_offset + glyf_length], font.loca_offsets, h_gid)
+        } else {
+            .None
+        }
         if h_ymax is .Some(ym) && ym > 0 {
             font.cap_height = ym
         } else {
@@ -1338,35 +1343,39 @@ priv fn font_match_ligature(f: Font, gids: [u16], start: u64) -> Option<(u16, u6
 
 // ── On-Demand TrueType glyf Outline Decoder (Simple + Composite) ─────────────
 
-priv fn glyf_header_ymax(f: Font, gid: u16) -> Option<i16> {
+priv fn glyf_header_ymax_slice(glyf: [u8], loca_offsets: [u32], gid: u16) -> Option<i16> {
     let idx = gid.to_u64()
-    if idx + 1 >= f.loca_offsets.len() { return .None }
-    let start = f.loca_offsets[idx].to_u64()
-    let end = f.loca_offsets[idx + 1].to_u64()
-    if start >= end || end > f.glyf_data.len() || end - start < 10 { return .None }
-    try_i16_be(f.glyf_data, start + 8)
+    if idx + 1 >= loca_offsets.len() { return .None }
+    let start = loca_offsets[idx].to_u64()
+    let end = loca_offsets[idx + 1].to_u64()
+    if start >= end || end > glyf.len() || end - start < 10 { return .None }
+    try_i16_be(glyf, start + 8)
 }
 
 priv fn decode_glyph_outline(f: Font, gid: u16) -> GlyphOutline {
     let out = GlyphOutline {}
-    decode_glyph_into(f, gid, 0u32, mut out)
+    if f.glyf_length == 0 || !has_bytes(f.sfnt_bytes, f.glyf_offset, f.glyf_length) {
+        return out
+    }
+    let glyf = f.sfnt_bytes.view_of()[f.glyf_offset..f.glyf_offset + f.glyf_length]
+    decode_glyph_into(f, glyf, gid, 0u32, mut out)
     out
 }
 
-priv fn decode_glyph_into(f: Font, gid: u16, depth: u32, mut out: GlyphOutline) {
+priv fn decode_glyph_into(f: Font, glyf: [u8], gid: u16, depth: u32, mut out: GlyphOutline) {
     if depth >= MAX_COMPOSITE_DEPTH { return }
     let idx = gid.to_u64()
     if idx + 1 >= f.loca_offsets.len() { return }
     let start = f.loca_offsets[idx].to_u64()
     let end = f.loca_offsets[idx + 1].to_u64()
-    if start >= end || end > f.glyf_data.len() || end - start < 10 { return }
+    if start >= end || end > glyf.len() || end - start < 10 { return }
 
-    let .Some(num_contours) = try_i16_be(f.glyf_data, start) else { return }
+    let .Some(num_contours) = try_i16_be(glyf, start) else { return }
     if num_contours == 0 { return }
     if num_contours > 0 {
-        decode_simple_glyph(f.glyf_data, start, end, num_contours.to_u64(), mut out)
+        decode_simple_glyph(glyf, start, end, num_contours.to_u64(), mut out)
     } else {
-        decode_composite_glyph(f, start, end, depth, mut out)
+        decode_composite_glyph(f, glyf, start, end, depth, mut out)
     }
 }
 
@@ -1470,6 +1479,7 @@ priv fn decode_simple_glyph(
 
 priv fn decode_composite_glyph(
     f: Font,
+    glyf: [u8],
     start: u64,
     end: u64,
     depth: u32,
@@ -1478,8 +1488,8 @@ priv fn decode_composite_glyph(
     let pos = start + 10
     loop {
         if pos + 4 > end { break }
-        let .Some(flags) = try_u16_be(f.glyf_data, pos) else { break }
-        let .Some(comp_gid) = try_u16_be(f.glyf_data, pos + 2) else { break }
+        let .Some(flags) = try_u16_be(glyf, pos) else { break }
+        let .Some(comp_gid) = try_u16_be(glyf, pos + 2) else { break }
         pos += 4
 
         let args_are_words = (flags & 0x0001u16) != 0u16
@@ -1497,8 +1507,8 @@ priv fn decode_composite_glyph(
 
         if args_are_words {
             if pos + 4 > end { break }
-            let .Some(w1) = try_u16_be(f.glyf_data, pos) else { break }
-            let .Some(w2) = try_u16_be(f.glyf_data, pos + 2) else { break }
+            let .Some(w1) = try_u16_be(glyf, pos) else { break }
+            let .Some(w2) = try_u16_be(glyf, pos + 2) else { break }
             pos += 4
             arg1_s = w1.to_i16().to_i32()
             arg2_s = w2.to_i16().to_i32()
@@ -1506,8 +1516,8 @@ priv fn decode_composite_glyph(
             arg2_u = w2.to_u64()
         } else {
             if pos + 2 > end { break }
-            let .Some(b1) = try_u8(f.glyf_data, pos) else { break }
-            let .Some(b2) = try_u8(f.glyf_data, pos + 1) else { break }
+            let .Some(b1) = try_u8(glyf, pos) else { break }
+            let .Some(b2) = try_u8(glyf, pos + 1) else { break }
             pos += 2
             arg1_s = b1.to_i8().to_i32()
             arg2_s = b2.to_i8().to_i32()
@@ -1522,24 +1532,24 @@ priv fn decode_composite_glyph(
         let d: f32 = 1.0
         if has_scale {
             if pos + 2 > end { break }
-            let .Some(s) = try_i16_be(f.glyf_data, pos) else { break }
+            let .Some(s) = try_i16_be(glyf, pos) else { break }
             pos += 2
             let sf = s.to_f32() / 16384.0
             a = sf
             d = sf
         } else if has_xy_scale {
             if pos + 4 > end { break }
-            let .Some(sx) = try_i16_be(f.glyf_data, pos) else { break }
-            let .Some(sy) = try_i16_be(f.glyf_data, pos + 2) else { break }
+            let .Some(sx) = try_i16_be(glyf, pos) else { break }
+            let .Some(sy) = try_i16_be(glyf, pos + 2) else { break }
             pos += 4
             a = sx.to_f32() / 16384.0
             d = sy.to_f32() / 16384.0
         } else if has_two_by_two {
             if pos + 8 > end { break }
-            let .Some(m00) = try_i16_be(f.glyf_data, pos) else { break }
-            let .Some(m01) = try_i16_be(f.glyf_data, pos + 2) else { break }
-            let .Some(m10) = try_i16_be(f.glyf_data, pos + 4) else { break }
-            let .Some(m11) = try_i16_be(f.glyf_data, pos + 6) else { break }
+            let .Some(m00) = try_i16_be(glyf, pos) else { break }
+            let .Some(m01) = try_i16_be(glyf, pos + 2) else { break }
+            let .Some(m10) = try_i16_be(glyf, pos + 4) else { break }
+            let .Some(m11) = try_i16_be(glyf, pos + 6) else { break }
             pos += 8
             a = m00.to_f32() / 16384.0
             b = m01.to_f32() / 16384.0
@@ -1548,7 +1558,7 @@ priv fn decode_composite_glyph(
         }
 
         let comp = GlyphOutline {}
-        decode_glyph_into(f, comp_gid, depth + 1u32, mut comp)
+        decode_glyph_into(f, glyf, comp_gid, depth + 1u32, mut comp)
 
         if !comp.points.is_empty() {
             let dx: f32 = 0.0
