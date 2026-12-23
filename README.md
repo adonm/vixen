@@ -71,14 +71,14 @@ Every tagged `v*` release also publishes portable Linux AppImages (`Vixen-<tag>-
 
 ## Prerequisites & Toolchain
 
-- **[Blood](https://github.com/anomalyco/blood)** `0.0.19+` (`blood` on `PATH`)
-- **Clang 16+** and **LLD** (`clang`, `ld.lld` on `PATH`)
-- **[mise](https://mise.jdx.dev)** + **[hk](https://hk.jdx.dev)** (managed via [`mise.toml`](mise.toml) and [`hk.pkl`](hk.pkl))
+Everything — including **[Blood](https://github.com/anomalyco/blood)** (`0.0.19`, SHA-256 + Sigstore verified), **[hk](https://hk.jdx.dev)**, `shellcheck`, **[arbitre](https://arbitre.jdx.dev)**, `jq`, `yq`, and OS-level build/packaging packages (`[bootstrap.packages]`) — is declared in [`mise.toml`](mise.toml) and [`hk.pkl`](hk.pkl) and shared identically between local dev and GitHub Actions:
 
 ```sh
 mise trust
-mise install
-mise run hooks   # installs hk pre-commit hook (blood check -> lint -> test)
+mise install              # installs blood 0.0.19, hk, shellcheck, arbitre, jq, yq
+mise run setup-os-deps    # applies [bootstrap.packages] (apt clang/lld/fonts/squashfs on Debian/Ubuntu, brew librsvg on macOS)
+mise run fetch            # fetches locked Blood packages (blood pkg fetch)
+mise run hooks            # installs hk pre-commit hooks (blood check/lint/test, shellcheck, arbitre, c23)
 ```
 
 ## Quickstart

@@ -10,7 +10,7 @@ param(
     [string]$IrDir,
     [Parameter(Mandatory = $true)]
     [string]$OutExe,
-    [string[]]$ExtraLibs = @()
+    [string]$ExtraLibs = ""
 )
 
 Set-StrictMode -Version Latest
@@ -143,9 +143,16 @@ $sysLibs = @(
     '-lucrt',
     '-lvcruntime'
 )
-foreach ($extra in $ExtraLibs) {
-    if (-not [string]::IsNullOrWhiteSpace($extra)) {
-        $sysLibs += "-l$extra"
+foreach ($extra in ($ExtraLibs -split '[,\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+    $sysLibs += "-l$extra"
+}
+
+# Link LLVM's compiler-rt builtins (e.g. __truncdfhf2 for Float16Array) when present alongside clang.exe.
+$resDir = (& $cc --print-resource-dir 2>$null | Select-Object -First 1)
+if (-not [string]::IsNullOrWhiteSpace($resDir)) {
+    $rtBuiltins = Join-Path $resDir.Trim() "lib\windows\clang_rt.builtins-x86_64.lib"
+    if (Test-Path -LiteralPath $rtBuiltins -PathType Leaf) {
+        $sysLibs += $rtBuiltins
     }
 }
 
