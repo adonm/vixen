@@ -277,6 +277,7 @@ pub struct Object {
     pub extensible: bool = true
     pub proto: Option<ObjId> = .None
     pub proto_proxy: Option<ProxyId> = .None
+    pub proto_arr: Option<ArrId> = .None
     pub shape: ShapeId = ShapeId { raw: 0 }
     pub slots: Vec<Value> = []
     pub url_params: Option<UrlParamsId> = .None
@@ -291,13 +292,19 @@ pub struct Array {
     pub alive: bool = true
     pub items: Vec<Value> = []
     pub extra_props: Option<ObjId> = .None
+    pub custom_proto: Option<ObjId> = .None
+    pub proto_proxy: Option<ProxyId> = .None
+    pub proto_is_null: bool = false
 }
 
 pub struct Env {
     pub alive: bool = true
     pub is_param_scope: bool = false
+    pub with_val: Option<Value> = .None
     pub parent: Option<EnvId> = .None
     pub bindings: Map<str, Value> = Map.new()
+    pub const_bindings: Set<str> = Set.new()
+    pub sloppy_immut_bindings: Set<str> = Set.new()
 }
 
 pub struct Function {
@@ -308,8 +315,10 @@ pub struct Function {
     pub chunk_id: u32 = 0
     pub native_id: u32 = 0
     pub name: str = ""
+    pub source_text: str = ""
     pub props: Option<ObjId> = .None
     pub super_ctor: Option<FnId> = .None
+    pub home_obj: Option<ObjId> = .None
     pub bound_data: Option<Value> = .None
     pub is_async: bool = false
     pub is_generator: bool = false
@@ -342,6 +351,7 @@ pub struct Promise {
     pub value: Value = .Undefined
     pub reactions: Vec<PromiseReaction> = []
     pub extra_props: Option<ObjId> = .None
+    pub custom_proto: Option<ObjId> = .None
 }
 
 @derive(Copy, Eq)
@@ -418,16 +428,19 @@ pub struct GeneratorData {
     priv handlers: Vec<TryHandler> = []
     pub cur_env: EnvId = EnvId { raw: 0 }
     pub fn_env: EnvId = EnvId { raw: 0 }
+    pub proto_override: Option<ObjId> = .None
 }
 
 pub struct WeakMapData {
     pub alive: bool = true
     pub entries: Vec<MapEntry> = []
+    pub custom_proto: Option<ObjId> = .None
 }
 
 pub struct WeakSetData {
     pub alive: bool = true
     pub items: Vec<Value> = []
+    pub custom_proto: Option<ObjId> = .None
 }
 
 pub struct HeaderEntry {
@@ -452,6 +465,7 @@ pub struct ProxyData {
     pub target: Value = .Undefined
     pub handler: Value = .Undefined
     pub revoked: bool = false
+    pub is_callable: bool = false
 }
 
 /// Flat handle-indexed JS heap (Nova-style data-oriented design).
@@ -707,6 +721,12 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
     let old_sid = h.objects[idx].shape
     let sidx = old_sid.raw.to_u64()
     if sidx >= h.shapes.len() || !h.shapes[sidx].prop_indices.contains(key) {
+        if h.objects[idx].prop_meta.is_some() {
+            let .Some(pm) = std.mem.take(mut h.objects[idx].prop_meta) else { return false }
+            let removed = pm.remove(key).is_some()
+            h.objects[idx].prop_meta = .Some(move pm)
+            return removed
+        }
         return false
     }
     let old_names = h.shapes[sidx].prop_names.clone()
@@ -1208,11 +1228,43 @@ pub fn Heap.env_parent(h: Heap, env: EnvId) -> Option<EnvId> {
     }
 }
 
+pub fn Heap.alloc_with_env(mut h: Heap, parent: Option<EnvId>, with_val: Value) -> EnvId {
+    let eid = h.alloc_env(parent)
+    h.envs[eid.raw.to_u64()].with_val = .Some(with_val)
+    eid
+}
+
 pub fn Heap.env_define(mut h: Heap, env: EnvId, name: str, val: Value) {
     let idx = env.raw.to_u64()
     if idx < h.envs.len() && h.envs[idx].alive {
         h.envs[idx].bindings.insert(name.clone(), val)
     }
+}
+
+pub fn Heap.env_define_const(mut h: Heap, env: EnvId, name: str, val: Value) {
+    let idx = env.raw.to_u64()
+    if idx < h.envs.len() && h.envs[idx].alive {
+        h.envs[idx].bindings.insert(name.clone(), val)
+        let _ = h.envs[idx].const_bindings.insert(name.clone())
+    }
+}
+
+pub fn Heap.env_define_sloppy_immut(mut h: Heap, env: EnvId, name: str, val: Value) {
+    let idx = env.raw.to_u64()
+    if idx < h.envs.len() && h.envs[idx].alive {
+        h.envs[idx].bindings.insert(name.clone(), val)
+        let _ = h.envs[idx].sloppy_immut_bindings.insert(name.clone())
+    }
+}
+
+pub fn Heap.env_is_const(h: Heap, env: EnvId, name: str) -> bool {
+    let idx = env.raw.to_u64()
+    idx < h.envs.len() && h.envs[idx].alive && h.envs[idx].const_bindings.contains(name)
+}
+
+pub fn Heap.env_is_sloppy_immut(h: Heap, env: EnvId, name: str) -> bool {
+    let idx = env.raw.to_u64()
+    idx < h.envs.len() && h.envs[idx].alive && h.envs[idx].sloppy_immut_bindings.contains(name)
 }
 
 pub fn Heap.env_get(h: Heap, env: EnvId, name: str) -> Option<Value> {
@@ -1342,11 +1394,13 @@ pub fn Heap.alloc_bound_native_fn(
     name: str,
     bound_data: Option<Value>,
 ) -> FnId {
+    let is_ctor = bound_data.is_none()
     if h.free_functions.try_pop() is .Some(raw) {
         h.functions[raw.to_u64()] = Function {
             native_id
             name: name.clone()
             bound_data
+            is_constructor: is_ctor
         }
         return FnId { raw }
     }
@@ -1355,6 +1409,7 @@ pub fn Heap.alloc_bound_native_fn(
         native_id
         name: name.clone()
         bound_data
+        is_constructor: is_ctor
     })
     id
 }
@@ -1702,13 +1757,21 @@ pub fn Heap.bigint_to_radix_str(h: Heap, id: BigIntId, radix: u32) -> str {
 }
 
 pub fn Heap.alloc_proxy(mut h: Heap, target: Value, handler: Value) -> ProxyId {
+    let is_callable = match target {
+        .Function(_) => true
+        .Proxy(tpid) => {
+            let tidx = tpid.raw.to_u64()
+            tidx < h.proxies.len() && h.proxies[tidx].alive && h.proxies[tidx].is_callable
+        }
+        _ => false
+    }
     if h.free_proxies.try_pop() is .Some(raw) {
         let i = raw.to_u64()
-        h.proxies[i] = ProxyData { alive: true, target, handler, revoked: false }
+        h.proxies[i] = ProxyData { alive: true, target, handler, revoked: false, is_callable }
         return ProxyId { raw }
     }
     let id = ProxyId { raw: h.proxies.len().to_u32() }
-    h.proxies.push(ProxyData { alive: true, target, handler, revoked: false })
+    h.proxies.push(ProxyData { alive: true, target, handler, revoked: false, is_callable })
     id
 }
 
@@ -1802,6 +1865,9 @@ pub fn Heap.collect_garbage_with_envs(
                                 }
                             }
                         }
+                        if h.objects[idx].proto_arr is .Some(pa) {
+                            val_work.push(.Array(pa))
+                        }
                         if h.objects[idx].headers_id is .Some(hid) {
                             let hidx = hid.raw.to_u64()
                             if hidx < h.headers_list.len() && h.headers_list[hidx].alive {
@@ -1835,6 +1901,12 @@ pub fn Heap.collect_garbage_with_envs(
                         if h.arrays[idx].extra_props is .Some(ep) {
                             val_work.push(.Object(ep))
                         }
+                        if h.arrays[idx].custom_proto is .Some(cp) {
+                            val_work.push(.Object(cp))
+                        }
+                        if h.arrays[idx].proto_proxy is .Some(pp) {
+                            val_work.push(.Proxy(pp))
+                        }
                         for item in h.arrays[idx].items {
                             val_work.push(item)
                         }
@@ -1853,6 +1925,9 @@ pub fn Heap.collect_garbage_with_envs(
                         if h.functions[idx].super_ctor is .Some(sfid) {
                             val_work.push(.Function(sfid))
                         }
+                        if h.functions[idx].home_obj is .Some(hoid) {
+                            val_work.push(.Object(hoid))
+                        }
                         if h.functions[idx].bound_data is .Some(bd) {
                             val_work.push(bd)
                         }
@@ -1866,6 +1941,8 @@ pub fn Heap.collect_garbage_with_envs(
                     if idx < h.promises.len() && h.promises[idx].alive && !marked_promises[idx] {
                         marked_promises[idx] = true
                         val_work.push(h.promises[idx].value)
+                        if h.promises[idx].extra_props is .Some(ep) { val_work.push(.Object(ep)) }
+                        if h.promises[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                         for r in h.promises[idx].reactions {
                             if r.on_fulfilled is .Some(f) { val_work.push(f) }
                             if r.on_rejected is .Some(f) { val_work.push(f) }
@@ -1924,12 +2001,14 @@ pub fn Heap.collect_garbage_with_envs(
                     let idx = wmid.raw.to_u64()
                     if idx < h.weak_maps.len() && h.weak_maps[idx].alive {
                         marked_wmaps[idx] = true
+                        if h.weak_maps[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                     }
                 }
                 .WeakSet(wsid) => {
                     let idx = wsid.raw.to_u64()
                     if idx < h.weak_sets.len() && h.weak_sets[idx].alive {
                         marked_wsets[idx] = true
+                        if h.weak_sets[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                     }
                 }
                 .Generator(gid) => {
@@ -1938,6 +2017,7 @@ pub fn Heap.collect_garbage_with_envs(
                         marked_gens[idx] = true
                         env_work.push(h.generators[idx].cur_env)
                         env_work.push(h.generators[idx].fn_env)
+                        if h.generators[idx].proto_override is .Some(po) { val_work.push(.Object(po)) }
                         for v in h.generators[idx].stack { val_work.push(v) }
                         for th in h.generators[idx].handlers { env_work.push(th.env) }
                     }
@@ -1967,6 +2047,9 @@ pub fn Heap.collect_garbage_with_envs(
                 marked_envs[idx] = true
                 if h.envs[idx].parent is .Some(pid) {
                     env_work.push(pid)
+                }
+                if h.envs[idx].with_val is .Some(wv) {
+                    val_work.push(wv)
                 }
                 h.envs[idx].bindings.for_each { _, child => val_work.push(child) }
             }
@@ -2751,6 +2834,20 @@ pub fn format_js_number(n: f64) -> str {
                     res.push(right.to_owned())
                 }
                 return res
+            } else if exp < 0 && exp >= -6 {
+                let mant_v: view str = out[0..ep]
+                let mant = mant_v.to_owned()
+                let neg = mant.starts_with("-")
+                let body = if neg {
+                    let mv: view str = mant[1..mant.len()]
+                    mv.to_owned()
+                } else {
+                    mant
+                }
+                let digits = body.replace(".", "")
+                let lead_zeros = (0 - exp - 1).to_u64()
+                let prefix = if neg { "-" } else { "" }
+                return "${prefix}0.${std.text.repeat("0", lead_zeros)}$digits"
             } else if exp > 0 && !exp_s.starts_with("+") {
                 let left: view str = out[0..(ep + 1)]
                 return "${left.to_owned()}+$exp_s"
@@ -2784,15 +2881,18 @@ priv fn to_display_depth(v: Value, heap: Heap, depth: u32) -> str {
         }
         .Function(id) => {
             let idx = id.raw.to_u64()
-            let nm = if idx < heap.functions.len() && heap.functions[idx].alive {
-                heap.functions[idx].name.clone()
+            if idx < heap.functions.len() && heap.functions[idx].alive {
+                if !heap.functions[idx].source_text.is_empty() {
+                    return heap.functions[idx].source_text.clone()
+                }
+                let nm = heap.functions[idx].name.clone()
+                if nm.is_empty() || nm.starts_with("<") {
+                    "function () { [native code] }"
+                } else {
+                    "function $nm() { [native code] }"
+                }
             } else {
-                ""
-            }
-            if nm.is_empty() || nm.starts_with("<") {
                 "function () { [native code] }"
-            } else {
-                "function $nm() { [native code] }"
             }
         }
         .DomNode(id) => "[DomNode #${id.raw}]"

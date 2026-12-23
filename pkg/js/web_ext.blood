@@ -288,6 +288,9 @@ priv fn lookup_object_prop_with_accessors(
         if vm.heap.objects[idx].proto_proxy is .Some(ppid) {
             return proxy_get_prop(mut vm, ppid, key, receiver, mut dom, has_dom)?
         }
+        if vm.heap.objects[idx].proto_arr is .Some(paid) {
+            return get_member(mut vm, .Array(paid), key, mut dom, has_dom)?
+        }
         cur = vm.heap.objects[idx].proto
         steps += 1
     }
@@ -651,11 +654,11 @@ priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
         .Array(aid) => {
             if key == "length" { return true }
             if to_array_index(key_val, vm.heap) is .Some(idx) {
-                return vm.heap.array_has_index(aid, idx)
+                if vm.heap.array_has_index(aid, idx) { return true }
             }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) {
-                return vm.heap.has_prop(ep, key)
+                return vm.heap.has_prop(ep, key) || vm.heap.get_prop_meta(ep, key).is_some()
             }
             false
         }
@@ -758,16 +761,21 @@ priv fn string_from_char_code(
     .Str(vm.heap.alloc_str(out))
 }
 
-priv fn string_from_code_point(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
+priv fn string_from_code_point(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
     let out = ""
     for a in args {
-        let n = a.to_number(vm.heap)
+        let n = to_number_vm(mut vm, a, mut dom, has_dom)?
         if !std.f64.is_finite(n) || std.f64.floor(n) != n || n < 0.0 || n > 1_114_111.0 {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid code point"))
         }
         let cp = n.to_u32()
         if cp >= 0xD800 && cp <= 0xDFFF {
-            std.text.push_scalar(mut out, 0xFFFD)
+            std.text.push_scalar(mut out, 0x10F000u32 + (cp - 0xD800u32))
         } else {
             std.text.push_scalar(mut out, cp)
         }
@@ -978,11 +986,35 @@ priv fn construct_weak_map(
 ) -> Value needs { Fetch } fails { ExecError } {
     let wmid = vm.heap.alloc_weak_map()
     if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let items = iterable_to_values(mut vm, args[0], mut dom, has_dom)?
-        for pair in items {
-            let k = get_index(mut vm, pair, .Number(0.0), mut dom, has_dom)?
-            let v = get_index(mut vm, pair, .Number(1.0), mut dom, has_dom)?
-            weak_map_set_entry(mut vm, wmid, k, v)?
+        let adder = get_member(mut vm, .WeakMap(wmid), "set", mut dom, has_dom)?
+        if !is_callable_value(vm, adder) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "WeakMap.prototype.set is not a function"))
+        }
+        let (iter, next_fn) = get_iterator_record(mut vm, args[0], mut dom, has_dom)?
+        loop {
+            tick(mut vm)?
+            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            if !is_js_object_like(step) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+            }
+            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) { break }
+            let pair = get_member(mut vm, step, "value", mut dom, has_dom)?
+            let step_res: Result<(), ExecError> = try {
+                if !is_js_object_like(pair) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator value is not an entry object"))
+                }
+                let k = get_index(mut vm, pair, .Number(0.0), mut dom, has_dom)?
+                let v = get_index(mut vm, pair, .Number(1.0), mut dom, has_dom)?
+                let _ = invoke_value(mut vm, adder, .WeakMap(wmid), [k, v], mut dom, has_dom)?
+            }
+            match move step_res {
+                .Ok(_) => {}
+                .Err(.JsThrow(thrown)) => {
+                    iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                    fail ExecError.JsThrow(thrown)
+                }
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
+            }
         }
     }
     .WeakMap(wmid)
@@ -1053,9 +1085,30 @@ priv fn construct_weak_set(
 ) -> Value needs { Fetch } fails { ExecError } {
     let wsid = vm.heap.alloc_weak_set()
     if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let items = iterable_to_values(mut vm, args[0], mut dom, has_dom)?
-        for item in items {
-            weak_set_add_item(mut vm, wsid, item)?
+        let adder = get_member(mut vm, .WeakSet(wsid), "add", mut dom, has_dom)?
+        if !is_callable_value(vm, adder) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "WeakSet.prototype.add is not a function"))
+        }
+        let (iter, next_fn) = get_iterator_record(mut vm, args[0], mut dom, has_dom)?
+        loop {
+            tick(mut vm)?
+            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            if !is_js_object_like(step) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+            }
+            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) { break }
+            let item = get_member(mut vm, step, "value", mut dom, has_dom)?
+            let step_res: Result<(), ExecError> = try {
+                let _ = invoke_value(mut vm, adder, .WeakSet(wsid), [item], mut dom, has_dom)?
+            }
+            match move step_res {
+                .Ok(_) => {}
+                .Err(.JsThrow(thrown)) => {
+                    iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                    fail ExecError.JsThrow(thrown)
+                }
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
+            }
         }
     }
     .WeakSet(wsid)
@@ -2050,6 +2103,32 @@ priv fn call_ext_native(
                     }
                     return .Some(.Array(vm.heap.alloc_array_with(move items)))
                 }
+                if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                    let el_nid = vixen.dom.NodeId { raw: en.to_u32() }
+                    let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
+                    let names = nnm_exposed_names(mut vm, dom, el_nid)
+                    let items: Vec<Value> = []
+                    for i in 0..attrs.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    for nm in names { items.push(.Str(vm.heap.alloc_str(nm))) }
+                    for k in vm.heap.object_own_prop_names(oid) {
+                        if !k.starts_with("\0") && !names.contains(k) {
+                            items.push(.Str(vm.heap.alloc_str(k)))
+                        }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+                if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                    let pid = vixen.dom.NodeId { raw: pn.to_u32() }
+                    let items: Vec<Value> = []
+                    if pid.index() < dom.nodes.len() {
+                        let cnt = dom.children_ids(pid).len()
+                        for i in 0..cnt { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    }
+                    for k in vm.heap.object_own_prop_names(oid) {
+                        if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
             }
         }
         return .Some(object_get_own_property_names(mut vm, args))
@@ -2067,6 +2146,20 @@ priv fn call_ext_native(
                 }
                 if hc_named_item(vm, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
             }
+            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                let el_nid = vixen.dom.NodeId { raw: en.to_u32() }
+                let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
+                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    if idx < attrs.len() { return .Some(.Bool(true)) }
+                }
+                if nnm_find_named_attr_idx(mut vm, dom, el_nid, k).is_some() { return .Some(.Bool(true)) }
+            }
+            if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    let pid = vixen.dom.NodeId { raw: pn.to_u32() }
+                    if pid.index() < dom.nodes.len() && idx < dom.children_ids(pid).len() { return .Some(.Bool(true)) }
+                }
+            }
         }
         if has_dom && target is .DomDataset(nid) {
             if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
@@ -2079,6 +2172,11 @@ priv fn call_ext_native(
                 return .Some(.Bool(vm.heap.has_prop(ep, k)))
             }
             return .Some(.Bool(false))
+        }
+        if target is .Proxy(pid) {
+            let k_val = prop_key_to_value(mut vm.heap, k)
+            let desc = proxy_get_own_prop_desc(mut vm, pid, k_val, mut dom, has_dom)?
+            return .Some(.Bool(!(desc is .Undefined)))
         }
         let k_val = prop_key_to_value(mut vm.heap, k)
         return .Some(.Bool(object_has_own(mut vm, target, k_val)))
@@ -2107,6 +2205,20 @@ priv fn call_ext_native(
                 }
                 if hc_named_item(vm, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
             }
+            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                let el_nid = vixen.dom.NodeId { raw: en.to_u32() }
+                let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
+                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    if idx < attrs.len() { return .Some(.Bool(true)) }
+                }
+                if nnm_find_named_attr_idx(mut vm, dom, el_nid, k).is_some() { return .Some(.Bool(true)) }
+            }
+            if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    let pid = vixen.dom.NodeId { raw: pn.to_u32() }
+                    if pid.index() < dom.nodes.len() && idx < dom.children_ids(pid).len() { return .Some(.Bool(true)) }
+                }
+            }
         }
         if has_dom && receiver is .DomDataset(nid) {
             if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
@@ -2120,6 +2232,11 @@ priv fn call_ext_native(
             }
             return .Some(.Bool(false))
         }
+        if receiver is .Proxy(pid) {
+            let k_val = prop_key_to_value(mut vm.heap, k)
+            let desc = proxy_get_own_prop_desc(mut vm, pid, k_val, mut dom, has_dom)?
+            return .Some(.Bool(!(desc is .Undefined)))
+        }
         let k_val = prop_key_to_value(mut vm.heap, k)
         return .Some(.Bool(object_has_own(mut vm, receiver, k_val)))
     }
@@ -2127,7 +2244,7 @@ priv fn call_ext_native(
         return .Some(string_from_char_code(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_STRING_FROM_CODE_POINT {
-        return .Some(string_from_code_point(mut vm, args)?)
+        return .Some(string_from_code_point(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_WEAK_MAP_CTOR {
         return .Some(construct_weak_map(mut vm, args, mut dom, has_dom)?)

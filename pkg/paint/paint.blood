@@ -58,6 +58,7 @@ priv struct LayerEntry {
 @derive(Copy, Eq)
 priv struct LineTextStyle {
     color: vixen.style.Rgba
+    font_size: f32
     bold: bool
     monospace: bool
 }
@@ -121,10 +122,18 @@ priv fn resolve_line_style(
     let base_bold = st.font_weight == .Bold || is_bold_tag(tag)
     let overlap_count: u64 = 0
     let single_color = st.color
+    let single_fs = st.font_size
+    let all_same_fs = true
     let all_bold = true
     let all_mono = true
     for r in runs {
         if r.end > start && r.start < end {
+            let eff_fs = if r.font_size > 0.0 { r.font_size } else { st.font_size }
+            if overlap_count == 0 {
+                single_fs = eff_fs
+            } else if eff_fs != single_fs {
+                all_same_fs = false
+            }
             overlap_count += 1
             single_color = r.color
             if !r.bold { all_bold = false }
@@ -132,17 +141,102 @@ priv fn resolve_line_style(
         }
     }
     if overlap_count == 0 {
+        let fallback_fs = if runs.len() == 1 && runs[0].font_size > 0.0 { runs[0].font_size } else { st.font_size }
         return LineTextStyle {
             color: if runs.len() == 1 { runs[0].color } else { st.color }
+            font_size: fallback_fs
             bold: base_bold || all_runs_bold(runs)
             monospace: st.monospace || all_runs_monospace(runs)
         }
     }
     LineTextStyle {
         color: if overlap_count == 1 { single_color } else { st.color }
+        font_size: if all_same_fs { single_fs } else { st.font_size }
         bold: base_bold || all_bold
         monospace: st.monospace || all_mono
     }
+}
+
+priv fn line_has_mixed_font_runs(
+    runs: Vec<vixen.layout.TextRun>,
+    start: u64,
+    end: u64,
+    base_fs: f32,
+    base_bold: bool,
+    base_mono: bool,
+    has_marker: bool,
+) -> bool {
+    if runs.is_empty() || start >= end { return false }
+    let saw_any = has_marker
+    let first_fs: f32 = base_fs
+    let first_bold = base_bold
+    let first_mono = base_mono
+    let cursor = start
+    for r in runs {
+        if r.end <= cursor { continue }
+        if r.start >= end { break }
+        if r.start > cursor {
+            if !saw_any {
+                saw_any = true
+                first_fs = base_fs
+                first_bold = base_bold
+                first_mono = base_mono
+            } else if first_fs != base_fs || first_bold != base_bold || first_mono != base_mono {
+                return true
+            }
+            cursor = std.num.min(r.start, end)
+        }
+        let seg_end = std.num.min(r.end, end)
+        if seg_end > cursor {
+            let eff_fs = if r.font_size > 0.0 { r.font_size } else { base_fs }
+            let eff_bold = base_bold || r.bold
+            let eff_mono = base_mono || r.monospace
+            if !saw_any {
+                saw_any = true
+                first_fs = eff_fs
+                first_bold = eff_bold
+                first_mono = eff_mono
+            } else if first_fs != eff_fs || first_bold != eff_bold || first_mono != eff_mono {
+                return true
+            }
+            cursor = seg_end
+        }
+    }
+    if cursor < end && saw_any {
+        if first_fs != base_fs || first_bold != base_bold || first_mono != base_mono {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_underline(
+    text_rect: vixen.layout.Rect,
+    color: vixen.style.Rgba,
+    font_size: f32,
+    mut ops: Vec<Op>,
+) {
+    let w = nonneg_f32(text_rect.width)
+    if w <= 0.0 || color.a == 0 { return }
+    let h = nonneg_f32(text_rect.height)
+    let fs = nonneg_f32(font_size)
+    let band = if h > 0.0 && fs > 0.0 {
+        f32_min(h, fs)
+    } else if h > 0.0 {
+        h
+    } else {
+        fs
+    }
+    ops.push(.FillRect {
+        rect: vixen.layout.Rect {
+            x: text_rect.x
+            y: text_rect.y + band * 0.92
+            width: w
+            height: 1.0
+        }
+        color
+        radius: 0.0
+    })
 }
 
 priv fn is_svg_tag(tag: str) -> bool {
@@ -533,7 +627,9 @@ priv fn emit_paragraph_text(
     node: vixen.layout.BlockNode,
     text: str,
     runs: Vec<vixen.layout.TextRun>,
+    links: Vec<vixen.layout.InlineLink>,
     list_marker: Option<str>,
+    metrics: vixen.layout.FontMetricsSpec,
     active_clip: Option<vixen.layout.Rect>,
     vp_w: f32,
     mut ops: Vec<Op>,
@@ -543,15 +639,23 @@ priv fn emit_paragraph_text(
     }
     let st = node.style
     let rect = node.rect
-    for ib in node.inline_bg_boxes {
-        if ib.color.a > 0 && ib.rect.width > 0.0 && ib.rect.height > 0.0 && is_visible_in_clip(ib.rect, active_clip, vp_w) {
-            ops.push(.FillRect {
-                rect: ib.rect
-                color: ib.color
-                radius: 0.0
-            })
-        }
+    let base_bold = st.font_weight == .Bold || is_bold_tag(node.tag)
+    let base_mono = st.monospace
+    let base_fs = st.font_size
+    let base_measure = vixen.layout.TextMeasureStyle {
+        font_size: base_fs
+        bold: base_bold
+        monospace: base_mono
     }
+    let marker_prefix_w: f32 = match list_marker {
+        .Some(marker) => if marker.is_empty() {
+            0.0
+        } else {
+            vixen.layout.measure_text_width("$marker ", base_measure, metrics)
+        }
+        .None => 0.0
+    }
+
     if !node.lines.is_empty() {
         let bl = if st.border_left_width > 0.0 { st.border_left_width } else { nonneg_f32(st.border_width) }
         let br = if st.border_right_width > 0.0 { st.border_right_width } else { nonneg_f32(st.border_width) }
@@ -560,83 +664,400 @@ priv fn emit_paragraph_text(
         let content_x = rect.x + pl + bl
         let max_w = nonneg_f32(rect.width - pl - pr - bl - br)
 
+        // 1. Inline background pills behind text (shared glyph-accurate prefix + span width).
+        let has_run_bg = false
+        for run in runs {
+            if run.background is .Some(bg) {
+                if bg.a == 0 { continue }
+                has_run_bg = true
+                for li in 0..node.lines.len() {
+                    let line = node.lines[li]
+                    let s = std.num.min(line.start, text.len())
+                    let e = std.num.min(line.end, text.len())
+                    let ov_start = std.num.max(s, run.start)
+                    let ov_end = std.num.min(e, run.end)
+                    if ov_start < ov_end && text.is_char_boundary(ov_start) && text.is_char_boundary(ov_end) {
+                        let line_x = match st.text_align {
+                            .Left => content_x
+                            .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+                            .Right => content_x + nonneg_f32(max_w - line.width)
+                        }
+                        let lead_w = if li == 0 { marker_prefix_w } else { 0.0 }
+                        let prefix_w = lead_w + vixen.layout.measure_runs_range_width(
+                            text,
+                            runs,
+                            s,
+                            ov_start,
+                            base_measure,
+                            metrics,
+                        )
+                        let seg_w = vixen.layout.measure_runs_range_width(
+                            text,
+                            runs,
+                            ov_start,
+                            ov_end,
+                            base_measure,
+                            metrics,
+                        )
+                        let pill_rect = vixen.layout.Rect {
+                            x: line_x + prefix_w
+                            y: line.y
+                            width: nonneg_f32(seg_w)
+                            height: nonneg_f32(line.height)
+                        }
+                        if pill_rect.width > 0.0 && pill_rect.height > 0.0 && is_visible_in_clip(pill_rect, active_clip, vp_w) {
+                            ops.push(.FillRect {
+                                rect: pill_rect
+                                color: bg
+                                radius: 0.0
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if !has_run_bg {
+            for ib in node.inline_bg_boxes {
+                if ib.color.a > 0 && ib.rect.width > 0.0 && ib.rect.height > 0.0 && is_visible_in_clip(ib.rect, active_clip, vp_w) {
+                    ops.push(.FillRect {
+                        rect: ib.rect
+                        color: ib.color
+                        radius: 0.0
+                    })
+                }
+            }
+        }
+
+        // 2. Per-line (or per-run when mixed bold/mono/font-size) Text ops + strike-through + underlines.
         for i in 0..node.lines.len() {
             let line = node.lines[i]
             let s = std.num.min(line.start, text.len())
             let e = std.num.min(line.end, text.len())
-            let slice = if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
-                let sv: view str = text[s..e]
-                sv.to_owned()
-            } else {
-                ""
-            }
-            let line_text = if i == 0 {
-                match list_marker {
-                    .Some(marker) => if slice.is_empty() { marker.clone() } else { "$marker $slice" }
-                    .None => move slice
-                }
-            } else {
-                move slice
-            }
-            if line_text.is_empty() { continue }
-
             let line_x = match st.text_align {
                 .Left => content_x
                 .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
                 .Right => content_x + nonneg_f32(max_w - line.width)
             }
-            let lstyle = resolve_line_style(st, node.tag, runs, s, e)
-            let line_rect = vixen.layout.Rect {
-                x: line_x
-                y: line.y
-                width: nonneg_f32(line.width)
-                height: nonneg_f32(line.height)
+            let has_marker = i == 0 && marker_prefix_w > 0.0
+            let mixed_runs = line_has_mixed_font_runs(runs, s, e, base_fs, base_bold, base_mono, has_marker)
+
+            if mixed_runs {
+                let cur_x = line_x
+                if has_marker {
+                    if list_marker is .Some(marker) {
+                        let m_text = "$marker "
+                        let m_rect = vixen.layout.Rect {
+                            x: cur_x
+                            y: line.y
+                            width: nonneg_f32(marker_prefix_w)
+                            height: nonneg_f32(line.height)
+                        }
+                        if is_visible_in_clip(m_rect, active_clip, vp_w) {
+                            ops.push(.Text {
+                                rect: m_rect
+                                text: move m_text
+                                color: st.color
+                                font_size: base_fs
+                                bold: base_bold
+                                monospace: base_mono
+                            })
+                            if st.line_through {
+                                emit_strike_through(m_rect, st.color, base_fs, mut ops)
+                            }
+                        }
+                        cur_x += marker_prefix_w
+                    }
+                }
+                let cursor = s
+                for r in runs {
+                    if r.end <= cursor { continue }
+                    if r.start >= e { break }
+                    if r.start > cursor {
+                        let gap_end = std.num.min(r.start, e)
+                        let gap_w = vixen.layout.measure_text_range_width(text, cursor, gap_end, base_measure, metrics)
+                        if gap_end > cursor && text.is_char_boundary(cursor) && text.is_char_boundary(gap_end) {
+                            let gv: view str = text[cursor..gap_end]
+                            let g_text = gv.to_owned()
+                            let g_rect = vixen.layout.Rect {
+                                x: cur_x
+                                y: line.y
+                                width: nonneg_f32(gap_w)
+                                height: nonneg_f32(line.height)
+                            }
+                            if !g_text.is_empty() && is_visible_in_clip(g_rect, active_clip, vp_w) {
+                                ops.push(.Text {
+                                    rect: g_rect
+                                    text: move g_text
+                                    color: st.color
+                                    font_size: base_fs
+                                    bold: base_bold
+                                    monospace: base_mono
+                                })
+                                if st.line_through {
+                                    emit_strike_through(g_rect, st.color, base_fs, mut ops)
+                                }
+                            }
+                        }
+                        cur_x += gap_w
+                        cursor = gap_end
+                    }
+                    let seg_end = std.num.min(r.end, e)
+                    if seg_end > cursor {
+                        let eff_fs = if r.font_size > 0.0 { r.font_size } else { base_fs }
+                        let eff_bold = base_bold || r.bold
+                        let eff_mono = base_mono || r.monospace
+                        let run_measure = vixen.layout.TextMeasureStyle {
+                            font_size: eff_fs
+                            bold: eff_bold
+                            monospace: eff_mono
+                        }
+                        let seg_w = vixen.layout.measure_text_range_width(text, cursor, seg_end, run_measure, metrics)
+                        if text.is_char_boundary(cursor) && text.is_char_boundary(seg_end) {
+                            let sv: view str = text[cursor..seg_end]
+                            let seg_text = sv.to_owned()
+                            let seg_y = if eff_fs < base_fs { line.y + (base_fs - eff_fs) * 0.35 } else { line.y }
+                            let seg_rect = vixen.layout.Rect {
+                                x: cur_x
+                                y: seg_y
+                                width: nonneg_f32(seg_w)
+                                height: nonneg_f32(line.height)
+                            }
+                            if !seg_text.is_empty() && is_visible_in_clip(seg_rect, active_clip, vp_w) {
+                                ops.push(.Text {
+                                    rect: seg_rect
+                                    text: move seg_text
+                                    color: r.color
+                                    font_size: eff_fs
+                                    bold: eff_bold
+                                    monospace: eff_mono
+                                })
+                                if st.line_through {
+                                    emit_strike_through(seg_rect, r.color, eff_fs, mut ops)
+                                }
+                            }
+                        }
+                        cur_x += seg_w
+                        cursor = seg_end
+                    }
+                    if cursor >= e { break }
+                }
+                if cursor < e && text.is_char_boundary(cursor) && text.is_char_boundary(e) {
+                    let tail_w = vixen.layout.measure_text_range_width(text, cursor, e, base_measure, metrics)
+                    let tv: view str = text[cursor..e]
+                    let tail_text = tv.to_owned()
+                    let tail_rect = vixen.layout.Rect {
+                        x: cur_x
+                        y: line.y
+                        width: nonneg_f32(tail_w)
+                        height: nonneg_f32(line.height)
+                    }
+                    if !tail_text.is_empty() && is_visible_in_clip(tail_rect, active_clip, vp_w) {
+                        ops.push(.Text {
+                            rect: tail_rect
+                            text: move tail_text
+                            color: st.color
+                            font_size: base_fs
+                            bold: base_bold
+                            monospace: base_mono
+                        })
+                        if st.line_through {
+                            emit_strike_through(tail_rect, st.color, base_fs, mut ops)
+                        }
+                    }
+                }
+            } else {
+                let slice = if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
+                    let sv: view str = text[s..e]
+                    sv.to_owned()
+                } else {
+                    ""
+                }
+                let line_text = if i == 0 {
+                    match list_marker {
+                        .Some(marker) => if slice.is_empty() { marker.clone() } else { "$marker $slice" }
+                        .None => move slice
+                    }
+                } else {
+                    move slice
+                }
+                if !line_text.is_empty() {
+                    let lstyle = resolve_line_style(st, node.tag, runs, s, e)
+                    let line_y = if lstyle.font_size < base_fs { line.y + (base_fs - lstyle.font_size) * 0.35 } else { line.y }
+                    let line_rect = vixen.layout.Rect {
+                        x: line_x
+                        y: line_y
+                        width: nonneg_f32(line.width)
+                        height: nonneg_f32(line.height)
+                    }
+                    if is_visible_in_clip(line_rect, active_clip, vp_w) {
+                        ops.push(.Text {
+                            rect: line_rect
+                            text: move line_text
+                            color: lstyle.color
+                            font_size: lstyle.font_size
+                            bold: lstyle.bold
+                            monospace: lstyle.monospace
+                        })
+                        if st.line_through {
+                            emit_strike_through(line_rect, lstyle.color, lstyle.font_size, mut ops)
+                        }
+                    }
+                }
             }
-            if !is_visible_in_clip(line_rect, active_clip, vp_w) { continue }
-            ops.push(.Text {
-                rect: line_rect
-                text: move line_text
-                color: lstyle.color
-                font_size: st.font_size
-                bold: lstyle.bold
-                monospace: lstyle.monospace
-            })
-            if st.line_through {
-                emit_strike_through(line_rect, lstyle.color, st.font_size, mut ops)
-            }
-        }
-    } else if !(st.overflow != .Visible && rect.width <= 2.0 && rect.height <= 2.0) {
-        let display_text = match list_marker {
-            .Some(marker) => "$marker $text"
-            .None => text.clone()
-        }
-        if !display_text.is_empty() {
-            let bold = st.font_weight == .Bold || is_bold_tag(node.tag) || all_runs_bold(runs)
-            let monospace = st.monospace || all_runs_monospace(runs)
-            let color = if runs.len() == 1 { runs[0].color } else { st.color }
-            let text_rect = inset_rect(rect, st.padding)
-            if is_visible_in_clip(text_rect, active_clip, vp_w) {
-                ops.push(.Text {
-                    rect: text_rect
-                    text: move display_text
-                    color
-                    font_size: st.font_size
-                    bold
-                    monospace
-                })
-                if st.line_through {
-                    emit_strike_through(text_rect, color, st.font_size, mut ops)
+
+            // Emit inline underlines using the exact shared run measurement.
+            let lead_w = if i == 0 { marker_prefix_w } else { 0.0 }
+            if !runs.is_empty() {
+                for r in runs {
+                    if !r.underline { continue }
+                    let ov_start = std.num.max(s, r.start)
+                    let ov_end = std.num.min(e, r.end)
+                    if ov_start < ov_end && text.is_char_boundary(ov_start) && text.is_char_boundary(ov_end) {
+                        let eff_fs = if r.font_size > 0.0 { r.font_size } else { base_fs }
+                        let prefix_w = lead_w + vixen.layout.measure_runs_range_width(
+                            text,
+                            runs,
+                            s,
+                            ov_start,
+                            base_measure,
+                            metrics,
+                        )
+                        let seg_w = vixen.layout.measure_runs_range_width(
+                            text,
+                            runs,
+                            ov_start,
+                            ov_end,
+                            base_measure,
+                            metrics,
+                        )
+                        let ul_y = if eff_fs < base_fs { line.y + (base_fs - eff_fs) * 0.35 } else { line.y }
+                        let ul_rect = vixen.layout.Rect {
+                            x: line_x + prefix_w
+                            y: ul_y
+                            width: nonneg_f32(seg_w)
+                            height: nonneg_f32(line.height)
+                        }
+                        if is_visible_in_clip(ul_rect, active_clip, vp_w) {
+                            emit_underline(ul_rect, r.color, eff_fs, mut ops)
+                        }
+                    }
+                }
+            } else if st.underline {
+                let ul_rect = vixen.layout.Rect {
+                    x: line_x
+                    y: line.y
+                    width: nonneg_f32(line.width)
+                    height: nonneg_f32(line.height)
+                }
+                if is_visible_in_clip(ul_rect, active_clip, vp_w) {
+                    emit_underline(ul_rect, st.color, base_fs, mut ops)
                 }
             }
         }
-    }
 
-    for lb in node.link_boxes {
-        if is_visible_in_clip(lb.rect, active_clip, vp_w) {
-            ops.push(.LinkOverlay {
-                rect: lb.rect
-                href: lb.href.clone()
-            })
+        // 3. LinkOverlay hit rectangles computed with the exact shared run measurement.
+        if !links.is_empty() {
+            for link in links {
+                for li in 0..node.lines.len() {
+                    let line = node.lines[li]
+                    let s = std.num.min(line.start, text.len())
+                    let e = std.num.min(line.end, text.len())
+                    let ov_start = std.num.max(s, link.start)
+                    let ov_end = std.num.min(e, link.end)
+                    if ov_start < ov_end && text.is_char_boundary(ov_start) && text.is_char_boundary(ov_end) {
+                        let line_x = match st.text_align {
+                            .Left => content_x
+                            .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+                            .Right => content_x + nonneg_f32(max_w - line.width)
+                        }
+                        let lead_w = if li == 0 { marker_prefix_w } else { 0.0 }
+                        let prefix_w = lead_w + vixen.layout.measure_runs_range_width(
+                            text,
+                            runs,
+                            s,
+                            ov_start,
+                            base_measure,
+                            metrics,
+                        )
+                        let seg_w = vixen.layout.measure_runs_range_width(
+                            text,
+                            runs,
+                            ov_start,
+                            ov_end,
+                            base_measure,
+                            metrics,
+                        )
+                        let link_rect = vixen.layout.Rect {
+                            x: line_x + prefix_w
+                            y: line.y
+                            width: nonneg_f32(seg_w)
+                            height: nonneg_f32(line.height)
+                        }
+                        if link_rect.width > 0.0 && is_visible_in_clip(link_rect, active_clip, vp_w) {
+                            ops.push(.LinkOverlay {
+                                rect: link_rect
+                                href: link.href.clone()
+                            })
+                        }
+                    }
+                }
+            }
+        } else {
+            for lb in node.link_boxes {
+                if is_visible_in_clip(lb.rect, active_clip, vp_w) {
+                    ops.push(.LinkOverlay {
+                        rect: lb.rect
+                        href: lb.href.clone()
+                    })
+                }
+            }
+        }
+    } else {
+        for ib in node.inline_bg_boxes {
+            if ib.color.a > 0 && ib.rect.width > 0.0 && ib.rect.height > 0.0 && is_visible_in_clip(ib.rect, active_clip, vp_w) {
+                ops.push(.FillRect {
+                    rect: ib.rect
+                    color: ib.color
+                    radius: 0.0
+                })
+            }
+        }
+        if !(st.overflow != .Visible && rect.width <= 2.0 && rect.height <= 2.0) {
+            let display_text = match list_marker {
+                .Some(marker) => "$marker $text"
+                .None => text.clone()
+            }
+            if !display_text.is_empty() {
+                let bold = base_bold || all_runs_bold(runs)
+                let monospace = base_mono || all_runs_monospace(runs)
+                let color = if runs.len() == 1 { runs[0].color } else { st.color }
+                let eff_fs = if runs.len() == 1 && runs[0].font_size > 0.0 { runs[0].font_size } else { base_fs }
+                let text_rect = inset_rect(rect, st.padding)
+                if is_visible_in_clip(text_rect, active_clip, vp_w) {
+                    ops.push(.Text {
+                        rect: text_rect
+                        text: move display_text
+                        color
+                        font_size: eff_fs
+                        bold
+                        monospace
+                    })
+                    if st.line_through {
+                        emit_strike_through(text_rect, color, eff_fs, mut ops)
+                    }
+                    if st.underline {
+                        emit_underline(text_rect, color, eff_fs, mut ops)
+                    }
+                }
+            }
+        }
+        for lb in node.link_boxes {
+            if is_visible_in_clip(lb.rect, active_clip, vp_w) {
+                ops.push(.LinkOverlay {
+                    rect: lb.rect
+                    href: lb.href.clone()
+                })
+            }
         }
     }
 }
@@ -828,7 +1249,7 @@ priv fn emit_block(
                     emit_hit_region(node, rect, mut ops)
                 }
             }
-            .Paragraph { text, runs, list_marker, .. } => {
+            .Paragraph { text, runs, links, list_marker } => {
                 let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
                 let para_content_h = if scroll_overflow && rect.height > 2.0 {
                     paragraph_content_height(node, rect, st)
@@ -873,7 +1294,7 @@ priv fn emit_block(
                     } else {
                         active_clip
                     }
-                    emit_paragraph_text(node, text, runs, list_marker, next_clip, vp_w, mut ops)
+                    emit_paragraph_text(node, text, runs, links, list_marker, doc.font_metrics, next_clip, vp_w, mut ops)
                     if is_scrollable {
                         ops.push(.PopScroll)
                     } else if clipped {

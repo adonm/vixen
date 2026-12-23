@@ -133,6 +133,7 @@ test "decode_body supports identity, gzip, and brotli" {
 test "handle_net_req follows cookie-aware redirects, caches plain GETs, and handles POST/PUT/DELETE and FetchBytes" {
     provide {
         std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         // Route 1: /login redirects 302 -> /dashboard while setting a session cookie
@@ -361,6 +362,7 @@ test "handle_net_req follows cookie-aware redirects, caches plain GETs, and hand
 test "redirect security strips cross-origin auth, blocks https downgrade, and enforces hop limit" {
     provide {
         std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         // Cross-origin 302 from origin-a.test -> origin-b.test must strip Authorization header
@@ -454,5 +456,782 @@ test "redirect security strips cross-origin auth, blocks https downgrade, and en
             mut svc,
         )
         assert bad_scheme is .TextResult { ok: false, .. }
+    }
+}
+
+priv fn open_test_tempdir(prefix: str) -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = if !std.os.windows() && (std.sys.Fs.exists("/tmp") ?? false) {
+        "/tmp"
+    } else {
+        std.sys.Fs.resolve(".")?
+    }
+    std.r#test.TempDir.new_in(base, prefix)?
+}
+
+test "build_http_request and handle_net_req support full HTTP methods, headers, safe Origin, and body Content-Type rules" {
+    // 1. Direct build_http_request assertions for Content-Type defaults, preservation, and unsafe Origin rejection
+    let form_req = build_http_request(
+        "https://api.test/submit",
+        .Post,
+        [
+            vixen.ipc.KeyValue { key: "X-Custom", value: "v1" }
+            vixen.ipc.KeyValue { key: "Host", value: "spoofed.evil" }
+            vixen.ipc.KeyValue { key: "User-Agent", value: "spoofed" }
+            vixen.ipc.KeyValue { key: "Content-Length", value: "999" }
+            vixen.ipc.KeyValue { key: "Connection", value: "close" }
+            vixen.ipc.KeyValue { key: "Transfer-Encoding", value: "chunked" }
+        ],
+        "user=ada&lang=blood",
+        "https://app.test:8443/some/path?q=1",
+        true,
+        .Some("sid=1"),
+        MAX_RESPONSE_BYTES,
+    )
+    assert form_req.method == .Post
+    assert form_req.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    assert form_req.headers.get("origin") == .Some("https://app.test:8443")
+    assert form_req.headers.get("x-custom") == .Some("v1")
+    assert form_req.headers.get("cookie") == .Some("sid=1")
+    assert form_req.headers.get("host").is_none()
+    assert form_req.headers.get("user-agent").is_none()
+    assert form_req.headers.get("content-length").is_none()
+    assert form_req.headers.get("connection").is_none()
+    assert form_req.headers.get("transfer-encoding").is_none()
+    assert form_req.body == http.ClientBody.Text { data: "user=ada&lang=blood" }
+
+    // Explicit Content-Type is preserved; unsafe Origin values are rejected
+    let json_req = build_http_request(
+        "https://api.test/items/1",
+        .Patch,
+        [
+            vixen.ipc.KeyValue { key: "content-type", value: "application/merge-patch+json" }
+            vixen.ipc.KeyValue { key: "Origin", value: "file:///etc/passwd" }
+        ],
+        "{\"title\":\"café\"}",
+        "javascript:alert(1)",
+        true,
+        .None,
+        MAX_RESPONSE_BYTES,
+    )
+    assert json_req.method == .Patch
+    assert json_req.headers.get("content-type") == .Some("application/merge-patch+json")
+    assert json_req.headers.get("origin").is_none()
+    assert json_req.body == http.ClientBody.Text { data: "{\"title\":\"café\"}" }
+
+    let cred_origin_req = build_http_request(
+        "https://api.test/items",
+        .Post,
+        [],
+        "k=v",
+        "https://user:pass@app.test",
+        false,
+        .None,
+        MAX_RESPONSE_BYTES,
+    )
+    assert cred_origin_req.headers.get("origin").is_none()
+
+    let crlf_origin_req = build_http_request(
+        "https://api.test/items",
+        .Post,
+        [],
+        "k=v",
+        "https://app.test\r\nX-Injected: 1",
+        false,
+        .None,
+        MAX_RESPONSE_BYTES,
+    )
+    assert crlf_origin_req.headers.get("origin").is_none()
+
+    // HEAD ignores body and does not attach Content-Type or Origin
+    let head_req = build_http_request(
+        "https://api.test/items",
+        .Head,
+        [],
+        "ignored",
+        "https://app.test",
+        true,
+        .None,
+        MAX_RESPONSE_BYTES,
+    )
+    assert head_req.method == .Head
+    assert head_req.body == http.ClientBody.Empty
+    assert head_req.headers.get("content-type").is_none()
+    assert head_req.headers.get("origin").is_none()
+
+    // 2. End-to-end execution for HEAD (with gzip Content-Encoding & empty body), PATCH, OPTIONS, POST, PUT, DELETE
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let head_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut head_hdrs, "Content-Type", "text/html")
+        stub_set_header(mut head_hdrs, "Content-Encoding", "gzip")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Head)
+            matcher: .Exact { path: "/doc" }
+            reply: .Ok { status: 200u16, headers: head_hdrs, body: [] }
+        })
+        http.ClientStubCtrl.on_patch("/items/1", 200u16, "{\"patched\":true}")
+        http.ClientStubCtrl.on_post("/form", 200u16, "form-ok")
+        http.ClientStubCtrl.on_put("/items/1", 200u16, "{\"put\":true}")
+        http.ClientStubCtrl.on_delete("/items/1", 200u16, "{\"deleted\":true}")
+        let opt_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut opt_hdrs, "Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Options)
+            matcher: .Exact { path: "/items/1" }
+            reply: .Ok { status: 204u16, headers: opt_hdrs, body: [] }
+        })
+
+        let svc_res = try NetService.new(16)
+        assert svc_res.is_ok()
+        let svc = svc_res.ok() ?? return
+
+        let head_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 1
+                url: "https://api.test/doc"
+                method: "HEAD"
+                headers: []
+                body: ""
+                origin: "https://api.test"
+            },
+            mut svc,
+        )
+        assert head_resp == vixen.ipc.NetResp.TextResult {
+            id: 1
+            ok: true
+            status: 200u16
+            final_url: "https://api.test/doc"
+            content_type: "text/html"
+            body: ""
+            error: ""
+        }
+
+        let patch_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://api.test/items/1"
+                method: "PATCH"
+                headers: [vixen.ipc.KeyValue { key: "X-If-Match", value: "v3" }]
+                body: "status=done"
+                origin: "https://api.test"
+            },
+            mut svc,
+        )
+        assert patch_resp is .TextResult { ok: true, status: 200u16, body: "{\"patched\":true}", .. }
+
+        let opt_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 3
+                url: "https://api.test/items/1"
+                method: "OPTIONS"
+                headers: [vixen.ipc.KeyValue { key: "Access-Control-Request-Method", value: "PATCH" }]
+                body: ""
+                origin: "https://client.test"
+            },
+            mut svc,
+        )
+        assert opt_resp is .TextResult { ok: true, status: 204u16, body: "", .. }
+
+        let post_form = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 4
+                url: "https://api.test/form"
+                method: "POST"
+                headers: []
+                body: "a=1&b=2"
+                origin: "https://api.test"
+            },
+            mut svc,
+        )
+        assert post_form is .TextResult { ok: true, status: 200u16, body: "form-ok", .. }
+
+        let put_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 5
+                url: "https://api.test/items/1"
+                method: "PUT"
+                headers: [vixen.ipc.KeyValue { key: "Content-Type", value: "application/json" }]
+                body: "{\"v\":2}"
+                origin: "https://api.test"
+            },
+            mut svc,
+        )
+        assert put_resp is .TextResult { ok: true, status: 200u16, body: "{\"put\":true}", .. }
+
+        let del_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 6
+                url: "https://api.test/items/1"
+                method: "DELETE"
+                headers: []
+                body: ""
+                origin: "https://api.test"
+            },
+            mut svc,
+        )
+        assert del_resp is .TextResult { ok: true, status: 200u16, body: "{\"deleted\":true}", .. }
+
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 6
+        assert seen[0].method == .Head
+        assert seen[0].body == http.ClientBody.Empty
+        assert seen[1].method == .Patch
+        assert seen[1].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+        assert seen[1].headers.get("x-if-match") == .Some("v3")
+        assert seen[1].body == http.ClientBody.Text { data: "status=done" }
+        assert seen[2].method == .Options
+        assert seen[2].headers.get("origin") == .Some("https://client.test")
+        assert seen[2].headers.get("access-control-request-method") == .Some("PATCH")
+        assert seen[3].method == .Post
+        assert seen[3].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+        assert seen[3].body == http.ClientBody.Text { data: "a=1&b=2" }
+        assert seen[4].method == .Put
+        assert seen[4].headers.get("content-type") == .Some("application/json")
+        assert seen[4].body == http.ClientBody.Text { data: "{\"v\":2}" }
+        assert seen[5].method == .Delete
+        assert seen[5].body == http.ClientBody.Empty
+        assert seen[5].headers.get("content-type").is_none()
+    }
+}
+
+test "non-GET requests bypass LRU cache and successful POST/PUT/PATCH/DELETE invalidate cached GET entries" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_get("/item", 200u16, "v1")
+        http.ClientStubCtrl.on_head("/item", 200u16)
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Options)
+            matcher: .Exact { path: "/item" }
+            reply: .Ok { status: 204u16, headers: http.ClientHeaders.new(), body: [] }
+        })
+        http.ClientStubCtrl.on_post("/item", 200u16, "posted")
+        http.ClientStubCtrl.on_put("/item", 200u16, "put-ok")
+        http.ClientStubCtrl.on_patch("/item", 200u16, "patched")
+        http.ClientStubCtrl.on_delete("/item", 204u16, "")
+        http.ClientStubCtrl.on_get("/fail-post", 200u16, "stable")
+        http.ClientStubCtrl.on_post("/fail-post", 500u16, "boom")
+
+        let svc_res = try NetService.new(16)
+        assert svc_res.is_ok()
+        let svc = svc_res.ok() ?? return
+
+        // 1. Prime GET cache and confirm 2nd GET is a cache hit
+        let g1 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 1, url: "https://cache.test/item", method: "GET", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        let g2 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 2, url: "https://cache.test/item", method: "GET", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        assert g1 is .TextResult { ok: true, body: "v1", .. }
+        assert g2 is .TextResult { ok: true, body: "v1", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // 2. HEAD and OPTIONS bypass cache without invalidating cached GET entry
+        let h1 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 3, url: "https://cache.test/item", method: "HEAD", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        let o1 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 4, url: "https://cache.test/item", method: "OPTIONS", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        assert h1 is .TextResult { ok: true, status: 200u16, .. }
+        assert o1 is .TextResult { ok: true, status: 204u16, .. }
+        assert http.ClientStubCtrl.request_count() == 3
+
+        let g3 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 5, url: "https://cache.test/item", method: "GET", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        assert g3 is .TextResult { ok: true, body: "v1", .. }
+        assert http.ClientStubCtrl.request_count() == 3
+
+        // 3. Each successful mutation (POST, PUT, PATCH, DELETE) bypasses and invalidates the GET cache entry
+        let methods: Vec<str> = ["POST", "PUT", "PATCH", "DELETE"]
+        let expected_count: u64 = 3
+        for m in methods {
+            let mut_resp = handle_net_req(
+                vixen.ipc.NetReq.FetchText {
+                    id: 10
+                    url: "https://cache.test/item"
+                    method: m.clone()
+                    headers: []
+                    body: "x=1"
+                    origin: "https://cache.test"
+                },
+                mut svc,
+            )
+            assert mut_resp is .TextResult { ok: true, .. }
+            expected_count += 1
+            assert http.ClientStubCtrl.request_count() == expected_count
+
+            // Next GET must miss cache and hit upstream (re-populating cache for the next iteration)
+            let fresh_get = handle_net_req(
+                vixen.ipc.NetReq.FetchText {
+                    id: 11
+                    url: "https://cache.test/item"
+                    method: "GET"
+                    headers: []
+                    body: ""
+                    origin: ""
+                },
+                mut svc,
+            )
+            assert fresh_get is .TextResult { ok: true, body: "v1", .. }
+            expected_count += 1
+            assert http.ClientStubCtrl.request_count() == expected_count
+        }
+
+        // 4. Failed mutation (HTTP 500) must NOT invalidate cached GET entry
+        let fg1 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 20, url: "https://cache.test/fail-post", method: "GET", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        assert fg1 is .TextResult { ok: true, body: "stable", .. }
+        let before_fail = http.ClientStubCtrl.request_count()
+
+        let fail_post = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 21, url: "https://cache.test/fail-post", method: "POST", headers: [], body: "bad=1", origin: "" },
+            mut svc,
+        )
+        assert fail_post is .TextResult { ok: true, status: 500u16, .. }
+        assert http.ClientStubCtrl.request_count() == before_fail + 1
+
+        let fg2 = handle_net_req(
+            vixen.ipc.NetReq.FetchText { id: 22, url: "https://cache.test/fail-post", method: "GET", headers: [], body: "", origin: "" },
+            mut svc,
+        )
+        assert fg2 is .TextResult { ok: true, body: "stable", .. }
+        assert http.ClientStubCtrl.request_count() == before_fail + 1
+    }
+}
+
+test "RFC 9110 redirects handle 301/302/303/307/308 method transitions, cross-origin stripping, and per-hop Set-Cookie" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 303: POST -> GET (drop body & Content-Type), PUT -> GET, HEAD -> HEAD
+        let h303 = http.ClientHeaders.new()
+        stub_set_header(mut h303, "Location", "/after-303")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .None
+            matcher: .Exact { path: "/r303" }
+            reply: .Ok { status: 303u16, headers: h303, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/after-303", 200u16, "landed-303-get")
+        http.ClientStubCtrl.on_head("/after-303", 200u16)
+
+        // 301 & 302: POST -> GET (drop body), PUT -> preserves PUT + body
+        let h301 = http.ClientHeaders.new()
+        stub_set_header(mut h301, "Location", "/after-301")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .None
+            matcher: .Exact { path: "/r301" }
+            reply: .Ok { status: 301u16, headers: h301, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/after-301", 200u16, "landed-301-get")
+        http.ClientStubCtrl.on_put("/after-301", 200u16, "landed-301-put")
+
+        // 307 & 308: strictly preserve method, body, and Content-Type
+        let h307 = http.ClientHeaders.new()
+        stub_set_header(mut h307, "Location", "/after-307")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/r307" }
+            reply: .Ok { status: 307u16, headers: h307, body: [] }
+        })
+        http.ClientStubCtrl.on_post("/after-307", 200u16, "preserved-307")
+
+        let h308 = http.ClientHeaders.new()
+        stub_set_header(mut h308, "Location", "/after-308")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Patch)
+            matcher: .Exact { path: "/r308" }
+            reply: .Ok { status: 308u16, headers: h308, body: [] }
+        })
+        http.ClientStubCtrl.on_patch("/after-308", 200u16, "preserved-308")
+
+        // Cross-origin 307: preserves POST+body, strips Authorization/Cookie/Origin, captures Set-Cookie on both hops
+        let x307 = http.ClientHeaders.new()
+        stub_set_header(mut x307, "Location", "https://origin-b.test/xtarget")
+        stub_set_header(mut x307, "Set-Cookie", "hop_a=alpha; Path=/")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/x307" }
+            reply: .Ok { status: 307u16, headers: x307, body: [] }
+        })
+        let xtarget_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut xtarget_hdrs, "Set-Cookie", "hop_b=beta; Path=/")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/xtarget" }
+            reply: .Ok { status: 200u16, headers: xtarget_hdrs, body: std.bytes.of_str("xorigin-ok") }
+        })
+
+        // HTTPS -> HTTP downgrade on 307 must be blocked
+        let down307 = http.ClientHeaders.new()
+        stub_set_header(mut down307, "Location", "http://plain.test/drop")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/down307" }
+            reply: .Ok { status: 307u16, headers: down307, body: [] }
+        })
+
+        let svc_res = try NetService.new(16)
+        assert svc_res.is_ok()
+        let svc = svc_res.ok() ?? return
+
+        // 1. 303 switches POST -> GET and drops body + Content-Type
+        let r_post_303 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 1
+                url: "https://app.test/r303"
+                method: "POST"
+                headers: [vixen.ipc.KeyValue { key: "Content-Type", value: "application/json" }]
+                body: "{\"drop\":true}"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert r_post_303 is .TextResult { ok: true, status: 200u16, body: "landed-303-get", .. }
+        let reqs_303 = http.ClientStubCtrl.requests()
+        assert reqs_303.len() == 2
+        assert reqs_303[0].method == .Post
+        assert reqs_303[0].body == http.ClientBody.Text { data: "{\"drop\":true}" }
+        assert reqs_303[1].method == .Get
+        assert reqs_303[1].body == http.ClientBody.Empty
+        assert reqs_303[1].headers.get("content-type").is_none()
+
+        // 2. 303 switches PUT -> GET (drops body), while HEAD stays HEAD
+        http.ClientStubCtrl.clear_requests()
+        let r_put_303 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://app.test/r303"
+                method: "PUT"
+                headers: []
+                body: "put-body"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert r_put_303 is .TextResult { ok: true, body: "landed-303-get", .. }
+        let reqs_put_303 = http.ClientStubCtrl.requests()
+        assert reqs_put_303[1].method == .Get
+        assert reqs_put_303[1].body == http.ClientBody.Empty
+
+        http.ClientStubCtrl.clear_requests()
+        let r_head_303 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 3
+                url: "https://app.test/r303"
+                method: "HEAD"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert r_head_303 is .TextResult { ok: true, status: 200u16, .. }
+        assert http.ClientStubCtrl.requests()[1].method == .Head
+
+        // 3. 301 switches POST -> GET, preserves PUT + body
+        http.ClientStubCtrl.clear_requests()
+        let r_post_301 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 4
+                url: "https://app.test/r301"
+                method: "POST"
+                headers: []
+                body: "gone=1"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert r_post_301 is .TextResult { ok: true, body: "landed-301-get", .. }
+        assert http.ClientStubCtrl.requests()[1].method == .Get
+        assert http.ClientStubCtrl.requests()[1].body == http.ClientBody.Empty
+
+        http.ClientStubCtrl.clear_requests()
+        let r_put_301 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 5
+                url: "https://app.test/r301"
+                method: "PUT"
+                headers: [vixen.ipc.KeyValue { key: "Content-Type", value: "text/plain" }]
+                body: "still-here"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert r_put_301 is .TextResult { ok: true, body: "landed-301-put", .. }
+        let reqs_put_301 = http.ClientStubCtrl.requests()
+        assert reqs_put_301[1].method == .Put
+        assert reqs_put_301[1].body == http.ClientBody.Text { data: "still-here" }
+        assert reqs_put_301[1].headers.get("content-type") == .Some("text/plain")
+
+        // 4. 307 strictly preserves POST + body + Content-Type
+        http.ClientStubCtrl.clear_requests()
+        let r_307 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 6
+                url: "https://app.test/r307"
+                method: "POST"
+                headers: [vixen.ipc.KeyValue { key: "Content-Type", value: "application/json" }]
+                body: "{\"keep\":307}"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert r_307 is .TextResult { ok: true, status: 200u16, body: "preserved-307", .. }
+        let reqs_307 = http.ClientStubCtrl.requests()
+        assert reqs_307.len() == 2
+        assert reqs_307[1].method == .Post
+        assert reqs_307[1].body == http.ClientBody.Text { data: "{\"keep\":307}" }
+        assert reqs_307[1].headers.get("content-type") == .Some("application/json")
+
+        // 5. 308 strictly preserves PATCH + body + Content-Type
+        http.ClientStubCtrl.clear_requests()
+        let r_308 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 7
+                url: "https://app.test/r308"
+                method: "PATCH"
+                headers: [vixen.ipc.KeyValue { key: "Content-Type", value: "application/merge-patch+json" }]
+                body: "{\"keep\":308}"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert r_308 is .TextResult { ok: true, status: 200u16, body: "preserved-308", .. }
+        let reqs_308 = http.ClientStubCtrl.requests()
+        assert reqs_308.len() == 2
+        assert reqs_308[1].method == .Patch
+        assert reqs_308[1].body == http.ClientBody.Text { data: "{\"keep\":308}" }
+        assert reqs_308[1].headers.get("content-type") == .Some("application/merge-patch+json")
+
+        // 6. Cross-origin 307 strips Authorization/Cookie/Origin, keeps POST+body+X-Trace, captures per-hop Set-Cookie
+        http.ClientStubCtrl.clear_requests()
+        let r_x307 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 8
+                url: "https://origin-a.test/x307"
+                method: "POST"
+                headers: [
+                    vixen.ipc.KeyValue { key: "Authorization", value: "Bearer secret" }
+                    vixen.ipc.KeyValue { key: "Cookie", value: "manual=leak" }
+                    vixen.ipc.KeyValue { key: "X-Trace", value: "trace-9" }
+                ]
+                body: "payload=ok"
+                origin: "https://origin-a.test"
+            },
+            mut svc,
+        )
+        assert r_x307 is .TextResult { ok: true, status: 200u16, body: "xorigin-ok", .. }
+        let xreqs = http.ClientStubCtrl.requests()
+        assert xreqs.len() == 2
+        assert xreqs[0].headers.get("authorization") == .Some("Bearer secret")
+        assert xreqs[0].headers.get("cookie") == .Some("manual=leak")
+        assert xreqs[0].headers.get("origin") == .Some("https://origin-a.test")
+        assert xreqs[1].method == .Post
+        assert xreqs[1].body == http.ClientBody.Text { data: "payload=ok" }
+        assert xreqs[1].headers.get("x-trace") == .Some("trace-9")
+        assert xreqs[1].headers.get("authorization").is_none()
+        assert xreqs[1].headers.get("cookie").is_none()
+        assert xreqs[1].headers.get("origin").is_none()
+
+        assert handle_net_req(
+            vixen.ipc.NetReq.GetCookieHeader { id: 9, url: "https://origin-a.test/check" },
+            mut svc,
+        ) == vixen.ipc.NetResp.CookieHeader { id: 9, header: "hop_a=alpha" }
+        assert handle_net_req(
+            vixen.ipc.NetReq.GetCookieHeader { id: 10, url: "https://origin-b.test/check" },
+            mut svc,
+        ) == vixen.ipc.NetResp.CookieHeader { id: 10, header: "hop_b=beta" }
+
+        // 7. HTTPS -> HTTP downgrade rejected on 307
+        let r_down = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 11
+                url: "https://secure.test/down307"
+                method: "POST"
+                headers: []
+                body: "secret=1"
+                origin: "https://secure.test"
+            },
+            mut svc,
+        )
+        assert r_down is .TextResult { ok: false, .. }
+    }
+}
+
+test "persistent CookieJar round-trips across NetService and BrowserDb reopen in TempDir" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = open_test_tempdir("vixen-net-cookies")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = tmp.join("profile/cookies.db")?
+
+        // Configure stub routes: /login (302 + Set-Cookie) -> /app/home (200 + Set-Cookie)
+        let hop1_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut hop1_hdrs, "Location", "/app/home")
+        stub_set_header(mut hop1_hdrs, "Set-Cookie", "sid=persist99; Path=/; Secure; HttpOnly; SameSite=Strict")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/login" }
+            reply: .Ok { status: 303u16, headers: hop1_hdrs, body: [] }
+        })
+
+        let hop2_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut hop2_hdrs, "Set-Cookie", "prefs=compact; Path=/app; Max-Age=3600")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/app/home" }
+            reply: .Ok { status: 200u16, headers: hop2_hdrs, body: std.bytes.of_str("home") }
+        })
+
+        let del_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut del_hdrs, "Set-Cookie", "prefs=; Path=/app; Max-Age=0")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/app/clear-prefs" }
+            reply: .Ok { status: 200u16, headers: del_hdrs, body: std.bytes.of_str("cleared") }
+        })
+
+        // Session 1: open with NetService.with_db_path, store via NetReq.SetCookie + redirect Set-Cookie
+        {
+            let svc1 = NetService.with_db_path(db_path)?
+            assert svc1.db_path == .Some(db_path.clone())
+
+            let ack = handle_net_req(
+                vixen.ipc.NetReq.SetCookie {
+                    id: 1
+                    url: "https://shop.test/"
+                    set_cookie: "theme=dark; Path=/; Max-Age=7200"
+                },
+                mut svc1,
+            )
+            assert ack == vixen.ipc.NetResp.Ack { id: 1, ok: true }
+            assert svc1.last_db_error.is_empty()
+
+            let login = handle_net_req(
+                vixen.ipc.NetReq.FetchText {
+                    id: 2
+                    url: "https://shop.test/login"
+                    method: "POST"
+                    headers: []
+                    body: "user=ada"
+                    origin: "https://shop.test"
+                },
+                mut svc1,
+            )
+            assert login is .TextResult { ok: true, status: 200u16, body: "home", .. }
+            assert svc1.last_db_error.is_empty()
+
+            let ck = handle_net_req(
+                vixen.ipc.NetReq.GetCookieHeader { id: 3, url: "https://shop.test/app/settings" },
+                mut svc1,
+            )
+            assert ck == vixen.ipc.NetResp.CookieHeader {
+                id: 3
+                header: "prefs=compact; theme=dark; sid=persist99"
+            }
+        }
+
+        // Verify raw SQLite BrowserDb directly on disk
+        {
+            let db = vixen.storage.BrowserDb.open_file(db_path)?
+            defer vixen.storage.BrowserDb.close(move db)
+            let rows = db.load_cookies()?
+            assert rows.len() == 3
+            assert rows[0].name == "sid"
+            assert rows[0].value == "persist99"
+            assert rows[0].secure
+            assert rows[0].http_only
+            assert rows[0].same_site == "Strict"
+            assert rows[1].name == "theme"
+            assert rows[1].value == "dark"
+            assert rows[2].name == "prefs"
+            assert rows[2].path == "/app"
+        }
+
+        // Session 2: reopen via NetService.with_cache_and_db, verify cookies sent, update + delete
+        {
+            let svc2 = NetService.with_cache_and_db(16, db_path)?
+            assert svc2.db_path == .Some(db_path.clone())
+
+            http.ClientStubCtrl.clear_requests()
+            let revisit = handle_net_req(
+                vixen.ipc.NetReq.FetchText {
+                    id: 4
+                    url: "https://shop.test/app/home"
+                    method: "GET"
+                    headers: []
+                    body: ""
+                    origin: ""
+                },
+                mut svc2,
+            )
+            assert revisit is .TextResult { ok: true, body: "home", .. }
+            let seen = http.ClientStubCtrl.requests()
+            assert seen.len() == 1
+            assert seen[0].headers.get("cookie") == .Some("prefs=compact; sid=persist99; theme=dark")
+
+            // Update theme=light via NetReq.SetCookie and delete prefs via Set-Cookie Max-Age=0
+            let upd = handle_net_req(
+                vixen.ipc.NetReq.SetCookie {
+                    id: 5
+                    url: "https://shop.test/"
+                    set_cookie: "theme=light; Path=/; Max-Age=7200"
+                },
+                mut svc2,
+            )
+            assert upd == vixen.ipc.NetResp.Ack { id: 5, ok: true }
+            let cleared = handle_net_req(
+                vixen.ipc.NetReq.FetchText {
+                    id: 6
+                    url: "https://shop.test/app/clear-prefs"
+                    method: "POST"
+                    headers: []
+                    body: ""
+                    origin: "https://shop.test"
+                },
+                mut svc2,
+            )
+            assert cleared is .TextResult { ok: true, body: "cleared", .. }
+            assert svc2.last_db_error.is_empty()
+        }
+
+        // Session 3: reopen with NetService.with_db_path and confirm update + deletion persisted
+        {
+            let svc3 = NetService.with_db_path(db_path)?
+            let ck3 = handle_net_req(
+                vixen.ipc.NetReq.GetCookieHeader { id: 7, url: "https://shop.test/app/home" },
+                mut svc3,
+            )
+            assert ck3 == vixen.ipc.NetResp.CookieHeader {
+                id: 7
+                header: "sid=persist99; theme=light"
+            }
+
+            // Blank db path keeps zero-disk in-memory mode
+            let mem_svc = NetService.with_cache_and_db(8, "   ")?
+            assert mem_svc.db_path.is_none()
+            assert mem_svc.cookies.is_empty()
+        }
     }
 }
