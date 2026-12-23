@@ -143,6 +143,12 @@ priv fn set_to_string_tag(mut heap: Heap, obj: ObjId, sym_tag: SymId, tag: str) 
     let key = "\0sym:${sym_tag.raw}"
     let sid = heap.alloc_str(tag)
     heap.set_prop(obj, key, .Str(sid))
+    heap.set_prop_meta(obj, key, PropMeta {
+        writable: false
+        enumerable: false
+        configurable: true
+        is_accessor: false
+    })
 }
 
 priv fn object_proto_to_string(
@@ -174,14 +180,28 @@ priv fn object_proto_to_string(
         .Uninitialized => "[object Undefined]"
         .DomClassList(_) => "[object DOMTokenList]"
         .DomStyle(_) => "[object CSSStyleDeclaration]"
+        .DomDataset(_) => "[object DOMStringMap]"
         .DomNode(nid) => {
             if has_dom && nid.index() < dom.nodes.len() {
+                let nt = dom_node_type(vm, dom, nid)
+                if nt == 10 { return "[object DocumentType]" }
+                if nt == 7 { return "[object ProcessingInstruction]" }
                 match dom.nodes[nid.index()].kind {
-                    .Element(_) => "[object ${webidl_tag_for(vm.webidl_specs, "HTMLElement")}]"
+                    .Element(el) => {
+                        let is_html = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                        if is_html {
+                            "[object ${dom_html_tag_interface_name(el.tag)}]"
+                        } else {
+                            "[object Element]"
+                        }
+                    }
                     .Text(_) => "[object Text]"
+                    .Comment(_) => "[object Comment]"
                     .Document => {
-                        if nid == vixen.dom.ROOT_NODE {
+                        if dom_is_document_node(vm, dom, nid) {
                             "[object ${webidl_tag_for(vm.webidl_specs, "Document")}]"
+                        } else if dom_is_shadow_root(vm, nid) {
+                            "[object ShadowRoot]"
                         } else {
                             "[object DocumentFragment]"
                         }
@@ -197,7 +217,9 @@ priv fn object_proto_to_string(
                 return "[object ${vm.heap.get_str(tsid)}]"
             }
             if vm.heap.has_prop(oid, "\0is_arguments") { return "[object Arguments]" }
-            if vm.heap.has_prop(oid, "\0date_ms") { return "[object Date]" }
+            if vm.heap.has_prop(oid, "\0is_error") { return "[object Error]" }
+            let oidx = oid.raw.to_u64()
+            if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].date_ms.is_some() { return "[object Date]" }
             if vm.heap.get_own_prop(oid, "\0prim") is .Some(pv) {
                 return match pv {
                     .Number(_) => "[object Number]"
@@ -263,6 +285,9 @@ priv fn lookup_object_prop_with_accessors(
         if vm.heap.get_own_prop(cid, key) is .Some(v) {
             return v
         }
+        if vm.heap.objects[idx].proto_proxy is .Some(ppid) {
+            return proxy_get_prop(mut vm, ppid, key, receiver, mut dom, has_dom)?
+        }
         cur = vm.heap.objects[idx].proto
         steps += 1
     }
@@ -315,6 +340,9 @@ priv fn delete_prop_on_value(mut vm: Vm, obj: Value, key: str) -> bool {
     match obj {
         .Object(oid) => {
             if oid == vm.global_obj {
+                if vm.heap.get_prop_meta(oid, key) is .Some(meta) && !meta.configurable {
+                    return false
+                }
                 let eidx = vm.global_env.raw.to_u64()
                 if eidx < vm.heap.envs.len() && vm.heap.envs[eidx].alive {
                     let _ = vm.heap.envs[eidx].bindings.remove(key)
@@ -349,6 +377,38 @@ priv fn delete_prop_on_value(mut vm: Vm, obj: Value, key: str) -> bool {
                 return false
             }
             let _ = vm.heap.delete_prop(pid, key)
+            true
+        }
+        .RegExp(rid) => {
+            if key == "lastIndex" { return false }
+            let ridx = rid.raw.to_u64()
+            if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].extra_props is .Some(ep) {
+                if vm.heap.get_prop_meta(ep, key) is .Some(meta) && !meta.configurable { return false }
+                let _ = vm.heap.delete_prop(ep, key)
+            }
+            true
+        }
+        .Promise(pid) => {
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].extra_props is .Some(ep) {
+                if vm.heap.get_prop_meta(ep, key) is .Some(meta) && !meta.configurable { return false }
+                let _ = vm.heap.delete_prop(ep, key)
+            }
+            true
+        }
+        .ArrayBuffer(bid) => {
+            let bidx = bid.raw.to_u64()
+            if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].extra_props is .Some(ep) {
+                if vm.heap.get_prop_meta(ep, key) is .Some(meta) && !meta.configurable { return false }
+                let _ = vm.heap.delete_prop(ep, key)
+            }
+            true
+        }
+        .DomNode(nid) => {
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                if vm.heap.get_prop_meta(ep, key) is .Some(meta) && !meta.configurable { return false }
+                let _ = vm.heap.delete_prop(ep, key)
+            }
             true
         }
         _ => true
@@ -468,11 +528,46 @@ priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value {
     if args.is_empty() { return .Array(vm.heap.alloc_array()) }
     match args[0] {
         .Object(oid) => {
-            let keys = if oid == vm.global_obj {
-                collect_global_keys(vm)
-            } else {
-                vm.heap.object_own_prop_names(oid)
+            if oid == vm.global_obj {
+                let keys = collect_global_keys(vm)
+                let items: Vec<Value> = Vec.with_capacity(keys.len())
+                for k in keys { items.push(.Str(vm.heap.alloc_str(k))) }
+                return .Array(vm.heap.alloc_array_with(move items))
             }
+            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(el_n)) {
+                let el_nid = vixen.dom.NodeId { raw: el_n.to_u32() }
+                let html_filter = (vm.heap.get_own_prop(oid, "\0nnm_html_filter") ?? .Bool(false)).is_truthy(vm.heap)
+                let entries = vm.node_attrs.lookup(el_nid.raw) ?? []
+                let len = entries.len()
+                let items: Vec<Value> = Vec.with_capacity(len * 2)
+                for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                let seen_names: Vec<str> = []
+                for e in entries {
+                    let skip = if html_filter {
+                        for bi in 0..e.name.len() {
+                            let b = e.name.byte(bi)
+                            if b >= 'A' && b <= 'Z' {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if !skip && !seen_names.contains(e.name) {
+                        seen_names.push(e.name.clone())
+                        items.push(.Str(vm.heap.alloc_str(e.name)))
+                    }
+                }
+                for k in vm.heap.object_own_prop_names(oid) {
+                    if k != "length" && !k.starts_with("\0") && to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap).is_none() && !seen_names.contains(k) {
+                        items.push(.Str(vm.heap.alloc_str(k)))
+                    }
+                }
+                return .Array(vm.heap.alloc_array_with(move items))
+            }
+            let keys = vm.heap.object_own_prop_names(oid)
             let items: Vec<Value> = Vec.with_capacity(keys.len())
             for k in keys { items.push(.Str(vm.heap.alloc_str(k))) }
             .Array(vm.heap.alloc_array_with(move items))
@@ -498,9 +593,13 @@ priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value {
             .Array(vm.heap.alloc_array_with(move items))
         }
         .Uint8Array(uid) => {
-            let len = vm.heap.uint8_len(uid)
+            let len = typed_array_effective_len(vm.heap, uid) ?? 0u64
             let items: Vec<Value> = Vec.with_capacity(len)
             for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
+            let uidx = uid.raw.to_u64()
+            if uidx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[uidx].extra_props is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) { items.push(.Str(vm.heap.alloc_str(k))) }
+            }
             .Array(vm.heap.alloc_array_with(move items))
         }
         .Function(fid) => {
@@ -508,6 +607,32 @@ priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value {
             let keys = vm.heap.object_own_prop_names(pid)
             let items: Vec<Value> = Vec.with_capacity(keys.len())
             for k in keys { items.push(.Str(vm.heap.alloc_str(k))) }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .RegExp(rid) => {
+            let items: Vec<Value> = [.Str(vm.heap.alloc_str("lastIndex"))]
+            let ridx = rid.raw.to_u64()
+            if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].extra_props is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) {
+                    if k != "lastIndex" { items.push(.Str(vm.heap.alloc_str(k))) }
+                }
+            }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .Promise(pid) => {
+            let items: Vec<Value> = []
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].extra_props is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) { items.push(.Str(vm.heap.alloc_str(k))) }
+            }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .ArrayBuffer(bid) => {
+            let items: Vec<Value> = []
+            let bidx = bid.raw.to_u64()
+            if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].extra_props is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) { items.push(.Str(vm.heap.alloc_str(k))) }
+            }
             .Array(vm.heap.alloc_array_with(move items))
         }
         _ => .Array(vm.heap.alloc_array())
@@ -535,8 +660,12 @@ priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
             false
         }
         .Uint8Array(uid) => {
-            if to_array_index(key_val, vm.heap) is .Some(idx) {
-                return idx < vm.heap.uint8_len(uid)
+            if is_canonical_numeric_index_str(key) is .Some(num_idx) {
+                return typed_array_valid_int_index(vm.heap, uid, num_idx).is_some()
+            }
+            let uidx = uid.raw.to_u64()
+            if uidx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[uidx].extra_props is .Some(ep) {
+                return vm.heap.has_prop(ep, key)
             }
             false
         }
@@ -553,6 +682,19 @@ priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
                 let _ = vm.heap.ensure_fn_prototype(fid)
             }
             vm.heap.has_prop(pid, key)
+        }
+        .RegExp(rid) => {
+            if key == "lastIndex" { return true }
+            let ridx = rid.raw.to_u64()
+            ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].extra_props is .Some(ep) && vm.heap.has_prop(ep, key)
+        }
+        .Promise(pid) => {
+            let pidx = pid.raw.to_u64()
+            pidx < vm.heap.promises.len() && vm.heap.promises[pidx].extra_props is .Some(ep) && vm.heap.has_prop(ep, key)
+        }
+        .ArrayBuffer(bid) => {
+            let bidx = bid.raw.to_u64()
+            bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].extra_props is .Some(ep) && vm.heap.has_prop(ep, key)
         }
         _ => false
     }
@@ -742,6 +884,36 @@ priv fn call_generator_method(
     mut dom: vixen.dom.Arena,
     has_dom: bool,
 ) -> Value needs { Fetch } fails { ExecError } {
+    let gidx = gid.raw.to_u64()
+    let is_async = gidx < vm.heap.generators.len() && vm.heap.generators[gidx].alive && vm.heap.generators[gidx].is_async
+    if is_async && (method == "next" || method == "return" || method == "throw") {
+        let out_pid = vm.heap.alloc_promise()
+        let step_res: Result<Value, ExecError> = try {
+            if method == "next" {
+                let sent = if args.is_empty() { Value.Undefined } else { args[0] }
+                let (val, done) = generator_step(mut vm, gid, sent, false, mut dom, has_dom)?
+                make_iter_result(mut vm.heap, val, done)
+            } else if method == "return" {
+                if gidx < vm.heap.generators.len() && vm.heap.generators[gidx].alive {
+                    vm.heap.generators[gidx].state = .Completed
+                    vm.heap.generators[gidx].stack.clear()
+                    vm.heap.generators[gidx].handlers.clear()
+                }
+                let v = if args.is_empty() { Value.Undefined } else { args[0] }
+                make_iter_result(mut vm.heap, v, true)
+            } else {
+                let err = if args.is_empty() { Value.Undefined } else { args[0] }
+                let (val, done) = generator_step(mut vm, gid, err, true, mut dom, has_dom)?
+                make_iter_result(mut vm.heap, val, done)
+            }
+        }
+        match move step_res {
+            .Ok(rv) => resolve_promise(mut vm, out_pid, rv)
+            .Err(.JsThrow(thrown)) => reject_promise(mut vm, out_pid, thrown)
+            .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+        }
+        return .Promise(out_pid)
+    }
     if method == "next" {
         let sent = if args.is_empty() { Value.Undefined } else { args[0] }
         let (val, done) = generator_step(mut vm, gid, sent, false, mut dom, has_dom)?
@@ -763,7 +935,7 @@ priv fn call_generator_method(
         return make_iter_result(mut vm.heap, val, done)
     }
     if method == "toString" {
-        return .Str(vm.heap.alloc_str("[object Generator]"))
+        return .Str(vm.heap.alloc_str(if is_async { "[object AsyncGenerator]" } else { "[object Generator]" }))
     }
     fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Generator.$method is not a function"))
 }
@@ -772,17 +944,18 @@ priv fn call_generator_method(
 // WeakMap & WeakSet
 // =========================================================================
 
-priv fn is_weak_key(v: Value) -> bool {
+priv fn is_weak_key(v: Value, heap: Heap) -> bool {
     match v {
-        .Object(_) | .Array(_) | .Function(_) | .DomNode(_) | .DomClassList(_) | .DomStyle(_)
+        .Object(_) | .Array(_) | .Function(_) | .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_)
         | .Promise(_) | .RegExp(_) | .Map(_) | .Set(_) | .ArrayBuffer(_) | .Uint8Array(_)
-        | .WeakMap(_) | .WeakSet(_) | .Generator(_) => true
+        | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .Proxy(_) => true
+        .Symbol(sid) => heap.symbol_key_for(sid).is_none()
         _ => false
     }
 }
 
 priv fn weak_map_set_entry(mut vm: Vm, wmid: WeakMapId, key: Value, val: Value) -> () fails { ExecError } {
-    if !is_weak_key(key) {
+    if !is_weak_key(key, vm.heap) {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid value used as weak map key"))
     }
     let idx = wmid.raw.to_u64()
@@ -831,7 +1004,7 @@ priv fn call_weak_map_method(
     }
     if method == "get" {
         let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        if !is_weak_key(k) { return .Undefined }
+        if !is_weak_key(k, vm.heap) { return .Undefined }
         for e in vm.heap.weak_maps[idx].entries {
             if e.key.strict_eq(k, vm.heap) { return e.value }
         }
@@ -839,7 +1012,7 @@ priv fn call_weak_map_method(
     }
     if method == "has" {
         let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        if !is_weak_key(k) { return .Bool(false) }
+        if !is_weak_key(k, vm.heap) { return .Bool(false) }
         for e in vm.heap.weak_maps[idx].entries {
             if e.key.strict_eq(k, vm.heap) { return .Bool(true) }
         }
@@ -847,7 +1020,7 @@ priv fn call_weak_map_method(
     }
     if method == "delete" {
         let k = if args.is_empty() { Value.Undefined } else { args[0] }
-        if !is_weak_key(k) { return .Bool(false) }
+        if !is_weak_key(k, vm.heap) { return .Bool(false) }
         let len = vm.heap.weak_maps[idx].entries.len()
         for i in 0..len {
             if vm.heap.weak_maps[idx].entries[i].key.strict_eq(k, vm.heap) {
@@ -861,7 +1034,7 @@ priv fn call_weak_map_method(
 }
 
 priv fn weak_set_add_item(mut vm: Vm, wsid: WeakSetId, val: Value) -> () fails { ExecError } {
-    if !is_weak_key(val) {
+    if !is_weak_key(val, vm.heap) {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid value used in weak set"))
     }
     let idx = wsid.raw.to_u64()
@@ -903,7 +1076,7 @@ priv fn call_weak_set_method(
     }
     if method == "has" {
         let v = if args.is_empty() { Value.Undefined } else { args[0] }
-        if !is_weak_key(v) { return .Bool(false) }
+        if !is_weak_key(v, vm.heap) { return .Bool(false) }
         for item in vm.heap.weak_sets[idx].items {
             if item.strict_eq(v, vm.heap) { return .Bool(true) }
         }
@@ -911,7 +1084,7 @@ priv fn call_weak_set_method(
     }
     if method == "delete" {
         let v = if args.is_empty() { Value.Undefined } else { args[0] }
-        if !is_weak_key(v) { return .Bool(false) }
+        if !is_weak_key(v, vm.heap) { return .Bool(false) }
         let len = vm.heap.weak_sets[idx].items.len()
         for i in 0..len {
             if vm.heap.weak_sets[idx].items[i].strict_eq(v, vm.heap) {
@@ -1383,8 +1556,8 @@ priv fn structured_clone_val(
         .Function(_) | .Symbol(_) | .Promise(_) | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .Proxy(_) | .Uninitialized => {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "DataCloneError", "Value could not be cloned"))
         }
-        .DomNode(_) | .DomClassList(_) | .DomStyle(_) => {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "DataCloneError", "DOM node could not be cloned"))
+        .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_) => {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "DOM node could not be cloned"))
         }
         .Object(oid) => {
             let sk = clone_seen_key(1, oid.raw)
@@ -1485,13 +1658,15 @@ priv fn structured_clone_val(
 // MutationObserver & ResizeObserver
 // =========================================================================
 
-@derive(Copy)
 priv struct MutationTargetReg {
     target: vixen.dom.NodeId
     child_list: bool = false
     attributes: bool = false
     character_data: bool = false
     subtree: bool = false
+    attribute_old_value: bool = false
+    character_data_old_value: bool = false
+    attribute_filter: Option<Vec<str>> = .None
 }
 
 priv struct MutationObserverData {
@@ -1520,44 +1695,87 @@ priv fn notify_mutation(
     attr_name: Option<str>,
     old_value: Option<str>,
 ) {
+    notify_mutation_full(mut vm, dom, kind, target, added, removed, .None, .None, attr_name, .None, old_value)
+}
+
+priv fn notify_mutation_full(
+    mut vm: Vm,
+    dom: vixen.dom.Arena,
+    kind: str,
+    target: vixen.dom.NodeId,
+    added: Vec<vixen.dom.NodeId>,
+    removed: Vec<vixen.dom.NodeId>,
+    prev_sib: Option<vixen.dom.NodeId>,
+    next_sib: Option<vixen.dom.NodeId>,
+    attr_name: Option<str>,
+    attr_ns: Option<str>,
+    old_value: Option<str>,
+) {
     if vm.mutation_observers.is_empty() { return }
     let obs_count = vm.mutation_observers.len()
     for oi in 0..obs_count {
         if !vm.mutation_observers[oi].alive { continue }
-        let matched = for reg in vm.mutation_observers[oi].targets {
+        let matched = false
+        let want_old = false
+        for reg in vm.mutation_observers[oi].targets {
             let kind_ok = (kind == "childList" && reg.child_list)
                 || (kind == "attributes" && reg.attributes)
                 || (kind == "characterData" && reg.character_data)
             if !kind_ok { continue }
-            if reg.target == target || (reg.subtree && dom_is_ancestor_or_self(dom, reg.target, target)) {
-                break true
+            if reg.target != target && !(reg.subtree && dom_is_ancestor_or_self(dom, reg.target, target)) {
+                continue
             }
-        } else {
-            false
+            if kind == "attributes" {
+                if reg.attribute_filter is .Some(flt) {
+                    let an = attr_name ?? ""
+                    if !flt.contains(an) { continue }
+                }
+            }
+            matched = true
+            if (kind == "attributes" && reg.attribute_old_value)
+                || (kind == "characterData" && reg.character_data_old_value)
+            {
+                want_old = true
+            }
         }
         if !matched { continue }
 
-        let rec_oid = vm.heap.alloc_object()
+        let rec_oid = vm.heap.alloc_object_with_proto(.Some(vm.mutation_record_proto))
         let kind_sid = vm.heap.alloc_str(kind)
-        let added_vals: Vec<Value> = Vec.with_capacity(added.len())
-        for n in added { added_vals.push(.DomNode(n)) }
-        let removed_vals: Vec<Value> = Vec.with_capacity(removed.len())
-        for n in removed { removed_vals.push(.DomNode(n)) }
-        let added_aid = vm.heap.alloc_array_with(move added_vals)
-        let removed_aid = vm.heap.alloc_array_with(move removed_vals)
+        let added_nl = make_static_node_list(mut vm, added)
+        let removed_nl = make_static_node_list(mut vm, removed)
+        let prev_val: Value = match prev_sib {
+            .Some(p) => dom_node_to_js_value(vm, p)
+            .None => .Null
+        }
+        let next_val: Value = match next_sib {
+            .Some(n) => dom_node_to_js_value(vm, n)
+            .None => .Null
+        }
         let attr_val: Value = match attr_name {
             .Some(a) => .Str(vm.heap.alloc_str(a))
             .None => .Null
         }
-        let old_val: Value = match old_value {
-            .Some(ov) => .Str(vm.heap.alloc_str(ov))
-            .None => .Null
+        let attr_ns_val: Value = match attr_ns {
+            .Some(ns) if !ns.is_empty() => .Str(vm.heap.alloc_str(ns))
+            _ => .Null
+        }
+        let old_val: Value = if want_old {
+            match old_value {
+                .Some(ov) => .Str(vm.heap.alloc_str(ov))
+                .None => .Null
+            }
+        } else {
+            .Null
         }
         vm.heap.set_prop(rec_oid, "type", .Str(kind_sid))
-        vm.heap.set_prop(rec_oid, "target", .DomNode(target))
-        vm.heap.set_prop(rec_oid, "addedNodes", .Array(added_aid))
-        vm.heap.set_prop(rec_oid, "removedNodes", .Array(removed_aid))
+        vm.heap.set_prop(rec_oid, "target", dom_node_to_js_value(vm, target))
+        vm.heap.set_prop(rec_oid, "addedNodes", added_nl)
+        vm.heap.set_prop(rec_oid, "removedNodes", removed_nl)
+        vm.heap.set_prop(rec_oid, "previousSibling", prev_val)
+        vm.heap.set_prop(rec_oid, "nextSibling", next_val)
         vm.heap.set_prop(rec_oid, "attributeName", attr_val)
+        vm.heap.set_prop(rec_oid, "attributeNamespace", attr_ns_val)
         vm.heap.set_prop(rec_oid, "oldValue", old_val)
 
         vm.mutation_observers[oi].records.push(rec_oid)
@@ -1792,6 +2010,48 @@ priv fn call_ext_native(
         return .Some(object_define_property_full(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_OBJECT_GET_OWN_PROP_NAMES {
+        if !args.is_empty() && args[0] is .Proxy(pid) {
+            let keys_val = proxy_own_keys(mut vm, pid, mut dom, has_dom)?
+            let out_items: Vec<Value> = []
+            if keys_val is .Array(kaid) {
+                let n = vm.heap.array_len(kaid)
+                for i in 0..n {
+                    let kv = vm.heap.array_get(kaid, i)
+                    if kv is .Str(_) { out_items.push(kv) }
+                }
+            }
+            return .Some(.Array(vm.heap.alloc_array_with(move out_items)))
+        }
+        if !args.is_empty() && has_dom {
+            if args[0] is .DomDataset(nid) {
+                let ks = dataset_keys(dom, nid)
+                let items: Vec<Value> = Vec.with_capacity(ks.len())
+                for k in ks { items.push(.Str(vm.heap.alloc_str(k))) }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            if args[0] is .DomClassList(nid) {
+                let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
+                let items: Vec<Value> = Vec.with_capacity(toks.len())
+                for i in 0..toks.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            if args[0] is .Object(oid) {
+                if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let hc_id = hc_n.to_u64()
+                    let elems = hc_eval_elements(vm, dom, hc_id)
+                    let names = hc_exposed_names(vm, dom, hc_id)
+                    let items: Vec<Value> = []
+                    for i in 0..elems.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    for nm in names { items.push(.Str(vm.heap.alloc_str(nm))) }
+                    for k in vm.heap.object_own_prop_names(oid) {
+                        if !k.starts_with("\0") && !names.contains(k) {
+                            items.push(.Str(vm.heap.alloc_str(k)))
+                        }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+            }
+        }
         return .Some(object_get_own_property_names(mut vm, args))
     }
     if native_id == NAT_OBJECT_HAS_OWN {
@@ -1799,6 +2059,27 @@ priv fn call_ext_native(
         require_object_coercible(mut vm, target, "Object.hasOwn")?
         let kv = if args.len() < 2 { Value.Undefined } else { args[1] }
         let k = to_prop_key_vm(mut vm, kv, mut dom, has_dom)?
+        if has_dom && target is .Object(oid) {
+            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                let hc_id = hc_n.to_u64()
+                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    if idx < hc_eval_elements(vm, dom, hc_id).len() { return .Some(.Bool(true)) }
+                }
+                if hc_named_item(vm, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
+            }
+        }
+        if has_dom && target is .DomDataset(nid) {
+            if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
+                return .Some(.Bool(true))
+            }
+            return .Some(.Bool(false))
+        }
+        if target is .DomNode(nid) {
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                return .Some(.Bool(vm.heap.has_prop(ep, k)))
+            }
+            return .Some(.Bool(false))
+        }
         let k_val = prop_key_to_value(mut vm.heap, k)
         return .Some(.Bool(object_has_own(mut vm, target, k_val)))
     }
@@ -1811,13 +2092,34 @@ priv fn call_ext_native(
         return .Some(.Bool(a.same_value(b, vm.heap)))
     }
     if native_id == NAT_OBJECT_PROTO_TO_STRING {
-        let tag = object_proto_to_string(vm, receiver, dom, has_dom)
+        let tag = object_proto_to_string_vm(mut vm, receiver, mut dom, has_dom)?
         return .Some(.Str(vm.heap.alloc_str(tag)))
     }
     if native_id == NAT_OBJECT_PROTO_HAS_OWN {
-        require_object_coercible(mut vm, receiver, "Object.prototype.hasOwnProperty")?
         let key = if args.is_empty() { Value.Undefined } else { args[0] }
         let k = to_prop_key_vm(mut vm, key, mut dom, has_dom)?
+        require_object_coercible(mut vm, receiver, "Object.prototype.hasOwnProperty")?
+        if has_dom && receiver is .Object(oid) {
+            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                let hc_id = hc_n.to_u64()
+                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    if idx < hc_eval_elements(vm, dom, hc_id).len() { return .Some(.Bool(true)) }
+                }
+                if hc_named_item(vm, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
+            }
+        }
+        if has_dom && receiver is .DomDataset(nid) {
+            if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
+                return .Some(.Bool(true))
+            }
+            return .Some(.Bool(false))
+        }
+        if receiver is .DomNode(nid) {
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                return .Some(.Bool(vm.heap.has_prop(ep, k)))
+            }
+            return .Some(.Bool(false))
+        }
         let k_val = prop_key_to_value(mut vm.heap, k)
         return .Some(.Bool(object_has_own(mut vm, receiver, k_val)))
     }
@@ -2166,20 +2468,54 @@ priv fn call_ext_native(
         if args.is_empty() {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "MutationObserver.observe requires a target node"))
         }
-        let .DomNode(target) = args[0] else {
+        let .Some(target) = js_value_to_dom_node(vm, args[0]) else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "MutationObserver.observe target must be a DOM node"))
         }
         let child_list = false
         let attributes = false
         let character_data = false
         let subtree = false
+        let attribute_old_value = false
+        let character_data_old_value = false
+        let attribute_filter: Option<Vec<str>> = .None
         if args.len() >= 2 && args[1] is .Object(opts_oid) {
             child_list = vm.heap.get_prop(opts_oid, "childList").is_truthy(vm.heap)
-            attributes = vm.heap.get_prop(opts_oid, "attributes").is_truthy(vm.heap)
-                || vm.heap.get_prop(opts_oid, "attributeOldValue").is_truthy(vm.heap)
-            character_data = vm.heap.get_prop(opts_oid, "characterData").is_truthy(vm.heap)
-                || vm.heap.get_prop(opts_oid, "characterDataOldValue").is_truthy(vm.heap)
+            let has_attr_old_val = vm.heap.has_prop(opts_oid, "attributeOldValue")
+                && !(vm.heap.get_prop(opts_oid, "attributeOldValue") is .Undefined)
+            let has_cd_old_val = vm.heap.has_prop(opts_oid, "characterDataOldValue")
+                && !(vm.heap.get_prop(opts_oid, "characterDataOldValue") is .Undefined)
+            attribute_old_value = has_attr_old_val && vm.heap.get_prop(opts_oid, "attributeOldValue").is_truthy(vm.heap)
+            character_data_old_value = has_cd_old_val && vm.heap.get_prop(opts_oid, "characterDataOldValue").is_truthy(vm.heap)
+            let has_attr_filter = vm.heap.has_prop(opts_oid, "attributeFilter")
+                && !(vm.heap.get_prop(opts_oid, "attributeFilter") is .Undefined)
+            if has_attr_filter {
+                let fv = vm.heap.get_prop(opts_oid, "attributeFilter")
+                let fvals = iterable_to_values(mut vm, fv, mut dom, has_dom)?
+                let flist: Vec<str> = Vec.with_capacity(fvals.len())
+                for v in fvals { flist.push(v.to_display(vm.heap)) }
+                attribute_filter = .Some(move flist)
+            }
+            let has_explicit_attrs = vm.heap.has_prop(opts_oid, "attributes")
+                && !(vm.heap.get_prop(opts_oid, "attributes") is .Undefined)
+            attributes = if has_explicit_attrs {
+                vm.heap.get_prop(opts_oid, "attributes").is_truthy(vm.heap)
+            } else {
+                has_attr_old_val || has_attr_filter
+            }
+            let has_explicit_cd = vm.heap.has_prop(opts_oid, "characterData")
+                && !(vm.heap.get_prop(opts_oid, "characterData") is .Undefined)
+            character_data = if has_explicit_cd {
+                vm.heap.get_prop(opts_oid, "characterData").is_truthy(vm.heap)
+            } else {
+                has_cd_old_val
+            }
             subtree = vm.heap.get_prop(opts_oid, "subtree").is_truthy(vm.heap)
+            if (has_attr_old_val || has_attr_filter) && !attributes {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "attributeOldValue/attributeFilter require attributes to be true"))
+            }
+            if has_cd_old_val && !character_data {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "characterDataOldValue requires characterData to be true"))
+            }
         }
         if !child_list && !attributes && !character_data {
             fail ExecError.JsThrow(make_js_error(
@@ -2188,17 +2524,26 @@ priv fn call_ext_native(
                 "MutationObserver.observe requires at least one of childList, attributes, or characterData",
             ))
         }
-        let reg = MutationTargetReg { target, child_list, attributes, character_data, subtree }
+        let reg = MutationTargetReg {
+            target
+            child_list
+            attributes
+            character_data
+            subtree
+            attribute_old_value
+            character_data_old_value
+            attribute_filter
+        }
         let updated = for i in 0..vm.mutation_observers[idx].targets.len() {
             if vm.mutation_observers[idx].targets[i].target == target {
-                vm.mutation_observers[idx].targets[i] = reg
+                vm.mutation_observers[idx].targets[i] = reg.clone()
                 break true
             }
         } else {
             false
         }
         if !updated {
-            vm.mutation_observers[idx].targets.push(reg)
+            vm.mutation_observers[idx].targets.push(move reg)
         }
         return .Some(.Undefined)
     }
