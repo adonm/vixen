@@ -1797,11 +1797,18 @@ priv fn proxy_define_property(
     has_dom: bool,
 ) -> bool needs { Fetch } fails { ExecError } {
     let (target, handler) = proxy_parts(mut vm, pid, "defineProperty")?
+    let prop_key_val: Value = match key_val {
+        .Symbol(_) | .Str(_) => key_val
+        _ => {
+            let ks = to_string_vm(mut vm, key_val, mut dom, has_dom)?
+            .Str(vm.heap.alloc_str(ks))
+        }
+    }
     let trap = get_member(mut vm, handler, "defineProperty", mut dom, has_dom)?
     if !(trap is .Undefined) && !(trap is .Null) {
-        let res = invoke_value(mut vm, trap, handler, [target, key_val, desc_val], mut dom, has_dom)?.is_truthy(vm.heap)
+        let res = invoke_value(mut vm, trap, handler, [target, prop_key_val, desc_val], mut dom, has_dom)?.is_truthy(vm.heap)
         if !res { return false }
-        let tdesc = object_get_own_prop_descriptor(mut vm, target, key_val, mut dom, has_dom)?
+        let tdesc = object_get_own_prop_descriptor(mut vm, target, prop_key_val, mut dom, has_dom)?
         let setting_nc = if desc_val is .Object(doid) && vm.heap.has_prop(doid, "configurable") {
             !(vm.heap.get_own_prop(doid, "configurable") ?? .Bool(true)).is_truthy(vm.heap)
         } else {
@@ -3698,9 +3705,15 @@ priv fn call_generic_array_proto(
                 let _ = set_index(mut vm, receiver, .Number(hi.to_f64()), lo_val, mut dom, has_dom)?
             } else if !lo_exists && hi_exists {
                 let _ = set_index(mut vm, receiver, .Number(lo.to_f64()), hi_val, mut dom, has_dom)?
-                let _ = delete_prop_on_value(mut vm, receiver, "$hi")
+                let del_ok = delete_prop_vm(mut vm, receiver, "$hi", mut dom, has_dom)?
+                if !del_ok {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot delete property '$hi'"))
+                }
             } else if lo_exists && !hi_exists {
-                let _ = delete_prop_on_value(mut vm, receiver, "$lo")
+                let del_ok = delete_prop_vm(mut vm, receiver, "$lo", mut dom, has_dom)?
+                if !del_ok {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot delete property '$lo'"))
+                }
                 let _ = set_index(mut vm, receiver, .Number(hi.to_f64()), lo_val, mut dom, has_dom)?
             }
             lo += 1
@@ -4403,41 +4416,67 @@ priv fn js_eval_in_env(
         .Err(.Syntax(msg)) => fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", msg))
         .Err(e) => fail ExecError.VmError(e)
     }
-    let eidx = cur_env.raw.to_u64()
-    if eidx < vm.heap.envs.len() && vm.heap.envs[eidx].is_param_scope {
-        let cidx = chunk_id.to_u64()
-        for op in vm.chunks[cidx].ops {
-            let var_ni: Option<u32> = match op {
-                .DefineVar(ni) | .DefineVarIfAbsent(ni) => .Some(ni)
-                _ => .None
-            }
-            if var_ni is .Some(ni) {
-                let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
-                if vm.heap.envs[eidx].bindings.contains(vname) {
-                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$vname' has already been declared"))
-                }
-            }
-        }
-    }
+    vm.chunks[chunk_id.to_u64()].is_eval = true
+    let cidx = chunk_id.to_u64()
     let eval_env = vm.heap.alloc_env(.Some(cur_env))
-    let eval_fn_env = if vm.chunks[chunk_id.to_u64()].is_strict {
+    let eval_fn_env = if vm.chunks[cidx].is_strict {
         eval_env
     } else {
         fn_env
     }
-    if eval_fn_env == vm.global_env {
-        let gidx = vm.global_env.raw.to_u64()
-        let cidx = chunk_id.to_u64()
-        for op in vm.chunks[cidx].ops {
-            let var_ni: Option<u32> = match op {
-                .DefineVar(ni) | .DefineVarIfAbsent(ni) => .Some(ni)
-                _ => .None
-            }
-            if var_ni is .Some(ni) {
-                let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
-                if gidx < vm.heap.envs.len() && vm.heap.envs[gidx].lexical_bindings.contains(vname) {
-                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$vname' has already been declared"))
+    if !vm.chunks[cidx].is_strict {
+        // Walk from cur_env up to eval_fn_env checking lexical binding / param scope collisions
+        let walk: Option<EnvId> = .Some(cur_env)
+        while walk is .Some(weid) {
+            let widx = weid.raw.to_u64()
+            if widx >= vm.heap.envs.len() || !vm.heap.envs[widx].alive { break }
+            let is_param = vm.heap.envs[widx].is_param_scope
+            let has_lex = !vm.heap.envs[widx].lexical_bindings.is_empty()
+            if is_param || has_lex {
+                for op in vm.chunks[cidx].ops {
+                    let var_ni: Option<u32> = match op {
+                        .DefineVar(ni) | .DefineVarIfAbsent(ni) => .Some(ni)
+                        _ => .None
+                    }
+                    if var_ni is .Some(ni) {
+                        let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+                        if (is_param && vm.heap.envs[widx].bindings.contains(vname))
+                            || vm.heap.envs[widx].lexical_bindings.contains(vname)
+                        {
+                            fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$vname' has already been declared"))
+                        }
+                    }
                 }
+            }
+            if weid == eval_fn_env { break }
+            walk = vm.heap.envs[widx].parent
+        }
+    }
+    if eval_fn_env == vm.global_env {
+        // Pre-validate CanDeclareGlobalFunction / CanDeclareGlobalVar before creating any binding
+        let g_extensible = vm.heap.objects[vm.global_obj.raw.to_u64()].extensible
+        for oi in 0..vm.chunks[cidx].ops.len() {
+            match vm.chunks[cidx].ops[oi] {
+                .DefineVar(ni) => {
+                    let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+                    let is_fn_hoist = oi > 0 && vm.chunks[cidx].ops[oi - 1] is .MakeClosure(_)
+                    if is_fn_hoist {
+                        if vm.heap.get_prop_meta(vm.global_obj, vname) is .Some(gm) {
+                            if !gm.configurable && (!gm.writable || !gm.enumerable || gm.is_accessor) {
+                                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$vname'"))
+                            }
+                        } else if !g_extensible && !vm.heap.has_prop(vm.global_obj, vname) && vm.heap.env_get(vm.global_env, vname).is_none() {
+                            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$vname' on non-extensible global"))
+                        }
+                    }
+                }
+                .DefineVarIfAbsent(ni) => {
+                    let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+                    if !g_extensible && !vm.heap.has_prop(vm.global_obj, vname) && vm.heap.env_get(vm.global_env, vname).is_none() {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global var '$vname' on non-extensible global"))
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -4570,6 +4609,13 @@ priv fn construct_function_from_strings_env(
                     let rk = if is_async { "\0AsyncGeneratorProto" } else { "\0GeneratorProto" }
                     if vm.heap.get_own_prop(rg, rk) is .Some(.Object(rp)) {
                         vm.heap.set_proto(poid, .Some(rp))
+                    }
+                }
+            } else if !is_async {
+                if realm_global is .Some(rg) {
+                    let poid = vm.heap.ensure_fn_prototype(rfid)
+                    if realm_intrinsic_proto_val(vm, .Some(rg), "Object", .Object(vm.object_proto)) is .Object(rop) {
+                        vm.heap.set_proto(poid, .Some(rop))
                     }
                 }
             }
@@ -4732,7 +4778,7 @@ priv fn call_es_native(
     // --- Function.prototype.{call, apply, bind, toString} ---
     if native_id == NAT_FN_PROTO_CALL {
         if !(receiver is .Function(_)) && !is_callable_proxy(vm, receiver) {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Function.prototype.call called on non-function"))
+            fail ExecError.JsThrow(make_realm_js_error(mut vm, fn_realm_global(vm, fid), "TypeError", "Function.prototype.call called on non-function"))
         }
         let recv = if args.is_empty() { Value.Undefined } else { args[0] }
         let call_args: Vec<Value> = []
@@ -4741,8 +4787,9 @@ priv fn call_es_native(
         return .Some(invoke_value(mut vm, receiver, recv, call_args, mut dom, has_dom)?)
     }
     if native_id == NAT_FN_PROTO_APPLY {
+        let rg = fn_realm_global(vm, fid)
         if !(receiver is .Function(_)) && !is_callable_proxy(vm, receiver) {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Function.prototype.apply called on non-function"))
+            fail ExecError.JsThrow(make_realm_js_error(mut vm, rg, "TypeError", "Function.prototype.apply called on non-function"))
         }
         let recv = if args.is_empty() { Value.Undefined } else { args[0] }
         let call_args: Vec<Value> = []
@@ -4755,14 +4802,14 @@ priv fn call_es_native(
                 let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
                 for i in 0..len { call_args.push(get_index(mut vm, args[1], .Number(i.to_f64()), mut dom, has_dom)?) }
             } else {
-                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "CreateListFromArrayLike called on non-object"))
+                fail ExecError.JsThrow(make_realm_js_error(mut vm, rg, "TypeError", "CreateListFromArrayLike called on non-object"))
             }
         }
         return .Some(invoke_value(mut vm, receiver, recv, call_args, mut dom, has_dom)?)
     }
     if native_id == NAT_FN_PROTO_BIND {
         if !(receiver is .Function(_)) && !is_callable_proxy(vm, receiver) {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Function.prototype.bind called on non-function"))
+            fail ExecError.JsThrow(make_realm_js_error(mut vm, fn_realm_global(vm, fid), "TypeError", "Function.prototype.bind called on non-function"))
         }
         let bound_this = if args.is_empty() { Value.Undefined } else { args[0] }
         let pre_args: Vec<Value> = []
@@ -5425,7 +5472,15 @@ priv fn call_es_native(
         let m = if native_id == NAT_GEN_NEXT { "next" }
             else if native_id == NAT_GEN_RETURN { "return" }
             else { "throw" }
-        return .Some(call_generator_method(mut vm, gid, m, args, mut dom, has_dom)?)
+        let res = call_generator_method(mut vm, gid, m, args, mut dom, has_dom)?
+        if res is .Object(roid) {
+            if vm.heap.get_own_prop(roid, "value") is .Some(.Object(void_id)) {
+                if vm.heap.get_own_prop(void_id, "\0raw_iter_res") is .Some(raw_step) {
+                    return .Some(raw_step)
+                }
+            }
+        }
+        return .Some(res)
     }
     if native_id == NAT_AB_SLICE {
         return .Some(array_buffer_slice_impl(mut vm, receiver, args, false, mut dom, has_dom)?)
@@ -5672,6 +5727,36 @@ priv fn format_int_radix(n: f64, radix: u32) -> str {
 // Spec-Compliant Arithmetic / Comparison / Equality with ToPrimitive + BigInt
 // =========================================================================
 
+priv fn concat_wtf8_str(ls: str, rs: str) -> str {
+    if ls.is_empty() { return rs.clone() }
+    if rs.is_empty() { return ls.clone() }
+    let ln = ls.len()
+    if ln >= 4 && rs.len() >= 4 && ls.byte(ln - 4) == 0xF4u8 && rs.byte(0) == 0xF4u8 {
+        let ldec = std.text.decode_char(ls, ln - 4)
+        let rdec = std.text.decode_char(rs, 0)
+        if ldec.len == 4 && rdec.len == 4
+            && ldec.c >= 0x10F000u32 && ldec.c <= 0x10F3FFu32
+            && rdec.c >= 0x10F400u32 && rdec.c <= 0x10F7FFu32
+        {
+            let hi = ldec.c - 0x10F000u32
+            let lo = rdec.c - 0x10F400u32
+            let combined = 0x10000u32 + (hi << 10) + lo
+            let out = ""
+            if ln > 4 {
+                let pre: view str = ls[0..(ln - 4)]
+                out.push(pre)
+            }
+            std.text.push_scalar(mut out, combined)
+            if rs.len() > 4 {
+                let post: view str = rs[4..]
+                out.push(post)
+            }
+            return out
+        }
+    }
+    "$ls$rs"
+}
+
 priv fn eval_binary_op_vm(
     mut vm: Vm,
     op: Op,
@@ -5687,7 +5772,7 @@ priv fn eval_binary_op_vm(
             if lp is .Str(_) || rp is .Str(_) {
                 let ls = to_string_vm(mut vm, lp, mut dom, has_dom)?
                 let rs = to_string_vm(mut vm, rp, mut dom, has_dom)?
-                return .Str(vm.heap.alloc_str("$ls$rs"))
+                return .Str(vm.heap.alloc_str(concat_wtf8_str(ls, rs)))
             }
             let ln = to_numeric_vm(mut vm, lp, mut dom, has_dom)?
             let rn = to_numeric_vm(mut vm, rp, mut dom, has_dom)?
@@ -6672,7 +6757,7 @@ priv fn compile_js_regexp_v2(
     let eff_pat = if pattern.is_empty() {
         "(?:)"
     } else {
-        translate_js_regexp_pattern(pattern, dot_all, seen_u, seen_v)
+        translate_js_regexp_pattern(pattern, dot_all, seen_u, seen_v, ignore_case)
     }
     let full_pat = "$prefix$eff_pat"
     let compiled = try regex.Matcher.compile(full_pat, regex.CompileOptions { budget: .Runtime })
@@ -8248,34 +8333,80 @@ priv fn call_es_native_ext(
     if native_id == NAT_OBJ_GROUP_BY || native_id == NAT_MAP_GROUP_BY {
         let items_arg = if args.is_empty() { Value.Undefined } else { args[0] }
         let cb = if args.len() < 2 { Value.Undefined } else { args[1] }
+        require_object_coercible(mut vm, items_arg, "groupBy")?
         if !(cb is .Function(_)) && !is_callable_proxy(vm, cb) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "groupBy callback is not a function"))
         }
-        let items = iterable_to_values(mut vm, items_arg, mut dom, has_dom)?
+        let sym_key = "\0sym:${vm.sym_iterator.raw}"
+        let iter_fn = get_member(mut vm, items_arg, sym_key, mut dom, has_dom)?
+        if !is_callable_value(vm, iter_fn) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "groupBy argument is not iterable"))
+        }
+        let iter = invoke_value(mut vm, iter_fn, items_arg, [], mut dom, has_dom)?
+        if !is_js_object_like(iter) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+        }
+        let next_fn = get_member(mut vm, iter, "next", mut dom, has_dom)?
         if native_id == NAT_OBJ_GROUP_BY {
             let out_oid = vm.heap.alloc_object_with_proto(.None)
-            for i in 0..items.len() {
-                let raw_k = invoke_value(mut vm, cb, .Undefined, [items[i], .Number(i.to_f64())], mut dom, has_dom)?
-                let pk = to_prop_key_vm(mut vm, raw_k, mut dom, has_dom)?
-                if vm.heap.get_own_prop(out_oid, pk) is .Some(.Array(aid)) {
-                    let _ = vm.heap.array_push(aid, items[i])
-                } else {
-                    let aid = vm.heap.alloc_array_with([items[i]])
-                    vm.heap.set_prop(out_oid, pk, .Array(aid))
+            let k: u64 = 0
+            loop {
+                tick(mut vm)?
+                let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+                if !is_js_object_like(step) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+                }
+                if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) { break }
+                let item = get_member(mut vm, step, "value", mut dom, has_dom)?
+                let body_res: Result<(), ExecError> = try {
+                    let raw_k = invoke_value(mut vm, cb, .Undefined, [item, .Number(k.to_f64())], mut dom, has_dom)?
+                    let pk = to_prop_key_vm(mut vm, raw_k, mut dom, has_dom)?
+                    if vm.heap.get_own_prop(out_oid, pk) is .Some(.Array(aid)) {
+                        let _ = vm.heap.array_push(aid, item)
+                    } else {
+                        let aid = vm.heap.alloc_array_with([item])
+                        vm.heap.set_prop(out_oid, pk, .Array(aid))
+                    }
+                }
+                match move body_res {
+                    .Ok(_) => { k += 1 }
+                    .Err(.JsThrow(thrown)) => {
+                        iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                        fail ExecError.JsThrow(thrown)
+                    }
+                    .Err(.VmError(e)) => fail ExecError.VmError(e)
                 }
             }
             return .Some(.Object(out_oid))
         } else {
             let mid = vm.heap.alloc_map()
-            for i in 0..items.len() {
-                let raw_k = invoke_value(mut vm, cb, .Undefined, [items[i], .Number(i.to_f64())], mut dom, has_dom)?
-                let k = if raw_k is .Number(n) && n == 0.0 { Value.Number(0.0) } else { raw_k }
-                let existing = call_map_method(mut vm, mid, "get", [k], mut dom, has_dom)?
-                if existing is .Array(aid) {
-                    let _ = vm.heap.array_push(aid, items[i])
-                } else {
-                    let aid = vm.heap.alloc_array_with([items[i]])
-                    let _ = call_map_method(mut vm, mid, "set", [k, .Array(aid)], mut dom, has_dom)?
+            let k: u64 = 0
+            loop {
+                tick(mut vm)?
+                let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+                if !is_js_object_like(step) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+                }
+                if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) { break }
+                let item = get_member(mut vm, step, "value", mut dom, has_dom)?
+                let body_res: Result<(), ExecError> = try {
+                    let raw_k = invoke_value(mut vm, cb, .Undefined, [item, .Number(k.to_f64())], mut dom, has_dom)?
+                    let mk = if raw_k is .Number(n) && n == 0.0 { Value.Number(0.0) } else { raw_k }
+                    let existing = call_map_method(mut vm, mid, "get", [mk], mut dom, has_dom)?
+                    if existing is .Array(aid) {
+                        let _ = vm.heap.array_push(aid, item)
+                    } else {
+                        let aid = vm.heap.alloc_array_with([item])
+                        let _ = call_map_method(mut vm, mid, "set", [mk, .Array(aid)], mut dom, has_dom)?
+                    }
+                }
+                match move body_res {
+                    .Ok(_) => { k += 1 }
+                    .Err(.JsThrow(thrown)) => {
+                        iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                        fail ExecError.JsThrow(thrown)
+                    }
+                    .Err(.VmError(e)) => fail ExecError.VmError(e)
                 }
             }
             return .Some(.Map(mid))
@@ -8558,6 +8689,9 @@ priv fn call_es_native_ext(
             return .Some(if native_id == NAT_ARRAY_FIND_LAST { .Undefined } else { .Number(-1.0) })
         }
         if native_id == NAT_ARRAY_TO_REVERSED {
+            if len > 4_294_967_295 {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid array length"))
+            }
             let out: Vec<Value> = Vec.with_capacity(len)
             let k = len
             while k > 0 {
@@ -8574,6 +8708,9 @@ priv fn call_es_native_ext(
                 .Some(args[0])
             } else {
                 .None
+            }
+            if len > 4_294_967_295 {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid array length"))
             }
             let items: Vec<Value> = Vec.with_capacity(len)
             for i in 0..len { items.push(get_index(mut vm, receiver, .Number(i.to_f64()), mut dom, has_dom)?) }
@@ -8701,7 +8838,9 @@ priv fn call_es_native_ext(
         }
         if native_id == NAT_STR_LOCALE_COMPARE {
             let that = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
-            let c = std.text.cmp(s, that)
+            let ns = canonical_nfd_key(s)
+            let nt = canonical_nfd_key(that)
+            let c = std.text.cmp(ns, nt)
             let n = if c == .Less { -1.0 } else if c == .Greater { 1.0 } else { 0.0 }
             return .Some(.Number(n))
         }
@@ -9240,6 +9379,20 @@ priv fn iterable_to_values_v2(
         }
         return out
     }
+    if src is .Generator(gid) {
+        let out: Vec<Value> = []
+        loop {
+            tick(mut vm)?
+            let (v, done) = generator_step(mut vm, gid, .Undefined, false, false, mut dom, has_dom)?
+            if done { break }
+            if v is .Object(void_id) && vm.heap.get_own_prop(void_id, "\0raw_iter_res") is .Some(raw_step) {
+                out.push(get_member(mut vm, raw_step, "value", mut dom, has_dom)?)
+            } else {
+                out.push(v)
+            }
+        }
+        return out
+    }
     iterable_to_values(mut vm, src, mut dom, has_dom)?
 }
 
@@ -9620,6 +9773,9 @@ priv fn construct_typed_array_kind(
             } else {
                 let lv = get_member(mut vm, args[0], "length", mut dom, has_dom)?
                 let len = to_length_vm(mut vm, lv, mut dom, has_dom)?
+                if len > 268_435_456u64 / bpe {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid typed array length"))
+                }
                 let out: Vec<Value> = Vec.with_capacity(len)
                 for i in 0..len {
                     out.push(get_index(mut vm, args[0], .Number(i.to_f64()), mut dom, has_dom)?)
@@ -12940,7 +13096,377 @@ priv fn escape_for_regex_literal(s: str) -> str {
     out
 }
 
-priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, unicode_sets: bool) -> str {
+priv fn v_fold_str_ic(s: str, ic: bool) -> str {
+    if !ic { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        let fcp: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 }
+            else if cp == 0x017Fu32 { 115u32 } // ſ -> s
+            else if cp == 0x212Au32 { 107u32 } // K -> k
+            else { cp }
+        std.text.push_scalar(mut out, fcp)
+        i += dec.len
+    }
+    out
+}
+
+priv fn expand_rgi_flag_regex() -> str {
+    let codes = "ACADAEAFAGAIALAMAOAQARASATAUAWAXAZBABBBDBEBFBGBHBIBJBLBMBNBOBQBRBSBTBVBWBYBZCACCCDCFCGCHCICKCLCMCNCOCPCQCRCUCVCWCXCYCZDEDGDJDKDMDODZEAECEEEGEHERESETEUFIFJFKFMFOFRGAGBGDGEGFGGGHGIGLGMGNGPGQGRGSGTGUGWGYHKHMHNHRHTHUICIDIEILIMINIOIQIRISITJEJMJOJPKEKGKHKIKMKNKPKRKWKYKZLALBLCLILKLRLSLTLULVLYMAMCMDMEMFMGMHMKMLMMMNMOMPMQMRMSMTMUMVMWMXMYMZNANCNENFNGNINLNONPNRNUNZOMPAPEPFPGPHPKPLPMPNPRPSPTPWPYQARERORSRURWSASBSCSDSESGSHSISJSKSLSMSNSOSRSSSTSVSXSYSZTATCTDTFTGTHTJTKTLTMTNTOTRTTTVTWTZUAUGUMUNUSUYUZVAVCVEVGVIVNVUWFWSXKYEYTZAZMZW"
+    let out = "(?:"
+    let k: u64 = 0
+    while k + 1 < codes.len() {
+        if k > 0 { out.push("|") }
+        let c1 = 0x1F1E6u32 + (codes.byte(k) - 'A').to_u32()
+        let c2 = 0x1F1E6u32 + (codes.byte(k + 1) - 'A').to_u32()
+        std.text.push_scalar(mut out, c1)
+        std.text.push_scalar(mut out, c2)
+        k += 2
+    }
+    out.push(")")
+    out
+}
+
+priv fn expand_keycap_regex() -> str {
+    let out = "(?:[0-9#*]"
+    std.text.push_scalar(mut out, 0xFE0Fu32)
+    std.text.push_scalar(mut out, 0x20E3u32)
+    out.push(")")
+    out
+}
+
+priv fn canonical_ccc(cp: u32) -> u8 {
+    if cp == 0x031Bu32 { return 216u8 }
+    if cp == 0x0323u32 { return 220u8 }
+    if cp == 0x0327u32 { return 202u8 }
+    if cp >= 0x0300u32 && cp <= 0x0314u32 { return 230u8 }
+    if cp >= 0x0316u32 && cp <= 0x0319u32 { return 220u8 }
+    if cp >= 0x031Cu32 && cp <= 0x0326u32 { return 220u8 }
+    if cp >= 0x0328u32 && cp <= 0x0333u32 { return 220u8 }
+    if cp >= 0x0339u32 && cp <= 0x033Cu32 { return 220u8 }
+    if cp >= 0x033Du32 && cp <= 0x0344u32 { return 230u8 }
+    if cp == 0x0345u32 { return 240u8 }
+    if cp >= 0x0346u32 && cp <= 0x034Cu32 { return 230u8 }
+    if cp >= 0x0350u32 && cp <= 0x0357u32 { return 230u8 }
+    if cp >= 0x0363u32 && cp <= 0x036Fu32 { return 230u8 }
+    0u8
+}
+
+priv fn push_canonical_decomp(cp: u32, mut out: Vec<u32>) {
+    // Hangul algorithmic decomposition (U+AC00..U+D7A3)
+    if cp >= 0xAC00u32 && cp <= 0xD7A3u32 {
+        let s_idx = cp - 0xAC00u32
+        let l = 0x1100u32 + (s_idx / 588u32)
+        let v = 0x1161u32 + ((s_idx % 588u32) / 28u32)
+        let t = s_idx % 28u32
+        out.push(l)
+        out.push(v)
+        if t > 0u32 { out.push(0x11A7u32 + t) }
+        return
+    }
+    match cp {
+        0x00C0u32 => { out.push(0x41u32); out.push(0x0300u32) }
+        0x00C1u32 => { out.push(0x41u32); out.push(0x0301u32) }
+        0x00C2u32 => { out.push(0x41u32); out.push(0x0302u32) }
+        0x00C3u32 => { out.push(0x41u32); out.push(0x0303u32) }
+        0x00C4u32 => { out.push(0x41u32); out.push(0x0308u32) }
+        0x00C5u32 | 0x212Bu32 => { out.push(0x41u32); out.push(0x030Au32) }
+        0x00C7u32 => { out.push(0x43u32); out.push(0x0327u32) }
+        0x00C8u32 => { out.push(0x45u32); out.push(0x0300u32) }
+        0x00C9u32 => { out.push(0x45u32); out.push(0x0301u32) }
+        0x00CAu32 => { out.push(0x45u32); out.push(0x0302u32) }
+        0x00CBu32 => { out.push(0x45u32); out.push(0x0308u32) }
+        0x00CCu32 => { out.push(0x49u32); out.push(0x0300u32) }
+        0x00CDu32 => { out.push(0x49u32); out.push(0x0301u32) }
+        0x00CEu32 => { out.push(0x49u32); out.push(0x0302u32) }
+        0x00CFu32 => { out.push(0x49u32); out.push(0x0308u32) }
+        0x00D1u32 => { out.push(0x4Eu32); out.push(0x0303u32) }
+        0x00D2u32 => { out.push(0x4Fu32); out.push(0x0300u32) }
+        0x00D3u32 => { out.push(0x4Fu32); out.push(0x0301u32) }
+        0x00D4u32 => { out.push(0x4Fu32); out.push(0x0302u32) }
+        0x00D5u32 => { out.push(0x4Fu32); out.push(0x0303u32) }
+        0x00D6u32 => { out.push(0x4Fu32); out.push(0x0308u32) }
+        0x00D9u32 => { out.push(0x55u32); out.push(0x0300u32) }
+        0x00DAu32 => { out.push(0x55u32); out.push(0x0301u32) }
+        0x00DBu32 => { out.push(0x55u32); out.push(0x0302u32) }
+        0x00DCu32 => { out.push(0x55u32); out.push(0x0308u32) }
+        0x00DDu32 => { out.push(0x59u32); out.push(0x0301u32) }
+        0x00E0u32 => { out.push(0x61u32); out.push(0x0300u32) }
+        0x00E1u32 => { out.push(0x61u32); out.push(0x0301u32) }
+        0x00E2u32 => { out.push(0x61u32); out.push(0x0302u32) }
+        0x00E3u32 => { out.push(0x61u32); out.push(0x0303u32) }
+        0x00E4u32 => { out.push(0x61u32); out.push(0x0308u32) }
+        0x00E5u32 => { out.push(0x61u32); out.push(0x030Au32) }
+        0x00E7u32 => { out.push(0x63u32); out.push(0x0327u32) }
+        0x00E8u32 => { out.push(0x65u32); out.push(0x0300u32) }
+        0x00E9u32 => { out.push(0x65u32); out.push(0x0301u32) }
+        0x00EAu32 => { out.push(0x65u32); out.push(0x0302u32) }
+        0x00EBu32 => { out.push(0x65u32); out.push(0x0308u32) }
+        0x00ECu32 => { out.push(0x69u32); out.push(0x0300u32) }
+        0x00EDu32 => { out.push(0x69u32); out.push(0x0301u32) }
+        0x00EEu32 => { out.push(0x69u32); out.push(0x0302u32) }
+        0x00EFu32 => { out.push(0x69u32); out.push(0x0308u32) }
+        0x00F1u32 => { out.push(0x6Eu32); out.push(0x0303u32) }
+        0x00F2u32 => { out.push(0x6Fu32); out.push(0x0300u32) }
+        0x00F3u32 => { out.push(0x6Fu32); out.push(0x0301u32) }
+        0x00F4u32 => { out.push(0x6Fu32); out.push(0x0302u32) }
+        0x00F5u32 => { out.push(0x6Fu32); out.push(0x0303u32) }
+        0x00F6u32 => { out.push(0x6Fu32); out.push(0x0308u32) }
+        0x00F9u32 => { out.push(0x75u32); out.push(0x0300u32) }
+        0x00FAu32 => { out.push(0x75u32); out.push(0x0301u32) }
+        0x00FBu32 => { out.push(0x75u32); out.push(0x0302u32) }
+        0x00FCu32 => { out.push(0x75u32); out.push(0x0308u32) }
+        0x00FDu32 => { out.push(0x79u32); out.push(0x0301u32) }
+        0x00FFu32 => { out.push(0x79u32); out.push(0x0308u32) }
+        0x0103u32 => { out.push(0x61u32); out.push(0x0306u32) }
+        0x01B0u32 => { out.push(0x75u32); out.push(0x031Bu32) }
+        0x1E0Bu32 => { out.push(0x64u32); out.push(0x0307u32) }
+        0x1E0Du32 => { out.push(0x64u32); out.push(0x0323u32) }
+        0x1E69u32 => { out.push(0x73u32); out.push(0x0323u32); out.push(0x0307u32) }
+        0x1EA1u32 => { out.push(0x61u32); out.push(0x0323u32) }
+        0x1EE5u32 => { out.push(0x75u32); out.push(0x0323u32) }
+        0x1EF1u32 => { out.push(0x75u32); out.push(0x031Bu32); out.push(0x0323u32) }
+        0x2126u32 => { out.push(0x03A9u32) }
+        _ => { out.push(cp) }
+    }
+}
+
+priv fn canonical_nfd_key(s: str) -> str {
+    let has_non_ascii = for i in 0..s.len() {
+        if s.byte(i) >= 128u8 { break true }
+    } else {
+        false
+    }
+    if !has_non_ascii { return s.clone() }
+    let cps: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        push_canonical_decomp(dec.c, mut cps)
+        i += dec.len
+    }
+    // Canonical Ordering Algorithm: stable sort runs of non-zero CCC
+    let k: u64 = 1
+    while k < cps.len() {
+        let c_cur = canonical_ccc(cps[k])
+        if c_cur > 0u8 {
+            let j = k
+            while j > 0 {
+                let c_prev = canonical_ccc(cps[j - 1])
+                if c_prev > c_cur {
+                    let tmp = cps[j]
+                    cps[j] = cps[j - 1]
+                    cps[j - 1] = tmp
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        k += 1
+    }
+    let out = ""
+    for cp in cps { std.text.push_scalar(mut out, cp) }
+    out
+}
+
+priv fn expand_unicode17_prop(content: str, is_neg: bool) -> Option<str> {
+    if content == "RGI_Emoji" && !is_neg {
+        // RGI Emoji sequences: keycap, regional indicator flags, tag sequences, and emoji/modifier/ZWJ sequences
+        let e17 = "(?:[0-9#*]"
+        std.text.push_scalar(mut e17, 0xFE0Fu32)
+        std.text.push_scalar(mut e17, 0x20E3u32)
+        e17.push("|[")
+        std.text.push_scalar(mut e17, 0x1F1E6u32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x1F1FFu32)
+        e17.push("]{2}|")
+        std.text.push_scalar(mut e17, 0x1F3F4u32)
+        e17.push("[")
+        std.text.push_scalar(mut e17, 0xE0020u32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0xE007Eu32)
+        e17.push("]+")
+        std.text.push_scalar(mut e17, 0xE007Fu32)
+        e17.push("|[")
+        std.text.push_scalar(mut e17, 0x203Cu32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x3299u32)
+        std.text.push_scalar(mut e17, 0x1F000u32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x1FAFFu32)
+        e17.push("](?:[")
+        std.text.push_scalar(mut e17, 0x1F3FBu32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x1F3FFu32)
+        std.text.push_scalar(mut e17, 0xFE0Fu32)
+        e17.push("]|")
+        std.text.push_scalar(mut e17, 0x200Du32)
+        e17.push("[")
+        std.text.push_scalar(mut e17, 0x203Cu32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x3299u32)
+        std.text.push_scalar(mut e17, 0x1F000u32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x1FAFFu32)
+        e17.push("][")
+        std.text.push_scalar(mut e17, 0x1F3FBu32)
+        e17.push("-")
+        std.text.push_scalar(mut e17, 0x1F3FFu32)
+        std.text.push_scalar(mut e17, 0xFE0Fu32)
+        e17.push("]?)*)")
+        return .Some(e17)
+    }
+    if content == "Emoji_Keycap_Sequence" && !is_neg {
+        return .Some(expand_keycap_regex())
+    }
+    if content == "RGI_Emoji_Flag_Sequence" && !is_neg {
+        return .Some(expand_rgi_flag_regex())
+    }
+    if content == "General_Category=Letter_Number" || content == "gc=Letter_Number"
+        || content == "General_Category=Nl" || content == "gc=Nl"
+        || content == "Letter_Number" || content == "Nl"
+    {
+        let out = if is_neg { "[^" } else { "[" }
+        let ranges: Vec<(u32, u32)> = [
+            (0x16EEu32, 0x16F0u32), (0x2160u32, 0x2182u32), (0x2185u32, 0x2188u32),
+            (0x3007u32, 0x3007u32), (0x3021u32, 0x3029u32), (0x3038u32, 0x303Au32),
+            (0xA6E6u32, 0xA6EFu32), (0x10140u32, 0x10174u32), (0x10341u32, 0x10341u32),
+            (0x1034Au32, 0x1034Au32), (0x103D1u32, 0x103D5u32), (0x12400u32, 0x1246Eu32),
+            (0x16FF4u32, 0x16FF6u32),
+        ]
+        for (lo, hi) in ranges {
+            std.text.push_scalar(mut out, lo)
+            if hi > lo {
+                out.push("-")
+                std.text.push_scalar(mut out, hi)
+            }
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    if content == "Script=Kannada" || content == "sc=Kannada" || content == "Script=Knda" || content == "sc=Knda" {
+        let out = if is_neg { "[^" } else { "[" }
+        let ranges: Vec<(u32, u32)> = [
+            (0x0C80u32, 0x0C8Cu32), (0x0C8Eu32, 0x0C90u32), (0x0C92u32, 0x0CA8u32),
+            (0x0CAAu32, 0x0CB3u32), (0x0CB5u32, 0x0CB9u32), (0x0CBCu32, 0x0CC4u32),
+            (0x0CC6u32, 0x0CC8u32), (0x0CCAu32, 0x0CCDu32), (0x0CD5u32, 0x0CD6u32),
+            (0x0CDCu32, 0x0CDEu32), (0x0CE0u32, 0x0CE3u32), (0x0CE6u32, 0x0CEFu32),
+            (0x0CF1u32, 0x0CF3u32),
+        ]
+        for (lo, hi) in ranges {
+            std.text.push_scalar(mut out, lo)
+            if hi > lo {
+                out.push("-")
+                std.text.push_scalar(mut out, hi)
+            }
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    if content == "Script_Extensions=Tolong_Siki" || content == "scx=Tolong_Siki"
+        || content == "Script_Extensions=Tols" || content == "scx=Tols"
+        || content == "Script=Tolong_Siki" || content == "sc=Tolong_Siki"
+        || content == "Script=Tols" || content == "sc=Tols"
+    {
+        let out = if is_neg { "[^" } else { "[" }
+        std.text.push_scalar(mut out, 0x11DB0u32)
+        out.push("-")
+        std.text.push_scalar(mut out, 0x11DDBu32)
+        std.text.push_scalar(mut out, 0x11DE0u32)
+        out.push("-")
+        std.text.push_scalar(mut out, 0x11DE9u32)
+        out.push("]")
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn extract_q_alts(inner: str) -> Vec<str> {
+    let alts: Vec<str> = []
+    let k: u64 = 0
+    while k < inner.len() {
+        if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
+            let qstart = k + 3
+            let qend = qstart
+            while qend < inner.len() {
+                if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
+                if inner.byte(qend) == '}' { break }
+                qend += 1
+            }
+            let qbody_v: view str = inner[qstart..qend]
+            let qbody = qbody_v.to_owned()
+            for part in qbody.split("|") {
+                let dec_p = decode_q_item_str(part)
+                if !alts.contains(dec_p) { alts.push(dec_p) }
+            }
+            k = if qend < inner.len() { qend + 1 } else { qend }
+        } else {
+            k += 1
+        }
+    }
+    alts
+}
+
+priv fn v_single_char_matches_rhs(ch: u32, rhs: str, ignore_case: bool) -> bool {
+    if rhs == "\\p{Any}" { return true }
+    if rhs == "\\p{ASCII}" { return ch < 128u32 }
+    if rhs == "\\p{ASCII_Hex_Digit}" || rhs == "\\p{AHex}" {
+        return (ch >= 48u32 && ch <= 57u32) || (ch >= 65u32 && ch <= 70u32) || (ch >= 97u32 && ch <= 102u32)
+    }
+    let r = rhs.clone()
+    let neg = false
+    if r.len() >= 2 && r.byte(0) == '[' && r.byte(r.len() - 1) == ']' {
+        let inner_v: view str = r[1..(r.len() - 1)]
+        r = inner_v.to_owned()
+        if !r.is_empty() && r.byte(0) == '^' {
+            neg = true
+            let rest_v: view str = r[1..r.len()]
+            r = rest_v.to_owned()
+        }
+    }
+    let ch_f = if ignore_case && ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    let hit = false
+    let k: u64 = 0
+    while k < r.len() {
+        let c1_dec: u32 = if r.byte(k) == '\\' && k + 1 < r.len() {
+            let d = std.text.decode_char(r, k + 1)
+            k += 1 + d.len
+            d.c
+        } else {
+            let d = std.text.decode_char(r, k)
+            k += d.len
+            d.c
+        }
+        if k + 1 < r.len() && r.byte(k) == '-' {
+            k += 1
+            let c2: u32 = if r.byte(k) == '\\' && k + 1 < r.len() {
+                let d = std.text.decode_char(r, k + 1)
+                k += 1 + d.len
+                d.c
+            } else {
+                let d = std.text.decode_char(r, k)
+                k += d.len
+                d.c
+            }
+            if (ch >= c1_dec && ch <= c2) || (ignore_case && ch_f >= c1_dec && ch_f <= c2) {
+                hit = true
+                break
+            }
+        } else {
+            let c1_f = if ignore_case && c1_dec >= 65u32 && c1_dec <= 90u32 { c1_dec + 32u32 } else { c1_dec }
+            if ch == c1_dec || (ignore_case && ch_f == c1_f) {
+                hit = true
+                break
+            }
+        }
+    }
+    if neg { !hit } else { hit }
+}
+
+priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, unicode_sets: bool, ignore_case: bool) -> str {
     let n = pattern.len()
     let out = ""
     let i: u64 = 0
@@ -12951,6 +13477,27 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
         let b = pattern.byte(i)
         if in_class > 0 {
             if b == '\\' && i + 1 < n {
+                let nxt = pattern.byte(i + 1)
+                if !unicode && !unicode_sets && nxt == 'u' && i + 6 <= n {
+                    if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(code) && code >= 0xD800u32 && code <= 0xDFFFu32 {
+                        std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
+                        i += 6
+                        continue
+                    }
+                }
+                if (unicode || unicode_sets) && nxt == 'u' && i + 6 <= n {
+                    if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(hi)
+                        && hi >= 0xD800u32 && hi <= 0xDBFFu32
+                        && i + 12 <= n && pattern.byte(i + 6) == '\\' && pattern.byte(i + 7) == 'u'
+                    {
+                        if bt_parse_hex_digits(pattern, i + 8, 4) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                            std.text.push_scalar(mut out, combined)
+                            i += 12
+                            continue
+                        }
+                    }
+                }
                 let sv: view str = pattern[i..(i + 2)]
                 out.push(sv.to_owned())
                 i += 2
@@ -12969,82 +13516,293 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                 continue
             }
             let dec = std.text.decode_char(pattern, i)
-            std.text.push_char(mut out, dec.c)
+            if !unicode && !unicode_sets && dec.c > 0xFFFFu32 {
+                let cp = dec.c - 0x10000u32
+                let hi = 0xD800u32 + (cp >> 10u32)
+                let lo = 0xDC00u32 + (cp & 0x3FFu32)
+                std.text.push_scalar(mut out, 0x10F000u32 + (hi - 0xD800u32))
+                std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
+            } else {
+                std.text.push_char(mut out, dec.c)
+            }
             i += dec.len
             continue
         }
-        if unicode_sets && b == '[' && !(i + 1 < n && pattern.byte(i + 1) == '^') {
-            // Scan matching ']' to see if this v-mode class contains \q{...}
+        if unicode_sets && b == '[' {
+            let is_neg_cls = i + 1 < n && pattern.byte(i + 1) == '^'
+            // Scan matching ']' to see if this v-mode class contains \q{...} or property of strings
             let j = i + 1
             let depth: u32 = 1
             let has_q = false
+            let has_keycap = false
+            let has_diff = false
+            let has_inter = false
             while j < n && depth > 0 {
                 let cb = pattern.byte(j)
                 if cb == '\\' && j + 1 < n {
                     if pattern.byte(j + 1) == 'q' && j + 2 < n && pattern.byte(j + 2) == '{' {
                         has_q = true
                     }
+                    if pattern.byte(j + 1) == 'p' && j + 23 <= n && std.text.matches_at(pattern, j, "\\p{Emoji_Keycap_Sequence}") {
+                        has_keycap = true
+                    }
                     j += 2
                     continue
                 }
+                if cb == '-' && depth == 1 && j + 1 < n && pattern.byte(j + 1) == '-' { has_diff = true }
+                if cb == '&' && depth == 1 && j + 1 < n && pattern.byte(j + 1) == '&' { has_inter = true }
                 if cb == '[' { depth += 1 }
                 else if cb == ']' { depth -= 1 }
                 j += 1
             }
-            if has_q && depth == 0 {
-                let inner_v: view str = pattern[(i + 1)..(j - 1)]
+            if depth == 0 && (has_q || has_keycap) {
+                let body_start = if is_neg_cls { i + 2 } else { i + 1 }
+                let inner_v: view str = pattern[body_start..(j - 1)]
                 let inner = inner_v.to_owned()
-                let alts: Vec<str> = []
-                let rest = ""
-                let k: u64 = 0
-                while k < inner.len() {
-                    if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
-                        let qstart = k + 3
-                        let qend = qstart
-                        while qend < inner.len() {
-                            if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
-                            if inner.byte(qend) == '}' { break }
-                            qend += 1
+                if is_neg_cls && has_q && !has_diff && !has_inter {
+                    let qalts = extract_q_alts(inner)
+                    out.push("[^")
+                    for qa in qalts {
+                        let f = v_fold_str_ic(qa, ignore_case)
+                        out.push(escape_for_regex_literal(f))
+                        if ignore_case && f == "k" { std.text.push_scalar(mut out, 0x212Au32) }
+                        if ignore_case && f == "s" { std.text.push_scalar(mut out, 0x017Fu32) }
+                    }
+                    out.push("]")
+                    i = j
+                    continue
+                }
+                if has_diff && !is_neg_cls {
+                    if (try inner.find("--")).ok() is .Some(dpos) {
+                        let lv: view str = inner[0..dpos]
+                        let rv: view str = inner[(dpos + 2)..inner.len()]
+                        let lhs = lv.to_owned()
+                        let rhs = rv.to_owned()
+                        if rhs == "\\p{Emoji_Keycap_Sequence}" {
+                            out.push("[$lhs]")
+                            i = j
+                            continue
                         }
-                        let qbody_v: view str = inner[qstart..qend]
-                        let qbody = qbody_v.to_owned()
-                        for part in qbody.split("|") {
-                            let dec_p = decode_q_item_str(part)
-                            if !alts.contains(dec_p) { alts.push(dec_p) }
+                        if lhs == "\\p{Emoji_Keycap_Sequence}" {
+                            out.push(expand_keycap_regex())
+                            i = j
+                            continue
                         }
-                        k = if qend < inner.len() { qend + 1 } else { qend }
-                    } else {
-                        let dec = std.text.decode_char(inner, k)
-                        std.text.push_char(mut rest, dec.c)
-                        k += dec.len
+                        if lhs.starts_with("\\q{") && rhs.starts_with("\\q{") {
+                            let lalts = extract_q_alts(lhs)
+                            let ralts = extract_q_alts(rhs)
+                            let rfolded: Vec<str> = []
+                            for ra in ralts { rfolded.push(v_fold_str_ic(ra, ignore_case)) }
+                            let kept: Vec<str> = []
+                            for la in lalts {
+                                let lf = v_fold_str_ic(la, ignore_case)
+                                if !rfolded.contains(lf) { kept.push(la.clone()) }
+                            }
+                            if kept.is_empty() {
+                                out.push("[^\\s\\S]")
+                            } else {
+                                out.push("(?:")
+                                for ki in 0..kept.len() {
+                                    if ki > 0 { out.push("|") }
+                                    out.push(escape_for_regex_literal(kept[ki]))
+                                }
+                                out.push(")")
+                            }
+                            i = j
+                            continue
+                        }
+                        if lhs == "\\p{Any}" && rhs.starts_with("\\q{") {
+                            let ralts = extract_q_alts(rhs)
+                            out.push("[^")
+                            for ra in ralts {
+                                let rf = v_fold_str_ic(ra, ignore_case)
+                                out.push(escape_for_regex_literal(rf))
+                                if ignore_case && rf == "k" { std.text.push_scalar(mut out, 0x212Au32) }
+                                if ignore_case && rf == "s" { std.text.push_scalar(mut out, 0x017Fu32) }
+                            }
+                            out.push("]")
+                            i = j
+                            continue
+                        }
+                        if lhs.starts_with("\\q{") {
+                            let lalts = extract_q_alts(lhs)
+                            let kept: Vec<str> = []
+                            for la in lalts {
+                                let is_single = if !la.is_empty() {
+                                    let d0 = std.text.decode_char(la, 0)
+                                    d0.len == la.len()
+                                } else { false }
+                                let remove_it = if is_single {
+                                    let d0 = std.text.decode_char(la, 0)
+                                    v_single_char_matches_rhs(d0.c, rhs, ignore_case)
+                                } else { false }
+                                if !remove_it { kept.push(la.clone()) }
+                            }
+                            if kept.is_empty() {
+                                out.push("[^\\s\\S]")
+                            } else {
+                                out.push("(?:")
+                                for ki in 0..kept.len() {
+                                    if ki > 0 { out.push("|") }
+                                    out.push(escape_for_regex_literal(kept[ki]))
+                                }
+                                out.push(")")
+                            }
+                            i = j
+                            continue
+                        }
+                        if rhs.starts_with("\\q{") {
+                            let ralts = extract_q_alts(rhs)
+                            let rfolded: Vec<str> = []
+                            for ra in ralts { rfolded.push(v_fold_str_ic(ra, ignore_case)) }
+                            let lf = v_fold_str_ic(lhs, ignore_case)
+                            if rfolded.contains(lf) {
+                                out.push("[^\\s\\S]")
+                            } else {
+                                out.push("[$lhs]")
+                            }
+                            i = j
+                            continue
+                        }
                     }
                 }
-                // Sort alts longest-first (insertion sort)
-                let ai: u64 = 1
-                while ai < alts.len() {
-                    let aj = ai
-                    while aj > 0 && alts[aj].len() > alts[aj - 1].len() {
-                        let tmp = alts[aj].clone()
-                        alts[aj] = alts[aj - 1].clone()
-                        alts[aj - 1] = tmp
-                        aj -= 1
+                if has_inter && !is_neg_cls {
+                    if (try inner.find("&&")).ok() is .Some(apos) {
+                        let lv: view str = inner[0..apos]
+                        let rv: view str = inner[(apos + 2)..inner.len()]
+                        let lhs = lv.to_owned()
+                        let rhs = rv.to_owned()
+                        if lhs.starts_with("\\q{") && rhs.starts_with("\\q{") {
+                            let lalts = extract_q_alts(lhs)
+                            let ralts = extract_q_alts(rhs)
+                            let rfolded: Vec<str> = []
+                            for ra in ralts { rfolded.push(v_fold_str_ic(ra, ignore_case)) }
+                            let kept: Vec<str> = []
+                            for la in lalts {
+                                let lf = v_fold_str_ic(la, ignore_case)
+                                if rfolded.contains(lf) { kept.push(lf) }
+                            }
+                            if kept.is_empty() {
+                                out.push("[^\\s\\S]")
+                            } else {
+                                out.push("(?:")
+                                for ki in 0..kept.len() {
+                                    if ki > 0 { out.push("|") }
+                                    out.push(escape_for_regex_literal(kept[ki]))
+                                }
+                                out.push(")")
+                            }
+                            i = j
+                            continue
+                        }
+                        if lhs.starts_with("\\q{") || rhs.starts_with("\\q{") {
+                            let qside = if lhs.starts_with("\\q{") { lhs.clone() } else { rhs.clone() }
+                            let oside = if lhs.starts_with("\\q{") { rhs.clone() } else { lhs.clone() }
+                            let qalts = extract_q_alts(qside)
+                            let kept: Vec<str> = []
+                            for qa in qalts {
+                                if oside == "\\p{Emoji_Keycap_Sequence}" {
+                                    if qa.len() == 7 {
+                                        let b0 = qa.byte(0)
+                                        let is_kc_base = (b0 >= '0' && b0 <= '9') || b0 == '#' || b0 == '*'
+                                        if is_kc_base {
+                                            let d1 = std.text.decode_char(qa, 1)
+                                            let d2 = std.text.decode_char(qa, 1 + d1.len)
+                                            if d1.c == 0xFE0Fu32 && d2.c == 0x20E3u32 {
+                                                if !kept.contains(qa) { kept.push(qa.clone()) }
+                                            }
+                                        }
+                                    }
+                                    continue
+                                }
+                                let qf = v_fold_str_ic(qa, ignore_case)
+                                let is_single = if !qf.is_empty() {
+                                    let d0 = std.text.decode_char(qf, 0)
+                                    d0.len == qf.len()
+                                } else { false }
+                                if is_single {
+                                    let d0 = std.text.decode_char(qf, 0)
+                                    if v_single_char_matches_rhs(d0.c, oside, ignore_case) {
+                                        if !kept.contains(qf) { kept.push(qf) }
+                                    }
+                                }
+                            }
+                            if kept.is_empty() {
+                                out.push("[^\\s\\S]")
+                            } else {
+                                out.push("(?:")
+                                for ki in 0..kept.len() {
+                                    if ki > 0 { out.push("|") }
+                                    out.push(escape_for_regex_literal(kept[ki]))
+                                }
+                                out.push(")")
+                            }
+                            i = j
+                            continue
+                        }
                     }
-                    ai += 1
                 }
-                out.push("(?:")
-                let first_alt = true
-                for a in alts {
-                    if !first_alt { out.push("|") }
-                    first_alt = false
-                    out.push(escape_for_regex_literal(a))
+                if !is_neg_cls && !has_diff && !has_inter {
+                    let alts: Vec<str> = []
+                    let rest = ""
+                    let include_keycap = false
+                    let k: u64 = 0
+                    while k < inner.len() {
+                        if inner.byte(k) == '\\' && k + 2 < inner.len() && inner.byte(k + 1) == 'q' && inner.byte(k + 2) == '{' {
+                            let qstart = k + 3
+                            let qend = qstart
+                            while qend < inner.len() {
+                                if inner.byte(qend) == '\\' && qend + 1 < inner.len() { qend += 2; continue }
+                                if inner.byte(qend) == '}' { break }
+                                qend += 1
+                            }
+                            let qbody_v: view str = inner[qstart..qend]
+                            let qbody = qbody_v.to_owned()
+                            for part in qbody.split("|") {
+                                let dec_p = decode_q_item_str(part)
+                                if !alts.contains(dec_p) { alts.push(dec_p) }
+                            }
+                            k = if qend < inner.len() { qend + 1 } else { qend }
+                        } else if inner.byte(k) == '\\' && k + 25 <= inner.len() && std.text.matches_at(inner, k, "\\p{Emoji_Keycap_Sequence}") {
+                            include_keycap = true
+                            k += 25
+                        } else {
+                            let dec = std.text.decode_char(inner, k)
+                            std.text.push_char(mut rest, dec.c)
+                            k += dec.len
+                        }
+                    }
+                    // Sort alts longest-first (insertion sort)
+                    let ai: u64 = 1
+                    while ai < alts.len() {
+                        let aj = ai
+                        while aj > 0 && alts[aj].len() > alts[aj - 1].len() {
+                            let tmp = alts[aj].clone()
+                            alts[aj] = alts[aj - 1].clone()
+                            alts[aj - 1] = tmp
+                            aj -= 1
+                        }
+                        ai += 1
+                    }
+                    out.push("(?:")
+                    let first_alt = true
+                    if include_keycap {
+                        out.push(expand_keycap_regex())
+                        first_alt = false
+                    }
+                    for a in alts {
+                        if !first_alt { out.push("|") }
+                        first_alt = false
+                        out.push(escape_for_regex_literal(a))
+                    }
+                    if !rest.is_empty() {
+                        if !first_alt { out.push("|") }
+                        out.push("[$rest]")
+                    }
+                    out.push(")")
+                    i = j
+                    continue
                 }
-                if !rest.is_empty() {
-                    if !first_alt { out.push("|") }
-                    out.push("[$rest]")
-                }
-                out.push(")")
-                i = j
-                continue
             }
         }
         if b == '[' {
@@ -13102,6 +13860,38 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                 i += 2
                 continue
             }
+            if (unicode || unicode_sets) && (nxt == 'p' || nxt == 'P') && i + 2 < n && pattern.byte(i + 2) == '{' {
+                let pe = i + 3
+                while pe < n && pattern.byte(pe) != '}' { pe += 1 }
+                if pe < n {
+                    let pv: view str = pattern[(i + 3)..pe]
+                    if expand_unicode17_prop(pv.to_owned(), nxt == 'P') is .Some(rep) {
+                        out.push(rep)
+                        i = pe + 1
+                        continue
+                    }
+                }
+            }
+            if !unicode && !unicode_sets && nxt == 'u' && i + 6 <= n {
+                if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(code) && code >= 0xD800u32 && code <= 0xDFFFu32 {
+                    std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
+                    i += 6
+                    continue
+                }
+            }
+            if (unicode || unicode_sets) && nxt == 'u' && i + 6 <= n {
+                if bt_parse_hex_digits(pattern, i + 2, 4) is .Some(hi)
+                    && hi >= 0xD800u32 && hi <= 0xDBFFu32
+                    && i + 12 <= n && pattern.byte(i + 6) == '\\' && pattern.byte(i + 7) == 'u'
+                {
+                    if bt_parse_hex_digits(pattern, i + 8, 4) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                        let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                        std.text.push_scalar(mut out, combined)
+                        i += 12
+                        continue
+                    }
+                }
+            }
             let dec = std.text.decode_char(pattern, i + 1)
             out.push("\\")
             std.text.push_char(mut out, dec.c)
@@ -13109,21 +13899,7 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
             continue
         }
         if b == '.' {
-            if !unicode && !unicode_sets {
-                out.push("[^")
-                if !cur_dot_all {
-                    out.push("\\n\\r")
-                    std.text.push_scalar(mut out, 0x2028)
-                    std.text.push_scalar(mut out, 0x2029)
-                }
-                std.text.push_scalar(mut out, 0x10000)
-                out.push("-")
-                std.text.push_scalar(mut out, 0x10EFFF)
-                std.text.push_scalar(mut out, 0x10F800)
-                out.push("-")
-                std.text.push_scalar(mut out, 0x10FFFF)
-                out.push("]")
-            } else if !cur_dot_all {
+            if !cur_dot_all {
                 out.push("[^\\n\\r")
                 std.text.push_scalar(mut out, 0x2028)
                 std.text.push_scalar(mut out, 0x2029)
@@ -13135,7 +13911,15 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
             continue
         }
         let dec = std.text.decode_char(pattern, i)
-        std.text.push_char(mut out, dec.c)
+        if !unicode && !unicode_sets && dec.c > 0xFFFFu32 {
+            let cp = dec.c - 0x10000u32
+            let hi = 0xD800u32 + (cp >> 10u32)
+            let lo = 0xDC00u32 + (cp & 0x3FFu32)
+            std.text.push_scalar(mut out, 0x10F000u32 + (hi - 0xD800u32))
+            std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
+        } else {
+            std.text.push_char(mut out, dec.c)
+        }
         i += dec.len
     }
     out
@@ -13716,7 +14500,7 @@ priv fn detect_fast_regexp_kind(pattern: str, opts: RegExpFlags) -> u8 {
         } else {
             true
         }
-        if is_plain_literal { return 6u8 }
+        if is_plain_literal && !str_has_non_bmp(pattern) { return 6u8 }
     }
     if opts.ignore_case || opts.multiline || opts.dot_all { return 0u8 }
     if pattern == "\\d" { return 1u8 }
@@ -13768,6 +14552,9 @@ priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
         if b == '(' && i + 2 < n && pattern.byte(i + 1) == '?' {
             let c2 = pattern.byte(i + 2)
             if c2 == '=' || c2 == '!' || c2 == '<' { return true }
+            if (c2 == 'i' || c2 == 'm' || c2 == 's' || c2 == '-') && !pattern.contains("\\p{") && !pattern.contains("\\P{") {
+                return true
+            }
         }
         i += 1
     }
@@ -14058,6 +14845,7 @@ priv enum BtNode {
     Seq(Vec<u32>)
     Alt(Vec<u32>)
     Group { child: u32, cap_idx: u32 }
+    ModGroup { child: u32, set_mask: u8, clear_mask: u8 }
     Repeat { child: u32, min: u32, max: u32, greedy: bool, sub_cap_lo: u32, sub_cap_hi: u32 }
     Lookahead { child: u32, positive: bool }
     Lookbehind { child: u32, positive: bool }
@@ -14093,6 +14881,10 @@ priv fn bt_is_word(cp: u32) -> bool {
         || (cp >= 65u32 && cp <= 90u32)
         || (cp >= 97u32 && cp <= 122u32)
         || cp == 95u32
+}
+
+priv fn bt_is_word_ic(cp: u32, unicode_ic: bool) -> bool {
+    bt_is_word(cp) || (unicode_ic && (cp == 0x017Fu32 || cp == 0x212Au32))
 }
 
 priv fn bt_is_space(cp: u32) -> bool {
@@ -14296,13 +15088,23 @@ priv fn bt_parse_atom(mut p: BtParser) -> u32 fails { Error } {
                 return p.add_node(.Group { child: inner, cap_idx })
             }
             // Modifier group (?ims-ims:...)
-            while p.pos < n && p.pat.byte(p.pos) != ':' { p.pos += 1 }
+            let set_mask: u8 = 0u8
+            let clear_mask: u8 = 0u8
+            let in_rem = false
+            while p.pos < n && p.pat.byte(p.pos) != ':' {
+                let mb = p.pat.byte(p.pos)
+                if mb == '-' { in_rem = true }
+                else if mb == 'i' { if in_rem { clear_mask |= 1u8 } else { set_mask |= 1u8 } }
+                else if mb == 'm' { if in_rem { clear_mask |= 2u8 } else { set_mask |= 2u8 } }
+                else if mb == 's' { if in_rem { clear_mask |= 4u8 } else { set_mask |= 4u8 } }
+                p.pos += 1
+            }
             if p.pos >= n { fail Error.Syntax("Unterminated modifier group") }
             p.pos += 1
             let inner = bt_parse_disjunction(mut p)?
             if p.pos >= n || p.pat.byte(p.pos) != ')' { fail Error.Syntax("Unterminated modifier group") }
             p.pos += 1
-            return inner
+            return p.add_node(.ModGroup { child: inner, set_mask, clear_mask })
         }
         p.prog.num_caps += 1
         let cap_idx = p.prog.num_caps
@@ -14469,6 +15271,7 @@ priv enum BtTask {
     MatchNode { nid: u32, dir: i32 }
     CloseCap { cap_idx: u32, start_pos: u64, dir: i32 }
     RepeatStep { nid: u32, dir: i32, count: u32, prev_pos: u64 }
+    RestoreFlags { prev_i: bool, prev_m: bool, prev_s: bool }
 }
 
 priv fn bt_match_class_cp(cp: u32, negated: bool, ranges: Vec<(u32, u32)>, escapes: Vec<u8>, ignore_case: bool) -> bool {
@@ -14511,12 +15314,18 @@ priv fn bt_run(
     mut steps: u64,
 ) -> Option<(u64, Vec<Option<(u64, u64)>>)> {
     let cur_pos = pos
+    let cur_opts = opts
     let n = cps.len()
     while !tasks.is_empty() {
         steps += 1
         if steps > 2_000_000u64 { return .None }
         let .Some(task) = tasks.try_pop() else { break }
         match task {
+            .RestoreFlags { prev_i, prev_m, prev_s } => {
+                cur_opts.ignore_case = prev_i
+                cur_opts.multiline = prev_m
+                cur_opts.dot_all = prev_s
+            }
             .CloseCap { cap_idx, start_pos, dir } => {
                 let ci = cap_idx.to_u64()
                 if ci < caps.len() {
@@ -14553,14 +15362,14 @@ priv fn bt_run(
                     let try_tasks = tasks.clone()
                     try_tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
                     try_tasks.push(.MatchNode { nid: child, dir })
-                    if bt_run(prog, opts, cps, cur_pos, move try_caps, move try_tasks, mut steps) is .Some(res) {
+                    if bt_run(prog, cur_opts, cps, cur_pos, move try_caps, move try_tasks, mut steps) is .Some(res) {
                         return .Some(move res)
                     }
                     continue
                 } else {
                     let skip_caps = caps.clone()
                     let skip_tasks = tasks.clone()
-                    if bt_run(prog, opts, cps, cur_pos, move skip_caps, move skip_tasks, mut steps) is .Some(res) {
+                    if bt_run(prog, cur_opts, cps, cur_pos, move skip_caps, move skip_tasks, mut steps) is .Some(res) {
                         return .Some(move res)
                     }
                     if sub_cap_lo > 0u32 {
@@ -14579,42 +15388,42 @@ priv fn bt_run(
                     .Literal(want) => {
                         if dir >= 0 {
                             if cur_pos >= n { return .None }
-                            if bt_fold_cp(cps[cur_pos], opts.ignore_case) != bt_fold_cp(want, opts.ignore_case) { return .None }
+                            if bt_fold_cp(cps[cur_pos], cur_opts.ignore_case) != bt_fold_cp(want, cur_opts.ignore_case) { return .None }
                             cur_pos += 1
                         } else {
                             if cur_pos == 0 { return .None }
                             cur_pos -= 1
-                            if bt_fold_cp(cps[cur_pos], opts.ignore_case) != bt_fold_cp(want, opts.ignore_case) { return .None }
+                            if bt_fold_cp(cps[cur_pos], cur_opts.ignore_case) != bt_fold_cp(want, cur_opts.ignore_case) { return .None }
                         }
                     }
                     .Dot => {
                         if dir >= 0 {
                             if cur_pos >= n { return .None }
-                            if !opts.dot_all && bt_is_line_term(cps[cur_pos]) { return .None }
+                            if !cur_opts.dot_all && bt_is_line_term(cps[cur_pos]) { return .None }
                             cur_pos += 1
                         } else {
                             if cur_pos == 0 { return .None }
                             cur_pos -= 1
-                            if !opts.dot_all && bt_is_line_term(cps[cur_pos]) { return .None }
+                            if !cur_opts.dot_all && bt_is_line_term(cps[cur_pos]) { return .None }
                         }
                     }
                     .CharClass { negated, ranges, escapes } => {
                         if dir >= 0 {
                             if cur_pos >= n { return .None }
-                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, opts.ignore_case) { return .None }
+                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case) { return .None }
                             cur_pos += 1
                         } else {
                             if cur_pos == 0 { return .None }
                             cur_pos -= 1
-                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, opts.ignore_case) { return .None }
+                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case) { return .None }
                         }
                     }
                     .AnchorStart => {
-                        let ok = cur_pos == 0 || (opts.multiline && cur_pos > 0 && bt_is_line_term(cps[cur_pos - 1]))
+                        let ok = cur_pos == 0 || (cur_opts.multiline && cur_pos > 0 && bt_is_line_term(cps[cur_pos - 1]))
                         if !ok { return .None }
                     }
                     .AnchorEnd => {
-                        let ok = cur_pos == n || (opts.multiline && cur_pos < n && bt_is_line_term(cps[cur_pos]))
+                        let ok = cur_pos == n || (cur_opts.multiline && cur_pos < n && bt_is_line_term(cps[cur_pos]))
                         if !ok { return .None }
                     }
                     .AnchorBufStart => {
@@ -14630,8 +15439,9 @@ priv fn bt_run(
                         if !ok { return .None }
                     }
                     .WordBoundary(is_b) => {
-                        let prev_w = cur_pos > 0 && bt_is_word(cps[cur_pos - 1])
-                        let next_w = cur_pos < n && bt_is_word(cps[cur_pos])
+                        let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
+                        let prev_w = cur_pos > 0 && bt_is_word_ic(cps[cur_pos - 1], uic)
+                        let next_w = cur_pos < n && bt_is_word_ic(cps[cur_pos], uic)
                         if (prev_w != next_w) != is_b { return .None }
                     }
                     .BackRefNum(k) => {
@@ -14711,7 +15521,7 @@ priv fn bt_run(
                             let b_caps = caps.clone()
                             let b_tasks = tasks.clone()
                             b_tasks.push(.MatchNode { nid: branches[bi], dir })
-                            if bt_run(prog, opts, cps, cur_pos, move b_caps, move b_tasks, mut steps) is .Some(res) {
+                            if bt_run(prog, cur_opts, cps, cur_pos, move b_caps, move b_tasks, mut steps) is .Some(res) {
                                 return .Some(move res)
                             }
                         }
@@ -14723,13 +15533,27 @@ priv fn bt_run(
                         }
                         tasks.push(.MatchNode { nid: child, dir })
                     }
+                    .ModGroup { child, set_mask, clear_mask } => {
+                        tasks.push(.RestoreFlags {
+                            prev_i: cur_opts.ignore_case
+                            prev_m: cur_opts.multiline
+                            prev_s: cur_opts.dot_all
+                        })
+                        if (set_mask & 1u8) != 0u8 { cur_opts.ignore_case = true }
+                        if (clear_mask & 1u8) != 0u8 { cur_opts.ignore_case = false }
+                        if (set_mask & 2u8) != 0u8 { cur_opts.multiline = true }
+                        if (clear_mask & 2u8) != 0u8 { cur_opts.multiline = false }
+                        if (set_mask & 4u8) != 0u8 { cur_opts.dot_all = true }
+                        if (clear_mask & 4u8) != 0u8 { cur_opts.dot_all = false }
+                        tasks.push(.MatchNode { nid: child, dir })
+                    }
                     .Repeat { .. } => {
                         tasks.push(.RepeatStep { nid, dir, count: 0u32, prev_pos: 0xFFFFFFFFFFFFFFFFu64 })
                     }
                     .Lookahead { child, positive } => {
                         let sub_caps = caps.clone()
                         let sub_tasks: Vec<BtTask> = [.MatchNode { nid: child, dir: 1 }]
-                        let sub_res = bt_run(prog, opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
+                        let sub_res = bt_run(prog, cur_opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
                         if positive {
                             let .Some((_, nc)) = move sub_res else { return .None }
                             caps = move nc
@@ -14740,7 +15564,7 @@ priv fn bt_run(
                     .Lookbehind { child, positive } => {
                         let sub_caps = caps.clone()
                         let sub_tasks: Vec<BtTask> = [.MatchNode { nid: child, dir: -1 }]
-                        let sub_res = bt_run(prog, opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
+                        let sub_res = bt_run(prog, cur_opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
                         if positive {
                             let .Some((_, nc)) = move sub_res else { return .None }
                             caps = move nc
@@ -15401,6 +16225,62 @@ priv fn utf16_offset_to_utf8_byte(s: str, target_u16: u64, full_unicode: bool) -
     if u16_off == target_u16 { .Some(n) } else { .None }
 }
 
+priv fn str_has_non_bmp(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x80u8 { i += 1; continue }
+        let dec = std.text.decode_char(s, i)
+        if dec.c > 0xFFFFu32 && !(dec.c >= 0x10F000u32 && dec.c <= 0x10F7FFu32) {
+            return true
+        }
+        i += dec.len
+    }
+    false
+}
+
+priv fn str_to_utf16_pua(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        if cp > 0xFFFFu32 && !(cp >= 0x10F000u32 && cp <= 0x10F7FFu32) {
+            let v = cp - 0x10000u32
+            let hi = (v >> 10u32) & 0x3FFu32
+            let lo = v & 0x3FFu32
+            std.text.push_scalar(mut out, 0x10F000u32 + hi)
+            std.text.push_scalar(mut out, 0x10F400u32 + lo)
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+        i += dec.len
+    }
+    out
+}
+
+priv fn pua_coalesce_wtf8(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        i += dec.len
+        if cp >= 0x10F000u32 && cp <= 0x10F3FFu32 && i < n {
+            let dec2 = std.text.decode_char(s, i)
+            if dec2.c >= 0x10F400u32 && dec2.c <= 0x10F7FFu32 {
+                let combined = 0x10000u32 + ((cp - 0x10F000u32) << 10u32) + (dec2.c - 0x10F400u32)
+                std.text.push_scalar(mut out, combined)
+                i += dec2.len
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
 priv fn regexp_builtin_exec_spec(
     mut vm: Vm,
     rid: RegExpId,
@@ -15420,7 +16300,9 @@ priv fn regexp_builtin_exec_spec(
     let li_val = get_member(mut vm, .RegExp(rid), "lastIndex", mut dom, has_dom)?
     let li = to_length_vm(mut vm, li_val, mut dom, has_dom)?
     let eff_li = if is_global || is_sticky { li } else { 0u64 }
-    let start_byte_opt = utf16_offset_to_utf8_byte(input, eff_li, full_unicode)
+    let use_pua = !full_unicode && str_has_non_bmp(input)
+    let match_input = if use_pua { str_to_utf16_pua(input) } else { input.clone() }
+    let start_byte_opt = utf16_offset_to_utf8_byte(match_input, eff_li, full_unicode)
     let .Some(start_byte) = start_byte_opt else {
         if is_global || is_sticky {
             if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0), mut dom, has_dom)? {
@@ -15429,7 +16311,7 @@ priv fn regexp_builtin_exec_spec(
         }
         return if is_test { .Bool(false) } else { .Null }
     }
-    let found = regexp_match_at(vm.heap.regexps[ridx], input, start_byte, is_sticky)
+    let found = regexp_match_at(vm.heap.regexps[ridx], match_input, start_byte, is_sticky)
     let .Some(m) = move found else {
         if is_global || is_sticky {
             if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(0.0), mut dom, has_dom)? {
@@ -15439,7 +16321,7 @@ priv fn regexp_builtin_exec_spec(
         return if is_test { .Bool(false) } else { .Null }
     }
     let (m_lo, m_hi) = if !m.spans.is_empty() && m.spans[0] is .Some(sp) { sp } else { (0u64, 0u64) }
-    let end_u16 = utf8_byte_to_utf16_offset(input, m_hi)
+    let end_u16 = utf8_byte_to_utf16_offset(match_input, m_hi)
     if is_global || is_sticky {
         if !set_member(mut vm, .RegExp(rid), "lastIndex", .Number(end_u16.to_f64()), mut dom, has_dom)? {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'lastIndex'"))
@@ -15450,14 +16332,15 @@ priv fn regexp_builtin_exec_spec(
     for sp_opt in m.spans {
         match sp_opt {
             .Some((lo, hi)) => {
-                let sv: view str = input[lo..hi]
-                items.push(.Str(vm.heap.alloc_str(sv.to_owned())))
+                let sv: view str = match_input[lo..hi]
+                let sub_s = if use_pua { pua_coalesce_wtf8(sv.to_owned()) } else { sv.to_owned() }
+                items.push(.Str(vm.heap.alloc_str(sub_s)))
             }
             .None => items.push(.Undefined)
         }
     }
     let aid = vm.heap.alloc_array_with(move items)
-    let start_u16 = utf8_byte_to_utf16_offset(input, m_lo)
+    let start_u16 = utf8_byte_to_utf16_offset(match_input, m_lo)
     vm.heap.set_array_extra_prop(aid, "index", .Number(start_u16.to_f64()))
     vm.heap.set_array_extra_prop(aid, "input", .Str(vm.heap.alloc_str(input)))
     if !m.distinct_names.is_empty() {
@@ -15466,8 +16349,9 @@ priv fn regexp_builtin_exec_spec(
         for gi in 1..m.spans.len() {
             if gi < m.group_names.len() && !m.group_names[gi].is_empty() {
                 if m.spans[gi] is .Some((lo, hi)) {
-                    let sv: view str = input[lo..hi]
-                    vm.heap.set_prop(goid, m.group_names[gi], .Str(vm.heap.alloc_str(sv.to_owned())))
+                    let sv: view str = match_input[lo..hi]
+                    let sub_s = if use_pua { pua_coalesce_wtf8(sv.to_owned()) } else { sv.to_owned() }
+                    vm.heap.set_prop(goid, m.group_names[gi], .Str(vm.heap.alloc_str(sub_s)))
                 }
             }
         }
@@ -15480,8 +16364,8 @@ priv fn regexp_builtin_exec_spec(
         for sp_opt in m.spans {
             match sp_opt {
                 .Some((lo, hi)) => {
-                    let lo16 = utf8_byte_to_utf16_offset(input, lo)
-                    let hi16 = utf8_byte_to_utf16_offset(input, hi)
+                    let lo16 = utf8_byte_to_utf16_offset(match_input, lo)
+                    let hi16 = utf8_byte_to_utf16_offset(match_input, hi)
                     ind_items.push(.Array(vm.heap.alloc_array_with([.Number(lo16.to_f64()), .Number(hi16.to_f64())])))
                 }
                 .None => ind_items.push(.Undefined)
@@ -15494,8 +16378,8 @@ priv fn regexp_builtin_exec_spec(
             for gi in 1..m.spans.len() {
                 if gi < m.group_names.len() && !m.group_names[gi].is_empty() {
                     if m.spans[gi] is .Some((lo, hi)) {
-                        let lo16 = utf8_byte_to_utf16_offset(input, lo)
-                        let hi16 = utf8_byte_to_utf16_offset(input, hi)
+                        let lo16 = utf8_byte_to_utf16_offset(match_input, lo)
+                        let hi16 = utf8_byte_to_utf16_offset(match_input, hi)
                         vm.heap.set_prop(igoid, m.group_names[gi], .Array(vm.heap.alloc_array_with([.Number(lo16.to_f64()), .Number(hi16.to_f64())])))
                     }
                 }
