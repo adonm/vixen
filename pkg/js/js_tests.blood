@@ -3780,3 +3780,405 @@ test "WPT DOM: DOMTokenList, Attr/NamedNodeMap, CharacterData, NodeIterator, Eve
     let out = (try vm.eval(src, mut dom)).ok() ?? .Undefined
     assert out.to_display(vm.heap) == "x y|SyntaxError|true|true|10|2|InUseAttributeError|hello| world|4|#cdata-section|true|w:1,d:1,r:2,wb:3"
 }
+
+// =========================================================================
+// Live Per-Tab Event Loop: setInterval, rAF, Vm.tick, Vm.dispatch_user_event
+// =========================================================================
+
+test "Live event loop: setInterval + clearInterval across multiple Vm.tick calls and DOM mutation tracking" {
+    let dom = vixen.dom.parse_html(
+        """
+        <html><body>
+            <div id="count">0</div>
+            <script>
+                let n = 0;
+                const cancelledByInterval = setInterval(() => { n += 100; }, 20);
+                clearInterval(cancelledByInterval);
+                const cancelledByTimeout = setInterval(() => { n += 1000; }, 25);
+                clearTimeout(cancelledByTimeout);
+                const id = setInterval(() => {
+                    n += 1;
+                    document.getElementById("count").textContent = String(n);
+                    console.log("tick:" + n);
+                    if (n >= 3) clearInterval(id);
+                }, 50);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.has_pending_work()
+    let .Some(count_id) = dom.get_element_by_id("count") else {
+        assert false
+        return
+    }
+    assert dom.text_content(count_id) == "0"
+
+    let t1 = vm.tick(mut dom, 25)
+    assert t1.fired_timers == 0
+    assert t1.fired_raf == 0
+    assert !t1.dom_mutated
+    assert !t1.canvas_mutated
+    assert t1.pending_work
+    assert t1.next_delay_ms == 25
+    assert t1.errors.is_empty()
+
+    let t2 = vm.tick(mut dom, 50)
+    assert t2.fired_timers == 1
+    assert t2.dom_mutated
+    assert !t2.canvas_mutated
+    assert t2.pending_work
+    assert t2.next_delay_ms == 50
+    assert t2.errors.is_empty()
+    assert dom.text_content(count_id) == "1"
+
+    let t3 = vm.tick(mut dom, 99)
+    assert t3.fired_timers == 0
+    assert !t3.dom_mutated
+    assert t3.pending_work
+    assert t3.next_delay_ms == 1
+
+    let t4 = vm.tick(mut dom, 100)
+    assert t4.fired_timers == 1
+    assert t4.dom_mutated
+    assert t4.pending_work
+    assert t4.next_delay_ms == 50
+    assert dom.text_content(count_id) == "2"
+
+    let t5 = vm.tick(mut dom, 150)
+    assert t5.fired_timers == 1
+    assert t5.dom_mutated
+    assert !t5.pending_work
+    assert t5.next_delay_ms == 0
+    assert t5.errors.is_empty()
+    assert dom.text_content(count_id) == "3"
+    assert !vm.has_pending_work()
+
+    let t6 = vm.tick(mut dom, 250)
+    assert t6.fired_timers == 0
+    assert !t6.dom_mutated
+    assert !t6.pending_work
+    assert t6.next_delay_ms == 0
+
+    let snap = vm.snapshot_report()
+    assert snap.console_logs == ["tick:1", "tick:2", "tick:3"]
+    assert snap.instructions > 0
+    assert snap.gc_stats.live_objects > 0
+}
+
+test "Live event loop: requestAnimationFrame + cancelAnimationFrame next-frame scheduling and Canvas2D canvas_mutated" {
+    let dom = vixen.dom.parse_html(
+        """
+        <html><body>
+            <canvas id="cv" width="120" height="80"></canvas>
+            <script>
+                const cv = document.getElementById("cv");
+                const ctx = cv.getContext("2d");
+                const frames = [];
+                const badId = requestAnimationFrame(() => frames.push("cancelled"));
+                cancelAnimationFrame(badId);
+
+                let sibBId = 0;
+                function step(ts) {
+                    frames.push("f:" + ts);
+                    ctx.clearRect(0, 0, 120, 80);
+                    ctx.fillStyle = "#ff0000";
+                    ctx.fillRect(frames.length * 10, 10, 20, 20);
+                    if (frames.length === 1) {
+                        requestAnimationFrame(step);
+                        requestAnimationFrame(() => {
+                            frames.push("sibA");
+                            cancelAnimationFrame(sibBId);
+                        });
+                        sibBId = requestAnimationFrame(() => frames.push("sibB"));
+                    } else if (frames.length === 2) {
+                        requestAnimationFrame(step);
+                    }
+                }
+                requestAnimationFrame(step);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.has_pending_work()
+    let .Some(cv_id) = dom.get_element_by_id("cv") else {
+        assert false
+        return
+    }
+
+    // Frame 1: runs step(16), schedules step + sibA + sibB for NEXT frame (no infinite recursion).
+    let f1 = vm.tick(mut dom, 16)
+    assert f1.fired_timers == 0
+    assert f1.fired_raf == 1
+    assert !f1.dom_mutated
+    assert f1.canvas_mutated
+    assert f1.pending_work
+    assert f1.next_delay_ms == 16
+    assert f1.errors.is_empty()
+
+    // Frame 2: runs step(32) and sibA (which cancels sibB before sibB runs); schedules step for frame 3.
+    let f2 = vm.tick(mut dom, 32)
+    assert f2.fired_raf == 2
+    assert !f2.dom_mutated
+    assert f2.canvas_mutated
+    assert f2.pending_work
+    assert f2.next_delay_ms == 16
+    assert f2.errors.is_empty()
+
+    // Frame 3: runs step(48) and stops re-scheduling.
+    let f3 = vm.tick(mut dom, 48)
+    assert f3.fired_raf == 1
+    assert !f3.dom_mutated
+    assert f3.canvas_mutated
+    assert !f3.pending_work
+    assert f3.next_delay_ms == 0
+    assert !vm.has_pending_work()
+
+    // Frame 4: idle tick reports no mutations.
+    let f4 = vm.tick(mut dom, 64)
+    assert f4.fired_raf == 0
+    assert !f4.dom_mutated
+    assert !f4.canvas_mutated
+    assert !f4.pending_work
+
+    let trace = (try vm.eval("frames.join(',')", mut dom)).ok() ?? .Undefined
+    assert trace.to_display(vm.heap) == "f:16,f:32,sibA,f:48"
+
+    let snap = vm.snapshot_report()
+    let .Some(cmds) = snap.canvas_cmds.lookup(cv_id.raw) else {
+        assert false
+        return
+    }
+    assert cmds.len() == 6
+}
+
+test "Live event loop: Vm.dispatch_user_event click capture/bubble, preventDefault, and inline onclick" {
+    let dom = vixen.dom.parse_html(
+        """
+        <html><body>
+            <div id="outer" onclick="trace.push('outer-inline:' + event.eventPhase)">
+                <button id="btn" onclick="trace.push('btn-inline:' + this.id + ':' + event.type + ':' + event.eventPhase); document.getElementById('status').textContent = 'clicked';">Go</button>
+            </div>
+            <span id="status">idle</span>
+            <a id="lnk" href="/next" onclick="return false;">Next</a>
+            <button id="noop">Noop</button>
+            <script>
+                const trace = [];
+                const outer = document.getElementById("outer");
+                const btn = document.getElementById("btn");
+                const noop = document.getElementById("noop");
+                let noopHits = 0;
+                outer.addEventListener("click", e => trace.push("outer-cap:" + e.eventPhase), true);
+                btn.addEventListener("click", e => {
+                    trace.push("btn-bub:" + e.eventPhase);
+                    e.preventDefault();
+                });
+                outer.addEventListener("click", e => trace.push("outer-bub:" + e.eventPhase));
+                noop.addEventListener("click", () => { noopHits += 1; });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(btn_id) = dom.get_element_by_id("btn") else {
+        assert false
+        return
+    }
+    let .Some(status_id) = dom.get_element_by_id("status") else {
+        assert false
+        return
+    }
+    let .Some(lnk_id) = dom.get_element_by_id("lnk") else {
+        assert false
+        return
+    }
+    let .Some(noop_id) = dom.get_element_by_id("noop") else {
+        assert false
+        return
+    }
+
+    let ev = vm.dispatch_user_event(mut dom, btn_id, "click", "", "")
+    assert ev.default_prevented
+    assert ev.listeners_invoked == 5
+    assert ev.dom_mutated
+    assert !ev.canvas_mutated
+    assert ev.errors.is_empty()
+    assert dom.text_content(status_id) == "clicked"
+
+    let trace_val = (try vm.eval("trace.join(',')", mut dom)).ok() ?? .Undefined
+    assert trace_val.to_display(vm.heap) == "outer-cap:1,btn-inline:btn:click:2,btn-bub:2,outer-inline:3,outer-bub:3"
+
+    // Inline `onclick="return false;"` sets defaultPrevented without mutating DOM.
+    let lnk_ev = vm.dispatch_user_event(mut dom, lnk_id, "click", "", "")
+    assert lnk_ev.default_prevented
+    assert lnk_ev.listeners_invoked == 1
+    assert !lnk_ev.dom_mutated
+    assert !lnk_ev.canvas_mutated
+    assert lnk_ev.errors.is_empty()
+
+    // Non-mutating JS listener reports dom_mutated == false and canvas_mutated == false.
+    let noop_ev = vm.dispatch_user_event(mut dom, noop_id, "click", "", "")
+    assert !noop_ev.default_prevented
+    assert noop_ev.listeners_invoked == 1
+    assert !noop_ev.dom_mutated
+    assert !noop_ev.canvas_mutated
+    assert noop_ev.errors.is_empty()
+}
+
+test "Live event loop: Vm.dispatch_user_event input updates el.value, fires oninput + MutationObserver, and keydown passes event.key" {
+    let dom = vixen.dom.parse_html(
+        """
+        <html><body>
+            <input id="field" value="init" oninput="seen.push('inline:' + this.value); mirror.textContent = event.target.value;" onkeydown="keys.push('inline:' + event.key);">
+            <div id="mirror"></div>
+            <script>
+                const seen = [];
+                const keys = [];
+                const moLog = [];
+                const field = document.getElementById("field");
+                const mo = new MutationObserver(records => {
+                    for (const r of records) {
+                        moLog.push(r.type + ":" + r.attributeName + ":" + r.oldValue + "->" + r.target.value);
+                    }
+                });
+                mo.observe(field, { attributes: true, attributeOldValue: true });
+                field.addEventListener("input", e => seen.push("listener:" + e.target.value));
+                field.addEventListener("keydown", e => {
+                    keys.push("listener:" + e.key);
+                    if (e.key === "Enter") e.preventDefault();
+                });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(field_id) = dom.get_element_by_id("field") else {
+        assert false
+        return
+    }
+    let .Some(mirror_id) = dom.get_element_by_id("mirror") else {
+        assert false
+        return
+    }
+
+    let inp_ev = vm.dispatch_user_event(mut dom, field_id, "input", "", "vixen")
+    assert !inp_ev.default_prevented
+    assert inp_ev.listeners_invoked == 2
+    assert inp_ev.dom_mutated
+    assert !inp_ev.canvas_mutated
+    assert inp_ev.errors.is_empty()
+    assert dom.get_element_attr(field_id, "value") == .Some("vixen")
+    assert dom.text_content(mirror_id) == "vixen"
+
+    let seen_val = (try vm.eval("seen.join(',') + '|' + moLog.join(',')", mut dom)).ok() ?? .Undefined
+    assert seen_val.to_display(vm.heap) == "inline:vixen,listener:vixen|attributes:value:init->vixen"
+
+    let key_ev = vm.dispatch_user_event(mut dom, field_id, "keydown", "Enter", "")
+    assert key_ev.default_prevented
+    assert key_ev.listeners_invoked == 2
+    assert !key_ev.dom_mutated
+    assert key_ev.errors.is_empty()
+
+    let keys_val = (try vm.eval("keys.join(',')", mut dom)).ok() ?? .Undefined
+    assert keys_val.to_display(vm.heap) == "inline:Enter,listener:Enter"
+}
+
+test "Live event loop: one-shot run_document_scripts does not hang with setInterval and requestAnimationFrame" {
+    let dom = vixen.dom.parse_html(
+        """
+        <html><body>
+            <script>
+                const order = [];
+                Promise.resolve().then(() => order.push("micro"));
+                setTimeout(() => order.push("timeout"), 0);
+                setInterval(() => order.push("interval"), 10);
+                requestAnimationFrame(ts => order.push("raf:" + ts));
+                order.push("sync");
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert vm.has_pending_work()
+
+    let after_init = (try vm.eval("order.join(',')", mut dom)).ok() ?? .Undefined
+    assert after_init.to_display(vm.heap) == "sync,micro,timeout"
+
+    let tick1 = vm.tick(mut dom, 10)
+    assert tick1.fired_timers == 1
+    assert tick1.fired_raf == 1
+    assert tick1.pending_work
+    assert tick1.next_delay_ms == 10
+    assert tick1.errors.is_empty()
+
+    let after_tick = (try vm.eval("order.join(',')", mut dom)).ok() ?? .Undefined
+    assert after_tick.to_display(vm.heap) == "sync,micro,timeout,interval,raf:10"
+}
+
+test "Live event loop: tick_with_fetch and dispatch_user_event_with_fetch run with live Fetch layer" {
+    let dom = vixen.dom.parse_html(
+        """
+        <html><body>
+            <button id="go">Fetch</button>
+            <div id="out">empty</div>
+            <script>
+                const go = document.getElementById("go");
+                const out = document.getElementById("out");
+                go.addEventListener("click", () => {
+                    fetch("https://live.test/click", { method: "POST", body: "btn" })
+                        .then(r => r.text())
+                        .then(t => { out.textContent = t; });
+                });
+                const iv = setInterval(() => {
+                    clearInterval(iv);
+                    fetch("https://live.test/tick", { method: "POST", body: "iv" })
+                        .then(r => r.text())
+                        .then(t => { out.textContent = t; });
+                }, 40);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = Vm.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(go_id) = dom.get_element_by_id("go") else {
+        assert false
+        return
+    }
+    let .Some(out_id) = dom.get_element_by_id("out") else {
+        assert false
+        return
+    }
+
+    let ev = provide { StubFetchLayer } {
+        vm.dispatch_user_event_with_fetch(mut dom, go_id, "click", "", "")
+    }
+    assert ev.errors.is_empty()
+    assert ev.listeners_invoked == 1
+    assert ev.dom_mutated
+    assert dom.text_content(out_id) == "echo:POST:btn"
+
+    let tk = provide { StubFetchLayer } {
+        vm.tick_with_fetch(mut dom, 40)
+    }
+    assert tk.errors.is_empty()
+    assert tk.fired_timers == 1
+    assert tk.dom_mutated
+    assert !tk.pending_work
+    assert dom.text_content(out_id) == "echo:POST:iv"
+}

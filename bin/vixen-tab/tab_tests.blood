@@ -11,6 +11,15 @@ priv layer MockTabFetch: vixen.js.Fetch {
                 body: "{\"greeting\":\"Hello from brokered fetch\",\"method\":\"$method\",\"echo\":\"$body\"}"
             }
         }
+        if url.contains("/api/data") {
+            return vixen.js.FetchReply {
+                status: 200
+                status_text: "OK"
+                url: url.clone()
+                headers: [("content-type", "application/json")]
+                body: "{\"item\":\"Live payload\",\"count\":42}"
+            }
+        }
         fail vixen.js.Error.Runtime("mock fetch 404: $url")
     }
 }
@@ -511,6 +520,603 @@ test "vixen-tab font_metrics_from_wire preserves exact FontMetricsSpec parity an
         .RenderResult { display_list_json, layout_json, .. } => {
             assert display_list_json == direct_dl.to_json()
             assert layout_json == direct_doc.dump_json()
+        }
+        _ => assert false
+    }
+}
+
+test "vixen-tab LiveTabSession DispatchEvent handles click, inline onclick, and input mutations" {
+    let session = LiveTabSession.new()
+
+    // DispatchEvent and Tick before RenderPage must report clear errors.
+    let early_ev = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 1, dom_id: 1, event_type: "click", key: "", value: "" },
+            mut session,
+        )
+    }
+    assert early_ev == .Error { id: 1, message: "DispatchEvent received before RenderPage" }
+
+    let early_tick = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(.Tick { id: 2, now_ms: 16 }, mut session)
+    }
+    assert early_tick == .Error { id: 2, message: "Tick received before RenderPage" }
+
+    let html = """
+        <!doctype html>
+        <html>
+          <head><title>Interactive Session</title></head>
+          <body>
+            <p id="status">count=0</p>
+            <button id="inc-btn">Increment</button>
+            <p id="inline-out">inline=idle</p>
+            <button id="inline-btn" onclick="document.getElementById('inline-out').textContent = 'inline=clicked'">Inline</button>
+            <input id="name-input" value="">
+            <p id="echo">echo=empty</p>
+            <script>
+              let count = 0;
+              document.getElementById("inc-btn").addEventListener("click", () => {
+                count += 1;
+                document.getElementById("status").textContent = "count=" + count;
+              });
+              document.getElementById("name-input").addEventListener("input", (e) => {
+                document.getElementById("echo").textContent = "echo=" + e.target.value;
+              });
+            </script>
+          </body>
+        </html>
+    """
+
+    let render_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 10
+                url: "https://app.example.test/interactive"
+                html
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 960.0
+                dark_mode: true
+                font_metrics: vixen.ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: true
+            },
+            mut session,
+        )
+    }
+    assert render_resp is .RenderResult { id: 10, .. }
+
+    let .Some(inc_btn) = session.dom.get_element_by_id("inc-btn") else { assert false }
+    let .Some(inline_btn) = session.dom.get_element_by_id("inline-btn") else { assert false }
+    let .Some(name_input) = session.dom.get_element_by_id("name-input") else { assert false }
+
+    // 1. addEventListener click mutates DOM and produces dirty FrameUpdate.
+    let click_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 11, dom_id: inc_btn.raw, event_type: "click", key: "", value: "" },
+            mut session,
+        )
+    }
+    match click_resp {
+        .FrameUpdate {
+            id,
+            site_key,
+            dirty,
+            default_prevented,
+            listeners_invoked,
+            title,
+            display_list_json,
+            layout_text,
+            layout_json,
+            js_errors,
+            dom_nodes,
+            layout_blocks,
+            js_instructions,
+            ..
+        } => {
+            assert id == 11
+            assert site_key == "https://app.example.test:443"
+            assert dirty
+            assert !default_prevented
+            assert listeners_invoked == 1
+            assert title == "Interactive Session"
+            assert !display_list_json.is_empty()
+            assert !layout_json.is_empty()
+            assert layout_text.contains("count=1")
+            assert js_errors.is_empty()
+            assert dom_nodes > 5
+            assert layout_blocks > 0
+            assert js_instructions > 0
+        }
+        _ => assert false
+    }
+
+    // 2. Inline onclick handler mutates DOM and produces dirty FrameUpdate.
+    let inline_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 12, dom_id: inline_btn.raw, event_type: "click", key: "", value: "" },
+            mut session,
+        )
+    }
+    match inline_resp {
+        .FrameUpdate { id, dirty, listeners_invoked, display_list_json, layout_text, js_errors, .. } => {
+            assert id == 12
+            assert dirty
+            assert listeners_invoked == 1
+            assert !display_list_json.is_empty()
+            assert layout_text.contains("inline=clicked")
+            assert js_errors.is_empty()
+        }
+        _ => assert false
+    }
+
+    // 3. Input event syncs element value and invokes listener.
+    let input_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 13, dom_id: name_input.raw, event_type: "input", key: "", value: "Vixen" },
+            mut session,
+        )
+    }
+    match input_resp {
+        .FrameUpdate { id, dirty, listeners_invoked, display_list_json, layout_text, js_errors, .. } => {
+            assert id == 13
+            assert dirty
+            assert listeners_invoked == 1
+            assert !display_list_json.is_empty()
+            assert layout_text.contains("echo=Vixen")
+            assert js_errors.is_empty()
+        }
+        _ => assert false
+    }
+
+    // 4. EvalJs on the live session sees persistent VM state and DOM.
+    let eval_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .EvalJs { id: 14, source: "count + '|' + document.getElementById('echo').textContent" },
+            mut session,
+        )
+    }
+    assert eval_resp == .EvalJsResult {
+        id: 14
+        ok: true
+        value: "1|echo=Vixen"
+        error: ""
+    }
+}
+
+test "vixen-tab non-mutating DispatchEvent returns fast clean FrameUpdate without serialization" {
+    let session = LiveTabSession.new()
+    let html = """
+        <html>
+          <head><title>Clean Event</title></head>
+          <body>
+            <button id="noop">Noop</button>
+            <p id="plain">Plain text</p>
+            <script>
+              document.getElementById("noop").addEventListener("click", (e) => {
+                e.preventDefault();
+                console.log("noop-clicked");
+              });
+            </script>
+          </body>
+        </html>
+    """
+    let render_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 20
+                url: "https://clean.example.test/"
+                html
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 800.0
+                dark_mode: false
+                font_metrics: vixen.ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: true
+            },
+            mut session,
+        )
+    }
+    assert render_resp is .RenderResult { id: 20, .. }
+
+    let .Some(noop_btn) = session.dom.get_element_by_id("noop") else { assert false }
+    let .Some(plain_p) = session.dom.get_element_by_id("plain") else { assert false }
+
+    let noop_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 21, dom_id: noop_btn.raw, event_type: "click", key: "", value: "" },
+            mut session,
+        )
+    }
+    match noop_resp {
+        .FrameUpdate {
+            id,
+            dirty,
+            default_prevented,
+            listeners_invoked,
+            fired_timers,
+            fired_raf,
+            pending_work,
+            next_delay_ms,
+            title,
+            display_list_json,
+            layout_text,
+            layout_json,
+            canvas_cmd_count,
+            js_logs,
+            js_errors,
+            dom_nodes,
+            layout_blocks,
+            ..
+        } => {
+            assert id == 21
+            assert !dirty
+            assert default_prevented
+            assert listeners_invoked == 1
+            assert fired_timers == 0
+            assert fired_raf == 0
+            assert !pending_work
+            assert next_delay_ms == 0
+            assert title.is_empty()
+            assert display_list_json.is_empty()
+            assert layout_text.is_empty()
+            assert layout_json.is_empty()
+            assert canvas_cmd_count == 0
+            assert js_logs.contains("noop-clicked")
+            assert js_errors.is_empty()
+            assert dom_nodes > 0
+            assert layout_blocks == 0
+        }
+        _ => assert false
+    }
+
+    let plain_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 22, dom_id: plain_p.raw, event_type: "click", key: "", value: "" },
+            mut session,
+        )
+    }
+    match plain_resp {
+        .FrameUpdate { id, dirty, listeners_invoked, display_list_json, layout_text, .. } => {
+            assert id == 22
+            assert !dirty
+            assert listeners_invoked == 0
+            assert display_list_json.is_empty()
+            assert layout_text.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+test "vixen-tab Tick drives setInterval and requestAnimationFrame canvas painting" {
+    let session = LiveTabSession.new()
+    let html = """
+        <!doctype html>
+        <html>
+          <head><title>Canvas Animation</title></head>
+          <body>
+            <p id="ticks">ticks=0</p>
+            <canvas id="stage" width="240" height="120"></canvas>
+            <script>
+              let count = 0;
+              const ctx = document.getElementById("stage").getContext("2d");
+              setInterval(() => {
+                count += 1;
+                document.getElementById("ticks").textContent = "ticks=" + count;
+              }, 50);
+              function onFrame(ts) {
+                ctx.fillStyle = "#00cc88";
+                ctx.fillRect(count * 8, 12, 24, 24);
+                requestAnimationFrame(onFrame);
+              }
+              requestAnimationFrame(onFrame);
+            </script>
+          </body>
+        </html>
+    """
+    let render_resp = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 30
+                url: "https://anim.example.test/stage"
+                html
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 800.0
+                dark_mode: true
+                font_metrics: vixen.ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: true
+            },
+            mut session,
+        )
+    }
+    assert render_resp is .RenderResult { id: 30, .. }
+
+    let tick1 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(.Tick { id: 31, now_ms: 60 }, mut session)
+    }
+    match tick1 {
+        .FrameUpdate {
+            id,
+            dirty,
+            fired_timers,
+            fired_raf,
+            pending_work,
+            next_delay_ms,
+            display_list_json,
+            layout_text,
+            canvas_cmd_count,
+            js_errors,
+            layout_blocks,
+            ..
+        } => {
+            assert id == 31
+            assert dirty
+            assert fired_timers >= 1
+            assert fired_raf >= 1
+            assert pending_work
+            assert next_delay_ms <= 50
+            assert canvas_cmd_count > 0
+            assert layout_text.contains("ticks=1")
+            assert display_list_json.contains("\"canvas_draw\"")
+            assert display_list_json.contains("\"fill_rect\"")
+            assert js_errors.is_empty()
+            assert layout_blocks > 0
+        }
+        _ => assert false
+    }
+
+    let tick2 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(.Tick { id: 32, now_ms: 120 }, mut session)
+    }
+    match tick2 {
+        .FrameUpdate { id, dirty, fired_timers, fired_raf, pending_work, canvas_cmd_count, layout_text, .. } => {
+            assert id == 32
+            assert dirty
+            assert fired_timers >= 1
+            assert fired_raf >= 1
+            assert pending_work
+            assert canvas_cmd_count >= 2
+            assert layout_text.contains("ticks=2")
+        }
+        _ => assert false
+    }
+}
+
+test "vixen-tab DispatchEvent brokers fetch('/api/data') via vixen.js.Fetch and Stdio IPC loop" {
+    let html = """
+        <!doctype html>
+        <html>
+          <head><title>Event Fetch</title></head>
+          <body>
+            <button id="load">Load Data</button>
+            <p id="result">idle</p>
+            <script>
+              document.getElementById("load").addEventListener("click", async () => {
+                const res = await fetch("/api/data");
+                const data = await res.json();
+                document.getElementById("result").textContent = data.item + ":" + data.count;
+              });
+            </script>
+          </body>
+        </html>
+    """
+
+    // 1. Direct sandboxed handler test with MockTabFetch.
+    let session = LiveTabSession.new()
+    let render_resp = provide { MockTabFetch } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 40
+                url: "https://api.example.test/app"
+                html: html.clone()
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 900.0
+                dark_mode: true
+                font_metrics: vixen.ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: true
+            },
+            mut session,
+        )
+    }
+    assert render_resp is .RenderResult { id: 40, .. }
+
+    let .Some(load_btn) = session.dom.get_element_by_id("load") else { assert false }
+    let ev_resp = provide { MockTabFetch } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 41, dom_id: load_btn.raw, event_type: "click", key: "", value: "" },
+            mut session,
+        )
+    }
+    match ev_resp {
+        .FrameUpdate { id, dirty, listeners_invoked, layout_text, display_list_json, js_errors, .. } => {
+            assert id == 41
+            assert dirty
+            assert listeners_invoked == 1
+            assert layout_text.contains("Live payload:42")
+            assert !display_list_json.is_empty()
+            assert js_errors.is_empty()
+        }
+        _ => assert false
+    }
+
+    // 2. End-to-end persistent Stdio IPC loop test: RenderPage -> DispatchEvent -> SubFetchReq -> SubFetchResp -> FrameUpdate.
+    let render_frame = vixen.ipc.encode_json_frame(vixen.ipc.TabReq.RenderPage {
+        id: 50
+        url: "https://api.example.test/app"
+        html
+        external_sheets: []
+        external_scripts: []
+        viewport_width: 900.0
+        dark_mode: false
+        font_metrics: vixen.ipc.FontMetricsWire {}
+        origin_storage: []
+        allow_js: true
+        allow_storage: true
+    })?
+    let dispatch_frame = vixen.ipc.encode_json_frame(vixen.ipc.TabReq.DispatchEvent {
+        id: 51
+        dom_id: load_btn.raw
+        event_type: "click"
+        key: ""
+        value: ""
+    })?
+    let sub_resp_frame = vixen.ipc.encode_json_frame(vixen.ipc.TabReq.SubFetchResp {
+        req_id: 1
+        ok: true
+        status: 200
+        content_type: "application/json"
+        body: "{\"item\":\"IPC live data\",\"count\":99}"
+        error: ""
+    })?
+    let shutdown_frame = vixen.ipc.encode_json_frame(vixen.ipc.TabReq.Shutdown)?
+
+    let stdin_stream: Vec<u8> = []
+    for b in render_frame { stdin_stream.push(b) }
+    for b in dispatch_frame { stdin_stream.push(b) }
+    for b in sub_resp_frame { stdin_stream.push(b) }
+    for b in shutdown_frame { stdin_stream.push(b) }
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(stdin_stream.view_of())
+        let rc = run_stdio_loop()
+        assert rc == 0u8
+
+        let out_bytes = std.sys.Stdio.Capture.stdout_bytes()
+        let fb = vixen.ipc.FrameBuffer.new()
+        fb.push_bytes(out_bytes.view_of())
+
+        let resps: Vec<vixen.ipc.TabResp> = []
+        loop {
+            match fb.next_frame()? {
+                .Some(payload) => {
+                    resps.push(vixen.ipc.decode_json_payload<vixen.ipc.TabResp>(payload.view_of())?)
+                }
+                .None => break
+            }
+        }
+
+        assert resps.len() == 3
+        assert resps[0] is .RenderResult { id: 50, .. }
+        assert resps[1] == .SubFetchReq {
+            req_id: 1
+            url: "https://api.example.test/api/data"
+            method: "GET"
+            headers: []
+            body: ""
+        }
+        match resps[2] {
+            .FrameUpdate { id, dirty, listeners_invoked, layout_text, display_list_json, js_errors, .. } => {
+                assert id == 51
+                assert dirty
+                assert listeners_invoked == 1
+                assert layout_text.contains("IPC live data:99")
+                assert !display_list_json.is_empty()
+                assert js_errors.is_empty()
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "vixen-tab initializes VM for scriptless inline onclick and returns idle FrameUpdate when allow_js is false" {
+    // 1. Scriptless HTML with allow_js=true still initializes VM so inline onclick works.
+    let js_session = LiveTabSession.new()
+    let r1 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 60
+                url: "https://inline.example.test/"
+                html: "<html><body><button id=\"b\" onclick=\"this.textContent='Done'\">Click</button></body></html>"
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 800.0
+                dark_mode: true
+                font_metrics: vixen.ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: false
+            },
+            mut js_session,
+        )
+    }
+    assert r1 is .RenderResult { id: 60, .. }
+    let .Some(b_id) = js_session.dom.get_element_by_id("b") else { assert false }
+    let ev1 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 61, dom_id: b_id.raw, event_type: "click", key: "", value: "" },
+            mut js_session,
+        )
+    }
+    match ev1 {
+        .FrameUpdate { id, dirty, listeners_invoked, layout_text, .. } => {
+            assert id == 61
+            assert dirty
+            assert listeners_invoked == 1
+            assert layout_text.contains("Done")
+        }
+        _ => assert false
+    }
+
+    // 2. When allow_js=false, DispatchEvent and Tick return clean idle FrameUpdate.
+    let no_js = LiveTabSession.new()
+    let r2 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 62
+                url: "https://nojs.example.test/"
+                html: "<html><body><button id=\"b\" onclick=\"this.textContent='Nope'\">Static</button></body></html>"
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 800.0
+                dark_mode: false
+                font_metrics: vixen.ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: false
+                allow_storage: false
+            },
+            mut no_js,
+        )
+    }
+    assert r2 is .RenderResult { id: 62, .. }
+    let .Some(static_b) = no_js.dom.get_element_by_id("b") else { assert false }
+    let ev2 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 63, dom_id: static_b.raw, event_type: "click", key: "", value: "" },
+            mut no_js,
+        )
+    }
+    match ev2 {
+        .FrameUpdate { id, dirty, listeners_invoked, pending_work, display_list_json, js_instructions, .. } => {
+            assert id == 63
+            assert !dirty
+            assert listeners_invoked == 0
+            assert !pending_work
+            assert display_list_json.is_empty()
+            assert js_instructions == 0
+        }
+        _ => assert false
+    }
+
+    let tk2 = provide { vixen.js.Fetch.Offline } {
+        handle_tab_req_session(.Tick { id: 64, now_ms: 100 }, mut no_js)
+    }
+    match tk2 {
+        .FrameUpdate { id, dirty, fired_timers, fired_raf, pending_work, display_list_json, .. } => {
+            assert id == 64
+            assert !dirty
+            assert fired_timers == 0
+            assert fired_raf == 0
+            assert !pending_work
+            assert display_list_json.is_empty()
         }
         _ => assert false
     }

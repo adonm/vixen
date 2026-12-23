@@ -1193,25 +1193,47 @@ priv fn drain_microtasks_fetch(
     }
 }
 
+priv fn prune_cancelled_timers(mut vm: Vm) {
+    let i: u64 = 0
+    while i < vm.timers.len() {
+        if vm.timers[i].cancelled {
+            let _ = vm.timers.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn prune_cancelled_raf(mut vm: Vm) {
+    let i: u64 = 0
+    while i < vm.raf_tasks.len() {
+        if vm.raf_tasks[i].cancelled {
+            let _ = vm.raf_tasks.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
 priv fn drain_event_loop(mut vm: Vm, mut dom: vixen.dom.Arena, has_dom: bool) -> () needs { Fetch } fails { Error } {
     drain_microtasks_fetch(mut vm, mut dom, has_dom)?
     loop {
         let best_idx: Option<u64> = .None
         for i in 0..vm.timers.len() {
-            if vm.timers[i].cancelled { continue }
+            if vm.timers[i].cancelled || vm.timers[i].interval_ms.is_some() { continue }
             match best_idx {
                 .None => best_idx = .Some(i)
                 .Some(bi) => {
-                    let a = vm.timers[i]
-                    let b = vm.timers[bi]
-                    if a.delay_ms < b.delay_ms || (a.delay_ms == b.delay_ms && a.order < b.order) {
+                    if vm.timers[i].delay_ms < vm.timers[bi].delay_ms
+                        || (vm.timers[i].delay_ms == vm.timers[bi].delay_ms && vm.timers[i].order < vm.timers[bi].order)
+                    {
                         best_idx = .Some(i)
                     }
                 }
             }
         }
         let .Some(idx) = best_idx else {
-            vm.timers.clear()
+            prune_cancelled_timers(mut vm)
             break
         }
         vm.instructions += 1
@@ -1226,6 +1248,168 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: vixen.dom.Arena, has_dom: bool) ->
             .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
         }
         drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+    }
+}
+
+priv fn tick_event_loop_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    now_ms: u64,
+) -> TickReport needs { Fetch } {
+    let start_dom_epoch = vm.dom_mutation_epoch
+    let start_canvas_epoch = vm.canvas_mutation_epoch
+    let fired_timers: u64 = 0
+    let fired_raf: u64 = 0
+    let errors: Vec<str> = []
+
+    vm.now_ms = now_ms
+
+    if !vm.microtasks.is_empty() && vm.instructions <= vm.max_instructions {
+        let mt_pre = try drain_microtasks_fetch(mut vm, mut dom, true)
+        if mt_pre is .Err(e) {
+            errors.push(e.message())
+        }
+    }
+
+    // 1. Fire due timers (one-shot setTimeout + repeating setInterval) scheduled before this tick.
+    let tick_seq_limit = vm.timer_seq
+    while vm.instructions <= vm.max_instructions {
+        let best_idx: Option<u64> = .None
+        for i in 0..vm.timers.len() {
+            if vm.timers[i].cancelled || vm.timers[i].fire_at_ms > now_ms || vm.timers[i].order >= tick_seq_limit {
+                continue
+            }
+            match best_idx {
+                .None => best_idx = .Some(i)
+                .Some(bi) => {
+                    if vm.timers[i].fire_at_ms < vm.timers[bi].fire_at_ms
+                        || (vm.timers[i].fire_at_ms == vm.timers[bi].fire_at_ms && vm.timers[i].order < vm.timers[bi].order)
+                    {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        let .Some(idx) = best_idx else { break }
+        vm.instructions += 1
+        if vm.instructions > vm.max_instructions {
+            errors.push(Error.FuelExhausted.message())
+            break
+        }
+        let cb = vm.timers[idx].callback
+        match vm.timers[idx].interval_ms {
+            .Some(iv) => {
+                let step = std.num.max(iv, 1u64)
+                vm.timers[idx].fire_at_ms = now_ms + step
+                let next_ord = vm.timer_seq
+                vm.timer_seq += 1
+                vm.timers[idx].order = next_ord
+            }
+            .None => {
+                let _ = vm.timers.try_remove(idx)
+            }
+        }
+        fired_timers += 1
+        let res = try invoke_value(mut vm, cb, .Undefined, [], mut dom, true)
+        match move res {
+            .Ok(_) => {}
+            .Err(.VmError(e)) => {
+                errors.push(e.message())
+                if e == .FuelExhausted { break }
+            }
+            .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
+        }
+        let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+        if mt is .Err(e) {
+            errors.push(e.message())
+            if e == .FuelExhausted { break }
+        }
+    }
+    prune_cancelled_timers(mut vm)
+
+    // 2. Snapshot current requestAnimationFrame queue and invoke each active callback with `now_ms`.
+    //    Any rAF callbacks scheduled inside these callbacks stay queued for the next tick.
+    if !vm.raf_tasks.is_empty() && vm.instructions <= vm.max_instructions {
+        let snap_len = vm.raf_tasks.len()
+        let ts_val = Value.Number(now_ms.to_f64())
+        for i in 0..snap_len {
+            if vm.raf_tasks[i].cancelled { continue }
+            vm.instructions += 1
+            if vm.instructions > vm.max_instructions {
+                errors.push(Error.FuelExhausted.message())
+                break
+            }
+            let cb = vm.raf_tasks[i].callback
+            fired_raf += 1
+            let res = try invoke_value(mut vm, cb, .Undefined, [ts_val], mut dom, true)
+            match move res {
+                .Ok(_) => {}
+                .Err(.VmError(e)) => {
+                    errors.push(e.message())
+                    if e == .FuelExhausted { break }
+                }
+                .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
+            }
+            let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+            if mt is .Err(e) {
+                errors.push(e.message())
+                if e == .FuelExhausted { break }
+            }
+        }
+        let next_raf: Vec<RafTask> = []
+        for j in snap_len..vm.raf_tasks.len() {
+            if !vm.raf_tasks[j].cancelled {
+                next_raf.push(vm.raf_tasks[j])
+            }
+        }
+        vm.raf_tasks = move next_raf
+    } else {
+        prune_cancelled_raf(mut vm)
+    }
+
+    // 3. Final microtask / MutationObserver checkpoint.
+    if !vm.microtasks.is_empty() && vm.instructions <= vm.max_instructions {
+        let mt_end = try drain_microtasks_fetch(mut vm, mut dom, true)
+        if mt_end is .Err(e) {
+            errors.push(e.message())
+        }
+    }
+
+    let pending_work = vm.has_pending_work()
+    let next_delay_ms: u64 = if !pending_work || !vm.microtasks.is_empty() {
+        0
+    } else {
+        let best: Option<u64> = .None
+        for t in vm.timers {
+            if t.cancelled { continue }
+            let rem = if t.fire_at_ms > now_ms { t.fire_at_ms - now_ms } else { 0u64 }
+            best = match best {
+                .None => .Some(rem)
+                .Some(cur) => .Some(std.num.min(cur, rem))
+            }
+        }
+        let has_raf = for r in vm.raf_tasks {
+            if !r.cancelled { break true }
+        } else {
+            false
+        }
+        if has_raf {
+            best = match best {
+                .None => .Some(16u64)
+                .Some(cur) => .Some(std.num.min(cur, 16u64))
+            }
+        }
+        best ?? 0
+    }
+
+    TickReport {
+        fired_timers
+        fired_raf
+        dom_mutated: vm.dom_mutation_epoch != start_dom_epoch
+        canvas_mutated: vm.canvas_mutation_epoch != start_canvas_epoch
+        pending_work
+        next_delay_ms
+        errors
     }
 }
 
@@ -1834,6 +2018,7 @@ priv fn dom_insert_adjacent_html(
         for n in nodes {
             dom_insert_before(mut dom, parent, n, .Some(nid))
         }
+        if !nodes.is_empty() { vm.dom_mutation_epoch += 1 }
         return
     }
     if pos == "afterbegin" {
@@ -1842,6 +2027,7 @@ priv fn dom_insert_adjacent_html(
         for n in nodes {
             dom_insert_before(mut dom, nid, n, first)
         }
+        if !nodes.is_empty() { vm.dom_mutation_epoch += 1 }
         return
     }
     if pos == "beforeend" {
@@ -1849,6 +2035,7 @@ priv fn dom_insert_adjacent_html(
         for n in nodes {
             dom.append_child(nid, n)
         }
+        if !nodes.is_empty() { vm.dom_mutation_epoch += 1 }
         return
     }
     if pos == "afterend" {
@@ -1858,6 +2045,7 @@ priv fn dom_insert_adjacent_html(
         for n in nodes {
             dom_insert_before(mut dom, parent, n, next)
         }
+        if !nodes.is_empty() { vm.dom_mutation_epoch += 1 }
         return
     }
     fail ExecError.JsThrow(make_dom_exception(
@@ -1934,7 +2122,7 @@ priv fn dom_viable_next_sibling(dom: vixen.dom.Arena, nid: vixen.dom.NodeId, exc
     .None
 }
 
-priv fn dom_before_nodes(vm: Vm, nid: vixen.dom.NodeId, args: Vec<Value>, mut dom: vixen.dom.Arena) {
+priv fn dom_before_nodes(mut vm: Vm, nid: vixen.dom.NodeId, args: Vec<Value>, mut dom: vixen.dom.Arena) {
     let idx = nid.index()
     if idx >= dom.nodes.len() { return }
     let .Some(parent) = dom.nodes[idx].parent else { return }
@@ -1960,9 +2148,10 @@ priv fn dom_before_nodes(vm: Vm, nid: vixen.dom.NodeId, args: Vec<Value>, mut do
     for n in valid {
         dom_insert_before(mut dom, parent, n, eff_ref)
     }
+    if !valid.is_empty() { vm.dom_mutation_epoch += 1 }
 }
 
-priv fn dom_after_nodes(vm: Vm, nid: vixen.dom.NodeId, args: Vec<Value>, mut dom: vixen.dom.Arena) {
+priv fn dom_after_nodes(mut vm: Vm, nid: vixen.dom.NodeId, args: Vec<Value>, mut dom: vixen.dom.Arena) {
     let idx = nid.index()
     if idx >= dom.nodes.len() { return }
     let .Some(parent) = dom.nodes[idx].parent else { return }
@@ -1979,6 +2168,7 @@ priv fn dom_after_nodes(vm: Vm, nid: vixen.dom.NodeId, args: Vec<Value>, mut dom
     for n in valid {
         dom_insert_before(mut dom, parent, n, viable_next)
     }
+    if !valid.is_empty() { vm.dom_mutation_epoch += 1 }
 }
 
 priv fn dom_remove_element_attr(mut dom: vixen.dom.Arena, nid: vixen.dom.NodeId, name: str) {
@@ -2270,6 +2460,7 @@ priv fn call_dom_style_method(
             let k = args[0].to_display(vm.heap)
             let v = args[1].to_display(vm.heap)
             dom_style_set(mut dom, nid, k, v)
+            vm.dom_mutation_epoch += 1
             if vm.node_attrs.contains(nid.raw) {
                 let fresh = dom.get_element_attr(nid, "style") ?? ""
                 dom_attrs_sync_one_raw(mut vm, nid, "style", fresh)
@@ -2282,6 +2473,7 @@ priv fn call_dom_style_method(
         if args.is_empty() { return .Str(vm.heap.alloc_str("")) }
         let old_attr = dom.get_element_attr(nid, "style")
         let old = dom_style_remove(mut dom, nid, args[0].to_display(vm.heap))
+        vm.dom_mutation_epoch += 1
         if vm.node_attrs.contains(nid.raw) {
             match dom.get_element_attr(nid, "style") {
                 .Some(fresh) => dom_attrs_sync_one_raw(mut vm, nid, "style", fresh)
@@ -2300,7 +2492,7 @@ priv fn call_dom_style_method(
 // --- Date Built-in ---
 
 priv fn vm_date_now_ms(vm: Vm) -> f64 {
-    std.f64.floor(vm.epoch_ms + vm.instructions.to_f64() * 0.001)
+    std.f64.floor(vm.epoch_ms + vm.now_ms.to_f64() + vm.instructions.to_f64() * 0.001)
 }
 
 priv fn normalize_date_ms(ms: f64) -> f64 {
@@ -3276,6 +3468,396 @@ priv fn dom_dispatch_event(
     .Bool(!prevented)
 }
 
+priv fn invoke_user_event_listener(
+    mut vm: Vm,
+    cb: Value,
+    this_val: Value,
+    ev_val: Value,
+    mut dom: vixen.dom.Arena,
+    mut errors: Vec<str>,
+) -> bool needs { Fetch } {
+    let call_res: Result<Value, ExecError> = if cb is .Function(_) || is_callable_proxy(vm, cb) {
+        try invoke_value(mut vm, cb, this_val, [ev_val], mut dom, true)
+    } else if cb is .Object(_) || cb is .Proxy(_) {
+        let hres = try get_member(mut vm, cb, "handleEvent", mut dom, true)
+        match move hres {
+            .Ok(hfn) => {
+                if hfn is .Function(_) || is_callable_proxy(vm, hfn) {
+                    try invoke_value(mut vm, hfn, cb, [ev_val], mut dom, true)
+                } else {
+                    .Ok(.Undefined)
+                }
+            }
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Ok(.Undefined)
+    }
+    match move call_res {
+        .Ok(_) => false
+        .Err(.JsThrow(thrown)) => {
+            errors.push(format_uncaught(vm.heap, thrown))
+            false
+        }
+        .Err(.VmError(e)) => {
+            errors.push(e.message())
+            e == .FuelExhausted
+        }
+    }
+}
+
+priv fn invoke_user_obj_listeners_phase(
+    mut vm: Vm,
+    target_oid: ObjId,
+    ev_oid: ObjId,
+    ev_type: str,
+    want_cap: bool,
+    phase: f64,
+    mut dom: vixen.dom.Arena,
+    mut listeners_invoked: u64,
+    mut errors: Vec<str>,
+) -> bool needs { Fetch } {
+    let snap: Vec<(Value, bool, bool)> = []
+    if vm.obj_listeners.lookup(target_oid.raw) is .Some(list) {
+        for l in list {
+            if l.event_type == ev_type && l.capture == want_cap {
+                if l.signal_oid is .Some(soid) && vm.heap.get_prop(soid, "aborted").is_truthy(vm.heap) {
+                    continue
+                }
+                snap.push((l.callback, l.once, l.passive))
+            }
+        }
+    }
+    for (cb, once, passive) in snap {
+        if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { break }
+        let active = if vm.obj_listeners.lookup(target_oid.raw) is .Some(cur_list) {
+            for l in cur_list {
+                if l.event_type == ev_type && l.capture == want_cap && l.callback.strict_eq(cb, vm.heap) {
+                    if l.signal_oid is .Some(soid) && vm.heap.get_prop(soid, "aborted").is_truthy(vm.heap) {
+                        break false
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !active { continue }
+        if once {
+            if vm.obj_listeners.remove(target_oid.raw) is .Some(cur_list) {
+                for ri in 0..cur_list.len() {
+                    if cur_list[ri].event_type == ev_type && cur_list[ri].capture == want_cap && cur_list[ri].callback.strict_eq(cb, vm.heap) {
+                        let _ = cur_list.try_remove(ri)
+                        break
+                    }
+                }
+                vm.obj_listeners.insert(target_oid.raw, move cur_list)
+            }
+        }
+        vm.heap.set_prop(ev_oid, "currentTarget", .Object(target_oid))
+        vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
+        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+        listeners_invoked += 1
+        let stop_fuel = invoke_user_event_listener(mut vm, cb, .Object(target_oid), .Object(ev_oid), mut dom, mut errors)
+        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+        if stop_fuel { return true }
+    }
+    false
+}
+
+priv fn invoke_inline_event_handler(
+    mut vm: Vm,
+    node: vixen.dom.NodeId,
+    node_val: Value,
+    ev_oid: ObjId,
+    attr_name: str,
+    phase: f64,
+    mut dom: vixen.dom.Arena,
+    mut listeners_invoked: u64,
+    mut errors: Vec<str>,
+) -> bool needs { Fetch } {
+    if node.index() >= dom.nodes.len() { return false }
+    // Check JS property override (`el.onclick = fn` or `el.onclick = null`) first.
+    if vm.node_extra_props.lookup(node.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, attr_name) is .Some(prop_val) {
+            if prop_val is .Function(_) || is_callable_proxy(vm, prop_val) {
+                vm.heap.set_prop(ev_oid, "currentTarget", node_val)
+                vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
+                vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+                listeners_invoked += 1
+                let res = try invoke_value(mut vm, prop_val, node_val, [.Object(ev_oid)], mut dom, true)
+                match move res {
+                    .Ok(.Bool(false)) => {
+                        if vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) {
+                            vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool(true))
+                        }
+                        return false
+                    }
+                    .Ok(_) => return false
+                    .Err(.JsThrow(thrown)) => {
+                        errors.push(format_uncaught(vm.heap, thrown))
+                        return false
+                    }
+                    .Err(.VmError(e)) => {
+                        errors.push(e.message())
+                        return e == .FuelExhausted
+                    }
+                }
+            }
+            if prop_val is .Null || prop_val is .Undefined {
+                return false
+            }
+        }
+    }
+
+    let .Some(raw_code) = dom.get_element_attr(node, attr_name) else { return false }
+    if raw_code.trim().is_empty() { return false }
+
+    let wrapped = "(function(event) {\n$raw_code\n})"
+    let comp = try compile_source(wrapped, mut vm.ast, mut vm.chunks, mut vm.heap)
+    let chunk_id = match move comp {
+        .Ok(cid) => cid
+        .Err(e) => {
+            errors.push(e.message())
+            return false
+        }
+    }
+    let fn_res = try run_chunk(mut vm, chunk_id, vm.global_env, vm.global_env, mut dom, true)
+    let handler_fn = match move fn_res {
+        .Ok(v) => v
+        .Err(.JsThrow(thrown)) => {
+            errors.push(format_uncaught(vm.heap, thrown))
+            return false
+        }
+        .Err(.VmError(e)) => {
+            errors.push(e.message())
+            return e == .FuelExhausted
+        }
+    }
+    vm.heap.set_prop(ev_oid, "currentTarget", node_val)
+    vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
+    vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+    listeners_invoked += 1
+    let call_res = try invoke_value(mut vm, handler_fn, node_val, [.Object(ev_oid)], mut dom, true)
+    match move call_res {
+        .Ok(.Bool(false)) => {
+            if vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) {
+                vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool(true))
+            }
+            false
+        }
+        .Ok(_) => false
+        .Err(.JsThrow(thrown)) => {
+            errors.push(format_uncaught(vm.heap, thrown))
+            false
+        }
+        .Err(.VmError(e)) => {
+            errors.push(e.message())
+            e == .FuelExhausted
+        }
+    }
+}
+
+priv fn dispatch_user_event_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    target_id: vixen.dom.NodeId,
+    event_type: str,
+    key: str,
+    value: str,
+) -> EventReport needs { Fetch } {
+    if target_id.index() >= dom.nodes.len() {
+        return EventReport {}
+    }
+    let start_dom_epoch = vm.dom_mutation_epoch
+    let start_canvas_epoch = vm.canvas_mutation_epoch
+    let listeners_invoked: u64 = 0
+    let errors: Vec<str> = []
+
+    // Synchronize element value attribute before dispatching `input` / `change` events.
+    if event_type == "input" || event_type == "change" {
+        if dom.tag_of(target_id) is .Some(tag) {
+            if !value.is_empty() || tag == "input" || tag == "textarea" || tag == "select" {
+                dom_attrs_set_simple(mut vm, mut dom, target_id, "value", value)
+            }
+        }
+    }
+
+    let ev_oid = make_event_object(mut vm, event_type, true, true, true, false, .Undefined, true)
+    let key_sid = vm.heap.alloc_str(key)
+    vm.heap.set_prop(ev_oid, "key", .Str(key_sid))
+    vm.heap.set_prop(ev_oid, "isTrusted", .Bool(true))
+
+    let target_val = dom_node_to_js_value(vm, target_id)
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", target_val)
+    vm.heap.set_prop(ev_oid, "srcElement", target_val)
+
+    let path: Vec<vixen.dom.NodeId> = []
+    let cur: Option<vixen.dom.NodeId> = .Some(target_id)
+    let guard: u32 = 0
+    while cur is .Some(id) && guard < 512 {
+        path.push(id)
+        if id.index() < dom.nodes.len() {
+            cur = dom.nodes[id.index()].parent
+        } else {
+            cur = .None
+        }
+        guard += 1
+    }
+    let include_window = !path.is_empty() && path[path.len() - 1] == vixen.dom.ROOT_NODE && event_type != "load"
+    let path_vals: Vec<Value> = Vec.with_capacity(path.len() + 1)
+    for p in path { path_vals.push(dom_node_to_js_value(vm, p)) }
+    if include_window { path_vals.push(.Object(vm.global_obj)) }
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array_with(move path_vals)))
+
+    let inline_attr = std.text.ascii_lower_str("on$event_type")
+    let fuel_stopped = false
+
+    // Phase 1: Capture (Window -> root -> ... -> parent).
+    if include_window && !(vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) {
+        fuel_stopped = invoke_user_obj_listeners_phase(
+            mut vm, vm.global_obj, ev_oid, event_type, true, 1.0, mut dom, mut listeners_invoked, mut errors,
+        )
+    }
+    if !fuel_stopped && path.len() > 1 {
+        loop (i: u64 = path.len()) {
+            if i <= 1 || fuel_stopped { break }
+            let idx = i - 1
+            if (vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) { break }
+            let node = path[idx]
+            let node_val = dom_node_to_js_value(vm, node)
+            let cbs = collect_matching_listeners_info(vm, node, event_type, true)
+            for (cb, once, passive) in cbs {
+                if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { break }
+                if !dom_listener_still_active(vm, node, event_type, cb, true) { continue }
+                if once { dom_remove_exact_listener(mut vm, node, event_type, cb, true) }
+                vm.heap.set_prop(ev_oid, "currentTarget", node_val)
+                vm.heap.set_prop(ev_oid, "eventPhase", .Number(1.0))
+                vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+                listeners_invoked += 1
+                let stop_fuel = invoke_user_event_listener(mut vm, cb, node_val, .Object(ev_oid), mut dom, mut errors)
+                vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+                if stop_fuel {
+                    fuel_stopped = true
+                    break
+                }
+            }
+            continue(idx)
+        }
+    }
+
+    // Phase 2: At Target (capture listeners -> inline `on*` -> bubble listeners).
+    if !fuel_stopped && !(vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) {
+        let cap_cbs = collect_matching_listeners_info(vm, target_id, event_type, true)
+        for (cb, once, passive) in cap_cbs {
+            if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { break }
+            if !dom_listener_still_active(vm, target_id, event_type, cb, true) { continue }
+            if once { dom_remove_exact_listener(mut vm, target_id, event_type, cb, true) }
+            vm.heap.set_prop(ev_oid, "currentTarget", target_val)
+            vm.heap.set_prop(ev_oid, "eventPhase", .Number(2.0))
+            vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+            listeners_invoked += 1
+            let stop_fuel = invoke_user_event_listener(mut vm, cb, target_val, .Object(ev_oid), mut dom, mut errors)
+            vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+            if stop_fuel {
+                fuel_stopped = true
+                break
+            }
+        }
+        if !fuel_stopped && !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+            fuel_stopped = invoke_inline_event_handler(
+                mut vm, target_id, target_val, ev_oid, inline_attr, 2.0, mut dom, mut listeners_invoked, mut errors,
+            )
+        }
+        if !fuel_stopped && !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+            let bub_cbs = collect_matching_listeners_info(vm, target_id, event_type, false)
+            for (cb, once, passive) in bub_cbs {
+                if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { break }
+                if !dom_listener_still_active(vm, target_id, event_type, cb, false) { continue }
+                if once { dom_remove_exact_listener(mut vm, target_id, event_type, cb, false) }
+                vm.heap.set_prop(ev_oid, "currentTarget", target_val)
+                vm.heap.set_prop(ev_oid, "eventPhase", .Number(2.0))
+                vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+                listeners_invoked += 1
+                let stop_fuel = invoke_user_event_listener(mut vm, cb, target_val, .Object(ev_oid), mut dom, mut errors)
+                vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+                if stop_fuel {
+                    fuel_stopped = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Phase 3: Bubble (parent -> ... -> root -> Window).
+    if !fuel_stopped {
+        if path.len() > 1 {
+            let i: u64 = 1
+            while i < path.len() && !fuel_stopped {
+                if (vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) { break }
+                let node = path[i]
+                let node_val = dom_node_to_js_value(vm, node)
+                if !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+                    fuel_stopped = invoke_inline_event_handler(
+                        mut vm, node, node_val, ev_oid, inline_attr, 3.0, mut dom, mut listeners_invoked, mut errors,
+                    )
+                }
+                if !fuel_stopped {
+                    let cbs = collect_matching_listeners_info(vm, node, event_type, false)
+                    for (cb, once, passive) in cbs {
+                        if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { break }
+                        if !dom_listener_still_active(vm, node, event_type, cb, false) { continue }
+                        if once { dom_remove_exact_listener(mut vm, node, event_type, cb, false) }
+                        vm.heap.set_prop(ev_oid, "currentTarget", node_val)
+                        vm.heap.set_prop(ev_oid, "eventPhase", .Number(3.0))
+                        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+                        listeners_invoked += 1
+                        let stop_fuel = invoke_user_event_listener(mut vm, cb, node_val, .Object(ev_oid), mut dom, mut errors)
+                        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+                        if stop_fuel {
+                            fuel_stopped = true
+                            break
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        if !fuel_stopped && include_window && !(vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) {
+            let _ = invoke_user_obj_listeners_phase(
+                mut vm, vm.global_obj, ev_oid, event_type, false, 3.0, mut dom, mut listeners_invoked, mut errors,
+            )
+        }
+    }
+
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0stopProp", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array()))
+    vm.heap.set_prop(ev_oid, "currentTarget", .Null)
+    vm.heap.set_prop(ev_oid, "eventPhase", .Number(0.0))
+    let default_prevented = vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap)
+
+    if !fuel_stopped && vm.instructions <= vm.max_instructions {
+        let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+        if mt is .Err(e) {
+            errors.push(e.message())
+        }
+    }
+
+    EventReport {
+        default_prevented
+        listeners_invoked
+        dom_mutated: vm.dom_mutation_epoch != start_dom_epoch
+        canvas_mutated: vm.canvas_mutation_epoch != start_canvas_epoch
+        errors
+    }
+}
+
 // =========================================================================
 // WPT DOM & Selectors Integration (Native IDs 900..1099)
 // =========================================================================
@@ -4243,7 +4825,7 @@ priv fn dom_sync_attrs_read(mut vm: Vm, dom: vixen.dom.Arena, nid: vixen.dom.Nod
     out
 }
 
-priv fn dom_sync_attrs_write_to_dom(vm: Vm, mut dom: vixen.dom.Arena, nid: vixen.dom.NodeId) {
+priv fn dom_sync_attrs_write_to_dom(mut vm: Vm, mut dom: vixen.dom.Arena, nid: vixen.dom.NodeId) {
     if nid.index() >= dom.nodes.len() { return }
     let .Some(entries) = vm.node_attrs.lookup(nid.raw) else { return }
     if dom.nodes[nid.index()].kind is .Element(el) {
@@ -4256,6 +4838,7 @@ priv fn dom_sync_attrs_write_to_dom(vm: Vm, mut dom: vixen.dom.Arena, nid: vixen
             attrs: move dom_attrs
             r#namespace: el.r#namespace.clone()
         })
+        vm.dom_mutation_epoch += 1
     }
 }
 
@@ -4371,7 +4954,7 @@ priv fn dom_attrs_set_simple(
         })
     }
     vm.node_attrs.insert(nid.raw, move entries)
-    dom_sync_attrs_write_to_dom(vm, mut dom, nid)
+    dom_sync_attrs_write_to_dom(mut vm, mut dom, nid)
     notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(mut_local), mut_ns, old_val)
 }
 
@@ -4399,7 +4982,7 @@ priv fn dom_attrs_remove_by_name(
     }
     vm.node_attrs.insert(nid.raw, move entries)
     if removed_info is .Some((ln, ns, old_v)) {
-        dom_sync_attrs_write_to_dom(vm, mut dom, nid)
+        dom_sync_attrs_write_to_dom(mut vm, mut dom, nid)
         if notify {
             notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(ln), ns, .Some(old_v))
         }
@@ -4435,7 +5018,7 @@ priv fn dom_attr_obj_set_value(
             }
         }
         vm.node_attrs.insert(el_nid.raw, move entries)
-        dom_sync_attrs_write_to_dom(vm, mut dom, el_nid)
+        dom_sync_attrs_write_to_dom(mut vm, mut dom, el_nid)
         notify_mutation_full(mut vm, dom, "attributes", el_nid, [], [], .None, .None, .Some(mut_local), mut_ns, .Some(old_val))
     }
 }
@@ -4652,11 +5235,13 @@ priv fn dom_set_char_data(
         .Text(old_t) => {
             let prev = old_t.clone()
             dom.nodes[nid.index()].kind = .Text(new_data.clone())
+            vm.dom_mutation_epoch += 1
             notify_mutation(mut vm, dom, "characterData", nid, [], [], .None, .Some(prev))
         }
         .Comment(old_c) => {
             let prev = old_c.clone()
             dom.nodes[nid.index()].kind = .Comment(new_data.clone())
+            vm.dom_mutation_epoch += 1
             notify_mutation(mut vm, dom, "characterData", nid, [], [], .None, .Some(prev))
         }
         _ => {}
@@ -4933,6 +5518,7 @@ priv fn dom_normalize_with_mutations(
                 let ps = dom.nodes[cid.index()].prev_sibling
                 let ns = dom.nodes[cid.index()].next_sibling
                 let _ = dom.remove_child(root, cid)
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", root, [], [cid], ps, ns, .None, .None, .None)
                 cur = next
                 continue
@@ -4950,6 +5536,7 @@ priv fn dom_normalize_with_mutations(
                 }
                 let ps = dom.nodes[sib.index()].prev_sibling
                 let _ = dom.remove_child(root, sib)
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", root, [], [sib], ps, sib_next, .None, .None, .None)
                 sib_opt = sib_next
             }
@@ -5717,6 +6304,7 @@ priv fn call_dom_native(
             let prev_after = dom.nodes[nid.index()].last_child
             dom_append_child_or_frag(vm, mut dom, nid, child_id)
             for a_id in added { dom_adopt_subtree(mut vm, dom, a_id, target_doc) }
+            if !added.is_empty() { vm.dom_mutation_epoch += 1 }
             if is_frag && !added.is_empty() {
                 notify_mutation_full(mut vm, dom, "childList", child_id, [], added, .None, .None, .None, .None, .None)
             }
@@ -5769,6 +6357,7 @@ priv fn call_dom_native(
             }
             dom_insert_before_or_frag(vm, mut dom, nid, child_id, ref_opt)
             for a_id in added { dom_adopt_subtree(mut vm, dom, a_id, target_doc) }
+            if !added.is_empty() { vm.dom_mutation_epoch += 1 }
             if is_frag && !added.is_empty() {
                 notify_mutation_full(mut vm, dom, "childList", child_id, [], added, .None, .None, .None, .None, .None)
             }
@@ -5791,6 +6380,7 @@ priv fn call_dom_native(
             let next_sib = dom.nodes[child_id.index()].next_sibling
             dom_notify_node_iterators_pre_remove(mut vm, dom, child_id)
             let _ = dom.remove_child(nid, child_id)
+            vm.dom_mutation_epoch += 1
             notify_mutation_full(mut vm, dom, "childList", nid, [], [child_id], prev_sib, next_sib, .None, .None, .None)
             return .Some(dom_node_to_js_value(vm, child_id))
         }
@@ -5890,6 +6480,7 @@ priv fn call_dom_native(
             let next_sib = dom.nodes[old_id.index()].next_sibling
             dom_insert_before_or_frag(vm, mut dom, nid, new_id, .Some(old_id))
             let _ = dom.remove_child(nid, old_id)
+            vm.dom_mutation_epoch += 1
             for a_id in added { dom_adopt_subtree(mut vm, dom, a_id, target_doc) }
             if is_frag && !added.is_empty() {
                 notify_mutation_full(mut vm, dom, "childList", new_id, [], added, .None, .None, .None, .None, .None)
@@ -6064,6 +6655,7 @@ priv fn call_dom_native(
             if dom.nodes[nid.index()].parent is .Some(parent_id) {
                 let next_sib = dom.nodes[nid.index()].next_sibling
                 dom_insert_before(mut dom, parent_id, new_nid, next_sib)
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", parent_id, [new_nid], [], .Some(nid), next_sib, .None, .None, .None)
             }
             dom_set_char_data(mut vm, mut dom, nid, str_from_utf16_units(left_u))
@@ -6178,7 +6770,7 @@ priv fn call_dom_native(
                 })
             }
             vm.node_attrs.insert(nid.raw, move entries)
-            dom_sync_attrs_write_to_dom(vm, mut dom, nid)
+            dom_sync_attrs_write_to_dom(mut vm, mut dom, nid)
             notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(local_name), eff_ns, old_val)
             return .Some(.Undefined)
         }
@@ -6209,7 +6801,7 @@ priv fn call_dom_native(
                 }
                 vm.node_attrs.insert(nid.raw, move entries)
                 if removed_val is .Some(ov) {
-                    dom_sync_attrs_write_to_dom(vm, mut dom, nid)
+                    dom_sync_attrs_write_to_dom(mut vm, mut dom, nid)
                     notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(local_name), ns_opt, .Some(ov))
                 }
                 return .Some(.Undefined)
@@ -6331,7 +6923,7 @@ priv fn call_dom_native(
             vm.node_attrs.insert(nid.raw, move entries)
             vm.heap.set_prop(aoid, "ownerElement", .DomNode(nid))
             vm.heap.set_prop(aoid, "ownerDocument", .Object(dom_owner_doc_oid(vm, nid)))
-            dom_sync_attrs_write_to_dom(vm, mut dom, nid)
+            dom_sync_attrs_write_to_dom(mut vm, mut dom, nid)
             notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(local_n), ns, old_val)
             return .Some(old_node)
         }
@@ -6367,7 +6959,7 @@ priv fn call_dom_native(
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "NotFoundError", "Attribute not found on element"))
             }
             vm.heap.set_prop(aoid, "ownerElement", .Null)
-            dom_sync_attrs_write_to_dom(vm, mut dom, nid)
+            dom_sync_attrs_write_to_dom(mut vm, mut dom, nid)
             notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(rln), rns, .Some(rov))
             return .Some(.Object(aoid))
         }
@@ -6448,13 +7040,16 @@ priv fn call_dom_native(
                 }
                 validate_pre_insert(mut vm, dom, parent, ins_id, .Some(nid))?
                 dom_insert_before(mut dom, parent, ins_id, .Some(nid))
+                vm.dom_mutation_epoch += 1
             } else if pos == "afterbegin" {
                 let first = dom.nodes[nid.index()].first_child
                 validate_pre_insert(mut vm, dom, nid, ins_id, first)?
                 dom_insert_before(mut dom, nid, ins_id, first)
+                vm.dom_mutation_epoch += 1
             } else if pos == "beforeend" {
                 validate_pre_insert(mut vm, dom, nid, ins_id, .None)?
                 dom.append_child(nid, ins_id)
+                vm.dom_mutation_epoch += 1
             } else if pos == "afterend" {
                 let .Some(parent) = dom.nodes[nid.index()].parent else {
                     return .Some(if native_id == NAT_EL_INSERT_ADJ_EL { .Null } else { .Undefined })
@@ -6462,17 +7057,18 @@ priv fn call_dom_native(
                 let next = dom.nodes[nid.index()].next_sibling
                 validate_pre_insert(mut vm, dom, parent, ins_id, next)?
                 dom_insert_before(mut dom, parent, ins_id, next)
+                vm.dom_mutation_epoch += 1
             } else {
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "Invalid position '$pos'"))
             }
             return .Some(if native_id == NAT_EL_INSERT_ADJ_EL { .DomNode(ins_id) } else { .Undefined })
         }
         if native_id == NAT_EL_BEFORE {
-            dom_before_nodes(vm, nid, args, mut dom)
+            dom_before_nodes(mut vm, nid, args, mut dom)
             return .Some(.Undefined)
         }
         if native_id == NAT_EL_AFTER {
-            dom_after_nodes(vm, nid, args, mut dom)
+            dom_after_nodes(mut vm, nid, args, mut dom)
             return .Some(.Undefined)
         }
         if native_id == NAT_EL_REPLACE_WITH {
@@ -6496,6 +7092,7 @@ priv fn call_dom_native(
                     for n in added {
                         dom_insert_before(mut dom, parent, n, viable_next)
                     }
+                    if !self_in_raw || !added.is_empty() { vm.dom_mutation_epoch += 1 }
                     if !self_in_raw {
                         notify_mutation_full(mut vm, dom, "childList", parent, added, [nid], prev_sib, viable_next, .None, .None, .None)
                     }
@@ -6510,6 +7107,7 @@ priv fn call_dom_native(
                     let next_sib = dom.nodes[nid.index()].next_sibling
                     dom_notify_node_iterators_pre_remove(mut vm, dom, nid)
                     let _ = dom.remove_child(parent_id, nid)
+                    vm.dom_mutation_epoch += 1
                     notify_mutation_full(mut vm, dom, "childList", parent_id, [], [nid], prev_sib, next_sib, .None, .None, .None)
                 }
             }
@@ -6541,6 +7139,7 @@ priv fn call_dom_native(
             let first = dom.nodes[nid.index()].first_child
             for n in valid { dom_insert_before(mut dom, nid, n, first) }
             if !valid.is_empty() {
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", nid, valid, [], .None, first, .None, .None, .None)
             }
             return .Some(.Undefined)
@@ -6565,6 +7164,7 @@ priv fn call_dom_native(
             }
             for n in valid { dom.append_child(nid, n) }
             if !valid.is_empty() {
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", nid, valid, [], prev_sib, .None, .None, .None, .None)
             }
             return .Some(.Undefined)
@@ -6581,6 +7181,7 @@ priv fn call_dom_native(
                 }
             }
             if !added.is_empty() || !removed.is_empty() {
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
             }
             return .Some(.Undefined)
@@ -7167,6 +7768,7 @@ priv fn call_dom_native(
                             let ps = dom.nodes[kid.index()].prev_sibling
                             let ns = dom.nodes[kid.index()].next_sibling
                             let _ = dom.remove_child(sc, kid)
+                            vm.dom_mutation_epoch += 1
                             notify_mutation_full(mut vm, dom, "childList", sc, [], [kid], ps, ns, .None, .None, .None)
                             if is_extract { dom.append_child(frag_nid, kid) }
                         }
@@ -7198,6 +7800,7 @@ priv fn call_dom_native(
                             let nxt = dom.nodes[mid_n.index()].next_sibling
                             let ps = dom.nodes[mid_n.index()].prev_sibling
                             let _ = dom.remove_child(parent, mid_n)
+                            vm.dom_mutation_epoch += 1
                             notify_mutation_full(mut vm, dom, "childList", parent, [], [mid_n], ps, nxt, .None, .None, .None)
                             if is_extract { dom.append_child(frag_nid, mid_n) }
                             cur = nxt
@@ -7244,6 +7847,7 @@ priv fn call_dom_native(
                         let right_nid = dom.create_text(str_from_utf16_units(right_u))
                         let next_sib = dom.nodes[sc.index()].next_sibling
                         dom_insert_before(mut dom, parent, right_nid, next_sib)
+                        vm.dom_mutation_epoch += 1
                         notify_mutation_full(mut vm, dom, "childList", parent, [right_nid], [], .Some(sc), next_sib, .None, .None, .None)
                         dom_set_char_data(mut vm, mut dom, sc, str_from_utf16_units(left_u))
                         let _ = call_dom_native(mut vm, fid, NAT_NODE_INSERT_BEFORE, dom_node_to_js_value(vm, parent), [.DomNode(ins_id), .DomNode(right_nid)], mut dom, has_dom)?

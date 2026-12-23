@@ -81,6 +81,10 @@ pub struct Font {
 }
 
 pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
+    if is_woff1(bytes) {
+        let sfnt = decode_woff1(bytes)?
+        return parse_sfnt(sfnt, face_index)?
+    }
     parse_sfnt(bytes, face_index)?
 }
 
@@ -104,10 +108,12 @@ pub fn Font.kerning(f: Font, left_gid: u16, right_gid: u16) -> i16 {
     font_kerning(f, left_gid, right_gid)
 }
 
-/// Collection of font face slots matching `ui.FACE_*` (`0=Regular`, `1=Medium`, `2=Semibold`, `3=Bold`, `4=Mono`, ...).
+/// Collection of font face slots matching `ui.FACE_*` (`0=Regular`, `1=Medium`, `2=Semibold`, `3=Bold`, `4=Mono`, `7=MonoBold`, `8+` custom `@font-face`).
 pub struct FaceSet {
     pub loaded_count: u32 = 0u32
     priv faces: Vec<Option<Font>> = []
+    priv family_slots: Map<str, u8> = Map.new()
+    priv next_custom_slot: u16 = 8u16
 }
 
 pub fn FaceSet.new() -> FaceSet {
@@ -116,6 +122,203 @@ pub fn FaceSet.new() -> FaceSet {
 
 pub fn FaceSet.set_face(mut fs: FaceSet, slot: u8, font: Font) {
     font_set_put_face(mut fs, slot, font)
+}
+
+/// Register a custom `@font-face` family into an extended face slot (`>= 8`) and return its slot.
+pub fn FaceSet.register_family(mut fs: FaceSet, family: str, bold: bool, font: Font) -> u8 {
+    let norm = normalize_family_name(family)
+    if norm.is_empty() {
+        return if bold { 3u8 } else { 0u8 }
+    }
+
+    let key = family_slot_key(norm, bold)
+    if fs.family_slots.lookup(key) is .Some(existing) {
+        font_set_put_face(mut fs, existing, font)
+        return existing
+    }
+
+    let slot_u16 = if fs.next_custom_slot < 8u16 { 8u16 } else { fs.next_custom_slot }
+    while slot_u16 < 256u16 && font_set_has_slot(fs, slot_u16.to_u8()) {
+        slot_u16 += 1u16
+    }
+    let slot = if slot_u16 < 256u16 { slot_u16.to_u8() } else { 255u8 }
+    font_set_put_face(mut fs, slot, font)
+    fs.family_slots.insert(move key, slot)
+    if slot_u16 < 256u16 {
+        fs.next_custom_slot = slot_u16 + 1u16
+    }
+    slot
+}
+
+/// Weight and generic-family fallback flags for `FaceSet.resolve_family_slot`.
+@derive(Copy, Eq, Show)
+pub struct FamilyStyle {
+    pub bold: bool = false
+    pub monospace: bool = false
+}
+
+/// Resolve a comma-separated CSS `font-family` list to a `FaceSet` slot.
+/// Matches registered custom `@font-face` families first (with same-family weight fallback),
+/// then maps `monospace` to `4`/`7`, otherwise `0`/`3`.
+pub fn FaceSet.resolve_family_slot(fs: FaceSet, family_list: str, style: FamilyStyle) -> u8 {
+    let candidates = parse_family_list(family_list)
+    let saw_mono_generic = false
+    let saw_non_mono_generic = false
+
+    for cand in candidates {
+        let exact_key = family_slot_key(cand.name, style.bold)
+        if fs.family_slots.lookup(exact_key) is .Some(slot) {
+            return slot
+        }
+        let alt_key = family_slot_key(cand.name, !style.bold)
+        if fs.family_slots.lookup(alt_key) is .Some(slot) {
+            return slot
+        }
+        if !cand.quoted && !saw_mono_generic && !saw_non_mono_generic {
+            if is_mono_generic_family(cand.name) {
+                saw_mono_generic = true
+            } else if is_non_mono_generic_family(cand.name) {
+                saw_non_mono_generic = true
+            }
+        }
+    }
+
+    let use_mono = style.monospace || saw_mono_generic
+    if use_mono {
+        if style.bold { 7u8 } else { 4u8 }
+    } else {
+        if style.bold { 3u8 } else { 0u8 }
+    }
+}
+
+priv struct ParsedFamily {
+    name: str
+    quoted: bool
+}
+
+priv fn is_ascii_ws(cp: u32) -> bool {
+    cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0Cu32
+}
+
+priv fn ascii_lower(cp: u32) -> u32 {
+    if cp >= 'A' && cp <= 'Z' { cp + 32u32 } else { cp }
+}
+
+priv fn family_slot_key(norm: str, bold: bool) -> str {
+    if bold { "b:$norm" } else { "r:$norm" }
+}
+
+priv fn is_mono_generic_family(norm: str) -> bool {
+    norm == "monospace" || norm == "ui-monospace"
+}
+
+priv fn is_non_mono_generic_family(norm: str) -> bool {
+    norm == "sans-serif"
+        || norm == "serif"
+        || norm == "system-ui"
+        || norm == "ui-sans-serif"
+        || norm == "ui-serif"
+        || norm == "ui-rounded"
+        || norm == "cursive"
+        || norm == "fantasy"
+        || norm == "math"
+        || norm == "emoji"
+        || norm == "fangsong"
+}
+
+priv fn push_normalized_char(mut out: str, mut pending_space: bool, cp: u32) {
+    if is_ascii_ws(cp) {
+        if !out.is_empty() { pending_space = true }
+    } else {
+        if pending_space && !out.is_empty() {
+            std.text.push_scalar(mut out, ' ')
+            pending_space = false
+        }
+        std.text.push_scalar(mut out, ascii_lower(cp))
+    }
+}
+
+priv fn normalize_family_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let quoted = false
+    let inner = trimmed.clone()
+    if trimmed.len() >= 2 {
+        let first = trimmed.byte(0)
+        let last = trimmed.byte(trimmed.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            quoted = true
+            inner = trimmed[1..trimmed.len() - 1].clone()
+        }
+    }
+
+    let out = ""
+    let escaped = false
+    let pending_space = false
+    for cp in inner.chars() {
+        if escaped {
+            escaped = false
+            push_normalized_char(mut out, mut pending_space, cp)
+            continue
+        }
+        if quoted && cp == '\\' {
+            escaped = true
+            continue
+        }
+        push_normalized_char(mut out, mut pending_space, cp)
+    }
+    out
+}
+
+priv fn parse_family_list(family_list: str) -> Vec<ParsedFamily> {
+    let out: Vec<ParsedFamily> = []
+    let cur = ""
+    let quote: u32 = 0u32
+    let item_quoted = false
+    let escaped = false
+    let pending_space = false
+
+    for cp in family_list.chars() {
+        if escaped {
+            escaped = false
+            push_normalized_char(mut cur, mut pending_space, cp)
+            continue
+        }
+
+        if quote != 0u32 {
+            if cp == '\\' {
+                escaped = true
+            } else if cp == quote {
+                quote = 0u32
+            } else {
+                push_normalized_char(mut cur, mut pending_space, cp)
+            }
+            continue
+        }
+
+        if cp == ',' {
+            if !cur.is_empty() {
+                out.push(ParsedFamily { name: cur.clone(), quoted: item_quoted })
+            }
+            cur = ""
+            item_quoted = false
+            pending_space = false
+        } else if cp == '"' {
+            quote = '"'
+            item_quoted = true
+        } else if cp == '\'' {
+            quote = '\''
+            item_quoted = true
+        } else if cp == '\\' {
+            escaped = true
+        } else {
+            push_normalized_char(mut cur, mut pending_space, cp)
+        }
+    }
+
+    if !cur.is_empty() {
+        out.push(ParsedFamily { name: move cur, quoted: item_quoted })
+    }
+    out
 }
 
 pub fn FaceSet.metrics(fs: FaceSet, slot: u8, size_pt: f32) -> Metrics {

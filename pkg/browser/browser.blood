@@ -30,6 +30,9 @@ pub struct TabState {
     pub raw_html: str
     pub external_sheets: Vec<str> = []
     pub external_scripts: Map<str, str> = Map.new()
+    pub dom: vixen.dom.Arena = vixen.dom.Arena.new()
+    pub vm: Option<vixen.js.Vm> = .None
+    pub last_tick_ms: u64 = 0
     pub doc: vixen.layout.DisplayDoc
     pub display_list: vixen.paint.DisplayList
     pub canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
@@ -65,6 +68,8 @@ pub struct Bookmark {
 }
 
 pub struct PipelineResult {
+    pub dom: vixen.dom.Arena = vixen.dom.Arena.new()
+    pub vm: Option<vixen.js.Vm> = .None
     pub doc: vixen.layout.DisplayDoc
     pub display_list: vixen.paint.DisplayList
     pub canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
@@ -93,6 +98,7 @@ pub struct State {
 pub fn default_bookmarks() -> Vec<Bookmark> {
     [
         Bookmark { title: "Welcome", url: "vixen://welcome" }
+        Bookmark { title: "Interactive", url: "vixen://interactive" }
         Bookmark { title: "Processes", url: "vixen://processes" }
         Bookmark { title: "Conformance", url: "vixen://conformance" }
         Bookmark { title: "WebIDL", url: "vixen://webidl" }
@@ -128,6 +134,9 @@ pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
         url: welcome_url.clone()
         title: built.doc.title.clone()
         raw_html: move welcome_html
+        dom: move built.dom
+        vm: move built.vm
+        last_tick_ms: 0
         doc: move built.doc
         display_list: move built.display_list
         canvas_cmds: move built.canvas_cmds
@@ -175,6 +184,9 @@ pub fn State.new_tab(mut s: State) -> TabId {
         url: url.clone()
         title: built.doc.title.clone()
         raw_html: move html
+        dom: move built.dom
+        vm: move built.vm
+        last_tick_ms: 0
         doc: move built.doc
         display_list: move built.display_list
         canvas_cmds: move built.canvas_cmds
@@ -188,11 +200,14 @@ pub fn State.new_tab(mut s: State) -> TabId {
 
 pub fn State.close_tab(mut s: State, index: u64) {
     if s.tabs.len() <= 1 || index >= s.tabs.len() { return }
-    let next: Vec<TabState> = []
-    for i in 0..s.tabs.len() {
+    let old_tabs = std.mem.replace(mut s.tabs, [])
+    let next: Vec<TabState> = Vec.with_capacity(old_tabs.len() - 1)
+    let i: u64 = 0
+    for tab in move old_tabs {
         if i != index {
-            next.push(s.tabs[i].clone())
+            next.push(move tab)
         }
+        i += 1
     }
     s.tabs = move next
     if s.active_tab >= s.tabs.len() {
@@ -213,7 +228,7 @@ pub fn State.toggle_theme(mut s: State) {
 
 pub fn State.toggle_scripting(mut s: State) {
     s.policy.default_scripting = !s.policy.default_scripting
-    s.relayout_active()
+    s.reparse_active()
 }
 
 pub fn State.adjust_zoom(mut s: State, delta: f32) {
@@ -225,8 +240,49 @@ pub fn State.reset_zoom(mut s: State) {
     s.tabs[s.active_tab].zoom = 1.0
 }
 
-pub fn State.relayout_active(mut s: State) {
+priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    let palette = if s.dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
+    let media = vixen.style.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let styles = vixen.style.resolve_styles_with_context(
+        s.tabs[idx].dom,
+        s.tabs[idx].external_sheets,
+        palette,
+        media,
+    )
+    let doc = vixen.layout.build_display_doc_with_metrics(
+        s.tabs[idx].dom,
+        styles,
+        s.tabs[idx].url,
+        s.viewport_width,
+        s.font_metrics,
+    )
+    let canvas_cmds = if s.tabs[idx].vm is .Some(vm) {
+        convert_canvas_cmds(vm.canvas_cmds, palette)
+    } else {
+        Map.new()
+    }
+    let display_list = vixen.paint.build_display_list_with_canvas(doc, palette, canvas_cmds)
+    let forms = vixen.storage.extract_forms(s.tabs[idx].dom)
+
+    s.tabs[idx].title = doc.title.clone()
+    s.tabs[idx].metrics.dom_nodes = doc.dom_nodes
+    s.tabs[idx].metrics.layout_blocks = doc.blocks.len()
+    s.tabs[idx].metrics.links = doc.links.len()
+    s.tabs[idx].metrics.images_found = doc.images.len()
+    if s.tabs[idx].vm is .Some(vm) {
+        s.tabs[idx].metrics.js_instructions = vm.instructions
+        s.tabs[idx].metrics.js_logs = vm.console_logs.clone()
+    }
+    s.tabs[idx].doc = move doc
+    s.tabs[idx].display_list = move display_list
+    s.tabs[idx].canvas_cmds = move canvas_cmds
+    s.tabs[idx].forms = move forms
+}
+
+priv fn State.reparse_active(mut s: State) {
     let idx = s.active_tab
+    if idx >= s.tabs.len() { return }
     let url = s.tabs[idx].url.clone()
     let html = if url.scheme == "vixen" && url.host == "processes" {
         render_processes_page(s.process_table)
@@ -249,12 +305,205 @@ pub fn State.relayout_active(mut s: State) {
         load_ms,
     )
     s.tabs[idx].raw_html = move html
+    s.tabs[idx].dom = move built.dom
+    s.tabs[idx].vm = move built.vm
+    s.tabs[idx].last_tick_ms = 0
     s.tabs[idx].title = built.doc.title.clone()
     s.tabs[idx].doc = move built.doc
     s.tabs[idx].display_list = move built.display_list
     s.tabs[idx].canvas_cmds = move built.canvas_cmds
     s.tabs[idx].forms = move built.forms
     s.tabs[idx].metrics = move built.metrics
+}
+
+pub fn State.relayout_active(mut s: State) {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return }
+    let is_processes = s.tabs[idx].url.scheme == "vixen" && s.tabs[idx].url.host == "processes"
+    if is_processes || s.tabs[idx].dom.nodes.is_empty() {
+        s.reparse_active()
+    } else {
+        s.rerender_tab_from_live_dom(idx)
+    }
+}
+
+pub fn State.set_viewport_width(mut s: State, width: f32) -> bool {
+    let clamped = std.f32.clamp(width, 320.0, 8192.0)
+    if std.f32.abs(clamped - s.viewport_width) < 1.0 {
+        return false
+    }
+    s.viewport_width = clamped
+    s.relayout_active()
+    true
+}
+
+pub fn State.active_tab_has_pending_work(s: State) -> bool {
+    if s.active_tab >= s.tabs.len() { return false }
+    if s.tabs[s.active_tab].vm is .Some(vm) {
+        return vm.has_pending_work()
+    }
+    false
+}
+
+priv fn maps_equal_str(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    let keys = a.keys_view()
+    for k in keys {
+        if a.lookup(k) != b.lookup(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sync_vm_storage(
+    origin: str,
+    vm_storage: Map<str, str>,
+    mut policy: vixen.cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    now_ms: u64,
+) {
+    let unchanged = match origin_storage.get_view(origin) {
+        .Some(existing) => maps_equal_str(existing, vm_storage)
+        .None => vm_storage.is_empty()
+    }
+    if unchanged { return }
+    if policy.check(origin, .LocalStorage, now_ms) == .Allow {
+        if vm_storage.is_empty() {
+            let _ = origin_storage.remove(origin)
+        } else {
+            origin_storage.insert(origin.clone(), vm_storage.clone())
+        }
+    }
+}
+
+priv fn State.dispatch_dom_event_core(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool needs { vixen.js.Fetch } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    let dom = std.mem.replace(mut s.tabs[idx].dom, vixen.dom.Arena.new())
+
+    let report = vm.dispatch_user_event_with_fetch(
+        mut dom,
+        vixen.dom.NodeId { raw: dom_id },
+        event_type,
+        key,
+        value,
+    )
+
+    let origin = s.tabs[idx].url.origin()
+    let ts = s.tabs[idx].last_tick_ms
+    sync_vm_storage(origin, vm.storage, mut s.policy, mut s.origin_storage, ts)
+
+    s.tabs[idx].metrics.js_instructions = vm.instructions
+    s.tabs[idx].metrics.js_logs = vm.console_logs.clone()
+    for err in report.errors {
+        s.tabs[idx].metrics.js_errors.push(err.clone())
+    }
+
+    s.tabs[idx].dom = move dom
+    s.tabs[idx].vm = .Some(move vm)
+
+    let changed = report.dom_mutated || report.canvas_mutated
+    if changed {
+        s.rerender_tab_from_live_dom(idx)
+    }
+    changed
+}
+
+pub fn State.dispatch_dom_event(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool {
+    provide { vixen.js.Fetch.Offline } {
+        s.dispatch_dom_event_core(dom_id, event_type, key, value)
+    }
+}
+
+pub fn State.dispatch_dom_event_live(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let url = s.tabs[idx].url.clone()
+    let policy_snapshot = s.policy.clone()
+    provide { BrowserJsFetch(url, policy_snapshot) } {
+        s.dispatch_dom_event_core(dom_id, event_type, key, value)
+    }
+}
+
+pub fn State.dispatch_dom_click_at(mut s: State, x: f32, y: f32) -> bool {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let .Some(dom_id) = s.tabs[idx].display_list.hit_test_dom_id(x, y) else { return false }
+    s.dispatch_dom_event(dom_id, "click", "", "")
+}
+
+priv fn State.tick_active_tab_core(
+    mut s: State,
+    now_ms: u64,
+) -> bool needs { vixen.js.Fetch } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    if !vm.has_pending_work() {
+        s.tabs[idx].vm = .Some(move vm)
+        return false
+    }
+    let dom = std.mem.replace(mut s.tabs[idx].dom, vixen.dom.Arena.new())
+
+    let tick = vm.tick_with_fetch(mut dom, now_ms)
+
+    let origin = s.tabs[idx].url.origin()
+    sync_vm_storage(origin, vm.storage, mut s.policy, mut s.origin_storage, now_ms)
+
+    s.tabs[idx].last_tick_ms = now_ms
+    s.tabs[idx].metrics.js_instructions = vm.instructions
+    s.tabs[idx].metrics.js_logs = vm.console_logs.clone()
+    for err in tick.errors {
+        s.tabs[idx].metrics.js_errors.push(err.clone())
+    }
+
+    s.tabs[idx].dom = move dom
+    s.tabs[idx].vm = .Some(move vm)
+
+    let changed = tick.dom_mutated || tick.canvas_mutated
+    if changed {
+        s.rerender_tab_from_live_dom(idx)
+    }
+    changed
+}
+
+pub fn State.tick_active_tab(mut s: State, now_ms: u64) -> bool {
+    provide { vixen.js.Fetch.Offline } {
+        s.tick_active_tab_core(now_ms)
+    }
+}
+
+pub fn State.tick_active_tab_live(
+    mut s: State,
+    now_ms: u64,
+) -> bool needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    if !s.active_tab_has_pending_work() { return false }
+    let idx = s.active_tab
+    let url = s.tabs[idx].url.clone()
+    let policy_snapshot = s.policy.clone()
+    provide { BrowserJsFetch(url, policy_snapshot) } {
+        s.tick_active_tab_core(now_ms)
+    }
 }
 
 pub fn State.find_tab_index(s: State, tab_id: TabId) -> Option<u64> {
@@ -302,6 +551,9 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].raw_html = move html
     s.tabs[idx].external_sheets = move external_sheets
     s.tabs[idx].external_scripts = move external_scripts
+    s.tabs[idx].dom = move built.dom
+    s.tabs[idx].vm = move built.vm
+    s.tabs[idx].last_tick_ms = 0
     s.tabs[idx].doc = move built.doc
     s.tabs[idx].display_list = move built.display_list
     s.tabs[idx].canvas_cmds = move built.canvas_cmds
@@ -934,6 +1186,22 @@ priv fn convert_canvas_cmds(
     out
 }
 
+priv fn has_inline_event_handlers(dom: vixen.dom.Arena) -> bool {
+    for node in dom.nodes {
+        if node.kind is .Element(el) {
+            if el.attr("onclick").is_some()
+                || el.attr("oninput").is_some()
+                || el.attr("onchange").is_some()
+                || el.attr("onsubmit").is_some()
+                || el.attr("onkeydown").is_some()
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn run_pipeline_core(
     url: vixen.cap.Url,
     html: str,
@@ -961,52 +1229,65 @@ priv fn run_pipeline_core(
         }
     }
 
-    let js_report = if !scripts_to_run.is_empty()
-        && policy.check(origin, .Scripting, load_ms) == .Allow
-    {
+    let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
+    let has_scripts = !scripts_to_run.is_empty()
+    let has_inline_handlers = !has_scripts && has_inline_event_handlers(dom)
+    let allow_js = if has_scripts || has_inline_handlers {
+        policy.check(origin, .Scripting, load_ms) == .Allow
+    } else {
+        policy.default_scripting
+    }
+
+    let live_vm: Option<vixen.js.Vm> = .None
+    let canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
+    let js_instructions: u64 = 0
+    let js_live_objects: u64 = 0
+    let js_reclaimed_objects: u64 = 0
+    let js_logs: Vec<str> = []
+    let js_errors: Vec<str> = []
+
+    if allow_js {
         let vm = vixen.js.Vm.new()
-        let allow_storage = policy.check(origin, .LocalStorage, load_ms) == .Allow
+        vm.set_location(url.to_string())
+        let allow_storage = if has_scripts || has_inline_handlers {
+            policy.check(origin, .LocalStorage, load_ms) == .Allow
+        } else {
+            false
+        }
         if allow_storage {
             if origin_storage.lookup(origin) is .Some(saved) {
                 vm.storage = move saved
             }
         }
-        let last: vixen.js.Value = .Undefined
-        let errors: Vec<str> = []
         for src in scripts_to_run {
-            let res = try { vm.eval_with_fetch(src, mut dom)? } catch {
+            let _ = try { vm.eval_with_fetch(src, mut dom)? } catch {
                 e => {
-                    errors.push(e.message())
+                    js_errors.push(e.message())
                     vixen.js.Value.Undefined
                 }
             }
-            last = res
         }
-        let gc_stats = vm.collect_garbage()
+        if has_scripts {
+            let gc_stats = vm.collect_garbage()
+            js_live_objects = gc_stats.live_objects
+            js_reclaimed_objects = gc_stats.reclaimed_objects
+        }
         if allow_storage {
             if vm.storage.is_empty() {
                 let _ = origin_storage.remove(origin)
             } else {
-                origin_storage.insert(origin.clone(), move vm.storage)
+                origin_storage.insert(origin.clone(), vm.storage.clone())
             }
         }
-        vixen.js.Report {
-            last_value: last.to_display(vm.heap)
-            console_logs: vm.console_logs.clone()
-            instructions: vm.instructions
-            gc_stats
-            errors
-            canvas_cmds: move vm.canvas_cmds
-        }
-    } else {
-        vixen.js.Report {}
+        canvas_cmds = convert_canvas_cmds(vm.canvas_cmds, palette)
+        js_instructions = vm.instructions
+        js_logs = vm.console_logs.clone()
+        live_vm = .Some(move vm)
     }
 
-    let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
     let media = vixen.style.MediaContext { viewport_width, dark_mode }
     let styles = vixen.style.resolve_styles_with_context(dom, external_sheets, palette, media)
     let doc = vixen.layout.build_display_doc_with_metrics(dom, styles, url, viewport_width, font_metrics)
-    let canvas_cmds = convert_canvas_cmds(js_report.canvas_cmds, palette)
     let display_list = vixen.paint.build_display_list_with_canvas(doc, palette, canvas_cmds)
     let forms = vixen.storage.extract_forms(dom)
 
@@ -1017,15 +1298,23 @@ priv fn run_pipeline_core(
         stylesheets_loaded: external_sheets.len()
         scripts_loaded: external_scripts.len()
         images_found: doc.images.len()
-        js_instructions: js_report.instructions
-        js_live_objects: js_report.gc_stats.live_objects
-        js_reclaimed_objects: js_report.gc_stats.reclaimed_objects
-        js_logs: move js_report.console_logs
-        js_errors: move js_report.errors
+        js_instructions
+        js_live_objects
+        js_reclaimed_objects
+        js_logs
+        js_errors
         load_ms
     }
 
-    PipelineResult { doc, display_list, canvas_cmds, forms, metrics }
+    PipelineResult {
+        dom: move dom
+        vm: move live_vm
+        doc
+        display_list
+        canvas_cmds
+        forms
+        metrics
+    }
 }
 
 /// Execute the full pure page pipeline: `HTML -> Arena -> Vm -> Tree -> DisplayDoc -> DisplayList`.

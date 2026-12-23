@@ -1,0 +1,212 @@
+namespace vixen.font
+
+// ── WOFF 1.0 Constants & Internal Table Directory Entry ──────────────────────
+
+priv const TAG_WOFF1: u32 = 0x774F4646u32
+priv const WOFF1_HEADER_SIZE: u64 = 44
+priv const WOFF1_DIR_ENTRY_SIZE: u64 = 20
+priv const MAX_WOFF1_SIZE: u64 = 33_554_432 // 32 MiB
+priv const MAX_WOFF1_TABLES: u64 = 4095
+priv const WOFF1_INITIAL_CAP_CAP: u64 = 262_144
+priv const WOFF1_INFLATE_HINT_CAP: u64 = 65_536
+
+@derive(Copy, Eq)
+priv struct Woff1Entry {
+    tag: u32 = 0u32
+    offset: u64 = 0
+    comp_length: u64 = 0
+    orig_length: u64 = 0
+    orig_checksum: u32 = 0u32
+    sfnt_offset: u32 = 0u32
+}
+
+/// Return `true` when `bytes` begins with the WOFF 1.0 magic signature (`wOFF`, `0x774F4646`).
+pub fn is_woff1(bytes: [u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == 0x77u8
+        && bytes[1] == 0x4Fu8
+        && bytes[2] == 0x46u8
+        && bytes[3] == 0x46u8
+}
+
+priv fn inflate_woff1_table(
+    compressed: [u8],
+    opts: std.compress.deflate.Options,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    try {
+        std.compress.deflate.inflate_zlib_with_scratch_into(compressed, opts, mut scratch, mut out)?
+    } catch {
+        std.compress.deflate.Error.Truncated => fail .Truncated("woff1 zlib stream truncated")
+        std.compress.deflate.Error.OutputTooLarge => fail .UnsupportedFormat("woff1 zlib output exceeds origLength")
+        std.compress.deflate.Error.ChecksumMismatch => fail .UnsupportedFormat("woff1 zlib checksum mismatch")
+        std.compress.deflate.Error.Malformed => fail .UnsupportedFormat("woff1 malformed zlib stream")
+        std.compress.deflate.Error.BlockLimit => fail .UnsupportedFormat("woff1 zlib block limit exceeded")
+        std.compress.deflate.Error.UnsupportedDictionary => fail .UnsupportedFormat("woff1 unsupported zlib dictionary")
+    }
+}
+
+/// Decode a WOFF 1.0 web font container into a valid 4-byte-aligned SFNT buffer in memory.
+pub fn decode_woff1(bytes: [u8]) -> Vec<u8> fails { Error } {
+    if bytes.len() > MAX_WOFF1_SIZE {
+        fail .UnsupportedFormat("woff1 input exceeds 32 MiB limit")
+    }
+    if bytes.len() < 4 {
+        fail .Truncated("woff1 header")
+    }
+
+    let signature = read_u32_be(bytes, 0, "woff1 signature")?
+    if signature != TAG_WOFF1 {
+        fail .InvalidMagic(signature)
+    }
+    if bytes.len() < WOFF1_HEADER_SIZE {
+        fail .Truncated("woff1 header")
+    }
+
+    let flavor = read_u32_be(bytes, 4, "woff1 flavor")?
+    if flavor != TAG_SFNT_TRUETYPE && flavor != TAG_SFNT_TRUE && flavor != TAG_SFNT_OTTO {
+        fail .UnsupportedFormat("unsupported woff1 sfnt flavor")
+    }
+
+    let woff_len = read_u32_be(bytes, 8, "woff1 length")?.to_u64()
+    if woff_len < WOFF1_HEADER_SIZE {
+        fail .Truncated("woff1 length smaller than header")
+    }
+    if woff_len > MAX_WOFF1_SIZE {
+        fail .UnsupportedFormat("woff1 length exceeds 32 MiB limit")
+    }
+    if woff_len > bytes.len() {
+        fail .Truncated("woff1 file truncated")
+    }
+
+    let num_tables = read_u16_be(bytes, 12, "woff1 numTables")?.to_u64()
+    if num_tables == 0 {
+        fail .UnsupportedFormat("woff1 numTables is 0")
+    }
+    if num_tables > MAX_WOFF1_TABLES {
+        fail .UnsupportedFormat("woff1 numTables exceeds limit")
+    }
+
+    let reserved = read_u16_be(bytes, 14, "woff1 reserved")?
+    if reserved != 0u16 {
+        fail .UnsupportedFormat("woff1 reserved field must be 0")
+    }
+
+    let total_sfnt_size = read_u32_be(bytes, 16, "woff1 totalSfntSize")?.to_u64()
+    let sfnt_header_len = 12 + num_tables * 16
+    if total_sfnt_size > MAX_WOFF1_SIZE {
+        fail .UnsupportedFormat("woff1 totalSfntSize exceeds 32 MiB limit")
+    }
+    if total_sfnt_size < sfnt_header_len {
+        fail .Truncated("woff1 totalSfntSize smaller than sfnt header")
+    }
+
+    let meta_off = read_u32_be(bytes, 24, "woff1 metaOffset")?.to_u64()
+    let meta_len = read_u32_be(bytes, 28, "woff1 metaLength")?.to_u64()
+    if meta_len > 0 && (meta_off > woff_len || meta_len > woff_len - meta_off) {
+        fail .Truncated("woff1 metadata out of bounds")
+    }
+
+    let priv_off = read_u32_be(bytes, 36, "woff1 privOffset")?.to_u64()
+    let priv_len = read_u32_be(bytes, 40, "woff1 privLength")?.to_u64()
+    if priv_len > 0 && (priv_off > woff_len || priv_len > woff_len - priv_off) {
+        fail .Truncated("woff1 private data out of bounds")
+    }
+
+    let dir_end = WOFF1_HEADER_SIZE + num_tables * WOFF1_DIR_ENTRY_SIZE
+    if dir_end > woff_len {
+        fail .Truncated("woff1 table directory")
+    }
+
+    let entries: Vec<Woff1Entry> = Vec.with_capacity(num_tables)
+    let sfnt_cursor = sfnt_header_len
+    let unpadded_end = sfnt_header_len
+
+    for i in 0..num_tables {
+        let rec = WOFF1_HEADER_SIZE + i * WOFF1_DIR_ENTRY_SIZE
+        let tag = read_u32_be(bytes, rec, "woff1 table tag")?
+        let off = read_u32_be(bytes, rec + 4, "woff1 table offset")?.to_u64()
+        let comp_len = read_u32_be(bytes, rec + 8, "woff1 table compLength")?.to_u64()
+        let orig_len = read_u32_be(bytes, rec + 12, "woff1 table origLength")?.to_u64()
+        let orig_checksum = read_u32_be(bytes, rec + 16, "woff1 table origChecksum")?
+
+        if off < dir_end || off > woff_len || comp_len > woff_len - off {
+            fail .Truncated("woff1 table entry out of bounds")
+        }
+        if comp_len > orig_len {
+            fail .UnsupportedFormat("woff1 compLength exceeds origLength")
+        }
+        if orig_len > MAX_WOFF1_SIZE {
+            fail .UnsupportedFormat("woff1 table exceeds 32 MiB limit")
+        }
+
+        let padded_len = (orig_len + 3) & ~3
+        if padded_len > MAX_WOFF1_SIZE - sfnt_cursor {
+            fail .UnsupportedFormat("woff1 reconstructed sfnt exceeds 32 MiB limit")
+        }
+
+        entries.push(Woff1Entry {
+            tag
+            offset: off
+            comp_length: comp_len
+            orig_length: orig_len
+            orig_checksum
+            sfnt_offset: sfnt_cursor.to_u32()
+        })
+        unpadded_end = sfnt_cursor + orig_len
+        sfnt_cursor += padded_len
+    }
+
+    if total_sfnt_size != sfnt_cursor && total_sfnt_size != unpadded_end {
+        fail .UnsupportedFormat("woff1 totalSfntSize mismatch")
+    }
+
+    // Compute OpenType SFNT header search parameters
+    let max_pow2: u64 = 1
+    let entry_selector: u16 = 0u16
+    while max_pow2 * 2 <= num_tables {
+        max_pow2 *= 2
+        entry_selector += 1u16
+    }
+    let search_range = (max_pow2 * 16).to_u16()
+    let range_shift = (num_tables * 16 - max_pow2 * 16).to_u16()
+
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(sfnt_cursor, WOFF1_INITIAL_CAP_CAP))
+    out.push_u32_be(flavor)
+    out.push_u16_be(num_tables.to_u16())
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_selector)
+    out.push_u16_be(range_shift)
+
+    for entry in entries {
+        out.push_u32_be(entry.tag)
+        out.push_u32_be(entry.orig_checksum)
+        out.push_u32_be(entry.sfnt_offset)
+        out.push_u32_be(entry.orig_length.to_u32())
+    }
+
+    let scratch = std.compress.deflate.InflateScratch.new()
+    for entry in entries {
+        if entry.comp_length < entry.orig_length {
+            let opts = std.compress.deflate.Options {
+                max_out: entry.orig_length
+                size_hint: std.num.min(entry.orig_length, WOFF1_INFLATE_HINT_CAP)
+            }
+            let comp_slice = bytes[entry.offset..entry.offset + entry.comp_length]
+            let written = inflate_woff1_table(comp_slice, opts, mut scratch, mut out)?
+            if written != entry.orig_length {
+                fail .UnsupportedFormat("woff1 decompressed table length mismatch")
+            }
+        } else if entry.orig_length > 0 {
+            let dst = out.len()
+            out.resize_u8(dst + entry.orig_length, 0u8)
+            out.copy_from_slice(dst, bytes, entry.offset, entry.orig_length)
+        }
+        while (out.len() & 3) != 0 {
+            out.push(0u8)
+        }
+    }
+
+    out
+}

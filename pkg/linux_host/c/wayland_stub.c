@@ -84,6 +84,31 @@ uint64_t vixen_wl_toggle_fullscreen(uint64_t handle) {
     return 0uLL;
 }
 
+uint64_t vixen_wl_toggle_maximize(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
+uint64_t vixen_wl_minimize(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
+uint64_t vixen_wl_start_move(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
+uint64_t vixen_wl_is_maximized(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
+uint64_t vixen_wl_has_ssd(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
 uint64_t vixen_wl_set_visible(uint64_t handle, uint64_t visible) {
     (void)handle;
     (void)visible;

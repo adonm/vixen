@@ -22,8 +22,11 @@ pub enum Op {
     LinkOverlay { rect: vixen.layout.Rect, href: str }
     FormControl { rect: vixen.layout.Rect, control: vixen.layout.FormControlMeta }
     CanvasDraw { rect: vixen.layout.Rect, dom_id: u32, cmds: Vec<CanvasDrawCmd> }
+    HitRegion { rect: vixen.layout.Rect, dom_id: u32, tag: str }
     PushClip { rect: vixen.layout.Rect, radius: f32 }
     PopClip
+    PushScroll { rect: vixen.layout.Rect, content_height: f32, dom_id: u32, radius: f32 }
+    PopScroll
     PushOpacity { alpha: f32 }
     PopOpacity
 }
@@ -41,6 +44,7 @@ pub struct DisplayList {
 @derive(Copy, Eq)
 priv enum ScopeKind {
     Clip
+    Scroll
     Opacity
 }
 
@@ -429,6 +433,68 @@ priv fn is_visible_in_clip(r: vixen.layout.Rect, clip_opt: Option<vixen.layout.R
     rect_intersects_clip(r, clip_opt)
 }
 
+priv fn emit_hit_region(node: vixen.layout.BlockNode, rect: vixen.layout.Rect, mut ops: Vec<Op>) {
+    if node.interactive && node.dom_id.raw > 0 && rect.width > 0.0 && rect.height > 0.0 {
+        ops.push(.HitRegion {
+            rect
+            dom_id: node.dom_id.raw
+            tag: node.tag.clone()
+        })
+    }
+}
+
+priv fn subtree_max_bottom(doc: vixen.layout.DisplayDoc, bid: vixen.layout.BlockId) -> f32 {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return 0.0 }
+    let node = doc.blocks[idx]
+    let st = node.style
+    let bottom = node.rect.y + nonneg_f32(node.rect.height)
+    if st.overflow != .Visible {
+        return bottom
+    }
+    match node.kind {
+        .Container { children } | .FlexRow { children } => {
+            let max_b = bottom
+            for c in children {
+                max_b = f32_max(max_b, subtree_max_bottom(doc, c))
+            }
+            max_b
+        }
+        _ => bottom
+    }
+}
+
+priv fn container_content_height(
+    doc: vixen.layout.DisplayDoc,
+    children: Vec<vixen.layout.BlockId>,
+    rect: vixen.layout.Rect,
+    st: vixen.style.ComputedStyle,
+) -> f32 {
+    let max_bottom = rect.y
+    for cid in children {
+        max_bottom = f32_max(max_bottom, subtree_max_bottom(doc, cid))
+    }
+    if max_bottom <= rect.y {
+        return nonneg_f32(rect.height)
+    }
+    nonneg_f32(max_bottom + nonneg_f32(st.padding.bottom) - rect.y)
+}
+
+priv fn paragraph_content_height(
+    node: vixen.layout.BlockNode,
+    rect: vixen.layout.Rect,
+    st: vixen.style.ComputedStyle,
+) -> f32 {
+    let max_bottom = rect.y
+    for line in node.lines {
+        max_bottom = f32_max(max_bottom, line.y + nonneg_f32(line.height))
+    }
+    if max_bottom <= rect.y {
+        return nonneg_f32(rect.height)
+    }
+    nonneg_f32(max_bottom + nonneg_f32(st.padding.bottom) - rect.y)
+}
+
 priv fn emit_stacking_children(
     doc: vixen.layout.DisplayDoc,
     children: Vec<vixen.layout.BlockId>,
@@ -638,6 +704,7 @@ priv fn emit_block(
                 if clipped {
                     ops.push(.PopClip)
                 }
+                emit_hit_region(node, rect, mut ops)
             }
             emit_border(rect, st, radius, palette, mut ops)
         }
@@ -665,6 +732,7 @@ priv fn emit_block(
                 if clipped {
                     ops.push(.PopClip)
                 }
+                emit_hit_region(node, rect, mut ops)
             }
             emit_border(rect, st, radius, palette, mut ops)
         }
@@ -687,6 +755,7 @@ priv fn emit_block(
                 if clipped {
                     ops.push(.PopClip)
                 }
+                emit_hit_region(node, rect, mut ops)
             }
             emit_border(rect, st, radius, palette, mut ops)
         }
@@ -711,6 +780,7 @@ priv fn emit_block(
                 if clipped {
                     ops.push(.PopClip)
                 }
+                emit_hit_region(node, rect, mut ops)
             }
             emit_border(rect, st, radius, palette, mut ops)
         }
@@ -724,6 +794,7 @@ priv fn emit_block(
                         .None => st.background ?? palette.border
                     }
                     ops.push(.Rule { rect, color })
+                    emit_hit_region(node, rect, mut ops)
                 }
             }
             .CodeBlock { text } => {
@@ -754,9 +825,19 @@ priv fn emit_block(
                         ops.push(.PopClip)
                     }
                     ops.push(.BorderRect { rect, color: border_c, width: border_w, radius: code_radius })
+                    emit_hit_region(node, rect, mut ops)
                 }
             }
             .Paragraph { text, runs, list_marker, .. } => {
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let para_content_h = if scroll_overflow && rect.height > 2.0 {
+                    paragraph_content_height(node, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && para_content_h > rect.height + 1.0
                 let clipped = st.overflow != .Visible
                     || (radius > 0.0 && (st.background.is_some() || has_any_border(st)))
                 let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
@@ -768,17 +849,40 @@ priv fn emit_block(
                     }
                 }
                 if !skip_sr_box {
-                    if clipped {
+                    if is_scrollable {
+                        ops.push(.PushScroll {
+                            rect: clamp_clip_to_viewport(rect)
+                            content_height: para_content_h
+                            dom_id: node.dom_id.raw
+                            radius
+                        })
+                    } else if clipped {
                         ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
                     }
-                    let next_clip: Option<vixen.layout.Rect> = if clipped { .Some(child_clip) } else { active_clip }
+                    let next_clip: Option<vixen.layout.Rect> = if is_scrollable {
+                        let scroll_y = child_clip.y
+                        let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + para_content_h - scroll_y))
+                        .Some(vixen.layout.Rect {
+                            x: child_clip.x
+                            y: scroll_y
+                            width: child_clip.width
+                            height: scroll_h
+                        })
+                    } else if clipped {
+                        .Some(child_clip)
+                    } else {
+                        active_clip
+                    }
                     emit_paragraph_text(node, text, runs, list_marker, next_clip, vp_w, mut ops)
-                    if clipped {
+                    if is_scrollable {
+                        ops.push(.PopScroll)
+                    } else if clipped {
                         ops.push(.PopClip)
                     }
                 }
                 if self_visible && !skip_sr_box {
                     emit_border(rect, st, radius, palette, mut ops)
+                    emit_hit_region(node, rect, mut ops)
                 }
             }
             .Container { children } | .FlexRow { children } => {
@@ -787,6 +891,15 @@ priv fn emit_block(
                     .Container { .. } => st.display == .Flex || st.grid_columns > 0
                     _ => false
                 }
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let scroll_content_h = if scroll_overflow && rect.height > 2.0 {
+                    container_content_height(doc, children, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && scroll_content_h > rect.height + 1.0
                 let clipped = radius > 0.0 || st.overflow != .Visible
                 let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
                 let skip_clipped_subtree = clipped && (is_degenerate_clip(child_clip) || is_offscreen_culled(child_clip, vp_w))
@@ -795,12 +908,33 @@ priv fn emit_block(
                     if st.background is .Some(bg) {
                         ops.push(.FillRect { rect, color: bg, radius })
                     }
+                    emit_hit_region(node, rect, mut ops)
                 }
                 if !skip_clipped_subtree {
-                    if clipped {
+                    if is_scrollable {
+                        ops.push(.PushScroll {
+                            rect: clamp_clip_to_viewport(rect)
+                            content_height: scroll_content_h
+                            dom_id: node.dom_id.raw
+                            radius
+                        })
+                    } else if clipped {
                         ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
                     }
-                    let next_clip: Option<vixen.layout.Rect> = if clipped { .Some(child_clip) } else { active_clip }
+                    let next_clip: Option<vixen.layout.Rect> = if is_scrollable {
+                        let scroll_y = child_clip.y
+                        let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + scroll_content_h - scroll_y))
+                        .Some(vixen.layout.Rect {
+                            x: child_clip.x
+                            y: scroll_y
+                            width: child_clip.width
+                            height: scroll_h
+                        })
+                    } else if clipped {
+                        .Some(child_clip)
+                    } else {
+                        active_clip
+                    }
                     let is_local_sc = as_stacking_root || establishes_local_stacking_context(st, radius)
                     if is_local_sc {
                         emit_stacking_children(
@@ -832,7 +966,9 @@ priv fn emit_block(
                             )
                         }
                     }
-                    if clipped {
+                    if is_scrollable {
+                        ops.push(.PopScroll)
+                    } else if clipped {
                         ops.push(.PopClip)
                     }
                 }
@@ -895,8 +1031,8 @@ pub fn build_display_list(doc: vixen.layout.DisplayDoc, palette: vixen.style.Pal
     build_display_list_with_canvas(doc, palette, Map.new())
 }
 
-/// Verify that every `PushClip`/`PopClip` and `PushOpacity`/`PopOpacity` balances in LIFO order
-/// and never underflows.
+/// Verify that every `PushClip`/`PopClip`, `PushScroll`/`PopScroll`, and
+/// `PushOpacity`/`PopOpacity` balances in LIFO order and never underflows.
 pub fn DisplayList.is_balanced(dl: DisplayList) -> bool {
     let stack: Vec<ScopeKind> = []
     for op in dl.ops {
@@ -905,6 +1041,12 @@ pub fn DisplayList.is_balanced(dl: DisplayList) -> bool {
             .PopClip => {
                 let n = stack.len()
                 if n == 0 || stack[n - 1] != .Clip { return false }
+                stack.truncate(n - 1)
+            }
+            .PushScroll { .. } => stack.push(.Scroll)
+            .PopScroll => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Scroll { return false }
                 stack.truncate(n - 1)
             }
             .PushOpacity { .. } => stack.push(.Opacity)
@@ -917,6 +1059,103 @@ pub fn DisplayList.is_balanced(dl: DisplayList) -> bool {
         }
     }
     stack.is_empty()
+}
+
+priv fn point_in_rect(r: vixen.layout.Rect, x: f32, y: f32) -> bool {
+    r.width > 0.0 && r.height > 0.0
+        && x >= r.x && x < r.x + r.width
+        && y >= r.y && y < r.y + r.height
+}
+
+priv fn point_in_clip(clip_opt: Option<vixen.layout.Rect>, x: f32, y: f32) -> bool {
+    let .Some(c) = clip_opt else { return true }
+    point_in_rect(c, x, y)
+}
+
+/// Hit-test `dl` at document coordinates `(x, y)` respecting active `PushClip`/`PushScroll` stacks,
+/// returning the topmost matching `HitRegion` or `CanvasDraw` DOM node ID.
+pub fn DisplayList.hit_test_dom_id(dl: DisplayList, x: f32, y: f32) -> Option<u32> {
+    let n = dl.ops.len()
+    if n == 0 { return .None }
+
+    let clip_stack: Vec<vixen.layout.Rect> = []
+    let clip_kinds: Vec<ScopeKind> = []
+    let op_clips: Vec<Option<vixen.layout.Rect>> = Vec.with_capacity(n)
+
+    for op in dl.ops {
+        let cur_clip: Option<vixen.layout.Rect> = if clip_stack.is_empty() {
+            .None
+        } else {
+            .Some(clip_stack[clip_stack.len() - 1])
+        }
+        op_clips.push(cur_clip)
+        match op {
+            .PushClip { rect, .. } => {
+                let clean = vixen.layout.Rect {
+                    x: rect.x
+                    y: rect.y
+                    width: nonneg_f32(rect.width)
+                    height: nonneg_f32(rect.height)
+                }
+                let next = match cur_clip {
+                    .Some(prev) => intersect_rects(prev, clean)
+                    .None => clean
+                }
+                clip_stack.push(next)
+                clip_kinds.push(.Clip)
+            }
+            .PopClip => {
+                let klen = clip_kinds.len()
+                if klen > 0 && clip_kinds[klen - 1] == .Clip {
+                    clip_stack.truncate(klen - 1)
+                    clip_kinds.truncate(klen - 1)
+                }
+            }
+            .PushScroll { rect, .. } => {
+                let clean = vixen.layout.Rect {
+                    x: rect.x
+                    y: rect.y
+                    width: nonneg_f32(rect.width)
+                    height: nonneg_f32(rect.height)
+                }
+                let next = match cur_clip {
+                    .Some(prev) => intersect_rects(prev, clean)
+                    .None => clean
+                }
+                clip_stack.push(next)
+                clip_kinds.push(.Scroll)
+            }
+            .PopScroll => {
+                let klen = clip_kinds.len()
+                if klen > 0 && clip_kinds[klen - 1] == .Scroll {
+                    clip_stack.truncate(klen - 1)
+                    clip_kinds.truncate(klen - 1)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    loop (i: u64 = n) {
+        if i == 0 { break }
+        let idx = i - 1
+        match dl.ops[idx] {
+            .HitRegion { rect, dom_id, .. } => {
+                if dom_id > 0 && point_in_rect(rect, x, y) && point_in_clip(op_clips[idx], x, y) {
+                    return .Some(dom_id)
+                }
+            }
+            .CanvasDraw { rect, dom_id, .. } => {
+                if dom_id > 0 && point_in_rect(rect, x, y) && point_in_clip(op_clips[idx], x, y) {
+                    return .Some(dom_id)
+                }
+            }
+            _ => {}
+        }
+        continue(idx)
+    }
+
+    .None
 }
 
 priv fn write_rect_field(mut w: std.json.Writer, name: str, r: vixen.layout.Rect) {
@@ -1050,6 +1289,12 @@ priv fn write_op(mut w: std.json.Writer, op: Op) {
                     }
                 })
             }
+            .HitRegion { rect, dom_id, tag } => {
+                w.field_str("op", "hit_region")
+                write_rect_field(mut w, "rect", rect)
+                w.field_u64("dom_id", dom_id.to_u64())
+                w.field_str("tag", tag)
+            }
             .PushClip { rect, radius } => {
                 w.field_str("op", "push_clip")
                 write_rect_field(mut w, "rect", rect)
@@ -1057,6 +1302,16 @@ priv fn write_op(mut w: std.json.Writer, op: Op) {
             }
             .PopClip => {
                 w.field_str("op", "pop_clip")
+            }
+            .PushScroll { rect, content_height, dom_id, radius } => {
+                w.field_str("op", "push_scroll")
+                write_rect_field(mut w, "rect", rect)
+                w.field_f32("content_height", clean_f32(content_height))
+                w.field_u64("dom_id", dom_id.to_u64())
+                w.field_f32("radius", clean_f32(radius))
+            }
+            .PopScroll => {
+                w.field_str("op", "pop_scroll")
             }
             .PushOpacity { alpha } => {
                 w.field_str("op", "push_opacity")

@@ -553,15 +553,11 @@ pub fn ProcessSupervisor.fetch_text(
     }
 }
 
-/// Render a page inside its origin-isolated `vixen-tab` (`caps: [.Stdio]`) OS process,
-/// brokering any JS `fetch()` `TabResp.SubFetchReq` roundtrips through `vixen-net`.
-pub fn ProcessSupervisor.render_isolated(
+priv fn ProcessSupervisor.exchange_tab_req(
     mut sup: ProcessSupervisor,
     url: vixen.cap.Url,
-    html: str,
-    external_sheets: Vec<str>,
-    external_scripts: Vec<vixen.ipc.KeyValue>,
-    opts: IsolatedRenderOptions,
+    req: vixen.ipc.TabReq,
+    op_name: str,
 ) -> vixen.ipc.TabResp needs { std.sys.Process } fails { vixen.ipc.Error } {
     let site_key = vixen.ipc.site_key_for_url(url)
     let idx = sup.ensure_tab_for_site(site_key)?
@@ -569,20 +565,6 @@ pub fn ProcessSupervisor.render_isolated(
         fail vixen.ipc.Error.Disconnected("vixen-tab worker missing for site $site_key")
     }
     let pid = entry.proc.pid
-    let req_id = sup.alloc_req_id()
-    let req = vixen.ipc.TabReq.RenderPage {
-        id: req_id
-        url: url.to_string()
-        html: html.clone()
-        external_sheets: external_sheets.clone()
-        external_scripts: external_scripts.clone()
-        viewport_width: opts.viewport_width
-        dark_mode: opts.dark_mode
-        font_metrics: opts.font_metrics
-        origin_storage: opts.origin_storage.clone()
-        allow_js: opts.allow_js
-        allow_storage: opts.allow_storage
-    }
 
     let send_res = try write_frame(mut entry.proc.child, req)
     if move send_res is .Err(e) {
@@ -678,7 +660,7 @@ pub fn ProcessSupervisor.render_isolated(
                     fail e
                 }
             }
-            .RenderResult { .. } | .Error { .. } => {
+            .RenderResult { .. } | .FrameUpdate { .. } | .EvalJsResult { .. } | .Error { .. } => {
                 sup.table.record_request(pid)
                 Vec.push_linear<TabProcEntry>(mut sup.tab_procs, move entry)
                 return resp
@@ -686,10 +668,75 @@ pub fn ProcessSupervisor.render_isolated(
             other => {
                 sup.table.mark_crashed(pid)
                 abort_tab_proc(move entry.proc)
-                fail vixen.ipc.Error.InvalidJson("unexpected vixen-tab message during RenderPage: ${std.text.show(other)}")
+                fail vixen.ipc.Error.InvalidJson("unexpected vixen-tab message during $op_name: ${std.text.show(other)}")
             }
         }
     }
+}
+
+/// Render a page inside its origin-isolated `vixen-tab` (`caps: [.Stdio]`) OS process,
+/// brokering any JS `fetch()` `TabResp.SubFetchReq` roundtrips through `vixen-net`.
+pub fn ProcessSupervisor.render_isolated(
+    mut sup: ProcessSupervisor,
+    url: vixen.cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Vec<vixen.ipc.KeyValue>,
+    opts: IsolatedRenderOptions,
+) -> vixen.ipc.TabResp needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    let req = vixen.ipc.TabReq.RenderPage {
+        id: req_id
+        url: url.to_string()
+        html: html.clone()
+        external_sheets: external_sheets.clone()
+        external_scripts: external_scripts.clone()
+        viewport_width: opts.viewport_width
+        dark_mode: opts.dark_mode
+        font_metrics: opts.font_metrics
+        origin_storage: opts.origin_storage.clone()
+        allow_js: opts.allow_js
+        allow_storage: opts.allow_storage
+    }
+    sup.exchange_tab_req(url, req, "RenderPage")?
+}
+
+/// Dispatch a live interactive DOM event (`click`, `input`, `keydown`, etc.) to the origin's
+/// sandboxed `vixen-tab` (`caps: [.Stdio]`) OS process, brokering any JS `fetch()` subrequests
+/// through `vixen-net`.
+pub fn ProcessSupervisor.dispatch_event(
+    mut sup: ProcessSupervisor,
+    url: vixen.cap.Url,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> vixen.ipc.TabResp needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    let req = vixen.ipc.TabReq.DispatchEvent {
+        id: req_id
+        dom_id
+        event_type: event_type.clone()
+        key: key.clone()
+        value: value.clone()
+    }
+    sup.exchange_tab_req(url, req, "DispatchEvent")?
+}
+
+/// Advance timers (`setTimeout`/`setInterval`) and `requestAnimationFrame` callbacks inside the
+/// origin's sandboxed `vixen-tab` (`caps: [.Stdio]`) OS process, brokering any JS `fetch()`
+/// subrequests through `vixen-net`.
+pub fn ProcessSupervisor.tick_tab(
+    mut sup: ProcessSupervisor,
+    url: vixen.cap.Url,
+    now_ms: u64,
+) -> vixen.ipc.TabResp needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    let req = vixen.ipc.TabReq.Tick {
+        id: req_id
+        now_ms
+    }
+    sup.exchange_tab_req(url, req, "Tick")?
 }
 
 /// Gracefully shut down and reap `vixen-net` and every live `vixen-tab` child process.
@@ -931,14 +978,24 @@ pub fn run_processes_cli(
             fail vixen.ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps_a")
         }
 
-        // 3. Same-origin second render https://example.com/second MUST reuse the same PID
+        // 3. Same-origin second render https://example.com/second MUST reuse the same PID,
+        //    and handle live interactive DispatchEvent + Tick frames on that exact PID.
         let url_a2 = try { vixen.cap.Url.parse("https://example.com/second")? } catch {
             e => fail vixen.ipc.Error.InvalidJson(e.message())
         }
         let html_a2 = """
             <!doctype html>
             <html><head><title>Origin A2</title></head>
-            <body><p id="out">pending</p><script>document.getElementById("out").textContent = "alpha-reuse";</script></body></html>
+            <body><p id="out">pending</p><button id="go">Go</button><script>
+              document.getElementById("out").textContent = "alpha-reuse";
+              document.getElementById("go").addEventListener("click", () => {
+                document.getElementById("out").textContent = "alpha-clicked";
+              });
+              let tid = setInterval(() => {
+                document.getElementById("out").textContent = "alpha-ticked";
+                clearInterval(tid);
+              }, 50);
+            </script></body></html>
             """
         let res_a2 = sup.render_isolated(
             url_a2,
@@ -954,6 +1011,28 @@ pub fn run_processes_cli(
                 }
             }
             other => fail vixen.ipc.Error.InvalidJson("origin A2 failed: ${std.text.show(other)}")
+        }
+        let probe_a2 = vixen.dom.parse_html(html_a2)
+        let .Some(go_node) = probe_a2.get_element_by_id("go") else {
+            fail vixen.ipc.Error.InvalidJson("origin A2 missing #go element")
+        }
+        let ev_a2 = sup.dispatch_event(url_a2, go_node.raw, "click", "", "")?
+        match ev_a2 {
+            .FrameUpdate { dirty, layout_text, .. } => {
+                if !dirty || !layout_text.contains("alpha-clicked") {
+                    fail vixen.ipc.Error.InvalidJson("origin A2 click dispatch verification failed")
+                }
+            }
+            other => fail vixen.ipc.Error.InvalidJson("origin A2 click failed: ${std.text.show(other)}")
+        }
+        let tick_a2 = sup.tick_tab(url_a2, 100)?
+        match tick_a2 {
+            .FrameUpdate { dirty, fired_timers, layout_text, .. } => {
+                if !dirty || fired_timers == 0 || !layout_text.contains("alpha-ticked") {
+                    fail vixen.ipc.Error.InvalidJson("origin A2 tick verification failed")
+                }
+            }
+            other => fail vixen.ipc.Error.InvalidJson("origin A2 tick failed: ${std.text.show(other)}")
         }
         let .Some(pid_a2) = sup.tab_pid_for_site(site_a) else {
             fail vixen.ipc.Error.Disconnected("missing PID after same-origin reuse")

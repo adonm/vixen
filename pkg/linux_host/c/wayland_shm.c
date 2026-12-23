@@ -125,10 +125,26 @@ static inline double vixen_wl_fixed_to_double(wl_fixed_t f) {
 #define VIXEN_XDG_TOPLEVEL_DESTROY            0u
 #define VIXEN_XDG_TOPLEVEL_SET_TITLE          2u
 #define VIXEN_XDG_TOPLEVEL_SET_APP_ID         3u
+#define VIXEN_XDG_TOPLEVEL_MOVE               5u
+#define VIXEN_XDG_TOPLEVEL_RESIZE             6u
 #define VIXEN_XDG_TOPLEVEL_SET_MIN_SIZE       8u
+#define VIXEN_XDG_TOPLEVEL_SET_MAXIMIZED      9u
+#define VIXEN_XDG_TOPLEVEL_UNSET_MAXIMIZED    10u
 #define VIXEN_XDG_TOPLEVEL_SET_FULLSCREEN     11u
 #define VIXEN_XDG_TOPLEVEL_UNSET_FULLSCREEN   12u
+#define VIXEN_XDG_TOPLEVEL_SET_MINIMIZED      13u
+#define VIXEN_XDG_TOPLEVEL_STATE_MAXIMIZED    1u
 #define VIXEN_XDG_TOPLEVEL_STATE_FULLSCREEN   2u
+
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_NONE         0u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_TOP          1u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM       2u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_LEFT         4u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT     5u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT  6u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_RIGHT        8u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT    9u
+#define VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT 10u
 
 // xdg-decoration-unstable-v1 opcodes & enums.
 #define VIXEN_ZXDG_DECO_MGR_DESTROY           0u
@@ -617,10 +633,15 @@ typedef struct WlWindow {
 
     uint32_t w_pt;
     uint32_t h_pt;
+    uint32_t saved_w_pt;
+    uint32_t saved_h_pt;
     int32_t  pending_w;
     int32_t  pending_h;
+    bool     pending_max;
+    bool     maximized;
     bool     pending_full;
     bool     fullscreen;
+    bool     has_ssd;
     bool     configured;
     bool     focused;
     bool     dead;
@@ -629,6 +650,8 @@ typedef struct WlWindow {
 
     double   ptr_x;
     double   ptr_y;
+    uint32_t last_ptr_button_serial;
+    uint64_t last_title_click_ns;
     bool     axis_fine;
     uint32_t cur_mods;
 
@@ -977,6 +1000,31 @@ static void xdg_top_set_app_id(struct xdg_toplevel *top, const char *app_id) {
     );
 }
 
+static void xdg_top_move(struct xdg_toplevel *top, struct wl_seat *seat, uint32_t serial) {
+    g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)top,
+        VIXEN_XDG_TOPLEVEL_MOVE,
+        NULL,
+        g_wl.proxy_get_version((struct wl_proxy *)top),
+        0u,
+        seat,
+        serial
+    );
+}
+
+static void xdg_top_resize(struct xdg_toplevel *top, struct wl_seat *seat, uint32_t serial, uint32_t edges) {
+    g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)top,
+        VIXEN_XDG_TOPLEVEL_RESIZE,
+        NULL,
+        g_wl.proxy_get_version((struct wl_proxy *)top),
+        0u,
+        seat,
+        serial,
+        edges
+    );
+}
+
 static void xdg_top_set_min_size(struct xdg_toplevel *top, int32_t mw, int32_t mh) {
     g_wl.proxy_marshal_flags(
         (struct wl_proxy *)top,
@@ -986,6 +1034,26 @@ static void xdg_top_set_min_size(struct xdg_toplevel *top, int32_t mw, int32_t m
         0u,
         mw,
         mh
+    );
+}
+
+static void xdg_top_set_maximized(struct xdg_toplevel *top) {
+    g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)top,
+        VIXEN_XDG_TOPLEVEL_SET_MAXIMIZED,
+        NULL,
+        g_wl.proxy_get_version((struct wl_proxy *)top),
+        0u
+    );
+}
+
+static void xdg_top_unset_maximized(struct xdg_toplevel *top) {
+    g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)top,
+        VIXEN_XDG_TOPLEVEL_UNSET_MAXIMIZED,
+        NULL,
+        g_wl.proxy_get_version((struct wl_proxy *)top),
+        0u
     );
 }
 
@@ -1004,6 +1072,16 @@ static void xdg_top_unset_fullscreen(struct xdg_toplevel *top) {
     g_wl.proxy_marshal_flags(
         (struct wl_proxy *)top,
         VIXEN_XDG_TOPLEVEL_UNSET_FULLSCREEN,
+        NULL,
+        g_wl.proxy_get_version((struct wl_proxy *)top),
+        0u
+    );
+}
+
+static void xdg_top_set_minimized(struct xdg_toplevel *top) {
+    g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)top,
+        VIXEN_XDG_TOPLEVEL_SET_MINIMIZED,
         NULL,
         g_wl.proxy_get_version((struct wl_proxy *)top),
         0u
@@ -1321,9 +1399,32 @@ static void on_ptr_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed
 }
 
 static void on_ptr_button(void *data, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t btn, uint32_t state) {
-    (void)p; (void)ser; (void)t;
+    (void)p; (void)t;
     WlWindow *w = (WlWindow *)data;
     if (!w) return;
+    if (state == VIXEN_WL_POINTER_BTN_PRESSED) {
+        w->last_ptr_button_serial = ser;
+        if (btn == VIXEN_BTN_LEFT && !w->maximized && !w->fullscreen &&
+            w->seat && w->xdg_top && w->w_pt > 0u && w->h_pt > 0u) {
+            const double edge_px = 7.0;
+            uint32_t edges = VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_NONE;
+            if (w->ptr_x < edge_px) {
+                edges |= VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+            } else if (w->ptr_x >= (double)w->w_pt - edge_px) {
+                edges |= VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+            }
+            if (w->ptr_y < edge_px) {
+                edges |= VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+            } else if (w->ptr_y >= (double)w->h_pt - edge_px) {
+                edges |= VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+            }
+            if (edges != VIXEN_XDG_TOPLEVEL_RESIZE_EDGE_NONE) {
+                xdg_top_resize(w->xdg_top, w->seat, ser, edges);
+                if (w->dpy) (void)g_wl.display_flush(w->dpy);
+                return;
+            }
+        }
+    }
     uint32_t btn_bits = 0u;
     if (btn == VIXEN_BTN_LEFT) btn_bits = 0u;
     else if (btn == VIXEN_BTN_RIGHT) btn_bits = (1u << 16);
@@ -1521,11 +1622,13 @@ static void on_top_configure(void *data, struct xdg_toplevel *top, int32_t width
     if (!w) return;
     w->pending_w = width;
     w->pending_h = height;
+    w->pending_max = false;
     w->pending_full = false;
     if (states && states->data && states->size >= sizeof(uint32_t)) {
         const uint32_t *st = (const uint32_t *)states->data;
         size_t n = states->size / sizeof(uint32_t);
         for (size_t i = 0u; i < n; i++) {
+            if (st[i] == VIXEN_XDG_TOPLEVEL_STATE_MAXIMIZED) w->pending_max = true;
             if (st[i] == VIXEN_XDG_TOPLEVEL_STATE_FULLSCREEN) w->pending_full = true;
         }
     }
@@ -1556,13 +1659,42 @@ static void on_xdg_surf_configure(void *data, struct xdg_surface *xs, uint32_t s
     WlWindow *w = (WlWindow *)data;
     if (!w) return;
     xdg_surf_ack_configure(xs, serial);
+
+    if (!w->maximized && !w->fullscreen && (w->pending_max || w->pending_full) &&
+        w->w_pt > 0u && w->h_pt > 0u) {
+        w->saved_w_pt = w->w_pt;
+        w->saved_h_pt = w->h_pt;
+    }
+    w->maximized = w->pending_max;
     w->fullscreen = w->pending_full;
     w->configured = true;
+
     if (w->pending_w > 0 && w->pending_h > 0) {
         uint32_t nw = (uint32_t)w->pending_w;
         uint32_t nh = (uint32_t)w->pending_h;
         if (nw > 16384u) nw = 16384u;
         if (nh > 16384u) nh = 16384u;
+        if (!w->maximized && !w->fullscreen) {
+            w->saved_w_pt = 0u;
+            w->saved_h_pt = 0u;
+        }
+        if (nw != w->w_pt || nh != w->h_pt) {
+            w->w_pt = nw;
+            w->h_pt = nh;
+            push_event(w, (VixenHostEvent){
+                .kind = VIXEN_EV_RESIZE,
+                .a = (int32_t)(nw * 16u),
+                .b = (int32_t)(nh * 16u),
+                .t_ns = mono_ns(),
+            });
+        }
+    } else if (w->pending_w == 0 && w->pending_h == 0 &&
+               !w->maximized && !w->fullscreen &&
+               w->saved_w_pt > 0u && w->saved_h_pt > 0u) {
+        uint32_t nw = w->saved_w_pt;
+        uint32_t nh = w->saved_h_pt;
+        w->saved_w_pt = 0u;
+        w->saved_h_pt = 0u;
         if (nw != w->w_pt || nh != w->h_pt) {
             w->w_pt = nw;
             w->h_pt = nh;
@@ -1581,7 +1713,10 @@ typedef struct {
 static const VixenXdgSurfaceListener g_xdg_surf_listener = { .configure = on_xdg_surf_configure };
 
 static void on_deco_configure(void *data, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
-    (void)data; (void)deco; (void)mode;
+    (void)deco;
+    WlWindow *w = (WlWindow *)data;
+    if (!w) return;
+    w->has_ssd = (mode == VIXEN_ZXDG_TOPLEVEL_DECO_MODE_SSD);
 }
 typedef struct {
     void (*configure)(void *, struct zxdg_toplevel_decoration_v1 *, uint32_t);
@@ -1905,6 +2040,7 @@ uint64_t vixen_wl_open(uint64_t w_in, uint64_t h_in, const uint8_t *title, size_
     g_wl.proxy_add_listener((struct wl_proxy *)w->xdg_top, (void (**)(void))&g_top_listener, w);
     xdg_top_set_title(w->xdg_top, w->title);
     xdg_top_set_app_id(w->xdg_top, "vixen");
+    xdg_top_set_min_size(w->xdg_top, 480, 360);
 
     if (w->deco_mgr) {
         w->deco = zxdg_mgr_get_deco(w->deco_mgr, w->xdg_top);
@@ -2132,6 +2268,43 @@ uint64_t vixen_wl_toggle_fullscreen(uint64_t handle) {
     else xdg_top_set_fullscreen(w->xdg_top);
     if (w->dpy) (void)g_wl.display_flush(w->dpy);
     return 1uLL;
+}
+
+uint64_t vixen_wl_toggle_maximize(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w || !w->xdg_top || w->dead) return 0uLL;
+    if (w->maximized) xdg_top_unset_maximized(w->xdg_top);
+    else xdg_top_set_maximized(w->xdg_top);
+    if (w->dpy) (void)g_wl.display_flush(w->dpy);
+    return 1uLL;
+}
+
+uint64_t vixen_wl_minimize(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w || !w->xdg_top || w->dead) return 0uLL;
+    xdg_top_set_minimized(w->xdg_top);
+    if (w->dpy) (void)g_wl.display_flush(w->dpy);
+    return 1uLL;
+}
+
+uint64_t vixen_wl_start_move(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w || !w->xdg_top || !w->seat || w->dead) return 0uLL;
+    xdg_top_move(w->xdg_top, w->seat, w->last_ptr_button_serial);
+    if (w->dpy) (void)g_wl.display_flush(w->dpy);
+    return 1uLL;
+}
+
+uint64_t vixen_wl_is_maximized(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w) return 0uLL;
+    return w->maximized ? 1uLL : 0uLL;
+}
+
+uint64_t vixen_wl_has_ssd(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w) return 0uLL;
+    return w->has_ssd ? 1uLL : 0uLL;
 }
 
 uint64_t vixen_wl_set_visible(uint64_t handle, uint64_t visible) {

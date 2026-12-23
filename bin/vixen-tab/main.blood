@@ -269,38 +269,214 @@ priv fn read_next_req_shared(
     }
 }
 
-/// Pure sandboxed tab request handler enforcing strict single-origin site isolation
-/// and running the full `HTML -> DOM -> JS -> Style -> Layout -> DisplayList` pipeline.
-pub fn handle_tab_req(
+/// Persistent renderer state held across `RenderPage`, `DispatchEvent`, `Tick`, and `EvalJs`
+/// requests inside a single-origin sandboxed `vixen-tab` process.
+pub struct LiveTabSession {
+    pub assigned_site: str = ""
+    pub next_sub_req_id: u64 = 1
+    pub active_url: Option<vixen.cap.Url> = .None
+    pub dom: vixen.dom.Arena = vixen.dom.Arena.new()
+    pub vm: Option<vixen.js.Vm> = .None
+    pub external_sheets: Vec<str> = []
+    pub viewport_width: f32 = 1024.0
+    pub dark_mode: bool = true
+    pub font_metrics: vixen.layout.FontMetricsSpec = vixen.layout.FontMetricsSpec {}
+    pub allow_js: bool = false
+    pub allow_storage: bool = false
+}
+
+pub fn LiveTabSession.new() -> LiveTabSession {
+    LiveTabSession {}
+}
+
+priv fn snapshot_storage(vm: vixen.js.Vm, allow_storage: bool) -> Vec<vixen.ipc.KeyValue> {
+    let out: Vec<vixen.ipc.KeyValue> = []
+    if !allow_storage { return out }
+    let skeys = vm.storage.keys_view()
+    for k in skeys {
+        if vm.storage.lookup(k) is .Some(v) {
+            out.push(vixen.ipc.KeyValue {
+                key: k.clone()
+                value: v
+            })
+        }
+    }
+    out
+}
+
+priv fn idle_frame_update(id: u64, session: LiveTabSession) -> vixen.ipc.TabResp {
+    vixen.ipc.TabResp.FrameUpdate {
+        id
+        site_key: session.assigned_site.clone()
+        dirty: false
+        default_prevented: false
+        listeners_invoked: 0
+        fired_timers: 0
+        fired_raf: 0
+        pending_work: false
+        next_delay_ms: 0
+        title: ""
+        display_list_json: ""
+        layout_text: ""
+        layout_json: ""
+        canvas_cmd_count: 0
+        storage_updates: []
+        js_logs: []
+        js_errors: []
+        dom_nodes: session.dom.nodes.len()
+        layout_blocks: 0
+        js_instructions: 0
+    }
+}
+
+priv fn build_frame_update(
+    id: u64,
+    session: LiveTabSession,
+    vm: vixen.js.Vm,
+    active_url: vixen.cap.Url,
+    dirty: bool,
+    default_prevented: bool,
+    listeners_invoked: u64,
+    fired_timers: u64,
+    fired_raf: u64,
+    pending_work: bool,
+    next_delay_ms: u64,
+    move js_errors: Vec<str>,
+) -> vixen.ipc.TabResp {
+    let storage_updates = snapshot_storage(vm, session.allow_storage)
+    let js_logs = vm.console_logs.clone()
+    let js_instructions = vm.instructions
+
+    if !dirty {
+        return vixen.ipc.TabResp.FrameUpdate {
+            id
+            site_key: session.assigned_site.clone()
+            dirty: false
+            default_prevented
+            listeners_invoked
+            fired_timers
+            fired_raf
+            pending_work
+            next_delay_ms
+            title: ""
+            display_list_json: ""
+            layout_text: ""
+            layout_json: ""
+            canvas_cmd_count: 0
+            storage_updates
+            js_logs
+            js_errors
+            dom_nodes: session.dom.nodes.len()
+            layout_blocks: 0
+            js_instructions
+        }
+    }
+
+    let palette = if session.dark_mode {
+        vixen.style.Palette.dark()
+    } else {
+        vixen.style.Palette.light()
+    }
+    let media = vixen.style.MediaContext {
+        viewport_width: session.viewport_width
+        dark_mode: session.dark_mode
+    }
+    let styles = vixen.style.resolve_styles_with_context(
+        session.dom,
+        session.external_sheets,
+        palette,
+        media,
+    )
+    let doc = vixen.layout.build_display_doc_with_metrics(
+        session.dom,
+        styles,
+        active_url,
+        session.viewport_width,
+        session.font_metrics,
+    )
+    let paint_cmds = convert_canvas_cmds(vm.canvas_cmds, palette)
+    let canvas_cmd_count = count_canvas_cmds(paint_cmds)
+    let dl = vixen.paint.build_display_list_with_canvas(doc, palette, paint_cmds)
+
+    vixen.ipc.TabResp.FrameUpdate {
+        id
+        site_key: session.assigned_site.clone()
+        dirty: true
+        default_prevented
+        listeners_invoked
+        fired_timers
+        fired_raf
+        pending_work
+        next_delay_ms
+        title: doc.title.clone()
+        display_list_json: dl.to_json()
+        layout_text: doc.dump_text()
+        layout_json: doc.dump_json()
+        canvas_cmd_count
+        storage_updates
+        js_logs
+        js_errors
+        dom_nodes: doc.dom_nodes
+        layout_blocks: doc.blocks.len()
+        js_instructions
+    }
+}
+
+/// Stateful sandboxed tab request handler retaining live `dom` + `vm` across
+/// `RenderPage`, `DispatchEvent`, `Tick`, and `EvalJs` requests with strict single-origin isolation.
+pub fn handle_tab_req_session(
     req: vixen.ipc.TabReq,
-    mut assigned_site: str,
-    mut next_sub_req_id: u64,
+    mut session: LiveTabSession,
 ) -> vixen.ipc.TabResp needs { vixen.js.Fetch } {
-    if next_sub_req_id == 0 {
-        next_sub_req_id = 1
+    if session.next_sub_req_id == 0 {
+        session.next_sub_req_id = 1
     }
     match req {
         .Ping { id } => vixen.ipc.TabResp.Pong {
             id
-            site_key: assigned_site.clone()
+            site_key: session.assigned_site.clone()
             caps: TAB_CAPS
         }
         .EvalJs { id, source } => {
-            let dom = vixen.dom.Arena.new()
-            let vm = vixen.js.Vm.new()
-            let eval_res = try vm.eval_with_fetch(source, mut dom)
-            match move eval_res {
-                .Ok(val) => vixen.ipc.TabResp.EvalJsResult {
-                    id
-                    ok: true
-                    value: val.to_display(vm.heap)
-                    error: ""
+            let maybe_vm = std.mem.replace(mut session.vm, .None)
+            match move maybe_vm {
+                .Some(vm) => {
+                    let eval_res = try vm.eval_with_fetch(source, mut session.dom)
+                    let resp = match move eval_res {
+                        .Ok(val) => vixen.ipc.TabResp.EvalJsResult {
+                            id
+                            ok: true
+                            value: val.to_display(vm.heap)
+                            error: ""
+                        }
+                        .Err(e) => vixen.ipc.TabResp.EvalJsResult {
+                            id
+                            ok: false
+                            value: ""
+                            error: e.message()
+                        }
+                    }
+                    session.vm = .Some(move vm)
+                    resp
                 }
-                .Err(e) => vixen.ipc.TabResp.EvalJsResult {
-                    id
-                    ok: false
-                    value: ""
-                    error: e.message()
+                .None => {
+                    let dom = vixen.dom.Arena.new()
+                    let vm = vixen.js.Vm.new()
+                    let eval_res = try vm.eval_with_fetch(source, mut dom)
+                    match move eval_res {
+                        .Ok(val) => vixen.ipc.TabResp.EvalJsResult {
+                            id
+                            ok: true
+                            value: val.to_display(vm.heap)
+                            error: ""
+                        }
+                        .Err(e) => vixen.ipc.TabResp.EvalJsResult {
+                            id
+                            ok: false
+                            value: ""
+                            error: e.message()
+                        }
+                    }
                 }
             }
         }
@@ -326,12 +502,12 @@ pub fn handle_tab_req(
                 }
             }
             let site_key = vixen.ipc.site_key_for_url(parsed_url)
-            if assigned_site.is_empty() {
-                assigned_site = site_key.clone()
-            } else if assigned_site != site_key {
+            if session.assigned_site.is_empty() {
+                session.assigned_site = site_key.clone()
+            } else if session.assigned_site != site_key {
                 return vixen.ipc.TabResp.Error {
                     id
-                    message: "site-isolation violation: worker locked to $assigned_site, rejected $site_key"
+                    message: "site-isolation violation: worker locked to ${session.assigned_site}, rejected $site_key"
                 }
             }
 
@@ -357,15 +533,23 @@ pub fn handle_tab_req(
                 }
             }
 
+            let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 {
+                viewport_width.to_f32()
+            } else {
+                1024.0
+            }
+            let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
+            let metrics_spec = font_metrics_from_wire(font_metrics)
+
             let js_logs: Vec<str> = []
             let js_errors: Vec<str> = []
             let storage_updates: Vec<vixen.ipc.KeyValue> = []
-            let raw_canvas_cmds: Map<u32, Vec<vixen.js.CanvasCmd>> = Map.new()
+            let paint_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
             let js_instructions: u64 = 0
             let js_live_objects: u64 = 0
             let js_reclaimed_objects: u64 = 0
 
-            if allow_js && !scripts_to_run.is_empty() {
+            if allow_js {
                 let vm = vixen.js.Vm.new()
                 vm.set_location(parsed_url.to_string())
                 if allow_storage {
@@ -384,33 +568,20 @@ pub fn handle_tab_req(
                 js_live_objects = gc_stats.live_objects
                 js_reclaimed_objects = gc_stats.reclaimed_objects
                 js_logs = vm.console_logs.clone()
-                raw_canvas_cmds = move vm.canvas_cmds
+                storage_updates = snapshot_storage(vm, allow_storage)
+                paint_cmds = convert_canvas_cmds(vm.canvas_cmds, palette)
+                session.vm = .Some(move vm)
+            } else {
+                session.vm = .None
                 if allow_storage {
-                    let skeys = vm.storage.keys_view()
-                    for k in skeys {
-                        if vm.storage.lookup(k) is .Some(v) {
-                            storage_updates.push(vixen.ipc.KeyValue {
-                                key: k.clone()
-                                value: v
-                            })
-                        }
+                    for kv in origin_storage {
+                        storage_updates.push(kv.clone())
                     }
-                }
-            } else if allow_storage {
-                for kv in origin_storage {
-                    storage_updates.push(kv.clone())
                 }
             }
 
-            let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 {
-                viewport_width.to_f32()
-            } else {
-                1024.0
-            }
-            let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
             let media = vixen.style.MediaContext { viewport_width: vp_width, dark_mode }
             let styles = vixen.style.resolve_styles_with_context(dom, external_sheets, palette, media)
-            let metrics_spec = font_metrics_from_wire(font_metrics)
             let doc = vixen.layout.build_display_doc_with_metrics(
                 dom,
                 styles,
@@ -418,9 +589,17 @@ pub fn handle_tab_req(
                 vp_width,
                 metrics_spec,
             )
-            let paint_cmds = convert_canvas_cmds(raw_canvas_cmds, palette)
             let canvas_cmd_count = count_canvas_cmds(paint_cmds)
             let dl = vixen.paint.build_display_list_with_canvas(doc, palette, paint_cmds)
+
+            session.active_url = .Some(parsed_url.clone())
+            session.dom = move dom
+            session.external_sheets = external_sheets.clone()
+            session.viewport_width = vp_width
+            session.dark_mode = dark_mode
+            session.font_metrics = metrics_spec
+            session.allow_js = allow_js
+            session.allow_storage = allow_storage
 
             vixen.ipc.TabResp.RenderResult {
                 id
@@ -442,6 +621,79 @@ pub fn handle_tab_req(
                 js_reclaimed_objects
             }
         }
+        .DispatchEvent { id, dom_id, event_type, key, value } => {
+            let .Some(active_url) = session.active_url.clone() else {
+                return vixen.ipc.TabResp.Error {
+                    id
+                    message: "DispatchEvent received before RenderPage"
+                }
+            }
+            if !session.allow_js {
+                return idle_frame_update(id, session)
+            }
+            let maybe_vm = std.mem.replace(mut session.vm, .None)
+            let .Some(vm) = move maybe_vm else {
+                return idle_frame_update(id, session)
+            }
+            let ev = vm.dispatch_user_event_with_fetch(
+                mut session.dom,
+                vixen.dom.NodeId { raw: dom_id },
+                event_type,
+                key,
+                value,
+            )
+            let dirty = ev.dom_mutated || ev.canvas_mutated
+            let pending_work = vm.has_pending_work()
+            let resp = build_frame_update(
+                id,
+                session,
+                vm,
+                active_url,
+                dirty,
+                ev.default_prevented,
+                ev.listeners_invoked,
+                0,
+                0,
+                pending_work,
+                0,
+                move ev.errors,
+            )
+            session.vm = .Some(move vm)
+            resp
+        }
+        .Tick { id, now_ms } => {
+            let .Some(active_url) = session.active_url.clone() else {
+                return vixen.ipc.TabResp.Error {
+                    id
+                    message: "Tick received before RenderPage"
+                }
+            }
+            if !session.allow_js {
+                return idle_frame_update(id, session)
+            }
+            let maybe_vm = std.mem.replace(mut session.vm, .None)
+            let .Some(vm) = move maybe_vm else {
+                return idle_frame_update(id, session)
+            }
+            let tick = vm.tick_with_fetch(mut session.dom, now_ms)
+            let dirty = tick.dom_mutated || tick.canvas_mutated
+            let resp = build_frame_update(
+                id,
+                session,
+                vm,
+                active_url,
+                dirty,
+                false,
+                0,
+                tick.fired_timers,
+                tick.fired_raf,
+                tick.pending_work,
+                tick.next_delay_ms,
+                move tick.errors,
+            )
+            session.vm = .Some(move vm)
+            resp
+        }
         .SubFetchResp { req_id, .. } => vixen.ipc.TabResp.Error {
             id: req_id
             message: "unexpected SubFetchResp outside active fetch()"
@@ -451,6 +703,22 @@ pub fn handle_tab_req(
             message: "shutdown requested"
         }
     }
+}
+
+/// Compatibility wrapper delegating stateless calls to `LiveTabSession`.
+priv fn handle_tab_req(
+    req: vixen.ipc.TabReq,
+    mut assigned_site: str,
+    mut next_sub_req_id: u64,
+) -> vixen.ipc.TabResp needs { vixen.js.Fetch } {
+    let session = LiveTabSession {
+        assigned_site: assigned_site.clone()
+        next_sub_req_id
+    }
+    let resp = handle_tab_req_session(req, mut session)
+    assigned_site = session.assigned_site.clone()
+    next_sub_req_id = session.next_sub_req_id
+    resp
 }
 
 /// Bidirectional `Stdio` IPC `vixen.js.Fetch` layer brokering sandboxed JS `fetch()`
@@ -531,8 +799,7 @@ pub layer IpcTabFetch(
 pub fn run_stdio_loop() -> u8 needs { std.sys.Stdio } {
     let pipe = std.sync.Shared.new_mutex<IpcPipeState>(IpcPipeState {})
     defer std.sync.Shared.release_mutex<IpcPipeState>(move pipe)
-    let assigned_site = ""
-    let next_sub_req_id: u64 = 1
+    let session = LiveTabSession.new()
 
     loop {
         let next_req = try read_next_req_shared(pipe)
@@ -554,17 +821,19 @@ pub fn run_stdio_loop() -> u8 needs { std.sys.Stdio } {
         let page_url: Option<vixen.cap.Url> = if req is .RenderPage { url, .. } {
             (try vixen.cap.Url.parse(url)).ok()
         } else {
-            .None
+            session.active_url.clone()
         }
+        let sub_req_id = session.next_sub_req_id
         pipe.with_mutex { st =>
             st.base_url = move page_url
-            st.next_sub_req_id = next_sub_req_id
+            st.next_sub_req_id = sub_req_id
         }
         let resp = provide { IpcTabFetch(pipe) } {
-            handle_tab_req(req, mut assigned_site, mut next_sub_req_id)
+            handle_tab_req_session(req, mut session)
         }
-        next_sub_req_id = pipe.with_mutex { st =>
-            st.base_url = .None
+        let post_url = session.active_url.clone()
+        session.next_sub_req_id = pipe.with_mutex { st =>
+            st.base_url = move post_url
             st.next_sub_req_id
         }
         if (try write_resp_frame(resp)) is .Err(e) {

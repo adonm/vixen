@@ -9,6 +9,26 @@ pub struct Report {
     pub canvas_cmds: Map<u32, Vec<CanvasCmd>> = Map.new()
 }
 
+@derive(Eq, Show)
+pub struct TickReport {
+    pub fired_timers: u64 = 0
+    pub fired_raf: u64 = 0
+    pub dom_mutated: bool = false
+    pub canvas_mutated: bool = false
+    pub pending_work: bool = false
+    pub next_delay_ms: u64 = 0
+    pub errors: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct EventReport {
+    pub default_prevented: bool = false
+    pub listeners_invoked: u64 = 0
+    pub dom_mutated: bool = false
+    pub canvas_mutated: bool = false
+    pub errors: Vec<str> = []
+}
+
 priv const MAX_CALL_DEPTH: u32 = 128
 
 priv const NAT_CONSOLE_LOG: u32 = 1
@@ -113,6 +133,10 @@ priv const NAT_ARRAY_BUFFER_CTOR: u32 = 170
 priv const NAT_UINT8_ARRAY_CTOR: u32 = 171
 priv const NAT_PERFORMANCE_NOW: u32 = 180
 priv const NAT_LOCATION_TO_STRING: u32 = 181
+priv const NAT_SET_INTERVAL: u32 = 182
+priv const NAT_CLEAR_INTERVAL: u32 = 183
+priv const NAT_REQUEST_ANIMATION_FRAME: u32 = 184
+priv const NAT_CANCEL_ANIMATION_FRAME: u32 = 185
 
 @derive(Copy)
 priv enum Microtask {
@@ -132,11 +156,19 @@ priv enum Microtask {
     DeliverResizeObserver(u32)
 }
 
-@derive(Copy)
 priv struct TimerTask {
     id: u64
     delay_ms: u64
     order: u64
+    callback: Value
+    cancelled: bool = false
+    interval_ms: Option<u64> = .None
+    fire_at_ms: u64 = 0
+}
+
+@derive(Copy)
+priv struct RafTask {
+    id: u64
     callback: Value
     cancelled: bool = false
 }
@@ -202,6 +234,11 @@ pub struct Vm {
     priv timers: Vec<TimerTask> = []
     priv next_timer_id: u64 = 1
     priv timer_seq: u64 = 0
+    priv raf_tasks: Vec<RafTask> = []
+    priv next_raf_id: u64 = 1
+    priv dom_mutation_epoch: u64 = 0
+    priv canvas_mutation_epoch: u64 = 0
+    priv now_ms: u64 = 0
     priv dom_listeners: Vec<DomListener> = []
     priv async_frames: Vec<AsyncFrame> = []
     priv spread_buf: Vec<Vec<Value>> = []
@@ -1474,6 +1511,10 @@ pub fn Vm.new() -> Vm {
     let _ = bind_native_global_meta(mut heap, global_env, "queueMicrotask", NAT_QUEUE_MICROTASK, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "setTimeout", NAT_SET_TIMEOUT, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "clearTimeout", NAT_CLEAR_TIMEOUT, 0, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "setInterval", NAT_SET_INTERVAL, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "clearInterval", NAT_CLEAR_INTERVAL, 0, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "requestAnimationFrame", NAT_REQUEST_ANIMATION_FRAME, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "cancelAnimationFrame", NAT_CANCEL_ANIMATION_FRAME, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "fetch", NAT_FETCH, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "btoa", NAT_BTOA, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "atob", NAT_ATOB, 1, false)
@@ -2355,6 +2396,9 @@ pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats {
     for t in vm.timers {
         if !t.cancelled { roots.push(t.callback) }
     }
+    for r in vm.raf_tasks {
+        if !r.cancelled { roots.push(r.callback) }
+    }
     for l in vm.dom_listeners {
         roots.push(l.callback)
         if l.signal_oid is .Some(soid) { roots.push(.Object(soid)) }
@@ -2448,6 +2492,110 @@ pub fn Vm.run_scripts(mut vm: Vm, scripts: Vec<str>, mut dom: vixen.dom.Arena) -
 /// Execute all inline `<script>` tags on a `vixen.dom.Arena` and run a mark-sweep GC pass.
 pub fn Vm.run_document_scripts(mut vm: Vm, mut dom: vixen.dom.Arena) -> Report {
     vm.run_scripts(dom.inline_scripts(), mut dom)
+}
+
+/// Return true if any active (non-cancelled) timer, interval, animation frame callback,
+/// or pending microtask is queued on this VM.
+pub fn Vm.has_pending_work(vm: Vm) -> bool {
+    if !vm.microtasks.is_empty() { return true }
+    for t in vm.timers {
+        if !t.cancelled { return true }
+    }
+    for r in vm.raf_tasks {
+        if !r.cancelled { return true }
+    }
+    false
+}
+
+/// Advance the live event loop to `now_ms` (offline `Fetch.Offline` layer), firing due timers,
+/// animation frame callbacks, microtasks, and observer notifications.
+pub fn Vm.tick(mut vm: Vm, mut dom: vixen.dom.Arena, now_ms: u64) -> TickReport {
+    provide { Fetch.Offline } {
+        vm.tick_with_fetch(mut dom, now_ms)
+    }
+}
+
+/// Advance the live event loop to `now_ms` with a live `Fetch` capability layer.
+pub fn Vm.tick_with_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    now_ms: u64,
+) -> TickReport needs { Fetch } {
+    tick_event_loop_fetch(mut vm, mut dom, now_ms)
+}
+
+/// Dispatch a host-initiated user DOM event (e.g. `click`, `input`, `change`, `keydown`, `submit`)
+/// against `target_id` using the offline `Fetch.Offline` layer.
+pub fn Vm.dispatch_user_event(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    target_id: vixen.dom.NodeId,
+    event_type: str,
+    key: str,
+    value: str,
+) -> EventReport {
+    provide { Fetch.Offline } {
+        vm.dispatch_user_event_with_fetch(mut dom, target_id, event_type, key, value)
+    }
+}
+
+/// Dispatch a host-initiated user DOM event against `target_id` with a live `Fetch` capability layer.
+pub fn Vm.dispatch_user_event_with_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    target_id: vixen.dom.NodeId,
+    event_type: str,
+    key: str,
+    value: str,
+) -> EventReport needs { Fetch } {
+    dispatch_user_event_fetch(mut vm, mut dom, target_id, event_type, key, value)
+}
+
+/// Snapshot current VM console output, instruction count, live heap stats, and recorded canvas commands.
+pub fn Vm.snapshot_report(vm: Vm) -> Report {
+    let live_objs: u64 = 0
+    for o in vm.heap.objects { if o.alive { live_objs += 1 } }
+    let live_arrs: u64 = 0
+    for a in vm.heap.arrays { if a.alive { live_arrs += 1 } }
+    let live_fns: u64 = 0
+    for f in vm.heap.functions { if f.alive { live_fns += 1 } }
+    let live_envs: u64 = 0
+    for e in vm.heap.envs { if e.alive { live_envs += 1 } }
+    let live_maps: u64 = 0
+    for m in vm.heap.maps { if m.alive { live_maps += 1 } }
+    let live_sets: u64 = 0
+    for s in vm.heap.sets { if s.alive { live_sets += 1 } }
+    let live_promises: u64 = 0
+    for p in vm.heap.promises { if p.alive { live_promises += 1 } }
+    let live_regexps: u64 = 0
+    for r in vm.heap.regexps { if r.alive { live_regexps += 1 } }
+    let live_bufs: u64 = 0
+    for b in vm.heap.array_buffers { if b.alive { live_bufs += 1 } }
+    let live_u8s: u64 = 0
+    for u in vm.heap.uint8_arrays { if u.alive { live_u8s += 1 } }
+    let live_wmaps: u64 = 0
+    for wm in vm.heap.weak_maps { if wm.alive { live_wmaps += 1 } }
+    let live_wsets: u64 = 0
+    for ws in vm.heap.weak_sets { if ws.alive { live_wsets += 1 } }
+    let live_gens: u64 = 0
+    for g in vm.heap.generators { if g.alive { live_gens += 1 } }
+
+    Report {
+        console_logs: vm.console_logs.clone()
+        instructions: vm.instructions
+        gc_stats: GcStats {
+            strings: vm.heap.strings.len()
+            live_objects: live_objs + live_arrs + live_maps + live_sets + live_promises + live_regexps + live_bufs + live_u8s + live_wmaps + live_wsets + live_gens
+            functions: live_fns
+            live_arrays: live_arrs
+            live_envs
+            live_maps
+            live_sets
+            live_promises
+            live_regexps
+        }
+        canvas_cmds: vm.canvas_cmds.clone()
+    }
 }
 
 priv fn make_js_error(mut heap: Heap, kind: str, msg: str) -> Value {
@@ -3729,7 +3877,16 @@ priv fn exec_fallible_op(
         .DeleteProp(ni) => {
             let obj = stack.try_pop() ?? .Undefined
             let key = vm.chunks[cid].names[ni.to_u64()].clone()
+            let had_ds = if has_dom && obj is .DomDataset(dnid) {
+                match dataset_key_to_attr(key) {
+                    .Some(an) => dom.get_element_attr(dnid, an).is_some()
+                    .None => false
+                }
+            } else {
+                false
+            }
             let ok = delete_prop_vm(mut vm, obj, key, mut dom, has_dom)?
+            if had_ds { vm.dom_mutation_epoch += 1 }
             if !ok && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot delete property '$key'"))
             }
@@ -3739,7 +3896,16 @@ priv fn exec_fallible_op(
             let key_val = stack.try_pop() ?? .Undefined
             let obj = stack.try_pop() ?? .Undefined
             let key = to_prop_key_vm(mut vm, key_val, mut dom, has_dom)?
+            let had_ds = if has_dom && obj is .DomDataset(dnid) {
+                match dataset_key_to_attr(key) {
+                    .Some(an) => dom.get_element_attr(dnid, an).is_some()
+                    .None => false
+                }
+            } else {
+                false
+            }
             let ok = delete_prop_vm(mut vm, obj, key, mut dom, has_dom)?
+            if had_ds { vm.dom_mutation_epoch += 1 }
             if !ok && vm.chunks[cid].is_strict {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot delete property '$key'"))
             }
@@ -5576,6 +5742,7 @@ priv fn set_member(
                 if prop == "title" && has_dom {
                     if dom_find_first_tag_in(dom, doc_nid, "title") is .Some(tid) {
                         dom.set_text_content(tid, val.to_display(vm.heap))
+                        vm.dom_mutation_epoch += 1
                         return true
                     }
                 }
@@ -5658,6 +5825,7 @@ priv fn set_member(
                 } else {
                     let removed = dom.children_ids(nid)
                     dom.set_text_content(nid, new_text)
+                    vm.dom_mutation_epoch += 1
                     let added = dom.children_ids(nid)
                     if !added.is_empty() || !removed.is_empty() {
                         notify_mutation_full(mut vm, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
@@ -5671,6 +5839,7 @@ priv fn set_member(
             } else if prop == "innerHTML" {
                 let html = if val is .Null { "" } else { to_string_vm(mut vm, val, mut dom, has_dom)? }
                 let (added, removed) = dom_set_inner_html(mut dom, nid, html)
+                vm.dom_mutation_epoch += 1
                 if !added.is_empty() || !removed.is_empty() {
                     notify_mutation_full(mut vm, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
                 }
@@ -5685,6 +5854,7 @@ priv fn set_member(
                 let nodes = dom_import_fragment(mut dom, html)
                 for n in nodes { dom_insert_before(mut dom, parent, n, .Some(nid)) }
                 let _ = dom.remove_child(parent, nid)
+                vm.dom_mutation_epoch += 1
                 notify_mutation_full(mut vm, dom, "childList", parent, nodes, [nid], prev_sib, next_sib, .None, .None, .None)
             } else if prop == "style" && nt == 1 {
                 let v = to_string_vm(mut vm, val, mut dom, has_dom)?
@@ -5735,6 +5905,7 @@ priv fn set_member(
             if !has_dom { return true }
             let old = dom.get_element_attr(nid, "style")
             dom_style_set(mut dom, nid, prop, val.to_display(vm.heap))
+            vm.dom_mutation_epoch += 1
             if vm.node_attrs.contains(nid.raw) {
                 let fresh = dom.get_element_attr(nid, "style") ?? ""
                 dom_attrs_sync_one_raw(mut vm, nid, "style", fresh)
@@ -6836,7 +7007,29 @@ priv fn call_native(
         }
     }
     if native_id >= 200 {
-        if call_ext_native(mut vm, native_id, receiver, args, mut dom, has_dom)? is .Some(v) {
+        let canvas_node: Option<u32> = if native_id >= NAT_CANVAS_CLEAR_RECT && native_id <= NAT_CANVAS_FILL_TEXT {
+            canvas_node_from_ctx(vm, receiver)
+        } else {
+            .None
+        }
+        let before_cmds: u64 = match canvas_node {
+            .Some(nr) => match vm.canvas_cmds.lookup(nr) {
+                .Some(l) => l.len()
+                .None => 0
+            }
+            .None => 0
+        }
+        let ext_res = call_ext_native(mut vm, native_id, receiver, args, mut dom, has_dom)?
+        if canvas_node is .Some(nr) {
+            let after_cmds: u64 = match vm.canvas_cmds.lookup(nr) {
+                .Some(l) => l.len()
+                .None => 0
+            }
+            if after_cmds > before_cmds {
+                vm.canvas_mutation_epoch += after_cmds - before_cmds
+            }
+        }
+        if ext_res is .Some(v) {
             return v
         }
     }
@@ -7401,15 +7594,49 @@ priv fn call_native(
         vm.next_timer_id += 1
         let order = vm.timer_seq
         vm.timer_seq += 1
-        vm.timers.push(TimerTask { id, delay_ms, order, callback: args[0] })
+        let fire_at_ms = vm.now_ms + delay_ms
+        vm.timers.push(TimerTask { id, delay_ms, order, callback: args[0], interval_ms: .None, fire_at_ms })
         return .Number(id.to_f64())
     }
-    if native_id == NAT_CLEAR_TIMEOUT {
+    if native_id == NAT_CLEAR_TIMEOUT || native_id == NAT_CLEAR_INTERVAL {
         if !args.is_empty() {
             let target_id = clamp_nonneg_int(args[0].to_number(vm.heap), 1_000_000_000)
             for i in 0..vm.timers.len() {
                 if vm.timers[i].id == target_id {
                     vm.timers[i].cancelled = true
+                }
+            }
+        }
+        return .Undefined
+    }
+    if native_id == NAT_SET_INTERVAL {
+        if args.is_empty() || !(args[0] is .Function(_)) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "setInterval requires a callback function"))
+        }
+        let delay_ms = if args.len() < 2 { 0u64 } else { clamp_nonneg_int(args[1].to_number(vm.heap), 1_000_000_000) }
+        let id = vm.next_timer_id
+        vm.next_timer_id += 1
+        let order = vm.timer_seq
+        vm.timer_seq += 1
+        let fire_at_ms = vm.now_ms + delay_ms
+        vm.timers.push(TimerTask { id, delay_ms, order, callback: args[0], interval_ms: .Some(delay_ms), fire_at_ms })
+        return .Number(id.to_f64())
+    }
+    if native_id == NAT_REQUEST_ANIMATION_FRAME {
+        if args.is_empty() || !(args[0] is .Function(_)) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "requestAnimationFrame requires a callback function"))
+        }
+        let id = vm.next_raf_id
+        vm.next_raf_id += 1
+        vm.raf_tasks.push(RafTask { id, callback: args[0] })
+        return .Number(id.to_f64())
+    }
+    if native_id == NAT_CANCEL_ANIMATION_FRAME {
+        if !args.is_empty() {
+            let target_id = clamp_nonneg_int(args[0].to_number(vm.heap), 1_000_000_000)
+            for i in 0..vm.raf_tasks.len() {
+                if vm.raf_tasks[i].id == target_id {
+                    vm.raf_tasks[i].cancelled = true
                 }
             }
         }
@@ -7720,7 +7947,7 @@ priv fn call_native(
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Constructor Uint8Array requires 'new'"))
     }
     if native_id == NAT_PERFORMANCE_NOW {
-        let t = vm.instructions.to_f64() * 0.001 + vm.perf_calls.to_f64() * 0.01
+        let t = vm.now_ms.to_f64() + vm.instructions.to_f64() * 0.001 + vm.perf_calls.to_f64() * 0.01
         vm.perf_calls += 1
         return .Number(t)
     }

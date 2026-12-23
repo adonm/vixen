@@ -252,3 +252,177 @@ test "ProcessSupervisor spawns real OS vixen-net and origin-isolated vixen-tab w
         assert sup.table.alive_count() >= 4
     }
 }
+
+test "ProcessSupervisor drives live click, input, and tick/rAF canvas on one sandboxed vixen-tab OS PID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+        let tab_bin = resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab")
+        let has_net = std.sys.Fs.exists(net_bin) ?? false
+        let has_tab = std.sys.Fs.exists(tab_bin) ?? false
+        if !has_net || !has_tab {
+            return
+        }
+
+        let sup = ProcessSupervisor.new(net_bin, tab_bin)
+        defer ProcessSupervisor.shutdown(move sup)
+        sup.seed_coordinator()
+
+        let url = vixen.cap.Url.parse("https://interactive.example.com/live")?
+        let html = """
+            <!doctype html>
+            <html>
+              <head><title>Live Sandboxed App</title></head>
+              <body>
+                <p id="clicks">clicks=0</p>
+                <button id="btn">Click me</button>
+                <input id="inp" value="">
+                <p id="echo">echo=none</p>
+                <p id="ticks">ticks=0</p>
+                <canvas id="stage" width="240" height="120"></canvas>
+                <script>
+                  let clicks = 0;
+                  let ticks = 0;
+                  document.getElementById("btn").addEventListener("click", () => {
+                    clicks += 1;
+                    document.getElementById("clicks").textContent = "clicks=" + clicks;
+                  });
+                  document.getElementById("inp").addEventListener("input", (e) => {
+                    document.getElementById("echo").textContent = "echo=" + e.target.value;
+                  });
+                  const ctx = document.getElementById("stage").getContext("2d");
+                  setInterval(() => {
+                    ticks += 1;
+                    document.getElementById("ticks").textContent = "ticks=" + ticks;
+                  }, 500);
+                  function onFrame(ts) {
+                    ctx.fillStyle = "#38bdf8";
+                    ctx.fillRect(ticks * 12, 16, 32, 32);
+                    requestAnimationFrame(onFrame);
+                  }
+                  requestAnimationFrame(onFrame);
+                </script>
+              </body>
+            </html>
+        """
+
+        let probe_dom = vixen.dom.parse_html(html)
+        let .Some(btn_node) = probe_dom.get_element_by_id("btn") else {
+            assert false
+            return
+        }
+        let .Some(inp_node) = probe_dom.get_element_by_id("inp") else {
+            assert false
+            return
+        }
+
+        // 1. Render interactive page inside a real caps:[.Stdio] vixen-tab OS process.
+        let r0 = sup.render_isolated(url, html, [], [], IsolatedRenderOptions {})?
+        match r0 {
+            .RenderResult { layout_text, display_list_json, js_errors, .. } => {
+                assert layout_text.contains("clicks=0")
+                assert layout_text.contains("echo=none")
+                assert layout_text.contains("ticks=0")
+                assert display_list_json.contains("\"ops\"")
+                assert js_errors.is_empty()
+            }
+            _ => assert false
+        }
+        let site_key = vixen.ipc.site_key_for_url(url)
+        let .Some(tab_pid) = sup.tab_pid_for_site(site_key) else {
+            assert false
+            return
+        }
+        assert tab_pid > 0u32
+        assert sup.tab_caps_for_site(site_key) == .Some("[.Stdio]")
+
+        // 2. Dispatch live click event to #btn and verify dirty FrameUpdate on the same PID.
+        let r_click = sup.dispatch_event(url, btn_node.raw, "click", "", "")?
+        match r_click {
+            .FrameUpdate {
+                dirty,
+                listeners_invoked,
+                layout_text,
+                display_list_json,
+                js_errors,
+                ..
+            } => {
+                assert dirty
+                assert listeners_invoked == 1
+                assert layout_text.contains("clicks=1")
+                assert !display_list_json.is_empty()
+                assert display_list_json.contains("\"ops\"")
+                assert js_errors.is_empty()
+            }
+            _ => assert false
+        }
+        assert sup.tab_pid_for_site(site_key) == .Some(tab_pid)
+
+        // 3. Dispatch live input event to #inp and verify DOM mutation on the same PID.
+        let r_input = sup.dispatch_event(url, inp_node.raw, "input", "", "sandboxed")?
+        match r_input {
+            .FrameUpdate {
+                dirty,
+                listeners_invoked,
+                layout_text,
+                display_list_json,
+                js_errors,
+                ..
+            } => {
+                assert dirty
+                assert listeners_invoked == 1
+                assert layout_text.contains("clicks=1")
+                assert layout_text.contains("echo=sandboxed")
+                assert !display_list_json.is_empty()
+                assert js_errors.is_empty()
+            }
+            _ => assert false
+        }
+        assert sup.tab_pid_for_site(site_key) == .Some(tab_pid)
+
+        // 4. Advance live timers and requestAnimationFrame canvas painting on the same PID.
+        let r_tick = sup.tick_tab(url, 1100)?
+        match r_tick {
+            .FrameUpdate {
+                dirty,
+                fired_timers,
+                fired_raf,
+                canvas_cmd_count,
+                pending_work,
+                layout_text,
+                display_list_json,
+                js_errors,
+                ..
+            } => {
+                assert dirty
+                assert fired_timers >= 1
+                assert fired_raf >= 1
+                assert canvas_cmd_count > 0
+                assert pending_work
+                assert layout_text.contains("clicks=1")
+                assert layout_text.contains("echo=sandboxed")
+                assert !layout_text.contains("ticks=0")
+                assert display_list_json.contains("\"canvas_draw\"")
+                assert display_list_json.contains("\"fill_rect\"")
+                assert js_errors.is_empty()
+            }
+            _ => assert false
+        }
+        assert sup.tab_pid_for_site(site_key) == .Some(tab_pid)
+        assert sup.tab_caps_for_site(site_key) == .Some("[.Stdio]")
+
+        // Verify the process table recorded all 4 requests on that exact tab PID with 0 crashes.
+        let found_rec = false
+        for rec in sup.table.records {
+            if rec.pid == tab_pid {
+                assert rec.role == "vixen-tab"
+                assert rec.site_key == site_key
+                assert rec.caps == "[.Stdio]"
+                assert rec.requests_served == 4
+                assert rec.crashes == 0
+                assert rec.alive
+                found_rec = true
+            }
+        }
+        assert found_rec
+    }
+}

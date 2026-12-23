@@ -110,5 +110,5 @@ $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvar
 $sumPath = Join-Path $OutDir "SHA256SUMS-windows-x86_64.txt"
 [System.IO.File]::WriteAllText($sumPath, "$hash  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "==> Packaged Windows release artifacts in $OutDir:"
+Write-Host "==> Packaged Windows release artifacts in ${OutDir}:"
 Get-ChildItem -LiteralPath $OutDir | Format-Table Name, Length -AutoSize
