@@ -1,0 +1,179 @@
+namespace vixen
+
+test "resolve_worker_bin prioritizes env override, .tmp, sibling of $_, then ./" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // Default fallback when nothing exists
+        assert resolve_worker_bin("VIXEN_NET_BIN", "vixen-net") == "./vixen-net"
+
+        // ./vixen-net exists
+        std.sys.write_text("./vixen-net", "bin")?
+        assert resolve_worker_bin("VIXEN_NET_BIN", "vixen-net") == "./vixen-net"
+
+        // Sibling next to $_ wins over ./
+        std.sys.Fs.make_dir_all("/opt/vixen")?
+        std.sys.write_text("/opt/vixen/vixen-net", "bin")?
+        std.sys.Env.Test.set("_", "/opt/vixen/vixen")
+        assert resolve_worker_bin("VIXEN_NET_BIN", "vixen-net") == "/opt/vixen/vixen-net"
+
+        // .tmp/vixen-net wins over sibling of $_
+        std.sys.Fs.make_dir_all(".tmp")?
+        std.sys.write_text(".tmp/vixen-net", "bin")?
+        assert resolve_worker_bin("VIXEN_NET_BIN", "vixen-net") == ".tmp/vixen-net"
+
+        // Explicit env var wins over everything
+        std.sys.Env.Test.set("VIXEN_NET_BIN", "  /custom/path/vixen-net  ")
+        assert resolve_worker_bin("VIXEN_NET_BIN", "vixen-net") == "/custom/path/vixen-net"
+    }
+}
+
+test "site-isolation routing keys and sub-fetch URL policy enforce strict origin boundaries" {
+    let a1 = vixen.cap.Url.parse("https://example.com/a")?
+    let a2 = vixen.cap.Url.parse("https://EXAMPLE.COM:443/second")?
+    let b = vixen.cap.Url.parse("https://news.ycombinator.com/b")?
+    let http_a = vixen.cap.Url.parse("http://example.com/a")?
+    let port_a = vixen.cap.Url.parse("https://example.com:8443/a")?
+
+    assert vixen.ipc.is_same_site(a1, a2)
+    assert !vixen.ipc.is_same_site(a1, b)
+    assert !vixen.ipc.is_same_site(a1, http_a)
+    assert !vixen.ipc.is_same_site(a1, port_a)
+
+    assert is_allowed_subfetch_url("https://api.example.com/v1").is_ok()
+    assert is_allowed_subfetch_url("http://127.0.0.1:8080/api/hello").is_ok()
+    assert is_allowed_subfetch_url("file:///etc/passwd").is_err()
+    assert is_allowed_subfetch_url("vixen://processes").is_err()
+    assert is_allowed_subfetch_url("javascript:alert(1)").is_err()
+}
+
+test "seed_coordinator_process populates vixen://processes and format_process_table_text renders rows" {
+    provide { std.sys.SystemProcess } {
+        let state = vixen.browser.State.new(900.0, true)
+        seed_coordinator_process(mut state)
+        seed_coordinator_process(mut state)
+        assert state.process_table.records.len() == 1
+        let rec = state.process_table.records[0]
+        assert rec.role == "vixen-ui"
+        assert rec.site_key == "coordinator"
+        assert rec.caps == UI_COORDINATOR_CAPS
+        assert rec.pid == std.sys.Process.pid()
+        assert rec.alive
+
+        let html = vixen.browser.render_processes_page(state.process_table)
+        assert html.contains("vixen-ui")
+        assert html.contains("coordinator")
+        assert html.contains("${rec.pid}")
+
+        let text = format_process_table_text(state.process_table)
+        assert text.contains("vixen-ui")
+        assert text.contains("coordinator")
+        assert text.contains(UI_COORDINATOR_CAPS)
+    }
+}
+
+test "CLI argument validation rejects unknown formats for --processes and --isolated" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        assert run_processes_cli("xml") == 2u8
+        assert run_isolated_cli("xml", "corpus/script.html") == 2u8
+    }
+}
+
+test "ProcessSupervisor spawns real OS vixen-net and origin-isolated vixen-tab workers when built" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+        let tab_bin = resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab")
+        let has_net = std.sys.Fs.exists(net_bin) ?? false
+        let has_tab = std.sys.Fs.exists(tab_bin) ?? false
+        if !has_net || !has_tab {
+            return
+        }
+
+        let sup = ProcessSupervisor.new(net_bin, tab_bin)
+        defer ProcessSupervisor.shutdown(move sup)
+        sup.seed_coordinator()
+
+        // 1. Live vixen-net Ping/Pong over OS pipes
+        let pong = sup.ping_net()?
+        assert pong is .Pong { role: "vixen-net", .. }
+        let .Some(net_pid) = sup.net_pid() else {
+            assert false
+            return
+        }
+        assert net_pid > 0u32
+
+        // 2. First origin render in sandboxed vixen-tab ([.Stdio])
+        let url_a1 = vixen.cap.Url.parse("https://example.com/a")?
+        let html_a1 = """
+            <!doctype html>
+            <html><head><title>Origin A</title></head>
+            <body><p id="out">init</p><script>document.getElementById("out").textContent = "val=" + (7 * 6);</script></body></html>
+            """
+        let r1 = sup.render_isolated(
+            url_a1,
+            html_a1,
+            [],
+            [],
+            IsolatedRenderOptions {},
+        )?
+        match r1 {
+            .RenderResult { layout_text, display_list_json, js_instructions, .. } => {
+                assert layout_text.contains("val=42")
+                assert display_list_json.contains("\"ops\"")
+                assert js_instructions > 0
+            }
+            _ => assert false
+        }
+        let site_a = vixen.ipc.site_key_for_url(url_a1)
+        let .Some(pid_a1) = sup.tab_pid_for_site(site_a) else {
+            assert false
+            return
+        }
+        assert sup.tab_caps_for_site(site_a) == .Some("[.Stdio]")
+
+        // 3. Same-origin second render reuses the exact same vixen-tab PID
+        let url_a2 = vixen.cap.Url.parse("https://example.com/second")?
+        let html_a2 = """
+            <!doctype html>
+            <html><head><title>Origin A Second</title></head>
+            <body><p id="out">init</p><script>document.getElementById("out").textContent = "reused-ok";</script></body></html>
+            """
+        let r2 = sup.render_isolated(
+            url_a2,
+            html_a2,
+            [],
+            [],
+            IsolatedRenderOptions {},
+        )?
+        match r2 {
+            .RenderResult { layout_text, .. } => assert layout_text.contains("reused-ok")
+            _ => assert false
+        }
+        assert sup.tab_pid_for_site(site_a) == .Some(pid_a1)
+
+        // 4. Cross-origin render spawns a distinct OS PID
+        let url_b = vixen.cap.Url.parse("https://news.ycombinator.com/b")?
+        let html_b = """
+            <!doctype html>
+            <html><head><title>Origin B</title></head>
+            <body><p id="out">init</p><script>document.getElementById("out").textContent = "cross-origin-ok";</script></body></html>
+            """
+        let r3 = sup.render_isolated(
+            url_b,
+            html_b,
+            [],
+            [],
+            IsolatedRenderOptions {},
+        )?
+        match r3 {
+            .RenderResult { layout_text, .. } => assert layout_text.contains("cross-origin-ok")
+            _ => assert false
+        }
+        let site_b = vixen.ipc.site_key_for_url(url_b)
+        let .Some(pid_b) = sup.tab_pid_for_site(site_b) else {
+            assert false
+            return
+        }
+        assert pid_a1 != pid_b
+        assert sup.tab_caps_for_site(site_b) == .Some("[.Stdio]")
+        assert sup.table.alive_count() >= 4
+    }
+}

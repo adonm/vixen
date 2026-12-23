@@ -2,7 +2,7 @@
 
 A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood](https://github.com/anomalyco/blood)** — from HTML5 parsing, CSS cascade, flat-arena layout, and a Nova-style handle-indexed JS VM all the way up to live HTTPS (`pkg/http`) and a native GPU desktop UI (`pkg/ui` + `pkg/ui/app`).
 
-> **Status (`0.8.0`):** 10-package 100% Blood browser (**321/321** workspace tests; **0** lint findings; **412/412 = 100%** internal 6-suite conformance; **987/987 = 100.0%** official upstream WPT `urltestdata.json`; **0/112** true DOM mismatches on official `html5lib` `tests1.dat`; **2,192/2,415 = 90.8%** on 2,415 real official `tc39/test262` tests in 3.30s — `neg-parse` 264/264 = 100%; **8,240/8,530 = 96.6%** on 169 official WPT `dom/` files in 0.58s; **665/679 = 97.9%** on 227 official WPT `css/` files in 0.24s — `477/482 = 99.0%` JS Selectors, `188/197 = 95.4%` visual reftests with `css-grid`, `css-flexbox`, `css-sizing`, `css-variables` at 100%). Features a direct `ui.Window` + `pkg/paint.DisplayList` GPU compositor (`GPU`/`Reader` toggle, live GPU `Canvas2D` via `ui.View.canvas_static` + `vixen://canvas-demo`, live `Window.upload_image` textures, live `Window.font_metrics`), live `fetch()` over `vixen.cap.Net` + `CookieJar`, 2D CSS Grid & Flexbox, CSS Color 4 (`oklab`/`oklch`/`lab`/`lch`/`hwb`/`color-mix`), CSS Selectors L4 (`:has`/`:is`/`:where`/`:nth-child(An+B of S)`), `@layer`/`revert-layer`, full ES2024/2025 JS (`DataView`, all 12 `TypedArray`s, resizable `ArrayBuffer`, `BigInt`, `Proxy`, `Reflect`, `"use strict"`, TDZ, destructuring, tagged templates, `ShapeId`+ICs), full WHATWG DOM/Events/Traversal/Range/MutationObserver, off-UI-thread async navigation, and `bsqlite` persistence. Compiles to a **14.1 MB** native ELF on Linux `x86_64`, linked solely against `libc` and `libm`.
+> **Status (`0.9.0`):** 13-package, 3-binary multi-process 100% Blood browser (**344/344** workspace tests; **0** lint findings across `pkg bin app`; **420/420 = 100%** internal 6-suite conformance; **987/987 = 100.0%** official WPT `urltestdata.json`; **0/112** true DOM mismatches on official `html5lib` `tests1.dat`; **2,192/2,415 = 90.8%** on 2,415 official `tc39/test262` tests in 3.30s; **8,240/8,530 = 96.6%** on 169 official WPT `dom/` files; **665/679 = 97.9%** on 227 official WPT `css/` files — `477/482 = 99.0%` JS Selectors, `188/197 = 95.4%` visual reftests with `css-grid`, `css-flexbox`, `css-sizing`, `css-variables` at 100%). Features **compile-time capability-enforced multi-process site isolation**: `vixen` UI coordinator (**14.6 MB**), isolated `vixen-net` network/cookie/cache daemon (**2.26 MB**, `libc` only, zero UI/JS/DOM), and per-origin sandboxed `vixen-tab` renderers (**4.53 MB**, `caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI) communicating over length-prefixed typed Blood JSON IPC (`pkg/ipc`, `std.sys.PipeChild`) with bidirectional JS `fetch()` brokering and `vixen://processes` telemetry. Compiles on Linux `x86_64` linked solely against `libc` and `libm`.
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `pkg/tls` / `pkg/http` stack is unaudited. Treat Vixen as an experimental reading-web browser, not a hardened daily driver for sensitive accounts.
 
@@ -55,7 +55,7 @@ blood check --all-errors
 blood lint pkg app
 blood test
 
-# Build the self-contained native binary (.tmp/vixen, ~14.1 MB)
+# Build all 3 native Blood binaries (.tmp/vixen, .tmp/vixen-net, .tmp/vixen-tab)
 mise run build
 
 # Launch the native GPU browser window (starts on vixen://welcome)
@@ -63,13 +63,19 @@ mise run build
 .tmp/vixen corpus/article.html
 .tmp/vixen https://example.com
 
+# Run live multi-process site-isolation diagnostics & isolated navigation
+.tmp/vixen --processes
+.tmp/vixen --processes json
+.tmp/vixen --isolated text corpus/script.html
+.tmp/vixen --isolated paint vixen://canvas-demo
+
 # Headless deterministic layout dumps (no display server required)
 .tmp/vixen --dump text corpus/article.html
 .tmp/vixen --dump json corpus/article.html
 .tmp/vixen --dump text vixen://script-demo
 .tmp/vixen --paint vixen://canvas-demo
 
-# Run the live 6-suite conformance scoreboard (412 cases)
+# Run the live 6-suite conformance scoreboard (420 cases)
 .tmp/vixen --conformance
 .tmp/vixen --conformance json
 
@@ -97,7 +103,8 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 | Blood `v0.5.0` (+ WHATWG URL 100% WPT, 21-mode HTML5, full `image.decode` GPU textures, async `fork` worker, JS Shapes/ICs) | 11.5 MB (11.0 MiB) | `libc.so.6`, `libm.so.6` only |
 | Blood `v0.6.0` (+ Direct DisplayList GPU compositor, positioning/floats/z-index, ES2024 generators/accessors/#private/fetch/MutationObserver/Canvas2D) | 11.9 MB (11.4 MiB) | `libc.so.6`, `libm.so.6` only |
 | Blood `v0.7.0` (+ 98.9% official Test262 ES2024 built-ins/BigInt/Proxy/strict/TDZ/eval, live GPU Canvas2D, live `fetch()` transport, live `FontMetricsSpec`) | 12.6 MB (12.0 MiB) | `libc.so.6`, `libm.so.6` only |
-| **Blood `v0.8.0` (+ 90.8% on 2,415 official Test262, 96.6% WPT `dom/`, 97.9% WPT `css/`, real 2D CSS Grid, CSS Color 4, Selectors L4, `@layer`)** | **14.1 MB (13.5 MiB)** | **`libc.so.6`, `libm.so.6` only** |
+| Blood `v0.8.0` (+ 90.8% on 2,415 official Test262, 96.6% WPT `dom/`, 97.9% WPT `css/`, real 2D CSS Grid, CSS Color 4, Selectors L4, `@layer`) | 14.1 MB (13.5 MiB) | `libc.so.6`, `libm.so.6` only |
+| **Blood `v0.9.0` (Multi-Process Site Isolation)** | **`vixen` 14.6 MB · `vixen-tab` 4.53 MB (`caps: [.Stdio]`) · `vixen-net` 2.26 MB** | **`libc.so.6`, `libm.so.6` (`vixen-net`: `libc.so.6` only)** |
 
 ## Workspace layout
 
@@ -111,9 +118,12 @@ Measured on Linux `x86_64` with Blood `0.0.19`:
 | `pkg/js` | `vixen.js` | Bytecode compiler + stack VM, `ShapeId`/ICs, ES2024/2025 (**90.8%** on 2,415 Test262: `DataView`, 12 `TypedArray`s, resizable `ArrayBuffer`, `BigInt`, `Proxy`, `Reflect`, `"use strict"`, TDZ, destructuring, tagged templates), full WHATWG DOM (**96.6%** WPT `dom/`, **99.0%** WPT `css/` JS Selectors), `fetch()`/`MutationObserver`/`Canvas2D` | `regex` |
 | `pkg/storage` | `vixen.storage` | RFC 6265 `CookieJar`, `bsqlite` `BrowserDb` (`localStorage`/history/cookies), HTML `<form>` extraction + `GET`/`POST` submission | `bsqlite` |
 | `pkg/webidl` | `vixen.webidl` | WebIDL parser, Blood binding generator (`--webidl`, `vixen://webidl`), 12 embedded WHATWG core interfaces | None (`std` only) |
-| `pkg/conformance` | `vixen.conformance` | 412-case 6-suite scoreboard (`WHATWG URL`, `HTML5`, `CSS3`, `Layout`, `ECMA-262`, `Web APIs`; `--conformance`, `vixen://conformance`) | None (`std` only) |
-| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, external CSS & `<script src>`, `BrowserJsFetch` live `fetch()`, `MediaContext`, `FontMetricsSpec`, `CookieJar`, per-origin `localStorage`, forms, `DisplayList`, `CanvasDrawCmd`, `vixen://` pages incl. `vixen://canvas-demo`) | None (`std` + workspace pkgs) |
-| `app/` | `vixen` | `LiveNet` (`pkg/http` + `pkg/brotli` + `pkg/cache` LRU + `CookieJar`), `LiveAssetNet` + `pkg/image`, `pkg/ui` GPU chrome + SVG/form UI, CLI (`--dump`, `--paint`, `--webidl`, `--conformance`, `--js`) | `ui`, `ui.app`, `http`, `brotli`, `image`, `cache`, `svg`, `bsqlite`, `ui.inbox` |
+| `pkg/ipc` | `vixen.ipc` | Zero-capability (`caps: []`) length-prefixed JSON IPC codec (`NetReq`/`NetResp`, `TabReq`/`TabResp`, `SubFetchReq`/`SubFetchResp`), Base64 asset codec, strict `site_key_for_url` origin isolation & `ProcessTable` | None (`std` + `vixen_cap`) |
+| `pkg/conformance` | `vixen.conformance` | 420-case 6-suite scoreboard (`WHATWG URL`, `HTML5`, `CSS3`, `Layout`, `ECMA-262`, `Web APIs` incl. IPC & site isolation; `--conformance`, `vixen://conformance`) | None (`std` only) |
+| `pkg/browser` | `vixen.browser` | Pure `State` (tabs, history, external CSS & `<script src>`, `BrowserJsFetch` live `fetch()`, `MediaContext`, `FontMetricsSpec`, `CookieJar`, per-origin `localStorage`, forms, `DisplayList`, `CanvasDrawCmd`, `ProcessTable`, `vixen://` pages incl. `vixen://canvas-demo` & `vixen://processes`) | None (`std` + workspace pkgs) |
+| `bin/vixen-tab` | `vixen_tab` | **Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI)** running HTML5/DOM/JS/CSS/Layout/Paint + bidirectional `IpcTabFetch` | None (`std` + pure `pkg/*`) |
+| `bin/vixen-net` | `vixen_net` | Isolated network/cookie/cache service (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`, zero UI/JS/DOM/Paint/FFI) | `http`, `brotli`, `cache` |
+| `app/` | `vixen` | UI coordinator + `ProcessSupervisor` (`std.sys.PipeChild`), `LiveNet` + `pkg/image`, `pkg/ui` GPU chrome + Canvas2D/SVG/form UI, CLI (`--processes`, `--isolated`, `--dump`, `--paint`, `--webidl`, `--conformance`, `--js`, `--js-file`) | `ui`, `ui.app`, `http`, `brotli`, `image`, `cache`, `svg`, `bsqlite`, `ui.inbox` |
 
 ## Documentation
 

@@ -1,0 +1,116 @@
+namespace vixen.ipc
+
+test "ipc frame roundtrip and partial streaming" {
+    let req1 = NetReq.FetchText {
+        id: 7
+        url: "https://example.com/api"
+        method: "GET"
+        headers: [KeyValue { key: "Accept", value: "application/json" }]
+        body: ""
+        origin: "https://example.com"
+    }
+    let req2 = NetReq.Ping { id: 8 }
+    let f1 = try encode_json_frame(req1)
+    let f2 = try encode_json_frame(req2)
+    assert f1.is_ok()
+    assert f2.is_ok()
+    let b1 = f1.ok() ?? []
+    let b2 = f2.ok() ?? []
+
+    let combined: Vec<u8> = []
+    for b in b1 { combined.push(b) }
+    for b in b2 { combined.push(b) }
+
+    // Feed 5 bytes at a time to verify partial-read reassembly.
+    let fb = FrameBuffer.new()
+    let decoded_msgs: Vec<NetReq> = []
+    let pos: u64 = 0
+    while pos < combined.len() {
+        let end = std.num.min(pos + 5, combined.len())
+        let slice = combined.slice(pos, end)
+        fb.push_bytes(slice.view_of())
+        loop {
+            let next = try fb.next_frame()
+            assert next.is_ok()
+            match next.ok() ?? .None {
+                .Some(payload) => {
+                    let msg = try decode_json_payload<NetReq>(payload.view_of())
+                    assert msg.is_ok()
+                    decoded_msgs.push(msg.ok() ?? NetReq.Shutdown)
+                }
+                .None => break
+            }
+        }
+        pos = end
+    }
+
+    assert decoded_msgs.len() == 2
+    assert decoded_msgs[0] == req1
+    assert decoded_msgs[1] == req2
+    assert fb.buffered_len() == 0
+}
+
+test "ipc frame rejects oversized length prefix" {
+    let fb = FrameBuffer.new()
+    // 0xFF_00_00_00 (~4.27 GiB) exceeds MAX_FRAME_BYTES
+    fb.push_bytes([255u8, 0u8, 0u8, 0u8, 1u8])
+    let r = try fb.next_frame()
+    assert r.is_err()
+}
+
+test "ipc base64 roundtrip" {
+    let cases: Vec<Vec<u8>> = [
+        [],
+        [65u8],
+        [65u8, 66u8],
+        [65u8, 66u8, 67u8],
+        [0u8, 1u8, 2u8, 253u8, 254u8, 255u8, 137u8, 80u8, 78u8, 71u8],
+    ]
+    for raw in cases {
+        let enc = encode_base64(raw.view_of())
+        let dec = try decode_base64(enc)
+        assert dec.is_ok()
+        assert (dec.ok() ?? []) == raw
+    }
+    assert encode_base64(std.bytes.of_str("vixen").view_of()) == "dml4ZW4="
+}
+
+test "ipc site isolation key enforces strict origin separation" {
+    let empty_url = vixen.cap.Url { scheme: "", host: "", path: "" }
+    let u1 = (try vixen.cap.Url.parse("https://example.com/a")).ok() ?? empty_url
+    let u2 = (try vixen.cap.Url.parse("https://example.com:443/b")).ok() ?? empty_url
+    let u3 = (try vixen.cap.Url.parse("https://evil.com/a")).ok() ?? empty_url
+    let u4 = (try vixen.cap.Url.parse("http://example.com/a")).ok() ?? empty_url
+    let u5 = (try vixen.cap.Url.parse("https://example.com:8443/a")).ok() ?? empty_url
+    let u6 = (try vixen.cap.Url.parse("vixen://welcome")).ok() ?? empty_url
+    let u7 = (try vixen.cap.Url.parse("vixen://processes")).ok() ?? empty_url
+
+    assert is_same_site(u1, u2)
+    assert !is_same_site(u1, u3)
+    assert !is_same_site(u1, u4)
+    assert !is_same_site(u1, u5)
+    assert is_same_site(u6, u7)
+    assert site_key_for_url(u1) == "https://example.com:443"
+    assert site_key_for_url(u4) == "http://example.com:80"
+    assert site_key_for_url(u6) == "vixen://internal"
+}
+
+test "ipc process table tracks origins and crash recovery" {
+    let pt = ProcessTable.new()
+    pt.register(1001u32, "vixen-net", "global", "[.Net, .Fs, .Clock, .Random, .Process, .Scheduler, .Stdio]")
+    pt.register(1002u32, "vixen-tab", "https://example.com:443", "[.Stdio]")
+    pt.register(1003u32, "vixen-tab", "https://news.ycombinator.com:443", "[.Stdio]")
+
+    assert pt.alive_count() == 3
+    assert pt.active_pid_for_site("https://example.com:443") == .Some(1002u32)
+    assert pt.active_pid_for_site("https://news.ycombinator.com:443") == .Some(1003u32)
+
+    pt.record_request(1002u32)
+    pt.mark_crashed(1002u32)
+    assert pt.alive_count() == 2
+    assert pt.active_pid_for_site("https://example.com:443") == .None
+
+    pt.register(1004u32, "vixen-tab", "https://example.com:443", "[.Stdio]")
+    assert pt.active_pid_for_site("https://example.com:443") == .Some(1004u32)
+    assert pt.to_json().contains("vixen-tab")
+}

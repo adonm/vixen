@@ -1,0 +1,458 @@
+namespace vixen_net
+
+priv fn stub_set_header(mut hdrs: http.ClientHeaders, name: str, value: str) {
+    assert (try hdrs.set(name, value)).is_ok()
+}
+
+test "offline ping reports vixen-net role and capabilities" {
+    let cookies = vixen.storage.CookieJar.new()
+    let resp = handle_offline_req(vixen.ipc.NetReq.Ping { id: 42 }, mut cookies)
+    assert resp == .Some(vixen.ipc.NetResp.Pong {
+        id: 42
+        role: "vixen-net"
+        caps: "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+    })
+}
+
+test "offline cookie jar enforces domain, path, and secure isolation" {
+    let cookies = vixen.storage.CookieJar.new()
+
+    // Store cookie scoped to example.com/app
+    let r1 = handle_offline_req(
+        vixen.ipc.NetReq.SetCookie {
+            id: 1
+            url: "https://example.com/app/home"
+            set_cookie: "sid=alpha123; Path=/app"
+        },
+        mut cookies,
+    )
+    assert r1 == .Some(vixen.ipc.NetResp.Ack { id: 1, ok: true })
+
+    // Store Secure cookie on sub.example.com
+    let r2 = handle_offline_req(
+        vixen.ipc.NetReq.SetCookie {
+            id: 2
+            url: "https://sub.example.com/"
+            set_cookie: "sec=onlytls; Secure; Path=/"
+        },
+        mut cookies,
+    )
+    assert r2 == .Some(vixen.ipc.NetResp.Ack { id: 2, ok: true })
+
+    // Reject cross-domain spoofing and bare TLD public suffixes
+    let spoof = handle_offline_req(
+        vixen.ipc.NetReq.SetCookie {
+            id: 3
+            url: "https://evil.com/"
+            set_cookie: "sid=stolen; Domain=example.com"
+        },
+        mut cookies,
+    )
+    assert spoof == .Some(vixen.ipc.NetResp.Ack { id: 3, ok: false })
+
+    // Same host + matching path gets cookie
+    let q1 = handle_offline_req(
+        vixen.ipc.NetReq.GetCookieHeader { id: 4, url: "https://example.com/app/settings" },
+        mut cookies,
+    )
+    assert q1 == .Some(vixen.ipc.NetResp.CookieHeader { id: 4, header: "sid=alpha123" })
+
+    // Same host + non-matching path does NOT get cookie
+    let q2 = handle_offline_req(
+        vixen.ipc.NetReq.GetCookieHeader { id: 5, url: "https://example.com/other" },
+        mut cookies,
+    )
+    assert q2 == .Some(vixen.ipc.NetResp.CookieHeader { id: 5, header: "" })
+
+    // Different host does NOT get cookie
+    let q3 = handle_offline_req(
+        vixen.ipc.NetReq.GetCookieHeader { id: 6, url: "https://evil.com/app/home" },
+        mut cookies,
+    )
+    assert q3 == .Some(vixen.ipc.NetResp.CookieHeader { id: 6, header: "" })
+
+    // Secure cookie sent over HTTPS, hidden over HTTP
+    let q4 = handle_offline_req(
+        vixen.ipc.NetReq.GetCookieHeader { id: 7, url: "https://sub.example.com/page" },
+        mut cookies,
+    )
+    assert q4 == .Some(vixen.ipc.NetResp.CookieHeader { id: 7, header: "sec=onlytls" })
+
+    let q5 = handle_offline_req(
+        vixen.ipc.NetReq.GetCookieHeader { id: 8, url: "http://sub.example.com/page" },
+        mut cookies,
+    )
+    assert q5 == .Some(vixen.ipc.NetResp.CookieHeader { id: 8, header: "" })
+
+    // FetchText is not handled by offline dispatcher
+    let fetch_res = handle_offline_req(
+        vixen.ipc.NetReq.FetchText {
+            id: 9
+            url: "https://example.com/"
+            method: "GET"
+            headers: []
+            body: ""
+            origin: ""
+        },
+        mut cookies,
+    )
+    assert fetch_res.is_none()
+}
+
+test "decode_body supports identity, gzip, and brotli" {
+    // 1. identity / empty encoding
+    let plain = std.bytes.of_str("plain vixen body")
+    let id_out = (try decode_body(plain.view_of(), "identity", 4096)).ok() ?? []
+    assert (std.text.from_utf8(id_out) ?? "") == "plain vixen body"
+
+    let empty_enc_out = (try decode_body(plain.view_of(), "", 4096)).ok() ?? []
+    assert (std.text.from_utf8(empty_enc_out) ?? "") == "plain vixen body"
+
+    // 2. gzip and x-gzip
+    let gz = std.compress.gzip.compress(std.bytes.of_str("gzipped vixen response").view_of())
+    let gz_out = (try decode_body(gz.view_of(), "gzip", 4096)).ok() ?? []
+    assert (std.text.from_utf8(gz_out) ?? "") == "gzipped vixen response"
+
+    let xgz_out = (try decode_body(gz.view_of(), "X-GZIP", 4096)).ok() ?? []
+    assert (std.text.from_utf8(xgz_out) ?? "") == "gzipped vixen response"
+
+    // 3. brotli (RFC 7932 uncompressed meta-block for "hello brotli" + empty last block)
+    let br_payload: Vec<u8> = [
+        0xb0u8, 0x00u8, 0x10u8,
+        'h', 'e', 'l', 'l', 'o', ' ', 'b', 'r', 'o', 't', 'l', 'i',
+        0x03u8,
+    ]
+    let br_out = (try decode_body(br_payload.view_of(), "br", 4096)).ok() ?? []
+    assert (std.text.from_utf8(br_out) ?? "") == "hello brotli"
+
+    // 4. max_out enforcement rejects oversized output
+    let too_small = try decode_body(plain.view_of(), "identity", 4)
+    assert too_small.is_err()
+}
+
+test "handle_net_req follows cookie-aware redirects, caches plain GETs, and handles POST/PUT/DELETE and FetchBytes" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // Route 1: /login redirects 302 -> /dashboard while setting a session cookie
+        let redir_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut redir_hdrs, "Location", "/dashboard")
+        stub_set_header(mut redir_hdrs, "Set-Cookie", "session=vixen42; Path=/")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/login" }
+            reply: .Ok { status: 302u16, headers: redir_hdrs, body: [] }
+        })
+
+        // Route 2: /dashboard returns gzipped HTML
+        let dash_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut dash_hdrs, "Content-Type", "text/html; charset=utf-8")
+        stub_set_header(mut dash_hdrs, "Content-Encoding", "gzip")
+        let dash_gz = std.compress.gzip.compress(std.bytes.of_str("<h1>Welcome Dashboard</h1>").view_of())
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/dashboard" }
+            reply: .Ok { status: 200u16, headers: dash_hdrs, body: move dash_gz }
+        })
+
+        // Route 3: /cacheable returns plain GET response that should hit LRU cache on 2nd request
+        let cache_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut cache_hdrs, "Content-Type", "text/plain")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/cacheable" }
+            reply: .Ok {
+                status: 200u16
+                headers: cache_hdrs
+                body: std.bytes.of_str("cached payload")
+            }
+        })
+
+        // Route 4: POST, PUT, DELETE /api/items
+        http.ClientStubCtrl.on_post("/api/items", 201u16, "{\"created\":true}")
+        http.ClientStubCtrl.on_put("/api/items/1", 200u16, "{\"updated\":true}")
+        http.ClientStubCtrl.on_delete("/api/items/1", 204u16, "")
+
+        // Route 5: binary asset /logo.bin
+        let bin_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut bin_hdrs, "Content-Type", "application/octet-stream")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/logo.bin" }
+            reply: .Ok {
+                status: 200u16
+                headers: bin_hdrs
+                body: [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8]
+            }
+        })
+
+        let svc_res = try NetService.new(32)
+        assert svc_res.is_ok()
+        let svc = svc_res.ok() ?? return
+
+        // A. Plain GET on cacheable.test should be cached on second request
+        let c1 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 10
+                url: "https://cacheable.test/cacheable"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        let c2 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 11
+                url: "https://cacheable.test/cacheable"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c1 == vixen.ipc.NetResp.TextResult {
+            id: 10
+            ok: true
+            status: 200u16
+            final_url: "https://cacheable.test/cacheable"
+            content_type: "text/plain"
+            body: "cached payload"
+            error: ""
+        }
+        assert c2 == vixen.ipc.NetResp.TextResult {
+            id: 11
+            ok: true
+            status: 200u16
+            final_url: "https://cacheable.test/cacheable"
+            content_type: "text/plain"
+            body: "cached payload"
+            error: ""
+        }
+
+        // B. Cookie-aware redirect: /login sets cookie and redirects to /dashboard with Cookie attached
+        http.ClientStubCtrl.clear_requests()
+        let login_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 12
+                url: "https://app.test/login"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert login_resp == vixen.ipc.NetResp.TextResult {
+            id: 12
+            ok: true
+            status: 200u16
+            final_url: "https://app.test/dashboard"
+            content_type: "text/html; charset=utf-8"
+            body: "<h1>Welcome Dashboard</h1>"
+            error: ""
+        }
+        let seen_reqs = http.ClientStubCtrl.requests()
+        assert seen_reqs.len() == 2
+        assert seen_reqs[1].headers.get("cookie") == .Some("session=vixen42")
+
+        // Verify GetCookieHeader reflects stored redirect cookie
+        let ck = handle_net_req(
+            vixen.ipc.NetReq.GetCookieHeader { id: 13, url: "https://app.test/profile" },
+            mut svc,
+        )
+        assert ck == vixen.ipc.NetResp.CookieHeader { id: 13, header: "session=vixen42" }
+
+        // C. POST/PUT/DELETE requests preserve method, custom headers, origin, and body
+        http.ClientStubCtrl.clear_requests()
+        let post_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 14
+                url: "https://app.test/api/items"
+                method: "POST"
+                headers: [
+                    vixen.ipc.KeyValue { key: "Content-Type", value: "application/json" }
+                    vixen.ipc.KeyValue { key: "X-Token", value: "abc" }
+                ]
+                body: "{\"name\":\"vixen\"}"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert post_resp == vixen.ipc.NetResp.TextResult {
+            id: 14
+            ok: true
+            status: 201u16
+            final_url: "https://app.test/api/items"
+            content_type: "text/html; charset=utf-8"
+            body: "{\"created\":true}"
+            error: ""
+        }
+        let put_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 15
+                url: "https://app.test/api/items/1"
+                method: "PUT"
+                headers: [vixen.ipc.KeyValue { key: "Content-Type", value: "application/json" }]
+                body: "{\"name\":\"vixen2\"}"
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert put_resp == vixen.ipc.NetResp.TextResult {
+            id: 15
+            ok: true
+            status: 200u16
+            final_url: "https://app.test/api/items/1"
+            content_type: "text/html; charset=utf-8"
+            body: "{\"updated\":true}"
+            error: ""
+        }
+        let del_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 16
+                url: "https://app.test/api/items/1"
+                method: "DELETE"
+                headers: []
+                body: ""
+                origin: "https://app.test"
+            },
+            mut svc,
+        )
+        assert del_resp == vixen.ipc.NetResp.TextResult {
+            id: 16
+            ok: true
+            status: 204u16
+            final_url: "https://app.test/api/items/1"
+            content_type: "text/html; charset=utf-8"
+            body: ""
+            error: ""
+        }
+        let mut_reqs = http.ClientStubCtrl.requests()
+        assert mut_reqs.len() == 3
+        assert mut_reqs[0].method == .Post
+        assert mut_reqs[0].headers.get("x-token") == .Some("abc")
+        assert mut_reqs[0].headers.get("origin") == .Some("https://app.test")
+        assert mut_reqs[0].headers.get("cookie") == .Some("session=vixen42")
+        assert mut_reqs[1].method == .Put
+        assert mut_reqs[2].method == .Delete
+
+        // D. FetchBytes returns base64-encoded binary payload
+        let bin_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchBytes { id: 17, url: "https://app.test/logo.bin" },
+            mut svc,
+        )
+        let expected_b64 = vixen.ipc.encode_base64([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8])
+        assert bin_resp == vixen.ipc.NetResp.BytesResult {
+            id: 17
+            ok: true
+            status: 200u16
+            content_type: "application/octet-stream"
+            body_b64: expected_b64
+            error: ""
+        }
+    }
+}
+
+test "redirect security strips cross-origin auth, blocks https downgrade, and enforces hop limit" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // Cross-origin 302 from origin-a.test -> origin-b.test must strip Authorization header
+        let xorig_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut xorig_hdrs, "Location", "https://origin-b.test/landing")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/bounce" }
+            reply: .Ok { status: 302u16, headers: xorig_hdrs, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/landing", 200u16, "landed")
+
+        // HTTPS -> HTTP downgrade redirect must be blocked
+        let down_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut down_hdrs, "Location", "http://insecure.test/plain")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/downgrade" }
+            reply: .Ok { status: 302u16, headers: down_hdrs, body: [] }
+        })
+
+        // Infinite redirect loop must terminate after max_redirects
+        let loop_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut loop_hdrs, "Location", "/loop")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/loop" }
+            reply: .Ok { status: 302u16, headers: loop_hdrs, body: [] }
+        })
+
+        let svc_res = try NetService.new(16)
+        assert svc_res.is_ok()
+        let svc = svc_res.ok() ?? return
+
+        // 1. Cross-origin strips Authorization
+        let bounce = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 1
+                url: "https://origin-a.test/bounce"
+                method: "GET"
+                headers: [vixen.ipc.KeyValue { key: "Authorization", value: "Bearer secret" }]
+                body: ""
+                origin: "https://origin-a.test"
+            },
+            mut svc,
+        )
+        assert bounce is .TextResult { ok: true, status: 200u16, body: "landed", .. }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].headers.get("authorization") == .Some("Bearer secret")
+        assert reqs[1].headers.get("authorization").is_none()
+
+        // 2. HTTPS -> HTTP downgrade fails
+        let down = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://secure.test/downgrade"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert down is .TextResult { ok: false, .. }
+
+        // 3. Infinite loop exceeds max_redirects
+        let looped = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 3
+                url: "https://loop.test/loop"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert looped is .TextResult { ok: false, .. }
+
+        // 4. Unsupported scheme fails cleanly
+        let bad_scheme = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 4
+                url: "file:///etc/passwd"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert bad_scheme is .TextResult { ok: false, .. }
+    }
+}

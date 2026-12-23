@@ -1,0 +1,971 @@
+namespace vixen
+
+/// Default timeout when waiting for an IPC `Ping`/`Pong` handshake (5 seconds).
+pub const IPC_PING_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Default timeout when waiting for `vixen-net` HTTP/IPC responses (30 seconds).
+pub const IPC_NET_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Default timeout when waiting for `vixen-tab` page render responses (30 seconds).
+pub const IPC_TAB_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Safety cap on JS `fetch()` subrequests brokered during a single page render.
+pub const MAX_SUB_FETCHES_PER_RENDER: u64 = 64
+
+/// Capability label reported for the `vixen-ui` desktop coordinator process.
+pub const UI_COORDINATOR_CAPS: str = "[.Ui, .Process, .Fs, .Clock, .Env, .Stdio]"
+
+priv fn format_ipc_io_error(e: std.sys.IoError) -> str {
+    let std.sys.IoError { kind, path } = e
+    "$path: ${kind.message()}"
+}
+
+/// Discover a worker binary path (`vixen-net` or `vixen-tab`) in deterministic priority order:
+/// 1. Explicit environment variable override (`VIXEN_NET_BIN` / `VIXEN_TAB_BIN`).
+/// 2. `.tmp/<sibling_name>` build output directory.
+/// 3. Sibling next to the invoked executable (`$_`) or `./<sibling_name>`.
+pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(env_var) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let tmp_candidate = ".tmp/$sibling_name"
+    if std.sys.Fs.exists(tmp_candidate) ?? false {
+        return tmp_candidate
+    }
+    if std.sys.Env.var("_") is .Some(invoked) {
+        let trimmed = invoked.trim()
+        if !trimmed.is_empty() {
+            if (try std.path.parent(trimmed)).ok() is .Some(dir) {
+                if !dir.is_empty() {
+                    let sibling = std.path.join(dir, sibling_name)
+                    if std.sys.Fs.exists(sibling) ?? false {
+                        return sibling
+                    }
+                }
+            }
+        }
+    }
+    let local_candidate = "./$sibling_name"
+    if std.sys.Fs.exists(local_candidate) ?? false {
+        return local_candidate
+    }
+    local_candidate
+}
+
+/// Encode `msg` as a 4-byte length-prefixed JSON IPC frame and write it to `child`'s stdin pipe.
+pub fn write_frame<T: std.Json>(
+    mut child: std.sys.PipeChild,
+    msg: T,
+) needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let frame = vixen.ipc.encode_json_frame(msg)?
+    try { child.write_all(frame.view_of())? } catch {
+        e => fail vixen.ipc.Error.Disconnected("pipe write failed: ${format_ipc_io_error(e)}")
+    }
+}
+
+/// Read length-prefixed JSON IPC bytes from `child`'s stdout pipe into `fb` until one full frame decodes.
+pub fn read_frame<T: std.Json>(
+    mut child: std.sys.PipeChild,
+    mut fb: vixen.ipc.FrameBuffer,
+    timeout_ns: u64,
+) -> T needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if fb.next_frame()? is .Some(payload) {
+            return vixen.ipc.decode_json_payload<T>(payload.view_of())?
+        }
+        tmp.clear()
+        let n = try { child.read_within(mut tmp, timeout_ns)? } catch {
+            e => fail vixen.ipc.Error.Disconnected("pipe read failed: ${format_ipc_io_error(e)}")
+        }
+        if n == 0 {
+            let leftover = fb.buffered_len()
+            if leftover > 0 {
+                fail vixen.ipc.Error.Disconnected("unexpected EOF with $leftover trailing bytes")
+            }
+            fail vixen.ipc.Error.Disconnected("child process closed stdout (EOF)")
+        }
+        fb.push_bytes(tmp.view_of())
+    }
+}
+
+/// Validate whether a `vixen-tab` `SubFetchReq` URL is permitted to be brokered through `vixen-net`.
+pub fn is_allowed_subfetch_url(raw_url: str) -> Result<vixen.cap.Url, str> {
+    let parsed = try vixen.cap.Url.parse(raw_url.trim())
+    let url = match move parsed {
+        .Ok(u) => u
+        .Err(e) => return .Err("invalid sub-fetch URL: ${e.message()}")
+    }
+    let scheme = vixen.cap.to_ascii_lower(url.scheme)
+    if scheme != "http" && scheme != "https" {
+        return .Err("blocked sub-fetch scheme `${url.scheme}` (only http/https permitted)")
+    }
+    .Ok(move url)
+}
+
+/// Seed `state.process_table` with the running `vixen-ui` coordinator PID and capability label.
+pub fn seed_coordinator_process(mut state: vixen.browser.State) needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    for r in state.process_table.records {
+        if r.role == "vixen-ui" && r.pid == pid && r.alive {
+            return
+        }
+    }
+    state.process_table.register(pid, "vixen-ui", "coordinator", UI_COORDINATOR_CAPS)
+}
+
+/// Render configuration forwarded by `ProcessSupervisor.render_isolated` to a sandboxed `vixen-tab`.
+@derive(Eq, Show)
+pub struct IsolatedRenderOptions {
+    pub viewport_width: f64 = 900.0
+    pub dark_mode: bool = true
+    pub font_metrics: vixen.ipc.FontMetricsWire = vixen.ipc.FontMetricsWire {}
+    pub origin_storage: Vec<vixen.ipc.KeyValue> = []
+    pub allow_js: bool = true
+    pub allow_storage: bool = true
+}
+
+/// Live handle to the isolated `vixen-net` OS child process and its streaming IPC frame buffer.
+pub struct NetProc {
+    pub child: std.sys.PipeChild
+    pub fb: vixen.ipc.FrameBuffer
+    pub pid: u32
+    pub caps: str
+}
+
+/// Live handle to one per-origin sandboxed `vixen-tab` OS child process (`caps: [.Stdio]`).
+pub struct TabProc {
+    pub child: std.sys.PipeChild
+    pub fb: vixen.ipc.FrameBuffer
+    pub pid: u32
+    pub site_key: str
+    pub caps: str
+}
+
+/// Entry binding a canonical origin `site_key` to its live `vixen-tab` worker process.
+pub struct TabProcEntry {
+    pub site_key: str
+    pub proc: TabProc
+}
+
+/// Live OS multi-process coordinator managing one `vixen-net` process and per-origin `vixen-tab` processes.
+///
+/// Structurally linear via `std.sys.PipeChild`: callers must consume every supervisor with
+/// `ProcessSupervisor.shutdown(move sup)` so all worker processes are cleanly reaped with zero leaks.
+pub struct ProcessSupervisor {
+    pub net_bin: str
+    pub tab_bin: str
+    pub net_proc: Option<NetProc>
+    pub tab_procs: Vec<TabProcEntry>
+    pub table: vixen.ipc.ProcessTable
+    pub next_req_id: u64 = 1
+}
+
+/// Create a fresh `ProcessSupervisor` configured with explicit worker binary paths.
+pub fn ProcessSupervisor.new(net_bin: str, tab_bin: str) -> ProcessSupervisor {
+    ProcessSupervisor {
+        net_bin: net_bin.clone()
+        tab_bin: tab_bin.clone()
+        net_proc: .None
+        tab_procs: Vec.new_linear<TabProcEntry>()
+        table: vixen.ipc.ProcessTable.new()
+        next_req_id: 1
+    }
+}
+
+/// Create a `ProcessSupervisor` discovering `vixen-net` and `vixen-tab` from env/workspace paths.
+pub fn ProcessSupervisor.from_env() -> ProcessSupervisor needs { std.sys.Env, std.sys.Fs } {
+    let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+    let tab_bin = resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab")
+    ProcessSupervisor.new(net_bin, tab_bin)
+}
+
+/// Register the running `vixen-ui` coordinator PID in `sup.table`.
+pub fn ProcessSupervisor.seed_coordinator(mut sup: ProcessSupervisor) needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    for r in sup.table.records {
+        if r.role == "vixen-ui" && r.pid == pid && r.alive {
+            return
+        }
+    }
+    sup.table.register(pid, "vixen-ui", "coordinator", UI_COORDINATOR_CAPS)
+}
+
+priv fn ProcessSupervisor.alloc_req_id(mut sup: ProcessSupervisor) -> u64 {
+    let id = sup.next_req_id
+    sup.next_req_id += 1
+    id
+}
+
+priv fn shutdown_net_proc(move np: NetProc) -> bool needs { std.sys.Process } {
+    let NetProc { child, fb: _, pid: _, caps: _ } = move np
+    if (try write_frame(mut child, vixen.ipc.NetReq.Shutdown)).is_ok() {
+        return (try std.sys.PipeChild.close_exit(move child)).is_ok()
+    }
+    std.sys.PipeChild.abort(move child)
+    false
+}
+
+priv fn abort_net_proc(move np: NetProc) needs { std.sys.Process } {
+    let NetProc { child, fb: _, pid: _, caps: _ } = move np
+    std.sys.PipeChild.abort(move child)
+}
+
+priv fn drop_opt_net_proc(move opt: Option<NetProc>) needs { std.sys.Process } {
+    if move opt is .Some(np) {
+        abort_net_proc(move np)
+    }
+}
+
+priv fn shutdown_tab_proc(move tp: TabProc) -> bool needs { std.sys.Process } {
+    let TabProc { child, fb: _, pid: _, site_key: _, caps: _ } = move tp
+    if (try write_frame(mut child, vixen.ipc.TabReq.Shutdown)).is_ok() {
+        return (try std.sys.PipeChild.close_exit(move child)).is_ok()
+    }
+    std.sys.PipeChild.abort(move child)
+    false
+}
+
+priv fn abort_tab_proc(move tp: TabProc) needs { std.sys.Process } {
+    let TabProc { child, fb: _, pid: _, site_key: _, caps: _ } = move tp
+    std.sys.PipeChild.abort(move child)
+}
+
+/// Return the PID of the currently active `vixen-net` worker process, if spawned.
+pub fn ProcessSupervisor.net_pid(sup: ProcessSupervisor) -> Option<u32> {
+    if sup.net_proc is .Some(np) {
+        return .Some(np.pid)
+    }
+    .None
+}
+
+/// Return the active `vixen-tab` OS PID currently assigned to `site_key`, if any.
+pub fn ProcessSupervisor.tab_pid_for_site(sup: ProcessSupervisor, site_key: str) -> Option<u32> {
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    for i in 0..entries.len() {
+        if entries[i].site_key == site_key {
+            return .Some(entries[i].proc.pid)
+        }
+    }
+    .None
+}
+
+/// Return the capability string reported by the active `vixen-tab` process for `site_key`, if any.
+pub fn ProcessSupervisor.tab_caps_for_site(sup: ProcessSupervisor, site_key: str) -> Option<str> {
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    for i in 0..entries.len() {
+        if entries[i].site_key == site_key {
+            return .Some(entries[i].proc.caps.clone())
+        }
+    }
+    .None
+}
+
+/// Lazily spawn the isolated `vixen-net` OS process, verify its `Pong` handshake, and register it.
+pub fn ProcessSupervisor.ensure_net(
+    mut sup: ProcessSupervisor,
+) -> u32 needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let existing = std.mem.replace(mut sup.net_proc, .None)
+    if move existing is .Some(np) {
+        let pid = np.pid
+        drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
+        return pid
+    }
+
+    std.sys.Process.ignore_sigpipe()
+    let cmd = std.sys.command(sup.net_bin)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        e => fail vixen.ipc.Error.Disconnected("failed to spawn vixen-net (${sup.net_bin}): ${format_ipc_io_error(e)}")
+    }
+    let pid = child.pid()
+    let fb = vixen.ipc.FrameBuffer.new()
+    let ping_id = sup.alloc_req_id()
+
+    let ping_res: Result<vixen.ipc.NetResp, vixen.ipc.Error> = try {
+        write_frame(mut child, vixen.ipc.NetReq.Ping { id: ping_id })?
+        read_frame<vixen.ipc.NetResp>(mut child, mut fb, IPC_PING_TIMEOUT_NS)?
+    }
+    match move ping_res {
+        .Ok(.Pong { id, role, caps }) if id == ping_id && role == "vixen-net" => {
+            sup.table.register(pid, role, "global", caps)
+            let np = NetProc { child, fb, pid, caps }
+            drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
+            pid
+        }
+        .Ok(other) => {
+            std.sys.PipeChild.abort(move child)
+            fail vixen.ipc.Error.InvalidJson("unexpected vixen-net ping reply: ${std.text.show(other)}")
+        }
+        .Err(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail e
+        }
+    }
+}
+
+/// Send a live `NetReq.Ping` to `vixen-net` (spawning it lazily if needed) and return its `NetResp`.
+pub fn ProcessSupervisor.ping_net(
+    mut sup: ProcessSupervisor,
+) -> vixen.ipc.NetResp needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let _ = sup.ensure_net()?
+    let opt = std.mem.replace(mut sup.net_proc, .None)
+    let .Some(np) = move opt else {
+        fail vixen.ipc.Error.Disconnected("vixen-net worker unavailable")
+    }
+    let req_id = sup.alloc_req_id()
+    let io_res: Result<vixen.ipc.NetResp, vixen.ipc.Error> = try {
+        write_frame(mut np.child, vixen.ipc.NetReq.Ping { id: req_id })?
+        read_frame<vixen.ipc.NetResp>(mut np.child, mut np.fb, IPC_PING_TIMEOUT_NS)?
+    }
+    match move io_res {
+        .Ok(resp) => {
+            sup.table.record_request(np.pid)
+            drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
+            resp
+        }
+        .Err(e) => {
+            sup.table.mark_crashed(np.pid)
+            abort_net_proc(move np)
+            fail e
+        }
+    }
+}
+
+/// Return the index of the live `vixen-tab` process for `site_key` (same-origin reuse), or spawn
+/// a brand-new sandboxed `vixen-tab` OS process (`caps: [.Stdio]`), ping it, and register it.
+pub fn ProcessSupervisor.ensure_tab_for_site(
+    mut sup: ProcessSupervisor,
+    site_key: str,
+) -> u64 needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let existing_len = Vec.len_linear<TabProcEntry>(sup.tab_procs)
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    for i in 0..existing_len {
+        if entries[i].site_key == site_key {
+            return i
+        }
+    }
+
+    std.sys.Process.ignore_sigpipe()
+    let cmd = std.sys.command(sup.tab_bin)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        e => fail vixen.ipc.Error.Disconnected("failed to spawn vixen-tab (${sup.tab_bin}): ${format_ipc_io_error(e)}")
+    }
+    let pid = child.pid()
+    let fb = vixen.ipc.FrameBuffer.new()
+    let ping_id = sup.alloc_req_id()
+
+    let ping_res: Result<vixen.ipc.TabResp, vixen.ipc.Error> = try {
+        write_frame(mut child, vixen.ipc.TabReq.Ping { id: ping_id })?
+        read_frame<vixen.ipc.TabResp>(mut child, mut fb, IPC_PING_TIMEOUT_NS)?
+    }
+    match move ping_res {
+        .Ok(.Pong { id, caps, .. }) if id == ping_id => {
+            sup.table.register(pid, "vixen-tab", site_key, caps)
+            let idx = Vec.len_linear<TabProcEntry>(sup.tab_procs)
+            Vec.push_linear<TabProcEntry>(
+                mut sup.tab_procs,
+                TabProcEntry {
+                    site_key: site_key.clone()
+                    proc: TabProc {
+                        child
+                        fb
+                        pid
+                        site_key: site_key.clone()
+                        caps
+                    }
+                },
+            )
+            idx
+        }
+        .Ok(other) => {
+            std.sys.PipeChild.abort(move child)
+            fail vixen.ipc.Error.InvalidJson("unexpected vixen-tab ping reply: ${std.text.show(other)}")
+        }
+        .Err(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail e
+        }
+    }
+}
+
+/// Send `NetReq.FetchText` over IPC to the isolated `vixen-net` worker process.
+pub fn ProcessSupervisor.fetch_text(
+    mut sup: ProcessSupervisor,
+    url: str,
+    method: str,
+    headers: Vec<vixen.ipc.KeyValue>,
+    body: str,
+    origin: str,
+) -> vixen.ipc.NetResp needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let _ = sup.ensure_net()?
+    let opt = std.mem.replace(mut sup.net_proc, .None)
+    let .Some(np) = move opt else {
+        fail vixen.ipc.Error.Disconnected("vixen-net worker unavailable")
+    }
+    let req_id = sup.alloc_req_id()
+    let req = vixen.ipc.NetReq.FetchText {
+        id: req_id
+        url: url.clone()
+        method: method.clone()
+        headers: headers.clone()
+        body: body.clone()
+        origin: origin.clone()
+    }
+    let io_res: Result<vixen.ipc.NetResp, vixen.ipc.Error> = try {
+        write_frame(mut np.child, req)?
+        read_frame<vixen.ipc.NetResp>(mut np.child, mut np.fb, IPC_NET_TIMEOUT_NS)?
+    }
+    match move io_res {
+        .Ok(resp) => {
+            sup.table.record_request(np.pid)
+            drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
+            resp
+        }
+        .Err(e) => {
+            sup.table.mark_crashed(np.pid)
+            abort_net_proc(move np)
+            fail e
+        }
+    }
+}
+
+/// Render a page inside its origin-isolated `vixen-tab` (`caps: [.Stdio]`) OS process,
+/// brokering any JS `fetch()` `TabResp.SubFetchReq` roundtrips through `vixen-net`.
+pub fn ProcessSupervisor.render_isolated(
+    mut sup: ProcessSupervisor,
+    url: vixen.cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Vec<vixen.ipc.KeyValue>,
+    opts: IsolatedRenderOptions,
+) -> vixen.ipc.TabResp needs { std.sys.Process } fails { vixen.ipc.Error } {
+    let site_key = vixen.ipc.site_key_for_url(url)
+    let idx = sup.ensure_tab_for_site(site_key)?
+    let .Some(entry) = Vec.try_remove<TabProcEntry>(mut sup.tab_procs, idx) else {
+        fail vixen.ipc.Error.Disconnected("vixen-tab worker missing for site $site_key")
+    }
+    let pid = entry.proc.pid
+    let req_id = sup.alloc_req_id()
+    let req = vixen.ipc.TabReq.RenderPage {
+        id: req_id
+        url: url.to_string()
+        html: html.clone()
+        external_sheets: external_sheets.clone()
+        external_scripts: external_scripts.clone()
+        viewport_width: opts.viewport_width
+        dark_mode: opts.dark_mode
+        font_metrics: opts.font_metrics
+        origin_storage: opts.origin_storage.clone()
+        allow_js: opts.allow_js
+        allow_storage: opts.allow_storage
+    }
+
+    let send_res = try write_frame(mut entry.proc.child, req)
+    if move send_res is .Err(e) {
+        sup.table.mark_crashed(pid)
+        abort_tab_proc(move entry.proc)
+        fail e
+    }
+
+    let sub_fetches: u64 = 0
+    loop {
+        let resp_res = try read_frame<vixen.ipc.TabResp>(mut entry.proc.child, mut entry.proc.fb, IPC_TAB_TIMEOUT_NS)
+        let resp = match move resp_res {
+            .Ok(r) => r
+            .Err(e) => {
+                sup.table.mark_crashed(pid)
+                abort_tab_proc(move entry.proc)
+                fail e
+            }
+        }
+        match resp {
+            .SubFetchReq { req_id: sub_id, url: sub_url, method, headers, body } => {
+                sub_fetches += 1
+                let sub_reply = if sub_fetches > MAX_SUB_FETCHES_PER_RENDER {
+                    vixen.ipc.TabReq.SubFetchResp {
+                        req_id: sub_id
+                        ok: false
+                        status: 0u16
+                        content_type: ""
+                        body: ""
+                        error: "sub-fetch limit ($MAX_SUB_FETCHES_PER_RENDER) exceeded"
+                    }
+                } else {
+                    match is_allowed_subfetch_url(sub_url) {
+                        .Err(deny_msg) => vixen.ipc.TabReq.SubFetchResp {
+                            req_id: sub_id
+                            ok: false
+                            status: 0u16
+                            content_type: ""
+                            body: ""
+                            error: deny_msg
+                        }
+                        .Ok(parsed_sub) => {
+                            let net_res = try sup.fetch_text(
+                                parsed_sub.to_string(),
+                                method,
+                                headers,
+                                body,
+                                url.origin(),
+                            )
+                            match move net_res {
+                                .Ok(.TextResult { ok, status, content_type, body: net_body, error, .. }) => {
+                                    vixen.ipc.TabReq.SubFetchResp {
+                                        req_id: sub_id
+                                        ok
+                                        status
+                                        content_type
+                                        body: net_body
+                                        error
+                                    }
+                                }
+                                .Ok(.Error { message, .. }) => vixen.ipc.TabReq.SubFetchResp {
+                                    req_id: sub_id
+                                    ok: false
+                                    status: 0u16
+                                    content_type: ""
+                                    body: ""
+                                    error: message
+                                }
+                                .Ok(other) => vixen.ipc.TabReq.SubFetchResp {
+                                    req_id: sub_id
+                                    ok: false
+                                    status: 0u16
+                                    content_type: ""
+                                    body: ""
+                                    error: "unexpected vixen-net reply: ${std.text.show(other)}"
+                                }
+                                .Err(ne) => vixen.ipc.TabReq.SubFetchResp {
+                                    req_id: sub_id
+                                    ok: false
+                                    status: 0u16
+                                    content_type: ""
+                                    body: ""
+                                    error: ne.message()
+                                }
+                            }
+                        }
+                    }
+                }
+                let reply_res = try write_frame(mut entry.proc.child, sub_reply)
+                if move reply_res is .Err(e) {
+                    sup.table.mark_crashed(pid)
+                    abort_tab_proc(move entry.proc)
+                    fail e
+                }
+            }
+            .RenderResult { .. } | .Error { .. } => {
+                sup.table.record_request(pid)
+                Vec.push_linear<TabProcEntry>(mut sup.tab_procs, move entry)
+                return resp
+            }
+            other => {
+                sup.table.mark_crashed(pid)
+                abort_tab_proc(move entry.proc)
+                fail vixen.ipc.Error.InvalidJson("unexpected vixen-tab message during RenderPage: ${std.text.show(other)}")
+            }
+        }
+    }
+}
+
+/// Gracefully shut down and reap `vixen-net` and every live `vixen-tab` child process.
+pub fn ProcessSupervisor.shutdown(move sup: ProcessSupervisor) needs { std.sys.Process } {
+    let ProcessSupervisor {
+        net_bin: _,
+        tab_bin: _,
+        net_proc,
+        tab_procs,
+        table: _,
+        next_req_id: _,
+    } = move sup
+    for entry in move tab_procs {
+        let _ = shutdown_tab_proc(move entry.proc)
+    }
+    if move net_proc is .Some(np) {
+        let _ = shutdown_net_proc(move np)
+    }
+}
+
+// =========================================================================
+// Isolated Page Fetch & CLI Helpers (`--processes`, `--isolated`)
+// =========================================================================
+
+priv fn read_local_file_for_url(url: vixen.cap.Url) -> str needs { std.sys.Fs } fails { vixen.ipc.Error } {
+    let raw_path = url.to_file_path() ?? url.path.clone()
+    let path = if std.sys.Fs.exists(raw_path) ?? false {
+        raw_path
+    } else if raw_path.starts_with("/") {
+        let trimmed_v: view str = raw_path[1..]
+        let trimmed = trimmed_v.to_owned()
+        if std.sys.Fs.exists(trimmed) ?? false { trimmed } else { raw_path }
+    } else {
+        raw_path
+    }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail vixen.ipc.Error.Disconnected("cannot read local file `$path`")
+        std.Malformed { .. } => fail vixen.ipc.Error.InvalidJson("invalid UTF-8 in `$path`")
+    }
+}
+
+priv fn is_js_script_type(raw_type: str) -> bool {
+    let base = match (try raw_type.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = raw_type[0..semi]
+            v.to_owned().trim()
+        }
+        .None => raw_type.trim()
+    }
+    if base.is_empty() { return true }
+    vixen.cap.eq_ignore_ascii_case(base, "text/javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/x-javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "text/ecmascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/ecmascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "module")
+}
+
+priv fn collect_external_script_srcs(dom: vixen.dom.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if dom.nodes.is_empty() { return out }
+    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
+    while !stack.is_empty() && out.len() < vixen.browser.MAX_EXTERNAL_SCRIPTS {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
+                let ty = el.attr("type") ?? ""
+                if is_js_script_type(ty) {
+                    if el.attr("src") is .Some(raw_src) {
+                        let trimmed = raw_src.trim()
+                        if !trimmed.is_empty() && !seen.contains(trimmed) {
+                            let _ = seen.insert(trimmed.clone())
+                            out.push(move trimmed)
+                        }
+                    }
+                }
+            }
+        }
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}
+
+priv fn fetch_subresource_text(
+    mut sup: ProcessSupervisor,
+    res_url: vixen.cap.Url,
+    origin: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if res_url.scheme == "http" || res_url.scheme == "https" {
+        let fetched = try sup.fetch_text(res_url.to_string(), "GET", [], "", origin)
+        if move fetched is .Ok(.TextResult { ok: true, status, body, .. }) {
+            if status >= 200u16 && status < 300u16 && !body.is_empty() {
+                return .Some(move body)
+            }
+        }
+        return .None
+    }
+    if res_url.scheme == "file" {
+        if (try read_local_file_for_url(res_url)).ok() is .Some(body) {
+            if !body.is_empty() {
+                return .Some(move body)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve `target`, fetch HTTP(S) HTML + linked stylesheets + external scripts via `vixen-net`,
+/// and render inside an origin-isolated `vixen-tab` (`caps: [.Stdio]`) OS process.
+pub fn fetch_and_render_isolated(
+    mut sup: ProcessSupervisor,
+    target: str,
+    viewport_width: f64,
+    dark_mode: bool,
+) -> vixen.ipc.TabResp needs { std.sys.Process, std.sys.Fs } fails { vixen.ipc.Error } {
+    let url = try { vixen.browser.resolve_omnibox(target)? } catch {
+        e => fail vixen.ipc.Error.InvalidJson("invalid target `$target`: ${e.message()}")
+    }
+    let final_url = url.clone()
+    let html = if url.scheme == "vixen" {
+        let .Some(body) = vixen.browser.builtin_page_with_processes(url, sup.table) else {
+            fail vixen.ipc.Error.InvalidJson("unknown internal page: ${url.to_string()}")
+        }
+        body
+    } else if url.scheme == "file" {
+        read_local_file_for_url(url)?
+    } else if url.scheme == "http" || url.scheme == "https" {
+        let resp = sup.fetch_text(url.to_string(), "GET", [], "", "")?
+        match move resp {
+            .TextResult { ok: true, final_url: fu, body, .. } => {
+                if !fu.is_empty() {
+                    if (try vixen.cap.Url.parse(fu)).ok() is .Some(parsed) {
+                        final_url = move parsed
+                    }
+                }
+                body
+            }
+            .TextResult { ok: false, status, error, .. } => {
+                let msg = if error.is_empty() { "HTTP status $status" } else { error }
+                fail vixen.ipc.Error.Disconnected("vixen-net fetch failed: $msg")
+            }
+            .Error { message, .. } => fail vixen.ipc.Error.Disconnected("vixen-net error: $message")
+            other => fail vixen.ipc.Error.InvalidJson("unexpected vixen-net reply: ${std.text.show(other)}")
+        }
+    } else {
+        fail vixen.ipc.Error.InvalidJson("unsupported scheme `${url.scheme}` for --isolated")
+    }
+
+    let probe = vixen.dom.parse_html(html)
+    let external_sheets: Vec<str> = []
+    let hrefs = probe.stylesheet_links()
+    let sheet_limit = std.num.min(hrefs.len(), vixen.browser.MAX_EXTERNAL_STYLESHEETS)
+    let page_origin = final_url.origin()
+    for i in 0..sheet_limit {
+        if (try final_url.resolve(hrefs[i])).ok() is .Some(css_url) {
+            if fetch_subresource_text(mut sup, css_url, page_origin) is .Some(css) {
+                external_sheets.push(move css)
+            }
+        }
+    }
+
+    let external_scripts: Vec<vixen.ipc.KeyValue> = []
+    let script_srcs = collect_external_script_srcs(probe)
+    for raw_src in script_srcs {
+        if (try final_url.resolve(raw_src)).ok() is .Some(js_url) {
+            if fetch_subresource_text(mut sup, js_url, page_origin) is .Some(code) {
+                external_scripts.push(vixen.ipc.KeyValue {
+                    key: raw_src.clone()
+                    value: move code
+                })
+            }
+        }
+    }
+
+    sup.render_isolated(
+        final_url,
+        html,
+        external_sheets,
+        external_scripts,
+        IsolatedRenderOptions { viewport_width, dark_mode },
+    )?
+}
+
+/// Format a `ProcessTable` as a human-readable CLI report.
+pub fn format_process_table_text(table: vixen.ipc.ProcessTable) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Vixen Multi-Process Site Isolation Telemetry\n")
+    out.push_str("PID\tROLE\tSITE_KEY\tREQS\tCRASHES\tSTATUS\tCAPS\n")
+    for r in table.records {
+        let status = if r.alive { "alive" } else { "crashed" }
+        out.push_str("${r.pid}\t${r.role}\t${r.site_key}\t${r.requests_served}\t${r.crashes}\t$status\t${r.caps}\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_mp_stdout(s: str) needs { std.sys.Stdio } {
+    let raw = std.bytes.of_str(s)
+    let _ = try { std.sys.Stdio.write_out(raw.view_of())?; true } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vixen: stdout write failed")
+            false
+        }
+    }
+}
+
+/// CLI handler for `--processes [text|json]`: exercises real OS `vixen-net` + 2 isolated `vixen-tab`
+/// processes, verifies same-origin PID reuse, cross-origin PID separation, and `[.Stdio]` sandboxing.
+pub fn run_processes_cli(
+    format: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if format != "text" && format != "json" {
+        std.sys.Stdio.eprintln("vixen: unknown --processes format `$format` (expected `text` or `json`)")
+        return 2u8
+    }
+
+    let sup = ProcessSupervisor.from_env()
+    defer ProcessSupervisor.shutdown(move sup)
+    sup.seed_coordinator()
+
+    let err_msg = try {
+        // 1. Verify vixen-net Pong with role == "vixen-net"
+        let pong = sup.ping_net()?
+        match move pong {
+            .Pong { role, .. } if role == "vixen-net" => ()
+            other => fail vixen.ipc.Error.InvalidJson("expected vixen-net Pong, got ${std.text.show(other)}")
+        }
+        let .Some(net_pid) = sup.net_pid() else {
+            fail vixen.ipc.Error.Disconnected("missing PID for vixen-net")
+        }
+        if net_pid == 0u32 {
+            fail vixen.ipc.Error.Disconnected("invalid PID 0 for vixen-net")
+        }
+
+        // 2. Render first origin https://example.com/a in sandboxed vixen-tab ([.Stdio])
+        let url_a1 = try { vixen.cap.Url.parse("https://example.com/a")? } catch {
+            e => fail vixen.ipc.Error.InvalidJson(e.message())
+        }
+        let html_a1 = """
+            <!doctype html>
+            <html><head><title>Origin A1</title><style>p { color: #38bdf8; }</style></head>
+            <body><p id="out">pending</p><script>document.getElementById("out").textContent = "alpha-" + (6 * 7);</script></body></html>
+            """
+        let res_a1 = sup.render_isolated(
+            url_a1,
+            html_a1,
+            [],
+            [],
+            IsolatedRenderOptions {},
+        )?
+        match res_a1 {
+            .RenderResult { layout_text, display_list_json, js_instructions, .. } => {
+                if !layout_text.contains("alpha-42") || display_list_json.is_empty() || js_instructions == 0 {
+                    fail vixen.ipc.Error.InvalidJson("origin A1 render verification failed")
+                }
+            }
+            other => fail vixen.ipc.Error.InvalidJson("origin A1 failed: ${std.text.show(other)}")
+        }
+        let site_a = vixen.ipc.site_key_for_url(url_a1)
+        let .Some(pid_a1) = sup.tab_pid_for_site(site_a) else {
+            fail vixen.ipc.Error.Disconnected("missing PID for site $site_a")
+        }
+        let caps_a = sup.tab_caps_for_site(site_a) ?? ""
+        if caps_a != "[.Stdio]" {
+            fail vixen.ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps_a")
+        }
+
+        // 3. Same-origin second render https://example.com/second MUST reuse the same PID
+        let url_a2 = try { vixen.cap.Url.parse("https://example.com/second")? } catch {
+            e => fail vixen.ipc.Error.InvalidJson(e.message())
+        }
+        let html_a2 = """
+            <!doctype html>
+            <html><head><title>Origin A2</title></head>
+            <body><p id="out">pending</p><script>document.getElementById("out").textContent = "alpha-reuse";</script></body></html>
+            """
+        let res_a2 = sup.render_isolated(
+            url_a2,
+            html_a2,
+            [],
+            [],
+            IsolatedRenderOptions {},
+        )?
+        match res_a2 {
+            .RenderResult { layout_text, .. } => {
+                if !layout_text.contains("alpha-reuse") {
+                    fail vixen.ipc.Error.InvalidJson("origin A2 render verification failed")
+                }
+            }
+            other => fail vixen.ipc.Error.InvalidJson("origin A2 failed: ${std.text.show(other)}")
+        }
+        let .Some(pid_a2) = sup.tab_pid_for_site(site_a) else {
+            fail vixen.ipc.Error.Disconnected("missing PID after same-origin reuse")
+        }
+        if pid_a1 != pid_a2 {
+            fail vixen.ipc.Error.InvalidJson("same-origin PID mismatch: $pid_a1 != $pid_a2")
+        }
+
+        // 4. Cross-origin render https://news.ycombinator.com/b MUST spawn a distinct OS PID
+        let url_b = try { vixen.cap.Url.parse("https://news.ycombinator.com/b")? } catch {
+            e => fail vixen.ipc.Error.InvalidJson(e.message())
+        }
+        let html_b = """
+            <!doctype html>
+            <html><head><title>Origin B</title><style>p { color: #f59e0b; }</style></head>
+            <body><p id="out">pending</p><script>document.getElementById("out").textContent = "beta-" + (10 + 9);</script></body></html>
+            """
+        let res_b = sup.render_isolated(
+            url_b,
+            html_b,
+            [],
+            [],
+            IsolatedRenderOptions {},
+        )?
+        match res_b {
+            .RenderResult { layout_text, display_list_json, js_instructions, .. } => {
+                if !layout_text.contains("beta-19") || display_list_json.is_empty() || js_instructions == 0 {
+                    fail vixen.ipc.Error.InvalidJson("origin B render verification failed")
+                }
+            }
+            other => fail vixen.ipc.Error.InvalidJson("origin B failed: ${std.text.show(other)}")
+        }
+        let site_b = vixen.ipc.site_key_for_url(url_b)
+        let .Some(pid_b) = sup.tab_pid_for_site(site_b) else {
+            fail vixen.ipc.Error.Disconnected("missing PID for site $site_b")
+        }
+        let caps_b = sup.tab_caps_for_site(site_b) ?? ""
+        if caps_b != "[.Stdio]" {
+            fail vixen.ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps_b")
+        }
+        if pid_a1 == pid_b || pid_a1 == net_pid || pid_b == net_pid {
+            fail vixen.ipc.Error.InvalidJson("cross-origin isolation violated: pids net=$net_pid a=$pid_a1 b=$pid_b")
+        }
+        ""
+    } catch {
+        e => e.message()
+    }
+
+    if !err_msg.is_empty() {
+        std.sys.Stdio.eprintln("vixen --processes: $err_msg")
+        return 1u8
+    }
+
+    let snapshot = sup.table.clone()
+    if format == "json" {
+        write_mp_stdout("${snapshot.to_json()}\n")
+    } else {
+        write_mp_stdout(format_process_table_text(snapshot))
+    }
+    0u8
+}
+
+/// CLI handler for `--isolated [text|json|paint] <TARGET>`.
+pub fn run_isolated_cli(
+    format: str,
+    target: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if format != "text" && format != "json" && format != "paint" {
+        std.sys.Stdio.eprintln("vixen: unknown --isolated format `$format` (expected `text`, `json`, or `paint`)")
+        return 2u8
+    }
+
+    let sup = ProcessSupervisor.from_env()
+    defer ProcessSupervisor.shutdown(move sup)
+    sup.seed_coordinator()
+
+    let res = try fetch_and_render_isolated(mut sup, target, 900.0, true)
+    match move res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen --isolated: ${e.message()}")
+            1u8
+        }
+        .Ok(.RenderResult { layout_text, layout_json, display_list_json, .. }) => {
+            if format == "text" {
+                write_mp_stdout(layout_text)
+            } else if format == "json" {
+                write_mp_stdout("$layout_json\n")
+            } else {
+                write_mp_stdout("$display_list_json\n")
+            }
+            0u8
+        }
+        .Ok(.Error { message, .. }) => {
+            std.sys.Stdio.eprintln("vixen --isolated: $message")
+            1u8
+        }
+        .Ok(other) => {
+            std.sys.Stdio.eprintln("vixen --isolated: unexpected response ${std.text.show(other)}")
+            1u8
+        }
+    }
+}

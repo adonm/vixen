@@ -1,0 +1,574 @@
+namespace vixen_tab
+
+/// Compile-time capability set held by the sandboxed `vixen-tab` renderer process.
+pub const TAB_CAPS: str = "[.Stdio]"
+
+/// Shared streaming pipe state used by both the main IPC loop and `IpcTabFetch`
+/// so multi-frame stdin reads never drop bytes across nested sub-fetch roundtrips.
+pub struct IpcPipeState {
+    pub fb: vixen.ipc.FrameBuffer = vixen.ipc.FrameBuffer.new()
+    pub next_sub_req_id: u64 = 1
+    pub base_url: Option<vixen.cap.Url> = .None
+}
+
+priv enum ScriptEntry {
+    Inline(str)
+    External(str)
+}
+
+priv fn dom_preorder_ids(dom: vixen.dom.Arena) -> Vec<vixen.dom.NodeId> {
+    let out: Vec<vixen.dom.NodeId> = []
+    if dom.nodes.is_empty() { return out }
+    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        out.push(id)
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}
+
+priv fn is_executable_script_type(raw_type: str) -> bool {
+    let base = match (try raw_type.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = raw_type[0..semi]
+            v.to_owned().trim()
+        }
+        .None => raw_type.trim()
+    }
+    if base.is_empty() { return true }
+    vixen.cap.eq_ignore_ascii_case(base, "text/javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/x-javascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "text/ecmascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "application/ecmascript")
+        || vixen.cap.eq_ignore_ascii_case(base, "module")
+}
+
+priv fn collect_script_entries(dom: vixen.dom.Arena) -> Vec<ScriptEntry> {
+    let out: Vec<ScriptEntry> = []
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
+                let ty = el.attr("type") ?? ""
+                if !is_executable_script_type(ty) { continue }
+                if el.attr("src") is .Some(raw_src) {
+                    let trimmed = raw_src.trim()
+                    if !trimmed.is_empty() {
+                        out.push(.External(move trimmed))
+                    }
+                } else {
+                    let body = dom.text_content(id)
+                    if !body.trim().is_empty() {
+                        out.push(.Inline(move body))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn convert_canvas_cmds(
+    raw_map: Map<u32, Vec<vixen.js.CanvasCmd>>,
+    palette: vixen.style.Palette,
+) -> Map<u32, Vec<vixen.paint.CanvasDrawCmd>> {
+    let out: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
+    let keys = raw_map.keys_view()
+    for dom_id in keys {
+        if raw_map.lookup(dom_id) is .Some(js_cmds) {
+            let paint_cmds: Vec<vixen.paint.CanvasDrawCmd> = []
+            for cmd in js_cmds {
+                match cmd {
+                    .ClearRect { x, y, w, h } => {
+                        if x <= 0.0 && y <= 0.0 {
+                            paint_cmds.clear()
+                        } else {
+                            paint_cmds.push(.FillRect {
+                                rect: vixen.layout.Rect { x, y, width: w, height: h }
+                                color: palette.bg
+                            })
+                        }
+                    }
+                    .FillRect { x, y, w, h, color } => {
+                        let rgba = vixen.style.parse_color(color) ?? vixen.style.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.FillRect {
+                            rect: vixen.layout.Rect { x, y, width: w, height: h }
+                            color: rgba
+                        })
+                    }
+                    .StrokeRect { x, y, w, h, color, line_width } => {
+                        let rgba = vixen.style.parse_color(color) ?? vixen.style.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.StrokeRect {
+                            rect: vixen.layout.Rect { x, y, width: w, height: h }
+                            color: rgba
+                            line_width
+                        })
+                    }
+                    .Line { x1, y1, x2, y2, color, line_width } => {
+                        let rgba = vixen.style.parse_color(color) ?? vixen.style.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.Line { x1, y1, x2, y2, color: rgba, line_width })
+                    }
+                    .Arc { cx, cy, r, color, fill, line_width } => {
+                        let rgba = vixen.style.parse_color(color) ?? vixen.style.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.Arc {
+                            cx
+                            cy
+                            radius: r
+                            start_angle: 0.0
+                            end_angle: 6.2831853
+                            color: rgba
+                            fill
+                            line_width
+                        })
+                    }
+                    .FillText { x, y, text, color, font_size } => {
+                        let rgba = vixen.style.parse_color(color) ?? vixen.style.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.FillText {
+                            text: text.clone()
+                            x
+                            y
+                            color: rgba
+                            font_size
+                        })
+                    }
+                }
+            }
+            if !paint_cmds.is_empty() {
+                out.insert(dom_id, move paint_cmds)
+            }
+        }
+    }
+    out
+}
+
+priv fn count_canvas_cmds(cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>>) -> u64 {
+    let total: u64 = 0
+    let keys = cmds.keys_view()
+    for cid in keys {
+        if cmds.get_view(cid) is .Some(list) {
+            total += list.len()
+        }
+    }
+    total
+}
+
+priv fn font_metrics_from_wire(fm: vixen.ipc.FontMetricsWire) -> vixen.layout.FontMetricsSpec {
+    let base = vixen.layout.FontMetricsSpec {}
+    let scale: f32 = if std.f64.is_finite(fm.heading_scale) && fm.heading_scale > 0.0 {
+        std.f32.clamp(fm.heading_scale.to_f32(), 0.5, 2.0)
+    } else {
+        1.0
+    }
+    let char_width_ratio: f32 = if std.f64.is_finite(fm.char_width) && fm.char_width > 0.0 {
+        let raw = if fm.char_width > 2.0 { fm.char_width / 16.0 } else { fm.char_width }
+        std.f32.clamp(raw.to_f32(), 0.2, 2.0)
+    } else {
+        base.char_width_ratio
+    }
+    let mono_width_ratio = std.f32.clamp(
+        char_width_ratio * (base.mono_width_ratio / base.char_width_ratio),
+        0.25,
+        2.0,
+    )
+    let lh_mult: f32 = if std.f64.is_finite(fm.line_height) && fm.line_height > 0.0 {
+        let raw_lh = if fm.line_height > 4.0 { fm.line_height / 16.0 } else { fm.line_height }
+        std.f32.clamp((raw_lh.to_f32() / 1.55) * 1.15 * scale, 0.8, 3.0)
+    } else {
+        (base.ascent_ratio + base.descent_ratio + base.leading_ratio) * scale
+    }
+    vixen.layout.FontMetricsSpec {
+        char_width_ratio
+        mono_width_ratio
+        ascent_ratio: lh_mult * (0.80 / 1.15)
+        descent_ratio: lh_mult * (0.20 / 1.15)
+        leading_ratio: lh_mult * (0.15 / 1.15)
+    }
+}
+
+priv fn http_status_text(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        202u16 => "Accepted"
+        204u16 => "No Content"
+        301u16 => "Moved Permanently"
+        302u16 => "Found"
+        304u16 => "Not Modified"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        500u16 => "Internal Server Error"
+        502u16 => "Bad Gateway"
+        503u16 => "Service Unavailable"
+        _ => if status >= 200u16 && status < 300u16 { "OK" } else { "" }
+    }
+}
+
+priv fn format_io_error(e: std.sys.IoError) -> str {
+    let std.sys.IoError { kind, path } = e
+    "$path: ${kind.message()}"
+}
+
+priv fn write_resp_frame(resp: vixen.ipc.TabResp) -> () needs { std.sys.Stdio } fails { vixen.ipc.Error } {
+    let frame = vixen.ipc.encode_json_frame(resp)?
+    try { std.sys.Stdio.write_out(frame.view_of())? } catch {
+        e => fail vixen.ipc.Error.Disconnected("stdout write failed: ${format_io_error(e)}")
+    }
+}
+
+priv fn read_next_req_shared(
+    pipe: view std.sync.Shared<std.sync.Mutex<IpcPipeState>>,
+) -> Option<vixen.ipc.TabReq> needs { std.sys.Stdio } fails { vixen.ipc.Error } {
+    loop {
+        let frame_res: Result<Option<Vec<u8>>, vixen.ipc.Error> = pipe.with_mutex { st =>
+            try st.fb.next_frame()
+        }
+        let maybe_frame = match move frame_res {
+            .Ok(opt) => opt
+            .Err(e) => fail e
+        }
+        if move maybe_frame is .Some(payload) {
+            let req = vixen.ipc.decode_json_payload<vixen.ipc.TabReq>(payload.view_of())?
+            return .Some(move req)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+            e => fail vixen.ipc.Error.Disconnected("stdin read failed: ${format_io_error(e)}")
+        }
+        if n == 0 {
+            let leftover = pipe.with_mutex { st => st.fb.buffered_len() }
+            if leftover > 0 {
+                fail vixen.ipc.Error.Disconnected("unexpected EOF with $leftover trailing bytes")
+            }
+            return .None
+        }
+        let bytes = std.bytes.Bytes.into_vec(move chunk)
+        let _: () = pipe.with_mutex { st =>
+            st.fb.push_bytes(bytes.view_of())
+        }
+        continue
+    }
+}
+
+/// Pure sandboxed tab request handler enforcing strict single-origin site isolation
+/// and running the full `HTML -> DOM -> JS -> Style -> Layout -> DisplayList` pipeline.
+pub fn handle_tab_req(
+    req: vixen.ipc.TabReq,
+    mut assigned_site: str,
+    mut next_sub_req_id: u64,
+) -> vixen.ipc.TabResp needs { vixen.js.Fetch } {
+    if next_sub_req_id == 0 {
+        next_sub_req_id = 1
+    }
+    match req {
+        .Ping { id } => vixen.ipc.TabResp.Pong {
+            id
+            site_key: assigned_site.clone()
+            caps: TAB_CAPS
+        }
+        .EvalJs { id, source } => {
+            let dom = vixen.dom.Arena.new()
+            let vm = vixen.js.Vm.new()
+            let eval_res = try vm.eval_with_fetch(source, mut dom)
+            match move eval_res {
+                .Ok(val) => vixen.ipc.TabResp.EvalJsResult {
+                    id
+                    ok: true
+                    value: val.to_display(vm.heap)
+                    error: ""
+                }
+                .Err(e) => vixen.ipc.TabResp.EvalJsResult {
+                    id
+                    ok: false
+                    value: ""
+                    error: e.message()
+                }
+            }
+        }
+        .RenderPage {
+            id,
+            url,
+            html,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            origin_storage,
+            allow_js,
+            allow_storage,
+        } => {
+            let parsed_res = try vixen.cap.Url.parse(url)
+            let parsed_url = match move parsed_res {
+                .Ok(u) => u
+                .Err(e) => return vixen.ipc.TabResp.Error {
+                    id
+                    message: "invalid URL `$url`: ${e.message()}"
+                }
+            }
+            let site_key = vixen.ipc.site_key_for_url(parsed_url)
+            if assigned_site.is_empty() {
+                assigned_site = site_key.clone()
+            } else if assigned_site != site_key {
+                return vixen.ipc.TabResp.Error {
+                    id
+                    message: "site-isolation violation: worker locked to $assigned_site, rejected $site_key"
+                }
+            }
+
+            let dom = vixen.dom.parse_html(html)
+            let ext_script_map: Map<str, str> = Map.new()
+            for kv in external_scripts {
+                ext_script_map.insert(kv.key.clone(), kv.value.clone())
+            }
+            let entries = collect_script_entries(dom)
+            let scripts_to_run: Vec<str> = []
+            for entry in entries {
+                match entry {
+                    .Inline(code) => scripts_to_run.push(code.clone())
+                    .External(raw_src) => {
+                        if ext_script_map.lookup(raw_src) is .Some(code) {
+                            scripts_to_run.push(move code)
+                        } else if (try parsed_url.resolve(raw_src)).ok() is .Some(resolved) {
+                            if ext_script_map.lookup(resolved.to_string()) is .Some(code) {
+                                scripts_to_run.push(move code)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let js_logs: Vec<str> = []
+            let js_errors: Vec<str> = []
+            let storage_updates: Vec<vixen.ipc.KeyValue> = []
+            let raw_canvas_cmds: Map<u32, Vec<vixen.js.CanvasCmd>> = Map.new()
+            let js_instructions: u64 = 0
+            let js_live_objects: u64 = 0
+            let js_reclaimed_objects: u64 = 0
+
+            if allow_js && !scripts_to_run.is_empty() {
+                let vm = vixen.js.Vm.new()
+                vm.set_location(parsed_url.to_string())
+                if allow_storage {
+                    for kv in origin_storage {
+                        vm.storage.insert(kv.key.clone(), kv.value.clone())
+                    }
+                }
+                for src in scripts_to_run {
+                    let res = try vm.eval_with_fetch(src, mut dom)
+                    if move res is .Err(e) {
+                        js_errors.push(e.message())
+                    }
+                }
+                let gc_stats = vm.collect_garbage()
+                js_instructions = vm.instructions
+                js_live_objects = gc_stats.live_objects
+                js_reclaimed_objects = gc_stats.reclaimed_objects
+                js_logs = vm.console_logs.clone()
+                raw_canvas_cmds = move vm.canvas_cmds
+                if allow_storage {
+                    let skeys = vm.storage.keys_view()
+                    for k in skeys {
+                        if vm.storage.lookup(k) is .Some(v) {
+                            storage_updates.push(vixen.ipc.KeyValue {
+                                key: k.clone()
+                                value: v
+                            })
+                        }
+                    }
+                }
+            } else if allow_storage {
+                for kv in origin_storage {
+                    storage_updates.push(kv.clone())
+                }
+            }
+
+            let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 {
+                viewport_width.to_f32()
+            } else {
+                1024.0
+            }
+            let palette = if dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
+            let media = vixen.style.MediaContext { viewport_width: vp_width, dark_mode }
+            let styles = vixen.style.resolve_styles_with_context(dom, external_sheets, palette, media)
+            let metrics_spec = font_metrics_from_wire(font_metrics)
+            let doc = vixen.layout.build_display_doc_with_metrics(
+                dom,
+                styles,
+                parsed_url,
+                vp_width,
+                metrics_spec,
+            )
+            let paint_cmds = convert_canvas_cmds(raw_canvas_cmds, palette)
+            let canvas_cmd_count = count_canvas_cmds(paint_cmds)
+            let dl = vixen.paint.build_display_list_with_canvas(doc, palette, paint_cmds)
+
+            vixen.ipc.TabResp.RenderResult {
+                id
+                site_key
+                title: doc.title.clone()
+                display_list_json: dl.to_json()
+                layout_text: doc.dump_text()
+                layout_json: doc.dump_json()
+                canvas_cmd_count
+                storage_updates
+                js_logs
+                js_errors
+                dom_nodes: doc.dom_nodes
+                layout_blocks: doc.blocks.len()
+                links: doc.links.len()
+                images_found: doc.images.len()
+                js_instructions
+                js_live_objects
+                js_reclaimed_objects
+            }
+        }
+        .SubFetchResp { req_id, .. } => vixen.ipc.TabResp.Error {
+            id: req_id
+            message: "unexpected SubFetchResp outside active fetch()"
+        }
+        .Shutdown => vixen.ipc.TabResp.Error {
+            id: 0
+            message: "shutdown requested"
+        }
+    }
+}
+
+/// Bidirectional `Stdio` IPC `vixen.js.Fetch` layer brokering sandboxed JS `fetch()`
+/// calls through `TabResp.SubFetchReq` / `TabReq.SubFetchResp` without holding `.Net`.
+pub layer IpcTabFetch(
+    pipe: view std.sync.Shared<std.sync.Mutex<IpcPipeState>>,
+): vixen.js.Fetch needs { std.sys.Stdio } {
+    fn fetch(url: str, method: str, body: str) -> vixen.js.FetchReply fails { vixen.js.Error } {
+        let (req_id, base_opt) = pipe.with_mutex { st =>
+            let id = st.next_sub_req_id
+            st.next_sub_req_id += 1
+            (id, st.base_url.clone())
+        }
+        let trimmed = url.trim()
+        let eff_url = match move base_opt {
+            .Some(base) => {
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    trimmed
+                } else {
+                    let resolved_res = try base.resolve(trimmed)
+                    match move resolved_res {
+                        .Ok(resolved) => resolved.to_string()
+                        .Err(_) => trimmed
+                    }
+                }
+            }
+            .None => trimmed
+        }
+        let eff_method = if method.trim().is_empty() { "GET" } else { method.trim() }
+        let sub_req = vixen.ipc.TabResp.SubFetchReq {
+            req_id
+            url: eff_url.clone()
+            method: eff_method
+            headers: []
+            body: body.clone()
+        }
+        try { write_resp_frame(sub_req)? } catch {
+            e => fail vixen.js.Error.Runtime("IPC sub-fetch write failed: ${e.message()}")
+        }
+        let incoming = try { read_next_req_shared(pipe)? } catch {
+            e => fail vixen.js.Error.Runtime("IPC sub-fetch read failed: ${e.message()}")
+        }
+        let .Some(msg) = move incoming else {
+            fail vixen.js.Error.Runtime("IPC sub-fetch aborted: coordinator closed stdin")
+        }
+        match move msg {
+            .SubFetchResp { req_id: got_id, ok, status, content_type, body: resp_body, error } => {
+                if got_id != req_id {
+                    fail vixen.js.Error.Runtime("IPC sub-fetch id mismatch: expected $req_id, got $got_id")
+                }
+                if !ok {
+                    let err_msg = if error.is_empty() {
+                        "IPC sub-fetch failed with status $status"
+                    } else {
+                        error
+                    }
+                    fail vixen.js.Error.Runtime(err_msg)
+                }
+                let headers: Vec<(str, str)> = []
+                if !content_type.is_empty() {
+                    headers.push(("content-type", content_type.clone()))
+                }
+                vixen.js.FetchReply {
+                    status
+                    status_text: http_status_text(status)
+                    url: eff_url
+                    headers
+                    body: move resp_body
+                }
+            }
+            .Shutdown => fail vixen.js.Error.Runtime("IPC sub-fetch aborted: shutdown received")
+            _ => fail vixen.js.Error.Runtime("IPC sub-fetch protocol error: unexpected request while awaiting SubFetchResp $req_id")
+        }
+    }
+}
+
+/// Serve framed `TabReq` / `TabResp` messages over `std.sys.Stdio` until `.Shutdown` or EOF.
+pub fn run_stdio_loop() -> u8 needs { std.sys.Stdio } {
+    let pipe = std.sync.Shared.new_mutex<IpcPipeState>(IpcPipeState {})
+    defer std.sync.Shared.release_mutex<IpcPipeState>(move pipe)
+    let assigned_site = ""
+    let next_sub_req_id: u64 = 1
+
+    loop {
+        let next_req = try read_next_req_shared(pipe)
+        let req = match move next_req {
+            .Ok(.Some(r)) => r
+            .Ok(.None) => return 0u8
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen-tab: ${e.message()}")
+                let err_resp = vixen.ipc.TabResp.Error { id: 0, message: e.message() }
+                if (try write_resp_frame(err_resp)) is .Err(we) {
+                    std.sys.Stdio.eprintln("vixen-tab: failed to send error frame: ${we.message()}")
+                }
+                return 1u8
+            }
+        }
+        if req is .Shutdown {
+            return 0u8
+        }
+        let page_url: Option<vixen.cap.Url> = if req is .RenderPage { url, .. } {
+            (try vixen.cap.Url.parse(url)).ok()
+        } else {
+            .None
+        }
+        pipe.with_mutex { st =>
+            st.base_url = move page_url
+            st.next_sub_req_id = next_sub_req_id
+        }
+        let resp = provide { IpcTabFetch(pipe) } {
+            handle_tab_req(req, mut assigned_site, mut next_sub_req_id)
+        }
+        next_sub_req_id = pipe.with_mutex { st =>
+            st.base_url = .None
+            st.next_sub_req_id
+        }
+        if (try write_resp_frame(resp)) is .Err(e) {
+            std.sys.Stdio.eprintln("vixen-tab: ${e.message()}")
+            return 1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        run_stdio_loop()
+    }
+}

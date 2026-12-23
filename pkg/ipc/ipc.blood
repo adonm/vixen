@@ -1,0 +1,432 @@
+namespace vixen.ipc
+
+/// Maximum IPC frame payload size (64 MiB).
+pub const MAX_FRAME_BYTES: u64 = 67_108_864
+
+/// Typed IPC framing and codec errors.
+@derive(Eq, Show)
+pub enum Error {
+    FrameTooLarge(u64)
+    InvalidJson(str)
+    InvalidBase64(str)
+    Disconnected(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .FrameTooLarge(n) => "IPC frame exceeds limit ($n > $MAX_FRAME_BYTES bytes)"
+        .InvalidJson(msg) => "IPC JSON decode error: $msg"
+        .InvalidBase64(msg) => "IPC base64 decode error: $msg"
+        .Disconnected(msg) => "IPC peer disconnected: $msg"
+    }
+}
+
+/// Key-value header or storage pair serialized cleanly over JSON IPC.
+@derive(Eq, Show, std.Json)
+pub struct KeyValue {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// Host font metrics sent from the UI coordinator to sandboxed `vixen-tab` processes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FontMetricsWire {
+    pub char_width: f64 = 8.4
+    pub line_height: f64 = 24.8
+    pub heading_scale: f64 = 1.0
+}
+
+/// Request sent from the UI coordinator (`vixen`) to the network service (`vixen-net`).
+@derive(Eq, Show, std.Json)
+pub enum NetReq {
+    Ping { id: u64 }
+    FetchText {
+        id: u64
+        url: str
+        method: str
+        headers: Vec<KeyValue>
+        body: str
+        origin: str
+    }
+    FetchBytes { id: u64, url: str }
+    GetCookieHeader { id: u64, url: str }
+    SetCookie { id: u64, url: str, set_cookie: str }
+    Shutdown
+}
+
+/// Response sent from `vixen-net` back to the UI coordinator (`vixen`).
+@derive(Eq, Show, std.Json)
+pub enum NetResp {
+    Pong { id: u64, role: str, caps: str }
+    TextResult {
+        id: u64
+        ok: bool
+        status: u16
+        final_url: str
+        content_type: str
+        body: str
+        error: str
+    }
+    BytesResult {
+        id: u64
+        ok: bool
+        status: u16
+        content_type: str
+        body_b64: str
+        error: str
+    }
+    CookieHeader { id: u64, header: str }
+    Ack { id: u64, ok: bool }
+    Error { id: u64, message: str }
+}
+
+/// Request sent from the UI coordinator (`vixen`) to a sandboxed per-origin `vixen-tab` process.
+@derive(Eq, Show, std.Json)
+pub enum TabReq {
+    Ping { id: u64 }
+    RenderPage {
+        id: u64
+        url: str
+        html: str
+        external_sheets: Vec<str>
+        external_scripts: Vec<KeyValue>
+        viewport_width: f64
+        dark_mode: bool
+        font_metrics: FontMetricsWire
+        origin_storage: Vec<KeyValue>
+        allow_js: bool
+        allow_storage: bool
+    }
+    SubFetchResp {
+        req_id: u64
+        ok: bool
+        status: u16
+        content_type: str
+        body: str
+        error: str
+    }
+    EvalJs { id: u64, source: str }
+    Shutdown
+}
+
+/// Message emitted by a sandboxed `vixen-tab` process back to the UI coordinator (`vixen`).
+///
+/// Note that `SubFetchReq` allows sandboxed JS `fetch()` inside a `caps: [.Stdio]` tab process
+/// to broker network requests through the coordinator -> `vixen-net` without ever holding `.Net`.
+@derive(Eq, Show, std.Json)
+pub enum TabResp {
+    Pong { id: u64, site_key: str, caps: str }
+    SubFetchReq {
+        req_id: u64
+        url: str
+        method: str
+        headers: Vec<KeyValue>
+        body: str
+    }
+    RenderResult {
+        id: u64
+        site_key: str
+        title: str
+        display_list_json: str
+        layout_text: str
+        layout_json: str
+        canvas_cmd_count: u64
+        storage_updates: Vec<KeyValue>
+        js_logs: Vec<str>
+        js_errors: Vec<str>
+        dom_nodes: u64
+        layout_blocks: u64
+        links: u64
+        images_found: u64
+        js_instructions: u64
+        js_live_objects: u64
+        js_reclaimed_objects: u64
+    }
+    EvalJsResult { id: u64, ok: bool, value: str, error: str }
+    Error { id: u64, message: str }
+}
+
+/// Wrap raw payload bytes in a 4-byte big-endian length-prefixed IPC frame.
+pub fn encode_frame(payload: [u8]) -> Vec<u8> fails { Error } {
+    let n = payload.len()
+    if n > MAX_FRAME_BYTES {
+        fail Error.FrameTooLarge(n)
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + n)
+    out.push_u32_be(n.to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize a JSON-encodable message and wrap it in a length-prefixed IPC frame.
+pub fn encode_json_frame<T: std.Json>(msg: T) -> Vec<u8> fails { Error } {
+    let json = std.json.encode(msg)
+    let raw = std.bytes.of_str(json)
+    encode_frame(raw.view_of())?
+}
+
+/// Decode a JSON IPC message from raw UTF-8 frame payload bytes.
+pub fn decode_json_payload<T: std.Json>(payload: [u8]) -> T fails { Error } {
+    try { std.json.decode_bytes<T>(payload)? } catch {
+        e => fail Error.InvalidJson(e.format())
+    }
+}
+
+/// Streaming buffer for extracting complete length-prefixed frames from partial pipe reads.
+pub struct FrameBuffer {
+    buf: Vec<u8> = []
+    read_pos: u64 = 0
+}
+
+pub fn FrameBuffer.new() -> FrameBuffer {
+    FrameBuffer {}
+}
+
+pub fn FrameBuffer.buffered_len(fb: FrameBuffer) -> u64 {
+    if fb.read_pos >= fb.buf.len() { 0 } else { fb.buf.len() - fb.read_pos }
+}
+
+pub fn FrameBuffer.push_bytes(mut fb: FrameBuffer, chunk: [u8]) {
+    for b in chunk {
+        fb.buf.push(b)
+    }
+}
+
+/// Return the next complete frame payload if available, or `.None` if more bytes are needed.
+pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<Vec<u8>> fails { Error } {
+    let avail = fb.buffered_len()
+    if avail < 4 { return .None }
+    let p = fb.read_pos
+    let b0 = fb.buf[p].to_u64()
+    let b1 = fb.buf[p + 1].to_u64()
+    let b2 = fb.buf[p + 2].to_u64()
+    let b3 = fb.buf[p + 3].to_u64()
+    let frame_len = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if frame_len > MAX_FRAME_BYTES {
+        fail Error.FrameTooLarge(frame_len)
+    }
+    if avail < 4 + frame_len {
+        return .None
+    }
+    let start = p + 4
+    let end = start + frame_len
+    let out = Vec.with_capacity<u8>(frame_len)
+    for i in start..end {
+        out.push(fb.buf[i])
+    }
+    fb.read_pos = end
+    if fb.read_pos >= fb.buf.len() {
+        fb.buf.clear()
+        fb.read_pos = 0
+    } else if fb.read_pos >= 65536 {
+        let rem = fb.buf.len() - fb.read_pos
+        let next = Vec.with_capacity<u8>(rem)
+        for i in fb.read_pos..fb.buf.len() {
+            next.push(fb.buf[i])
+        }
+        fb.buf = move next
+        fb.read_pos = 0
+    }
+    .Some(move out)
+}
+
+// =========================================================================
+// Pure Base64 Codec (for binary asset transfers over JSON IPC)
+// =========================================================================
+
+priv const B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn encode_base64(raw: [u8]) -> str {
+    let n = raw.len()
+    if n == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = raw[i].to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { raw[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { raw[i + 2].to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(B64_ALPHA.byte((triple >> 18) & 63))
+        out.push_byte(B64_ALPHA.byte((triple >> 12) & 63))
+        if has1 {
+            out.push_byte(B64_ALPHA.byte((triple >> 6) & 63))
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(B64_ALPHA.byte(triple & 63))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+priv fn b64_val(b: u8) -> Option<u64> {
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u64()) }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u64() + 26) }
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64() + 52) }
+    if b == '+' { return .Some(62) }
+    if b == '/' { return .Some(63) }
+    .None
+}
+
+pub fn decode_base64(encoded: str) -> Vec<u8> fails { Error } {
+    let raw = std.bytes.of_str(encoded)
+    let n = raw.len()
+    if n == 0 { return [] }
+    if n % 4 != 0 {
+        fail Error.InvalidBase64("base64 length $n is not a multiple of 4")
+    }
+    let out = Vec.with_capacity<u8>((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let c0 = raw[i]
+        let c1 = raw[i + 1]
+        let c2 = raw[i + 2]
+        let c3 = raw[i + 3]
+        let .Some(v0) = b64_val(c0) else { fail Error.InvalidBase64("invalid char at $i") }
+        let .Some(v1) = b64_val(c1) else { fail Error.InvalidBase64("invalid char at ${i + 1}") }
+        let pad2 = c2 == '='
+        let pad3 = c3 == '='
+        let v2 = if pad2 {
+            0
+        } else {
+            match b64_val(c2) {
+                .Some(v) => v
+                .None => fail Error.InvalidBase64("invalid char at ${i + 2}")
+            }
+        }
+        let v3 = if pad3 {
+            0
+        } else {
+            match b64_val(c3) {
+                .Some(v) => v
+                .None => fail Error.InvalidBase64("invalid char at ${i + 3}")
+            }
+        }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.push(((triple >> 16) & 255).to_u8())
+        if !pad2 {
+            out.push(((triple >> 8) & 255).to_u8())
+        }
+        if !pad3 {
+            out.push((triple & 255).to_u8())
+        }
+        i += 4
+    }
+    out
+}
+
+// =========================================================================
+// Strict Site-Isolation Policy & Process Registry
+// =========================================================================
+
+/// Compute the strict site-isolation key for a URL.
+///
+/// Different HTTP(S) origins (scheme + host + effective port) ALWAYS map to distinct keys,
+/// ensuring cross-origin navigations never share a `vixen-tab` renderer OS process.
+pub fn site_key_for_url(url: vixen.cap.Url) -> str {
+    let scheme = vixen.cap.to_ascii_lower(url.scheme)
+    if scheme == "http" || scheme == "https" {
+        let host = vixen.cap.to_ascii_lower(url.host)
+        let port = match url.port {
+            .Some(p) => p
+            .None => if scheme == "https" { 443u16 } else { 80u16 }
+        }
+        return "$scheme://$host:$port"
+    }
+    if scheme == "vixen" {
+        return "vixen://internal"
+    }
+    if scheme == "file" {
+        return "file://${url.path}"
+    }
+    "opaque://$scheme"
+}
+
+/// Return whether two URLs are permitted to share the same `vixen-tab` renderer process.
+pub fn is_same_site(a: vixen.cap.Url, b: vixen.cap.Url) -> bool {
+    site_key_for_url(a) == site_key_for_url(b)
+}
+
+/// Live telemetry record for one isolated browser process (`vixen-ui`, `vixen-net`, `vixen-tab`).
+@derive(Eq, Show, std.Json)
+pub struct ProcessRecord {
+    pub pid: u32
+    pub role: str
+    pub site_key: str
+    pub caps: str
+    pub requests_served: u64 = 0
+    pub crashes: u64 = 0
+    pub alive: bool = true
+}
+
+/// Pure coordinator-side registry tracking active processes and crash recovery counts.
+@derive(Eq, Show, std.Json)
+pub struct ProcessTable {
+    pub records: Vec<ProcessRecord> = []
+}
+
+pub fn ProcessTable.new() -> ProcessTable {
+    ProcessTable {}
+}
+
+pub fn ProcessTable.register(
+    mut table: ProcessTable,
+    pid: u32,
+    role: str,
+    site_key: str,
+    caps: str,
+) {
+    table.records.push(ProcessRecord {
+        pid
+        role: role.clone()
+        site_key: site_key.clone()
+        caps: caps.clone()
+    })
+}
+
+pub fn ProcessTable.record_request(mut table: ProcessTable, pid: u32) {
+    for i in 0..table.records.len() {
+        if table.records[i].pid == pid && table.records[i].alive {
+            table.records[i].requests_served += 1
+            return
+        }
+    }
+}
+
+pub fn ProcessTable.mark_crashed(mut table: ProcessTable, pid: u32) {
+    for i in 0..table.records.len() {
+        if table.records[i].pid == pid && table.records[i].alive {
+            table.records[i].alive = false
+            table.records[i].crashes += 1
+            return
+        }
+    }
+}
+
+pub fn ProcessTable.active_pid_for_site(table: ProcessTable, site_key: str) -> Option<u32> {
+    for r in table.records {
+        if r.alive && r.role == "vixen-tab" && r.site_key == site_key {
+            return .Some(r.pid)
+        }
+    }
+    .None
+}
+
+pub fn ProcessTable.alive_count(table: ProcessTable) -> u64 {
+    let n: u64 = 0
+    for r in table.records {
+        if r.alive { n += 1 }
+    }
+    n
+}
+
+/// Encode the process table as formatted JSON for CLI `--processes` and diagnostics.
+pub fn ProcessTable.to_json(table: ProcessTable) -> str {
+    std.json.encode(table)
+}
