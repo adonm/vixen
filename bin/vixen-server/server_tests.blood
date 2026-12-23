@@ -1,0 +1,738 @@
+namespace vixen_server
+
+priv const TEST_TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn stub_set_header(mut hdrs: http.ClientHeaders, name: str, value: str) {
+    assert (try hdrs.set(name, value)).is_ok()
+}
+
+priv fn response_body_text(resp: http.Response) -> str {
+    std.bytes.to_str(resp.body.as_bytes()) ?? ""
+}
+
+priv fn must_backend_new(cap: u64) -> RemoteNetBackend fails { cache.Error } {
+    RemoteNetBackend.new(cap)?
+}
+
+// =========================================================================
+// 1. CLI Argument Parsing, Token Generation, & WASM Discovery Tests
+// =========================================================================
+
+test "CLI argument parsing supports defaults, flags, --flag=val, help, version, and validation" {
+    // Defaults
+    let def = parse_args([])?
+    assert def == CliAction.Run(ServerConfig {
+        host: "127.0.0.1"
+        port: 7432u16
+        wasm_path: ""
+        db_path: ""
+        token: ""
+        remote: false
+        tunnel_name: ""
+        persist_route: false
+    })
+
+    // All flags (mix of space-separated and `=`)
+    let full = parse_args([
+        "--host", "0.0.0.0",
+        "--port", "8443",
+        "--remote",
+        "--tunnel-name", "Vixen-Lab",
+        "--token=deadbeef01234567",
+        "--wasm=/opt/vixen-wasm.wasm",
+        "--db", "/tmp/vixen-cookies.db",
+        "--persist-route",
+    ])?
+    assert full == CliAction.Run(ServerConfig {
+        host: "0.0.0.0"
+        port: 8443u16
+        wasm_path: "/opt/vixen-wasm.wasm"
+        db_path: "/tmp/vixen-cookies.db"
+        token: "deadbeef01234567"
+        remote: true
+        tunnel_name: "vixen-lab"
+        persist_route: true
+    })
+
+    // Help & Version
+    assert parse_args(["--help"])? == CliAction.ShowHelp
+    assert parse_args(["-h"])? == CliAction.ShowHelp
+    assert parse_args(["--version"])? == CliAction.ShowVersion
+    assert parse_args(["-V"])? == CliAction.ShowVersion
+    assert format_help().contains("--remote")
+    assert format_help().contains("--tunnel-name")
+    assert format_version().contains(VERSION)
+
+    // Bind IPv4 parsing
+    assert parse_bind_ipv4("localhost")? == http.LOOPBACK
+    assert parse_bind_ipv4("127.0.0.1")? == http.LOOPBACK
+    assert parse_bind_ipv4("0.0.0.0")? == http.ANY_ADDR
+    assert (try parse_bind_ipv4("not.an.ip")).is_err()
+
+    // Error cases
+    assert (try parse_args(["--port"])).is_err()
+    assert (try parse_args(["--port", "70000"])).is_err()
+    assert (try parse_args(["--port", "abc"])).is_err()
+    assert (try parse_args(["--host", "999.0.0.1"])).is_err()
+    assert (try parse_args(["--token", "bad;cookie"])).is_err()
+    assert (try parse_args(["--tunnel-name", "-leading-dash"])).is_err()
+    assert (try parse_args(["--bogus"])).is_err()
+}
+
+test "generate_session_token produces 64 lowercase hex characters (256-bit)" {
+    provide { std.sys.Random.Fixed } {
+        let tok = generate_session_token()?
+        assert tok.len() == 64
+        for i in 0..tok.len() {
+            let b = tok.byte(i)
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            assert is_hex
+        }
+    }
+}
+
+test "discover_wasm_path checks explicit path, sibling executable dir, and fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/bin")?
+        std.sys.Fs.write("/app/bin/vixen-wasm.wasm", [0x00u8, 0x61u8, 0x73u8, 0x6du8])?
+
+        // Explicit flag always wins
+        assert discover_wasm_path("/custom/foo.wasm", .Some("/app/bin/vixen-server")) == "/custom/foo.wasm"
+
+        // Sibling next to self executable
+        assert discover_wasm_path("", .Some("/app/bin/vixen-server")) == "/app/bin/vixen-wasm.wasm"
+
+        // Absent everywhere falls back to .tmp/vixen-wasm.wasm
+        assert discover_wasm_path("", .Some("/missing/vixen-server")) == ".tmp/vixen-wasm.wasm"
+    }
+}
+
+// =========================================================================
+// 2. Constant-Time Auth, Cookie Exchange, Bearer Auth, & 401 Responses
+// =========================================================================
+
+test "constant_time_eq and token_matches reject mismatches and empty secrets" {
+    assert constant_time_eq("abc", "abc")
+    assert constant_time_eq("", "")
+    assert !constant_time_eq("abc", "abd")
+    assert !constant_time_eq("abc", "abcd")
+    assert !constant_time_eq("abcd", "abc")
+
+    assert token_matches(TEST_TOKEN, TEST_TOKEN)
+    assert !token_matches("wrong", TEST_TOKEN)
+    assert !token_matches("", "")
+    assert !token_matches("", TEST_TOKEN)
+}
+
+test "HTTP auth handles /api/health, /?token= 302 Set-Cookie, cookie auth, bearer auth, and 401s" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let backend = must_backend_new(16)?
+        let cfg = ServerRuntimeConfig {
+            token: TEST_TOKEN
+            wasm_path: "/nonexistent/vixen-wasm.wasm"
+        }
+        provide { VixenServerApp(cfg, move backend) } {
+            // 1. GET /api/health is public and never leaks secret token
+            let health = http.call(http.Method.Get, "/api/health")
+            assert health.status == 200u16
+            let health_body = response_body_text(health)
+            assert health_body == "{\"ok\":true,\"service\":\"vixen-server\"}"
+            assert !health_body.contains(TEST_TOKEN)
+
+            // 2. Unauthenticated GET / -> 401 HTML with Oat login form
+            let unauth_html = http.call(http.Method.Get, "/")
+            assert unauth_html.status == 401u16
+            assert unauth_html.content_type.contains("text/html")
+            let unauth_html_body = response_body_text(unauth_html)
+            assert unauth_html_body.contains("Vixen Remote")
+            assert unauth_html_body.contains("name=\"token\"")
+
+            // 3. Unauthenticated /api/* and /vixen.wasm -> 401 JSON {"error":"unauthorized"}
+            let unauth_ipc = http.call(http.Method.Post, "/api/ipc", "", "{\"Ping\":{\"id\":1}}")
+            assert unauth_ipc.status == 401u16
+            assert response_body_text(unauth_ipc) == "{\"error\":\"unauthorized\"}"
+
+            let unauth_status = http.call(http.Method.Get, "/api/status")
+            assert unauth_status.status == 401u16
+            assert response_body_text(unauth_status) == "{\"error\":\"unauthorized\"}"
+
+            let unauth_wasm = http.call(http.Method.Get, "/vixen.wasm")
+            assert unauth_wasm.status == 401u16
+            assert response_body_text(unauth_wasm) == "{\"error\":\"unauthorized\"}"
+
+            // 4. GET /?token=<invalid> -> 401 HTML with error notice
+            let bad_q = http.call(http.Method.Get, "/?token=wrong-secret")
+            assert bad_q.status == 401u16
+            assert response_body_text(bad_q).contains("Invalid session token")
+
+            // 5. GET /?token=<valid> -> 302 Found to `/` + HttpOnly SameSite=Strict Set-Cookie
+            let login = http.call(http.Method.Get, "/?token=$TEST_TOKEN")
+            assert login.status == 302u16
+            assert login.header("Location") == .Some("/")
+            assert login.header("Set-Cookie") == .Some(
+                "vixen_session=$TEST_TOKEN; HttpOnly; SameSite=Strict; Path=/",
+            )
+            assert login.header("Cache-Control") == .Some("no-store")
+
+            // 6. Cookie auth grants access to `/` and `/api/status`
+            let cookie_hdr = "Cookie: vixen_session=$TEST_TOKEN\r\n"
+            let index_resp = http.call(http.Method.Get, "/", cookie_hdr)
+            assert index_resp.status == 200u16
+            assert index_resp.content_type.contains("text/html")
+
+            let status_cookie = http.call(http.Method.Get, "/api/status", cookie_hdr)
+            assert status_cookie.status == 200u16
+            let status_body = response_body_text(status_cookie)
+            assert status_body.contains("\"service\":\"vixen-server\"")
+            assert !status_body.contains(TEST_TOKEN)
+
+            // 7. Bearer auth grants access to `/api/status` and `/api/ipc`
+            let bearer_hdr = "Authorization: Bearer $TEST_TOKEN\r\n"
+            let status_bearer = http.call(http.Method.Get, "/api/status", bearer_hdr)
+            assert status_bearer.status == 200u16
+
+            // 8. Wrong cookie / wrong bearer rejected with 401
+            let bad_cookie = http.call(http.Method.Get, "/", "Cookie: vixen_session=bad\r\n")
+            assert bad_cookie.status == 401u16
+            let bad_bearer = http.call(http.Method.Get, "/api/status", "Authorization: Bearer bad\r\n")
+            assert bad_bearer.status == 401u16
+        }
+    }
+}
+
+// =========================================================================
+// 3. POST /api/ipc (Ping, FetchText + Redirect/Gzip/Cache, SQLite Cookies)
+// =========================================================================
+
+test "POST /api/ipc executes Ping, FetchText with redirects/gzip/cookies, and persists SQLite BrowserDb cookies" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("vixen-server-test")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let db_path = std.path.join(tmp.path(), "cookies.db")
+
+        // Stub Route 1: /login -> 302 /home with Set-Cookie
+        let redir_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut redir_hdrs, "Location", "/home")
+        stub_set_header(mut redir_hdrs, "Set-Cookie", "sid=remote99; Path=/; Max-Age=3600")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/login" }
+            reply: .Ok { status: 302u16, headers: redir_hdrs, body: [] }
+        })
+
+        // Stub Route 2: /home -> gzipped HTML
+        let home_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut home_hdrs, "Content-Type", "text/html; charset=utf-8")
+        stub_set_header(mut home_hdrs, "Content-Encoding", "gzip")
+        let home_gz = std.compress.gzip.compress(std.bytes.of_str("<h1>Vixen Remote Home</h1>").view_of())
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/home" }
+            reply: .Ok { status: 200u16, headers: home_hdrs, body: move home_gz }
+        })
+
+        // Stub Route 3: /blob -> binary asset for FetchBytes
+        let blob_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut blob_hdrs, "Content-Type", "application/octet-stream")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/blob" }
+            reply: .Ok { status: 200u16, headers: blob_hdrs, body: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8] }
+        })
+
+        let backend = RemoteNetBackend.with_db_path(db_path)?
+        let cfg = ServerRuntimeConfig {
+            token: TEST_TOKEN
+            wasm_path: ""
+            db_path: db_path.clone()
+        }
+        let auth_hdr = "Authorization: Bearer $TEST_TOKEN\r\nContent-Type: application/json\r\n"
+
+        provide { VixenServerApp(cfg, move backend) } {
+            // 1. NetReq.Ping
+            let ping_json = std.json.encode(vixen.ipc.NetReq.Ping { id: 1 })
+            let ping_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, ping_json)
+            assert ping_http.status == 200u16
+            let ping_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(ping_http.body.as_bytes())?
+            assert ping_resp == vixen.ipc.NetResp.Pong {
+                id: 1
+                role: ROLE
+                caps: CAPS_LABEL
+            }
+
+            // 2. NetReq.FetchText follows 302 redirect, stores Set-Cookie, and decompresses gzip
+            let fetch_json = std.json.encode(vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://example.test/login"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            })
+            let fetch_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, fetch_json)
+            assert fetch_http.status == 200u16
+            let fetch_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(fetch_http.body.as_bytes())?
+            assert fetch_resp == vixen.ipc.NetResp.TextResult {
+                id: 2
+                ok: true
+                status: 200u16
+                final_url: "https://example.test/home"
+                content_type: "text/html; charset=utf-8"
+                body: "<h1>Vixen Remote Home</h1>"
+                error: ""
+            }
+
+            // 3. Explicit SetCookie + GetCookieHeader
+            let set_c_json = std.json.encode(vixen.ipc.NetReq.SetCookie {
+                id: 3
+                url: "https://example.test/app"
+                set_cookie: "theme=oat-dark; Path=/; Max-Age=3600"
+            })
+            let set_c_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, set_c_json)
+            assert set_c_http.status == 200u16
+            let set_c_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(set_c_http.body.as_bytes())?
+            assert set_c_resp == vixen.ipc.NetResp.Ack { id: 3, ok: true }
+
+            let get_c_json = std.json.encode(vixen.ipc.NetReq.GetCookieHeader {
+                id: 4
+                url: "https://example.test/app"
+            })
+            let get_c_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, get_c_json)
+            assert get_c_http.status == 200u16
+            let get_c_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(get_c_http.body.as_bytes())?
+            let hdr_str = match get_c_resp {
+                .CookieHeader { header, .. } => header
+                _ => ""
+            }
+            assert hdr_str.contains("sid=remote99")
+            assert hdr_str.contains("theme=oat-dark")
+
+            // 4. NetReq.FetchBytes returns base64 payload
+            let bytes_json = std.json.encode(vixen.ipc.NetReq.FetchBytes {
+                id: 5
+                url: "https://example.test/blob"
+            })
+            let bytes_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, bytes_json)
+            assert bytes_http.status == 200u16
+            let bytes_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(bytes_http.body.as_bytes())?
+            let b64 = match bytes_resp {
+                .BytesResult { ok: true, body_b64, .. } => body_b64
+                _ => ""
+            }
+            assert vixen.ipc.decode_base64(b64)? == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+
+            // 5. Malformed JSON returns 400 Bad Request with NetResp.Error
+            let bad_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, "{not-valid-json")
+            assert bad_http.status == 400u16
+            let bad_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(bad_http.body.as_bytes())?
+            assert bad_resp is vixen.ipc.NetResp.Error { .. }
+
+            // 6. Status reports updated ipc_requests (5 valid calls) and persistent_cookies
+            let st_http = http.call(http.Method.Get, "/api/status", auth_hdr)
+            assert st_http.status == 200u16
+            let st_body = response_body_text(st_http)
+            assert st_body.contains("\"persistent_cookies\":true")
+            assert st_body.contains("\"ipc_requests\":5")
+
+            // 7. NetReq.Shutdown returns Ack without taking down the shared remote server
+            let shut_json = std.json.encode(vixen.ipc.NetReq.Shutdown)
+            let shut_http = http.call(http.Method.Post, "/api/ipc", auth_hdr, shut_json)
+            assert shut_http.status == 200u16
+            let shut_resp = vixen.ipc.decode_json_payload<vixen.ipc.NetResp>(shut_http.body.as_bytes())?
+            assert shut_resp == vixen.ipc.NetResp.Ack { id: 0, ok: true }
+
+            // 8. Authenticated unknown route -> 404; wrong method -> 405
+            assert http.call(http.Method.Get, "/does-not-exist", auth_hdr).status == 404u16
+            assert http.call(http.Method.Get, "/api/ipc", auth_hdr).status == 405u16
+        }
+
+        // 7. Re-open brand-new RemoteNetBackend from same SQLite BrowserDb file -> cookies persisted!
+        let reloaded = RemoteNetBackend.with_db_path(db_path)?
+        let persisted = handle_net_req(
+            vixen.ipc.NetReq.GetCookieHeader { id: 99, url: "https://example.test/app" },
+            mut reloaded,
+        )
+        let persisted_hdr = match persisted {
+            .CookieHeader { header, .. } => header
+            _ => ""
+        }
+        assert persisted_hdr.contains("sid=remote99")
+        assert persisted_hdr.contains("theme=oat-dark")
+    }
+}
+
+// =========================================================================
+// 4. GET / HTML Shell & GET /vixen.wasm Byte Serving (Present & 404 Absent)
+// =========================================================================
+
+test "GET / serves Safari Mobile Oat WASM shell and GET /vixen.wasm serves bytes or 404 JSON" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("vixen-wasm-serve")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let wasm_file = std.path.join(tmp.path(), "vixen-wasm.wasm")
+        let cookie_hdr = "Cookie: vixen_session=$TEST_TOKEN\r\n"
+
+        // Case A: wasm file absent -> GET / still works (Oat Live Reader fallback) & GET /vixen.wasm -> 404 JSON
+        let backend_a = must_backend_new(8)?
+        let cfg_a = ServerRuntimeConfig {
+            token: TEST_TOKEN
+            wasm_path: wasm_file.clone()
+        }
+        provide { VixenServerApp(cfg_a, move backend_a) } {
+            let shell_resp = http.call(http.Method.Get, "/", cookie_hdr)
+            assert shell_resp.status == 200u16
+            assert shell_resp.content_type == "text/html; charset=utf-8"
+            let html = response_body_text(shell_resp)
+            assert html.contains("viewport-fit=cover")
+            assert html.contains("apple-mobile-web-app-capable")
+            assert html.contains("light-dark(#ffffff, #09090b)")
+            assert html.contains("<canvas id=\"vixen-stage\"")
+            assert html.contains("/vixen.wasm")
+            assert html.contains("/api/ipc")
+            assert html.contains("WebAssembly.instantiateStreaming")
+            assert html.contains("Vixen Remote Browser")
+
+            let missing_wasm = http.call(http.Method.Get, "/vixen.wasm", cookie_hdr)
+            assert missing_wasm.status == 404u16
+            assert missing_wasm.content_type == "application/json"
+            assert response_body_text(missing_wasm).contains("\"error\":\"wasm_not_found\"")
+        }
+
+        // Case B: write valid WASM header bytes -> GET /vixen.wasm -> 200 application/wasm with exact bytes
+        let fake_wasm: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+        std.sys.Fs.write(wasm_file, fake_wasm)?
+
+        let backend_b = must_backend_new(8)?
+        let cfg_b = ServerRuntimeConfig {
+            token: TEST_TOKEN
+            wasm_path: wasm_file.clone()
+        }
+        provide { VixenServerApp(cfg_b, move backend_b) } {
+            let wasm_resp = http.call(http.Method.Get, "/vixen.wasm", cookie_hdr)
+            assert wasm_resp.status == 200u16
+            assert wasm_resp.content_type == "application/wasm"
+            let served = wasm_resp.body.as_bytes()
+            assert served.len() == fake_wasm.len()
+            for i in 0..fake_wasm.len() {
+                assert served[i] == fake_wasm[i]
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 5. Auto-`opentunnel` URL Parsing, Route Orchestration, & Startup Banner/QR
+// =========================================================================
+
+test "parse_opentunnel_url parses realistic opentunnel route add and status outputs" {
+    // Direct URL line
+    assert parse_opentunnel_url("https://a1b2c3d4e5f6g7h8.opentunnel.xyz\n")
+        == .Some("https://a1b2c3d4e5f6g7h8.opentunnel.xyz")
+
+    // Route added message with trailing arrow & target
+    assert parse_opentunnel_url("Route added: https://k9m2p4q6r8s1t3v5.opentunnel.xyz/ -> 127.0.0.1:7432\n")
+        == .Some("https://k9m2p4q6r8s1t3v5.opentunnel.xyz")
+
+    // Multi-route `opentunnel status` output picks the exact target port route
+    let status_out = """
+    Tunnel: workbox.opentunnel.xyz (connected)
+    Docs: https://example.org/help
+    Routes:
+      web               https://web.workbox.opentunnel.xyz -> 127.0.0.1:3000
+      f9e8d7c6b5a43210  https://f9e8d7c6b5a43210.opentunnel.xyz -> 127.0.0.1:7432
+    """
+    assert parse_opentunnel_url_for_target(status_out, "127.0.0.1:7432", "")
+        == .Some("https://f9e8d7c6b5a43210.opentunnel.xyz")
+    assert parse_opentunnel_url_for_target(status_out, "127.0.0.1:3000", "")
+        == .Some("https://web.workbox.opentunnel.xyz")
+    assert parse_opentunnel_url("no urls here") == .None
+
+    // Route name extraction and argv construction
+    assert extract_route_name("https://f9e8d7c6b5a43210.opentunnel.xyz", "") == "f9e8d7c6b5a43210"
+    assert extract_route_name("https://vixen.workbox.opentunnel.xyz", "vixen") == "vixen"
+    assert build_route_add_args("127.0.0.1:7432", "") == ["route", "add", "127.0.0.1:7432"]
+    assert build_route_add_args("127.0.0.1:7432", "vixen")
+        == ["route", "add", "--name", "vixen", "127.0.0.1:7432"]
+}
+
+priv layer MockOpentunnelDirect: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "opentunnel"
+        if cmd.args.len() >= 2 && cmd.args[0] == "route" && cmd.args[1] == "add" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0 }
+                stdout: "https://abcd1234efgh5678.opentunnel.xyz -> 127.0.0.1:7432\n"
+                stderr: ""
+            }
+        }
+        if cmd.args.len() == 3 && cmd.args[0] == "route" && cmd.args[1] == "remove" {
+            assert cmd.args[2] == "abcd1234efgh5678"
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0 }
+                stdout: "Removed route abcd1234efgh5678\n"
+                stderr: ""
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "unexpected" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/vixen-server" }
+    fn pid() -> u32 { 42u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+priv layer MockOpentunnelStatusFallback: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.len() >= 2 && cmd.args[0] == "route" && cmd.args[1] == "add" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0 }
+                stdout: "Route registered.\n"
+                stderr: ""
+            }
+        }
+        if cmd.args.len() == 1 && cmd.args[0] == "status" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0 }
+                stdout: "  vixen  https://vixen.myhost.opentunnel.xyz  127.0.0.1:7432\n"
+                stderr: ""
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/vixen-server" }
+    fn pid() -> u32 { 43u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "start_opentunnel_route and stop_opentunnel_route orchestrate add, status fallback, and remove" {
+    provide { MockOpentunnelDirect } {
+        let route = start_opentunnel_route("127.0.0.1", 7432u16, "")?
+        assert route == TunnelRoute {
+            url: "https://abcd1234efgh5678.opentunnel.xyz"
+            route_name: "abcd1234efgh5678"
+            target: "127.0.0.1:7432"
+        }
+        assert stop_opentunnel_route(route)
+    }
+
+    provide { MockOpentunnelStatusFallback } {
+        let route2 = start_opentunnel_route("0.0.0.0", 7432u16, "vixen")?
+        assert route2 == TunnelRoute {
+            url: "https://vixen.myhost.opentunnel.xyz"
+            route_name: "vixen"
+            target: "127.0.0.1:7432"
+        }
+        assert stop_opentunnel_route(route2)
+    }
+}
+
+test "QR encoder and startup banner format valid ISO/IEC 18004 QR code and remote TLS info" {
+    // Verify ISO/IEC 18004 BCH format & version constants
+    assert qr_format_bits_l(0u8) == 0x77c4
+    assert qr_version_bits(7u8) == 0x07c94
+
+    // Verify Reed-Solomon remainder for ISO/IEC 18004 "Hello" / standard vector
+    let sample_data: Vec<u8> = [32u8, 91u8, 11u8, 120u8, 209u8, 114u8, 220u8, 77u8, 67u8, 64u8, 236u8, 17u8, 236u8, 17u8, 236u8, 17u8]
+    let rs = qr_rs_remainder(sample_data.view_of(), 10)
+    assert rs == [196u8, 35u8, 39u8, 119u8, 235u8, 215u8, 231u8, 226u8, 93u8, 23u8]
+
+    // Encode realistic 113-char blind-TLS Safari Mobile URL -> fits Version 6 (41x41)
+    let remote_url = "https://a1b2c3d4e5f6g7h8.opentunnel.xyz/?token=$TEST_TOKEN"
+    let .Some(qr) = qr_encode_matrix(remote_url) else {
+        assert false
+        return
+    }
+    assert qr.version == 6u8
+    assert qr.size == 41
+    // Top-left, top-right, bottom-left finder corners are dark
+    assert qr.at(0, 0) && qr.at(6, 0) && qr.at(0, 6) && qr.at(3, 3)
+    assert qr.at(qr.size - 1, 0) && qr.at(qr.size - 4, 3)
+    assert qr.at(0, qr.size - 1) && qr.at(3, qr.size - 4)
+    // Mandatory dark module at (8, size - 8)
+    assert qr.at(8, qr.size - 8)
+
+    // Startup banner includes local URL, remote TLS URL, and terminal QR half-blocks
+    let banner = format_startup_banner(BannerInfo {
+        host: "127.0.0.1"
+        port: 7432u16
+        token: TEST_TOKEN
+        wasm_path: ".tmp/vixen-wasm.wasm"
+        wasm_exists: false
+        db_path: ""
+        tunnel: .Some(TunnelRoute {
+            url: "https://a1b2c3d4e5f6g7h8.opentunnel.xyz"
+            route_name: "a1b2c3d4e5f6g7h8"
+            target: "127.0.0.1:7432"
+        })
+        persist_route: false
+    })
+    assert banner.contains("http://127.0.0.1:7432/?token=$TEST_TOKEN")
+    assert banner.contains("https://a1b2c3d4e5f6g7h8.opentunnel.xyz/?token=$TEST_TOKEN")
+    assert banner.contains("Blind E2E TLS via opentunnel")
+    assert banner.contains("Scan on Safari Mobile")
+    assert banner.contains("█")
+}
+
+test "RemoteNetBackend caches plain GETs, invalidates on POST, blocks https->http downgrade, and decodes brotli" {
+    // 1. Brotli decode (RFC 7932 uncompressed meta-block)
+    let br_payload: Vec<u8> = [
+        0xb0u8, 0x00u8, 0x10u8,
+        'h', 'e', 'l', 'l', 'o', ' ', 'b', 'r', 'o', 't', 'l', 'i',
+        0x03u8,
+    ]
+    let br_out = decode_body(br_payload.view_of(), "br", 4096)?
+    assert (std.text.from_utf8(br_out) ?? "") == "hello brotli"
+
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ok_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut ok_hdrs, "Content-Type", "text/plain")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/doc" }
+            reply: .Ok { status: 200u16, headers: ok_hdrs, body: std.bytes.of_str("v1") }
+        })
+
+        let post_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut post_hdrs, "Content-Type", "text/plain")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post)
+            matcher: .Exact { path: "/doc" }
+            reply: .Ok { status: 200u16, headers: post_hdrs, body: std.bytes.of_str("updated") }
+        })
+
+        let down_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut down_hdrs, "Location", "http://example.test/insecure")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/downgrade" }
+            reply: .Ok { status: 302u16, headers: down_hdrs, body: [] }
+        })
+
+        let backend = must_backend_new(16)?
+        // First GET populates LRU cache
+        let r1 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 1
+                url: "https://example.test/doc"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut backend,
+        )
+        assert r1 is vixen.ipc.NetResp.TextResult { ok: true, body: "v1", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // Second GET hits LRU cache (no extra upstream call)
+        let r2 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://example.test/doc"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut backend,
+        )
+        assert r2 is vixen.ipc.NetResp.TextResult { ok: true, body: "v1", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // POST invalidates cached GET entry
+        let r3 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 3
+                url: "https://example.test/doc"
+                method: "POST"
+                headers: []
+                body: "x=1"
+                origin: "https://example.test"
+            },
+            mut backend,
+        )
+        assert r3 is vixen.ipc.NetResp.TextResult { ok: true, body: "updated", .. }
+        assert http.ClientStubCtrl.request_count() == 2
+
+        // Next GET misses cache and hits upstream again
+        let r4 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 4
+                url: "https://example.test/doc"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut backend,
+        )
+        assert r4 is vixen.ipc.NetResp.TextResult { ok: true, body: "v1", .. }
+        assert http.ClientStubCtrl.request_count() == 3
+
+        // HTTPS -> HTTP redirect downgrade is blocked
+        let r5 = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 5
+                url: "https://example.test/downgrade"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut backend,
+        )
+        let err_msg = match r5 {
+            .TextResult { ok: false, error, .. } => error
+            _ => ""
+        }
+        assert err_msg.contains("blocked https->http redirect")
+    }
+}
+
+test "serve_on_signals drains cleanly on SIGTERM" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Fs.Empty,
+        std.sys.Signals.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let listener = http.listen(0u16)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sig = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let backend = must_backend_new(8)?
+        let cfg = ServerRuntimeConfig {
+            token: TEST_TOKEN
+            wasm_path: ""
+        }
+        provide { VixenServerApp(cfg, move backend) } {
+            http.serve_on_signals(
+                listener,
+                sig,
+                http.ServeOptions { tick_ms: .Some(60_000), drain_ms: 100 },
+                |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+            )?
+        }
+    }
+}

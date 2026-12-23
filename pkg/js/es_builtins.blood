@@ -2003,6 +2003,16 @@ priv fn object_get_own_prop_descriptor(
             }
             .Undefined
         }
+        .DomNode(nid) => {
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                if vm.heap.has_prop(ep, key) {
+                    let v = vm.heap.get_own_prop(ep, key) ?? .Undefined
+                    let meta = vm.heap.get_prop_meta(ep, key) ?? PropMeta {}
+                    return make_desc_object(mut vm.heap, v, meta)
+                }
+            }
+            .Undefined
+        }
         _ => .Undefined
     }
 }
@@ -2213,6 +2223,51 @@ priv fn object_define_property_full(
             }
         }
         let _ = object_define_property(mut vm, [.Object(ep), args[1], args[2]])?
+        return args[0]
+    }
+    if args[0] is .DomNode(nid) {
+        let ep = match vm.node_extra_props.lookup(nid.raw) {
+            .Some(e) => e
+            .None => {
+                let fresh = vm.heap.alloc_object_with_proto(.None)
+                vm.node_extra_props.insert(nid.raw, fresh)
+                fresh
+            }
+        }
+        let _ = object_define_property(mut vm, [.Object(ep), args[1], args[2]])?
+        if has_dom && nid.index() < dom.nodes.len() && dom.tag_of(nid) == .Some("iframe") {
+            let key = to_prop_key_vm(mut vm, args[1], mut dom, has_dom)?
+            if key == "contentDocument" {
+                if vm.heap.get_own_prop(ep, "contentDocument") is .Some(.Object(doc_oid)) {
+                    if is_js_document_obj(vm, doc_oid).is_some() {
+                        let w_opt: Option<ObjId> = match vm.iframe_wins.lookup(nid.raw) {
+                            .Some(w) => .Some(w)
+                            .None => match dom_get_or_create_iframe_ctx(mut vm, mut dom, nid) {
+                                .Some((_, w)) => .Some(w)
+                                .None => .None
+                            }
+                        }
+                        vm.iframe_docs.insert(nid.raw, doc_oid)
+                        if w_opt is .Some(w_oid) {
+                            vm.heap.set_prop(doc_oid, "\0default_view", .Object(w_oid))
+                            vm.heap.set_prop(w_oid, "document", .Object(doc_oid))
+                        }
+                        if dom.get_element_attr(nid, "src") is .Some(src_attr) && !src_attr.is_empty() {
+                            let src_sid = vm.heap.alloc_str(src_attr)
+                            vm.heap.set_prop(doc_oid, "URL", .Str(src_sid))
+                            vm.heap.set_prop(doc_oid, "documentURI", .Str(src_sid))
+                        }
+                    }
+                }
+            } else if key == "contentWindow" {
+                if vm.heap.get_own_prop(ep, "contentWindow") is .Some(.Object(w_oid)) {
+                    vm.iframe_wins.insert(nid.raw, w_oid)
+                    if vm.iframe_docs.lookup(nid.raw) is .Some(d_oid) {
+                        vm.heap.set_prop(d_oid, "\0default_view", .Object(w_oid))
+                    }
+                }
+            }
+        }
         return args[0]
     }
     object_define_property(mut vm, args)?
@@ -2632,6 +2687,7 @@ priv fn call_generic_array_proto(
                 vm.heap.array_set(aid, i, fill_v)
                 i += 1
             }
+            maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
             return receiver
         }
         if native_id == NAT_ARRAY_SPLICE {
@@ -2656,6 +2712,7 @@ priv fn call_generic_array_proto(
             let tail = start + del_count
             while tail < len { next.push(vm.heap.array_get(aid, tail)); tail += 1 }
             vm.heap.arrays[idx].items = move next
+            maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
             if out_val is .Array(oaid) {
                 vm.heap.arrays[oaid.raw.to_u64()].items = move removed
                 return .Array(oaid)
@@ -3162,6 +3219,69 @@ priv fn call_generic_string_proto(
 // eval() and Function() Constructor
 // =========================================================================
 
+priv fn try_parse_standalone_regexp_eval(src: str) -> Option<(str, str)> {
+    let n = src.len()
+    if n < 3 || src.byte(0) != '/' { return .None }
+    let b1 = src.byte(1)
+    if b1 == '/' || b1 == '*' { return .None }
+    let i: u64 = 1
+    let in_class = false
+    let slash_pos: u64 = 0
+    let closed = false
+    while i < n {
+        let c = src.byte(i)
+        if c == '\n' || c == '\r' { return .None }
+        if c == 0xE2 && i + 2 < n && src.byte(i + 1) == 0x80 && (src.byte(i + 2) == 0xA8 || src.byte(i + 2) == 0xA9) {
+            return .None
+        }
+        if c == '\\' {
+            if i + 1 >= n { return .None }
+            let nc = src.byte(i + 1)
+            if nc == '\n' || nc == '\r' { return .None }
+            if nc == 0xE2 && i + 3 < n && src.byte(i + 2) == 0x80 && (src.byte(i + 3) == 0xA8 || src.byte(i + 3) == 0xA9) {
+                return .None
+            }
+            if nc < 0x80 {
+                i += 2
+            } else {
+                let dec = std.text.decode_char(src, i + 1)
+                i += 1 + dec.len
+            }
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            i += 1
+            continue
+        }
+        if c == ']' {
+            in_class = false
+            i += 1
+            continue
+        }
+        if c == '/' && !in_class {
+            slash_pos = i
+            i += 1
+            closed = true
+            break
+        }
+        i += 1
+    }
+    if !closed { return .None }
+    let flags_start = i
+    while i < n {
+        let fb = src.byte(i)
+        if (fb >= 'a' && fb <= 'z') || (fb >= 'A' && fb <= 'Z') {
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    let pv: view str = src[1..slash_pos]
+    let fv: view str = src[flags_start..n]
+    .Some((pv.to_owned(), fv.to_owned()))
+}
+
 priv fn js_eval_in_env(
     mut vm: Vm,
     code_arg: Value,
@@ -3173,6 +3293,11 @@ priv fn js_eval_in_env(
 ) -> Value needs { Fetch } fails { ExecError } {
     let .Str(sid) = code_arg else { return code_arg }
     let src = vm.heap.get_str(sid)
+    if try_parse_standalone_regexp_eval(src) is .Some((pat, flg)) {
+        tick(mut vm)?
+        let rid = compile_js_regexp_v2(mut vm, pat, flg)?
+        return .RegExp(rid)
+    }
     let compiled = try compile_source_with_strict(src, outer_strict, mut vm.ast, mut vm.chunks, mut vm.heap)
     let chunk_id = match move compiled {
         .Ok(cid) => cid
@@ -5139,11 +5264,6 @@ priv fn compile_js_regexp_v2(
     if seen_u && seen_v {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Invalid regular expression flags: cannot combine 'u' and 'v'"))
     }
-    let val_res = try validate_js_regexp(pattern, flags)
-    if val_res is .Err(err) {
-        let msg = match err { .Syntax(m) => m, _ => "Invalid regular expression" }
-        fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", msg))
-    }
     let canon_flags = ""
     if has_indices { canon_flags.push("d") }
     if global { canon_flags.push("g") }
@@ -5167,6 +5287,11 @@ priv fn compile_js_regexp_v2(
     let fk = detect_fast_regexp_kind(pattern, opts)
     if fk != 0u8 {
         return vm.heap.alloc_regexp_bt(pattern, canon_flags, opts, false, fk)
+    }
+    let val_res = try validate_js_regexp(pattern, flags)
+    if val_res is .Err(err) {
+        let msg = match err { .Syntax(m) => m, _ => "Invalid regular expression" }
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", msg))
     }
     if regexp_needs_bt(pattern, seen_u || seen_v) {
         let parsed = try bt_parse_pattern(pattern, opts)
@@ -5208,6 +5333,15 @@ priv fn compile_js_regexp_v2(
 
 priv fn escape_regexp_source(pat: str) -> str {
     if pat.is_empty() { return "(?:)" }
+    let needs_escape = for k in 0..pat.len() {
+        let kb = pat.byte(k)
+        if kb == '\\' || kb == '/' || kb == '\n' || kb == '\r' || kb == 0xE2 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_escape { return pat.clone() }
     let out = ""
     let i: u64 = 0
     while i < pat.len() {
@@ -9804,6 +9938,20 @@ priv struct JsRegExpMatch {
 }
 
 priv fn detect_fast_regexp_kind(pattern: str, opts: RegExpFlags) -> u8 {
+    if !opts.ignore_case && !opts.unicode && !opts.unicode_sets && !pattern.is_empty() {
+        let is_plain_literal = for i in 0..pattern.len() {
+            let b = pattern.byte(i)
+            if b == '\\' || b == '^' || b == '$' || b == '*' || b == '+' || b == '?'
+                || b == '.' || b == '(' || b == ')' || b == '[' || b == ']'
+                || b == '{' || b == '}' || b == '|'
+            {
+                break false
+            }
+        } else {
+            true
+        }
+        if is_plain_literal { return 6u8 }
+    }
     if opts.ignore_case || opts.multiline || opts.dot_all { return 0u8 }
     if pattern == "\\d" { return 1u8 }
     if opts.unicode || opts.unicode_sets {
@@ -9961,8 +10109,22 @@ priv fn in_u32_ranges(cp: u32, ranges: [(u32, u32)]) -> bool {
     false
 }
 
-priv fn match_fast_regexp(fast_kind: u8, input: str, start_byte: u64, sticky: bool) -> Option<JsRegExpMatch> {
+priv fn match_fast_regexp(fast_kind: u8, pattern: str, input: str, start_byte: u64, sticky: bool) -> Option<JsRegExpMatch> {
     let n = input.len()
+    if fast_kind == 6u8 {
+        let plen = pattern.len()
+        if start_byte + plen > n { return .None }
+        if sticky {
+            for j in 0..plen {
+                if input.byte(start_byte + j) != pattern.byte(j) { return .None }
+            }
+            return .Some(JsRegExpMatch { spans: [.Some((start_byte, start_byte + plen))], group_names: [""], distinct_names: [] })
+        }
+        if (try input.find_from(pattern, start_byte)).ok() is .Some(pos) {
+            return .Some(JsRegExpMatch { spans: [.Some((pos, pos + plen))], group_names: [""], distinct_names: [] })
+        }
+        return .None
+    }
     if fast_kind == 1u8 {
         if start_byte >= n { return .None }
         if sticky {
@@ -10783,7 +10945,7 @@ priv fn bt_match_at(pattern: str, opts: RegExpFlags, input: str, start_byte: u64
 
 priv fn regexp_match_at(re: RegExp, input: str, start_byte: u64, sticky: bool) -> Option<JsRegExpMatch> {
     if re.fast_kind != 0u8 {
-        return match_fast_regexp(re.fast_kind, input, start_byte, sticky)
+        return match_fast_regexp(re.fast_kind, re.pattern, input, start_byte, sticky)
     }
     if re.use_bt {
         return bt_match_at(re.pattern, re.options, input, start_byte, sticky)

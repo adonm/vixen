@@ -1775,6 +1775,40 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: vixen.dom.Arena, has_dom: bool) ->
         }
         let .Some(idx) = best_idx else {
             prune_cancelled_timers(mut vm)
+            if has_dom && !vm.test_rendered_fired {
+                let doc_el: Option<vixen.dom.NodeId> = for cid in dom.children_ids(vixen.dom.ROOT_NODE) {
+                    if dom.nodes[cid.index()].kind is .Element(_) { break .Some(cid) }
+                } else {
+                    .None
+                }
+                let has_reftest_wait = match doc_el {
+                    .Some(de) => {
+                        let cls = dom.get_element_attr(de, "class") ?? ""
+                        parse_class_tokens(cls).contains("reftest-wait")
+                    }
+                    .None => false
+                }
+                if has_reftest_wait {
+                    let has_listener = for l in vm.dom_listeners {
+                        if l.event_type == "TestRendered" { break true }
+                    } else {
+                        false
+                    }
+                    if has_listener {
+                        vm.test_rendered_fired = true
+                        let target = doc_el ?? vixen.dom.ROOT_NODE
+                        let ev_oid = make_event_object(mut vm, "TestRendered", true, false, false, false, .Undefined, true)
+                        let disp_res = try dom_dispatch_event(mut vm, target, [.Object(ev_oid)], mut dom, true)
+                        match move disp_res {
+                            .Ok(_) => {}
+                            .Err(.VmError(e)) => fail e
+                            .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
+                        }
+                        drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+                        continue
+                    }
+                }
+            }
             break
         }
         vm.instructions += 1
@@ -2775,6 +2809,213 @@ priv fn is_valid_unmatched_dir_selector(sel: str) -> bool {
     true
 }
 
+priv fn dom_selector_has_invalid_class_ident(sel: str) -> bool {
+    let n = sel.len()
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let bracket_depth: u32 = 0
+    let paren_depth: u32 = 0
+    while i < n {
+        let b = sel.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if in_sq {
+            if b == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if b == '"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if b == '\'' { in_sq = true; i += 1; continue }
+        if b == '"' { in_dq = true; i += 1; continue }
+        if b == '[' { bracket_depth += 1; i += 1; continue }
+        if b == ']' && bracket_depth > 0 { bracket_depth -= 1; i += 1; continue }
+        if b == '(' { paren_depth += 1; i += 1; continue }
+        if b == ')' && paren_depth > 0 { paren_depth -= 1; i += 1; continue }
+        if b == '.' && bracket_depth == 0 && paren_depth == 0 {
+            if i + 1 < n {
+                let b1 = sel.byte(i + 1)
+                if b1 >= '0' && b1 <= '9' { return true }
+                if b1 == '-' && i + 2 < n && sel.byte(i + 2) >= '0' && sel.byte(i + 2) <= '9' {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn dom_doc_url_fragment(vm: Vm, doc_oid: ObjId) -> Option<str> {
+    let url_s = match vm.heap.get_own_prop(doc_oid, "URL") {
+        .Some(.Str(sid)) => vm.heap.get_str(sid)
+        _ => if doc_oid == vm.document_obj {
+            vm.heap.get_prop(vm.location_obj, "href").to_display(vm.heap)
+        } else {
+            ""
+        }
+    }
+    if (try url_s.find("#")).ok() is .Some(pos) {
+        if pos + 1 < url_s.len() {
+            let fv: view str = url_s[(pos + 1)..]
+            let frag = fv.to_owned()
+            if !frag.is_empty() { return .Some(frag) }
+        }
+    }
+    .None
+}
+
+priv fn dom_is_strictly_empty_element(dom: vixen.dom.Arena, id: vixen.dom.NodeId) -> bool {
+    if id.index() >= dom.nodes.len() { return false }
+    let cur = dom.nodes[id.index()].first_child
+    while cur is .Some(child) {
+        match dom.nodes[child.index()].kind {
+            .Element(_) => return false
+            .Text(t) => {
+                if !t.is_empty() { return false }
+            }
+            .Document | .Comment(_) => {}
+        }
+        cur = dom.nodes[child.index()].next_sibling
+    }
+    true
+}
+
+priv fn is_valid_unmatched_pseudo_element_selector(dom: vixen.dom.Arena, sel: str) -> bool {
+    let t = sel.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if lower.starts_with("::slotted(") {
+        let rest_v: view str = t[10..]
+        let rest = rest_v.to_owned()
+        let inner = if rest.ends_with(")") {
+            let iv: view str = rest[0..(rest.len() - 1)]
+            iv.to_owned().trim()
+        } else {
+            rest.trim()
+        }
+        if inner.is_empty() { return false }
+        return vixen.style.query_selector_all(dom, vixen.dom.ROOT_NODE, inner).is_ok()
+    }
+    let suffixes: Vec<str> = [
+        "::first-letter", ":first-letter",
+        "::first-line", ":first-line",
+        "::before", ":before",
+        "::after", ":after",
+    ]
+    for suf in suffixes {
+        if lower.ends_with(suf) {
+            let pre_len = t.len() - suf.len()
+            if pre_len > 0 && t.byte(pre_len - 1) == ':' {
+                return false
+            }
+            if pre_len == 0 { return true }
+            let pv: view str = t[0..pre_len]
+            let prefix = pv.to_owned().trim()
+            if prefix.is_empty() { return true }
+            return vixen.style.query_selector_all(dom, vixen.dom.ROOT_NODE, prefix).is_ok()
+        }
+    }
+    false
+}
+
+priv fn dom_try_null_ns_query_selector_all(
+    mut vm: Vm,
+    dom: vixen.dom.Arena,
+    root: vixen.dom.NodeId,
+    trimmed: str,
+) -> Option<Vec<vixen.dom.NodeId>> fails { ExecError } {
+    if trimmed.contains(",") { return .None }
+    let pipe_pos: Option<u64> = for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '|' { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ppos) = pipe_pos else { return .None }
+    // Only handle empty namespace prefix: `|local` or `<anc> |local` (space before `|`, or start of selector).
+    if ppos > 0 {
+        let prev = trimmed.byte(ppos - 1)
+        if prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' && prev != 12 {
+            return .None
+        }
+    }
+    if ppos + 1 >= trimmed.len() { return .None }
+    let local_v: view str = trimmed[(ppos + 1)..]
+    let local = local_v.to_owned().trim()
+    if local.is_empty() { return .None }
+    if local != "*" {
+        let b0 = local.byte(0)
+        if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_' || b0 == '-' || b0 >= 128) {
+            return .None
+        }
+        for k in 1..local.len() {
+            let b = local.byte(k)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b >= 128) {
+                return .None
+            }
+        }
+    }
+    let pref_v: view str = trimmed[0..ppos]
+    let prefix = pref_v.to_owned().trim()
+    let anchors: Vec<vixen.dom.NodeId> = if prefix.is_empty() {
+        [root]
+    } else {
+        let matched = dom_style_query_selector_all(mut vm, dom, root, prefix)?
+        if root.index() < dom.nodes.len() && dom.nodes[root.index()].kind is .Element(_) {
+            if dom_style_matches(mut vm, dom, root, prefix)? {
+                let all_anc: Vec<vixen.dom.NodeId> = [root]
+                for m in matched { all_anc.push(m) }
+                all_anc
+            } else {
+                matched
+            }
+        } else {
+            matched
+        }
+    }
+    let root_doc = vm.sub_documents.lookup(root.raw) ?? dom_owner_doc_oid(vm, root)
+    let is_xml = dom_doc_is_xml(vm, root_doc)
+    let out: Vec<vixen.dom.NodeId> = []
+    let seen: Set<u32> = Set.new()
+    for anc in anchors {
+        let stack: Vec<vixen.dom.NodeId> = []
+        let kids = dom.children_ids(anc)
+        loop (k: u64 = kids.len()) {
+            if k == 0 { break }
+            let idx = k - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let cid = stack[last]
+            stack.truncate(last)
+            if dom.nodes[cid.index()].kind is .Element(el) {
+                if el.r#namespace == "\0null" {
+                    let tag_ok = local == "*" || el.tag == local || (!is_xml && vixen.cap.eq_ignore_ascii_case(el.tag, local))
+                    if tag_ok && !seen.contains(cid.raw) {
+                        let _ = seen.insert(cid.raw)
+                        out.push(cid)
+                    }
+                }
+            }
+            let sub = dom.children_ids(cid)
+            loop (k: u64 = sub.len()) {
+                if k == 0 { break }
+                let idx = k - 1
+                stack.push(sub[idx])
+                continue(idx)
+            }
+        }
+    }
+    .Some(out)
+}
+
 priv fn dom_style_query_selector_all(
     mut vm: Vm,
     dom: vixen.dom.Arena,
@@ -2782,21 +3023,69 @@ priv fn dom_style_query_selector_all(
     selector: str,
 ) -> Vec<vixen.dom.NodeId> fails { ExecError } {
     let clean = dom_preprocess_selector(selector)
+    if dom_selector_has_invalid_class_ident(clean) {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "invalid selector syntax: $selector"))
+    }
     let trimmed = clean.trim()
     // Selectors 4: :is() and :where() take a forgiving selector list; empty matches nothing.
     if trimmed == ":is()" || trimmed == ":where()" {
         return []
     }
+    if trimmed == ":target" {
+        let top = if dom_is_document_node(vm, dom, root) { root } else { dom_get_root_node(vm, dom, root, true) }
+        if !dom_is_document_node(vm, dom, top) { return [] }
+        let doc_oid = vm.sub_documents.lookup(top.raw) ?? vm.document_obj
+        let .Some(frag) = dom_doc_url_fragment(vm, doc_oid) else { return [] }
+        let out: Vec<vixen.dom.NodeId> = []
+        let stack: Vec<vixen.dom.NodeId> = []
+        let kids = dom.children_ids(root)
+        loop (k: u64 = kids.len()) {
+            if k == 0 { break }
+            let idx = k - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let cid = stack[last]
+            stack.truncate(last)
+            if dom.nodes[cid.index()].kind is .Element(_) {
+                if dom.get_element_attr(cid, "id") is .Some(idv) && idv == frag {
+                    out.push(cid)
+                }
+            }
+            let sub = dom.children_ids(cid)
+            loop (k: u64 = sub.len()) {
+                if k == 0 { break }
+                let idx = k - 1
+                stack.push(sub[idx])
+                continue(idx)
+            }
+        }
+        return out
+    }
+    if dom_try_null_ns_query_selector_all(mut vm, dom, root, trimmed)? is .Some(ns_list) {
+        return ns_list
+    }
     match vixen.style.query_selector_all(dom, root, clean) {
         .Ok(list) => {
-            // For DocumentFragment / ShadowRoot, `:scope` matches no element.
-            if dom_is_fragment_node(vm, dom, root) && trimmed == ":scope" {
+            // For DocumentFragment / ShadowRoot, `:scope` and `:root` match no element.
+            if dom_is_fragment_node(vm, dom, root) && (trimmed == ":scope" || trimmed == ":root") {
                 return []
+            }
+            if trimmed.ends_with(":empty") && !trimmed.contains(",") && !trimmed.contains(":not(") {
+                let filtered: Vec<vixen.dom.NodeId> = []
+                for cid in list {
+                    if dom_is_strictly_empty_element(dom, cid) {
+                        filtered.push(cid)
+                    }
+                }
+                return filtered
             }
             list
         }
         .Err(msg) => {
-            if is_valid_unmatched_dir_selector(clean) {
+            if is_valid_unmatched_dir_selector(clean) || is_valid_unmatched_pseudo_element_selector(dom, clean) {
                 return []
             }
             fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", msg))
@@ -2894,9 +3183,19 @@ priv fn dom_style_matches(
     selector: str,
 ) -> bool fails { ExecError } {
     let clean = dom_preprocess_selector(selector)
+    if dom_selector_has_invalid_class_ident(clean) {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "invalid selector syntax: $selector"))
+    }
     let trimmed = clean.trim()
     if trimmed == ":is()" || trimmed == ":where()" {
         return false
+    }
+    if trimmed == ":target" {
+        let root = dom_get_root_node(vm, dom, nid, true)
+        if !dom_is_document_node(vm, dom, root) { return false }
+        let doc_oid = vm.sub_documents.lookup(root.raw) ?? vm.document_obj
+        let .Some(frag) = dom_doc_url_fragment(vm, doc_oid) else { return false }
+        return dom.get_element_attr(nid, "id") == .Some(frag)
     }
     if trimmed == ":invalid" {
         return dom_element_is_invalid_for_selector(vm, dom, nid) == .Some(true)
@@ -2905,9 +3204,14 @@ priv fn dom_style_matches(
         return dom_element_is_invalid_for_selector(vm, dom, nid) == .Some(false)
     }
     match vixen.style.matches_selector(dom, nid, clean) {
-        .Ok(b) => b
+        .Ok(b) => {
+            if b && trimmed.ends_with(":empty") && !trimmed.contains(",") && !trimmed.contains(":not(") {
+                return dom_is_strictly_empty_element(dom, nid)
+            }
+            b
+        }
         .Err(msg) => {
-            if is_valid_unmatched_dir_selector(clean) {
+            if is_valid_unmatched_dir_selector(clean) || is_valid_unmatched_pseudo_element_selector(dom, clean) {
                 return false
             }
             fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", msg))
@@ -3560,9 +3864,31 @@ priv fn report_uncaught_event_error(
         return
     }
     vm.heap.set_prop(vm.global_obj, "\0reporting_error", .Bool(true))
+    let msg_str = format_uncaught(vm.heap, thrown)
+    let msg_sid = vm.heap.alloc_str(msg_str)
+    let empty_sid = vm.heap.alloc_str("")
     let ev_oid = make_event_object(mut vm, "error", false, true, false, false, .Undefined, true)
     vm.heap.set_prop(ev_oid, "error", thrown)
-    vm.heap.set_prop(ev_oid, "message", .Str(vm.heap.alloc_str(format_uncaught(vm.heap, thrown))))
+    vm.heap.set_prop(ev_oid, "message", .Str(msg_sid))
+    vm.heap.set_prop(ev_oid, "filename", .Str(empty_sid))
+    vm.heap.set_prop(ev_oid, "lineno", .Number(0.0))
+    vm.heap.set_prop(ev_oid, "colno", .Number(0.0))
+
+    let onerr_v = vm.heap.env_get(vm.global_env, "onerror") ?? (vm.heap.get_own_prop(vm.global_obj, "onerror") ?? .Null)
+    if onerr_v is .Function(_) || is_callable_proxy(vm, onerr_v) {
+        let onerr_res = try invoke_value(
+            mut vm,
+            onerr_v,
+            .Object(vm.global_obj),
+            [.Str(msg_sid), .Str(empty_sid), .Number(0.0), .Number(0.0), thrown],
+            mut dom,
+            has_dom,
+        )
+        if onerr_res is .Ok(rv) && rv is .Bool(true) {
+            vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool(true))
+        }
+    }
+
     let dispatched = try {
         let _ = obj_dispatch_event(mut vm, vm.global_obj, [.Object(ev_oid)], mut dom, has_dom)?
         true
@@ -4705,6 +5031,8 @@ priv const NAT_EL_GET_BOUNDING_CLIENT_RECT: u32 = 1146
 priv const NAT_CSS_STYLESHEET_CTOR: u32 = 1150
 priv const NAT_CSS_STYLESHEET_REPLACE_SYNC: u32 = 1151
 priv const NAT_CSS_STYLESHEET_REPLACE: u32 = 1152
+priv const NAT_CSS_STYLESHEET_INSERT_RULE: u32 = 1153
+priv const NAT_CSS_STYLESHEET_DELETE_RULE: u32 = 1154
 priv const NAT_SHADOW_REALM_CTOR: u32 = 1160
 priv const NAT_SHADOW_REALM_EVALUATE: u32 = 1161
 priv const NAT_SHADOW_REALM_IMPORT_VALUE: u32 = 1162
@@ -5208,15 +5536,29 @@ priv fn is_valid_dom_attr_name(name: str) -> bool {
 priv fn is_valid_dom_element_name(name: str) -> bool {
     if name.is_empty() { return false }
     let first = name.byte(0)
-    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_' || first == ':' || first >= 128
-    if !first_ok { return false }
-    for i in 1..name.len() {
-        let b = name.byte(i)
-        if b == 0 || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == '/' || b == '>' || b == '<' || b == '=' {
-            return false
+    let is_ascii_alpha = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+    if is_ascii_alpha {
+        for i in 1..name.len() {
+            let b = name.byte(i)
+            if b == 0 || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == '/' || b == '>' {
+                return false
+            }
         }
+        return true
     }
-    true
+    if first == '_' || first == ':' || first >= 128 {
+        for i in 1..name.len() {
+            let b = name.byte(i)
+            let ok = (b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '_' || b == ':' || b == '-' || b == '.'
+                || b >= 128
+            if !ok { return false }
+        }
+        return true
+    }
+    false
 }
 
 priv fn validate_and_extract_qname(
@@ -5311,44 +5653,48 @@ priv fn hc_eval_elements(vm: Vm, dom: vixen.dom.Arena, hc_id: u64) -> Vec<vixen.
         }
         .TagName => {
             let root_doc = vm.sub_documents.lookup(hc.root.raw) ?? dom_owner_doc_oid(vm, hc.root)
-            if dom_doc_is_xml(vm, root_doc) {
-                let out: Vec<vixen.dom.NodeId> = []
-                let match_all = hc.filter == "*"
-                let stack: Vec<vixen.dom.NodeId> = []
-                let kids = dom.children_ids(hc.root)
-                loop (k: u64 = kids.len()) {
+            let is_html_doc = !dom_doc_is_xml(vm, root_doc)
+            let match_all = hc.filter == "*"
+            let filter_lower = if is_html_doc && !match_all { std.text.ascii_lower_str(hc.filter) } else { "" }
+            let out: Vec<vixen.dom.NodeId> = []
+            let stack: Vec<vixen.dom.NodeId> = []
+            let kids = dom.children_ids(hc.root)
+            loop (k: u64 = kids.len()) {
+                if k == 0 { break }
+                let idx = k - 1
+                stack.push(kids[idx])
+                continue(idx)
+            }
+            while !stack.is_empty() {
+                let last = stack.len() - 1
+                let cid = stack[last]
+                stack.truncate(last)
+                if dom.nodes[cid.index()].kind is .Element(el) {
+                    if match_all {
+                        out.push(cid)
+                    } else {
+                        let qn = match vm.node_el_prefix.lookup(cid.raw) {
+                            .Some(p) => "$p:${el.tag}"
+                            .None => el.tag.clone()
+                        }
+                        let is_html_el = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                        let matched = if is_html_doc && is_html_el {
+                            qn == filter_lower
+                        } else {
+                            qn == hc.filter
+                        }
+                        if matched { out.push(cid) }
+                    }
+                }
+                let sub = dom.children_ids(cid)
+                loop (k: u64 = sub.len()) {
                     if k == 0 { break }
                     let idx = k - 1
-                    stack.push(kids[idx])
+                    stack.push(sub[idx])
                     continue(idx)
                 }
-                while !stack.is_empty() {
-                    let last = stack.len() - 1
-                    let cid = stack[last]
-                    stack.truncate(last)
-                    if dom.nodes[cid.index()].kind is .Element(el) {
-                        if match_all {
-                            out.push(cid)
-                        } else {
-                            let qn = match vm.node_el_prefix.lookup(cid.raw) {
-                                .Some(p) => "$p:${el.tag}"
-                                .None => el.tag.clone()
-                            }
-                            if qn == hc.filter { out.push(cid) }
-                        }
-                    }
-                    let sub = dom.children_ids(cid)
-                    loop (k: u64 = sub.len()) {
-                        if k == 0 { break }
-                        let idx = k - 1
-                        stack.push(sub[idx])
-                        continue(idx)
-                    }
-                }
-                out
-            } else {
-                dom.get_elements_by_tag_name(hc.root, hc.filter)
             }
+            out
         }
         .ClassName => dom.get_elements_by_class_name(hc.root, hc.filter)
         .TagNameNS => {
@@ -5873,7 +6219,13 @@ priv fn dom_get_or_create_iframe_ctx(
     vm.heap.set_prop(win_oid, "top", .Object(vm.global_obj))
     if vm.heap.env_get(vm.global_env, "Element") is .Some(v) { vm.heap.set_prop(win_oid, "Element", v) }
     if vm.heap.env_get(vm.global_env, "Node") is .Some(v) { vm.heap.set_prop(win_oid, "Node", v) }
+    if vm.heap.env_get(vm.global_env, "NodeList") is .Some(v) { vm.heap.set_prop(win_oid, "NodeList", v) }
+    if vm.heap.env_get(vm.global_env, "HTMLCollection") is .Some(v) { vm.heap.set_prop(win_oid, "HTMLCollection", v) }
+    if vm.heap.env_get(vm.global_env, "Document") is .Some(v) { vm.heap.set_prop(win_oid, "Document", v) }
+    if vm.heap.env_get(vm.global_env, "DocumentFragment") is .Some(v) { vm.heap.set_prop(win_oid, "DocumentFragment", v) }
     if vm.heap.env_get(vm.global_env, "DOMException") is .Some(v) { vm.heap.set_prop(win_oid, "DOMException", v) }
+    if vm.heap.env_get(vm.global_env, "Event") is .Some(v) { vm.heap.set_prop(win_oid, "Event", v) }
+    if vm.heap.env_get(vm.global_env, "CustomEvent") is .Some(v) { vm.heap.set_prop(win_oid, "CustomEvent", v) }
     vm.heap.set_prop(doc_oid, "\0default_view", .Object(win_oid))
     vm.heap.set_prop_meta(doc_oid, "\0default_view", PropMeta { writable: false, enumerable: false, configurable: false })
 
@@ -9998,6 +10350,7 @@ priv fn call_phase12_native(
         let text = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
         let tsid = vm.heap.alloc_str(text)
         vm.heap.set_prop(soid, "\0css_text", .Str(tsid))
+        css_stylesheet_sync_rules_from_text(mut vm, soid, text)
         if has_dom {
             resync_all_adopted_sheets(mut vm, mut dom)
         }
@@ -10007,6 +10360,96 @@ priv fn call_phase12_native(
             fulfill_promise(mut vm, pid, .Object(soid))
             return .Some(.Promise(pid))
         }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_CSS_STYLESHEET_INSERT_RULE {
+        let .Object(soid) = receiver else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on CSSStyleSheet"))
+        }
+        if !(vm.heap.get_own_prop(soid, "\0is_css_stylesheet") ?? .Bool(false)).is_truthy(vm.heap) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on CSSStyleSheet"))
+        }
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
+        }
+        let rule_txt = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
+            .Some(.Array(aid)) => aid
+            _ => {
+                let fresh = vm.heap.alloc_array()
+                vm.heap.set_prop(soid, "cssRules", .Array(fresh))
+                fresh
+            }
+        }
+        let cur_len = vm.heap.array_len(rules_aid)
+        let idx_u: u64 = if args.len() < 2 || args[1] is .Undefined {
+            0
+        } else {
+            let n = to_number_vm(mut vm, args[1], mut dom, has_dom)?
+            if !std.f64.is_finite(n) || n < 0.0 {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided is out of range."))
+            }
+            let iu = std.f64.trunc(n).to_u64()
+            if iu > cur_len {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided ($iu) is larger than the maximum index ($cur_len)."))
+            }
+            iu
+        }
+        let rule_obj = vm.heap.alloc_object()
+        let rsid = vm.heap.alloc_str(rule_txt)
+        vm.heap.set_prop(rule_obj, "cssText", .Str(rsid))
+        vm.heap.set_prop(rule_obj, "parentStyleSheet", .Object(soid))
+        let aidx = rules_aid.raw.to_u64()
+        if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+            let next: Vec<Value> = Vec.with_capacity(cur_len + 1)
+            for i in 0..idx_u { next.push(vm.heap.arrays[aidx].items[i]) }
+            next.push(.Object(rule_obj))
+            for i in idx_u..cur_len { next.push(vm.heap.arrays[aidx].items[i]) }
+            vm.heap.arrays[aidx].items = move next
+        }
+        css_stylesheet_sync_text_from_rules(mut vm, soid, rules_aid)
+        if has_dom {
+            resync_all_adopted_sheets(mut vm, mut dom)
+        }
+        vm.dom_mutation_epoch += 1
+        return .Some(.Number(idx_u.to_f64()))
+    }
+    if native_id == NAT_CSS_STYLESHEET_DELETE_RULE {
+        let .Object(soid) = receiver else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on CSSStyleSheet"))
+        }
+        if !(vm.heap.get_own_prop(soid, "\0is_css_stylesheet") ?? .Bool(false)).is_truthy(vm.heap) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on CSSStyleSheet"))
+        }
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
+        }
+        let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
+            .Some(.Array(aid)) => aid
+            _ => {
+                let fresh = vm.heap.alloc_array()
+                vm.heap.set_prop(soid, "cssRules", .Array(fresh))
+                fresh
+            }
+        }
+        let cur_len = vm.heap.array_len(rules_aid)
+        let n = to_number_vm(mut vm, args[0], mut dom, has_dom)?
+        if !std.f64.is_finite(n) || n < 0.0 {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided is out of range."))
+        }
+        let idx_u = std.f64.trunc(n).to_u64()
+        if idx_u >= cur_len {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided ($idx_u) is larger than the maximum index."))
+        }
+        let aidx = rules_aid.raw.to_u64()
+        if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+            let _ = vm.heap.arrays[aidx].items.try_remove(idx_u)
+        }
+        css_stylesheet_sync_text_from_rules(mut vm, soid, rules_aid)
+        if has_dom {
+            resync_all_adopted_sheets(mut vm, mut dom)
+        }
+        vm.dom_mutation_epoch += 1
         return .Some(.Undefined)
     }
     if native_id == NAT_SHADOW_REALM_CTOR {
@@ -10371,6 +10814,71 @@ priv fn sync_adopted_style_nodes(
         }
     }
     vm.adopted_style_nodes.insert(container_nid.raw, move created)
+}
+
+priv fn css_stylesheet_sync_text_from_rules(mut vm: Vm, soid: ObjId, rules_aid: ArrId) {
+    let len = vm.heap.array_len(rules_aid)
+    let parts: Vec<str> = Vec.with_capacity(len)
+    for i in 0..len {
+        if vm.heap.array_get(rules_aid, i) is .Object(roid) {
+            if vm.heap.get_own_prop(roid, "cssText") is .Some(.Str(sid)) {
+                parts.push(vm.heap.get_str(sid))
+            }
+        }
+    }
+    let joined = std.text.join(parts, "\n")
+    let tsid = vm.heap.alloc_str(joined)
+    vm.heap.set_prop(soid, "\0css_text", .Str(tsid))
+}
+
+priv fn css_stylesheet_sync_rules_from_text(mut vm: Vm, soid: ObjId, text: str) {
+    let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
+        .Some(.Array(aid)) => aid
+        _ => {
+            let fresh = vm.heap.alloc_array()
+            vm.heap.set_prop(soid, "cssRules", .Array(fresh))
+            fresh
+        }
+    }
+    let aidx = rules_aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return }
+    vm.heap.arrays[aidx].items.clear()
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    let rule_obj = vm.heap.alloc_object()
+    let rsid = vm.heap.alloc_str(trimmed)
+    vm.heap.set_prop(rule_obj, "cssText", .Str(rsid))
+    vm.heap.set_prop(rule_obj, "parentStyleSheet", .Object(soid))
+    let _ = vm.heap.array_push(rules_aid, .Object(rule_obj))
+}
+
+priv fn maybe_resync_adopted_array(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    aid: ArrId,
+    has_dom: bool,
+) {
+    if !has_dom || (vm.doc_adopted_sheets.is_empty() && vm.shadow_adopted_sheets.is_empty()) {
+        return
+    }
+    let doc_hits: Vec<u32> = []
+    vm.doc_adopted_sheets.for_each { k, a => {
+        if a == aid { doc_hits.push(k) }
+    } }
+    for doc_raw in doc_hits {
+        if is_js_document_obj(vm, ObjId { raw: doc_raw }) is .Some(doc_nid) {
+            sync_adopted_style_nodes(mut vm, mut dom, doc_nid, aid)
+            vm.dom_mutation_epoch += 1
+        }
+    }
+    let sr_hits: Vec<u32> = []
+    vm.shadow_adopted_sheets.for_each { k, a => {
+        if a == aid { sr_hits.push(k) }
+    } }
+    for sr_raw in sr_hits {
+        sync_adopted_style_nodes(mut vm, mut dom, vixen.dom.NodeId { raw: sr_raw }, aid)
+        vm.dom_mutation_epoch += 1
+    }
 }
 
 priv fn resync_all_adopted_sheets(mut vm: Vm, mut dom: vixen.dom.Arena) {

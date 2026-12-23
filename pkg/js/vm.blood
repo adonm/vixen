@@ -273,6 +273,7 @@ pub struct Vm {
     priv dom_mutation_epoch: u64 = 0
     priv canvas_mutation_epoch: u64 = 0
     priv now_ms: u64 = 0
+    priv test_rendered_fired: bool = false
     priv dom_listeners: Vec<DomListener> = []
     priv async_frames: Vec<AsyncFrame> = []
     priv spread_buf: Vec<Vec<Value>> = []
@@ -3920,6 +3921,7 @@ priv fn eval_in_op(
                     || key == "childNodes" || key == "children" || key == "firstElementChild"
                     || key == "lastElementChild" || key == "childElementCount"
                     || key == "previousSibling" || key == "nextSibling"
+                    || key == "adoptedStyleSheets"
                 {
                     return true
                 }
@@ -3928,6 +3930,14 @@ priv fn eval_in_op(
             let steps: u32 = 0
             while cur is .Some(cid) && steps < 64 {
                 if vm.heap.has_prop(cid, key) { return true }
+                if has_dom && vm.heap.get_own_prop(cid, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let hc_id = hc_n.to_u64()
+                    if key == "length" { return true }
+                    if to_array_index(lhs, vm.heap) is .Some(i) {
+                        if i < hc_eval_elements(vm, dom, hc_id).len() { return true }
+                    }
+                    if hc_named_item(vm, dom, hc_id, key).is_some() { return true }
+                }
                 if vm.heap.objects[cid.raw.to_u64()].proto_proxy is .Some(ppid) {
                     return proxy_has_prop(mut vm, ppid, key, mut dom, has_dom)?
                 }
@@ -6662,6 +6672,11 @@ priv fn get_member(
         }
         .DomNode(nid) => {
             if !has_dom || nid.index() >= dom.nodes.len() { return .Undefined }
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                if vm.heap.has_prop(ep, prop) {
+                    return lookup_object_prop_with_accessors(mut vm, ep, obj, prop, mut dom, has_dom)?
+                }
+            }
             let nt = dom_node_type(vm, dom, nid)
             if prop == "nodeType" { return .Number(nt.to_f64()) }
             if prop == "ownerDocument" {
@@ -7251,6 +7266,11 @@ priv fn set_member(
                     }
                 }
             }
+            if prop == "document" && vm.realm_envs.contains(id.raw) {
+                if val is .Object(doc_oid) && is_js_document_obj(vm, doc_oid).is_some() {
+                    vm.heap.set_prop(doc_oid, "\0default_view", .Object(id))
+                }
+            }
             set_object_prop_with_accessors(mut vm, id, obj, prop, val, mut dom, has_dom)?
         }
         .Array(aid) => {
@@ -7266,6 +7286,7 @@ priv fn set_member(
                     fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid array length"))
                 }
                 vm.heap.array_set_len(aid, n.to_u64())
+                maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
                 true
             } else if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx_u) {
                 let aidx = aid.raw.to_u64()
@@ -7286,6 +7307,7 @@ priv fn set_member(
                     }
                 }
                 vm.heap.array_set(aid, idx_u, val)
+                maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
                 true
             } else {
                 let aidx = aid.raw.to_u64()
@@ -7774,17 +7796,22 @@ priv fn call_array_method(
         for a in args {
             let _ = vm.heap.array_push(aid, a)
         }
+        maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
         return .Number(vm.heap.array_len(aid).to_f64())
     }
     if method == "pop" {
-        return vm.heap.array_pop(aid)
+        let popped = vm.heap.array_pop(aid)
+        maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
+        return popped
     }
     if method == "shift" {
         let idx = aid.raw.to_u64()
         if idx >= vm.heap.arrays.len() || !vm.heap.arrays[idx].alive || vm.heap.arrays[idx].items.is_empty() {
             return .Undefined
         }
-        return vm.heap.arrays[idx].items.try_remove(0) ?? .Undefined
+        let shifted = vm.heap.arrays[idx].items.try_remove(0) ?? .Undefined
+        maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
+        return shifted
     }
     if method == "unshift" {
         let idx = aid.raw.to_u64()
@@ -7794,6 +7821,7 @@ priv fn call_array_method(
             for item in vm.heap.arrays[idx].items { next.push(item) }
             vm.heap.arrays[idx].items = move next
         }
+        maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
         return .Number(vm.heap.array_len(aid).to_f64())
     }
     if method == "join" {
@@ -7854,6 +7882,7 @@ priv fn call_array_method(
         if idx < vm.heap.arrays.len() && vm.heap.arrays[idx].alive {
             vm.heap.arrays[idx].items.reverse()
         }
+        maybe_resync_adopted_array(mut vm, mut dom, aid, has_dom)
         return .Array(aid)
     }
     if method == "sort" {
@@ -10402,6 +10431,8 @@ priv fn init_sprint2_protos(
     set_to_string_tag(mut heap, css_stylesheet_proto, sym_to_string_tag, "CSSStyleSheet")
     bind_builtin_method(mut heap, css_stylesheet_proto, "replaceSync", NAT_CSS_STYLESHEET_REPLACE_SYNC, 1)
     bind_builtin_method(mut heap, css_stylesheet_proto, "replace", NAT_CSS_STYLESHEET_REPLACE, 1)
+    bind_builtin_method(mut heap, css_stylesheet_proto, "insertRule", NAT_CSS_STYLESHEET_INSERT_RULE, 1)
+    bind_builtin_method(mut heap, css_stylesheet_proto, "deleteRule", NAT_CSS_STYLESHEET_DELETE_RULE, 1)
     let css_sheet_ctor = bind_native_global_meta(mut heap, global_env, "CSSStyleSheet", NAT_CSS_STYLESHEET_CTOR, 0, true)
     let css_sheet_props = heap.ensure_fn_props(css_sheet_ctor)
     heap.set_prop(css_sheet_props, "prototype", .Object(css_stylesheet_proto))
