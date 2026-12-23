@@ -169,6 +169,9 @@ priv fn object_proto_to_string(
         .WeakMap(_) => "[object WeakMap]"
         .WeakSet(_) => "[object WeakSet]"
         .Generator(_) => "[object Generator]"
+        .BigInt(_) => "[object BigInt]"
+        .Proxy(_) => "[object Object]"
+        .Uninitialized => "[object Undefined]"
         .DomClassList(_) => "[object DOMTokenList]"
         .DomStyle(_) => "[object CSSStyleDeclaration]"
         .DomNode(nid) => {
@@ -192,6 +195,18 @@ priv fn object_proto_to_string(
             let tag_key = "\0sym:${vm.sym_to_string_tag.raw}"
             if vm.heap.get_prop(oid, tag_key) is .Str(tsid) {
                 return "[object ${vm.heap.get_str(tsid)}]"
+            }
+            if vm.heap.has_prop(oid, "\0is_arguments") { return "[object Arguments]" }
+            if vm.heap.has_prop(oid, "\0date_ms") { return "[object Date]" }
+            if vm.heap.get_own_prop(oid, "\0prim") is .Some(pv) {
+                return match pv {
+                    .Number(_) => "[object Number]"
+                    .Str(_) => "[object String]"
+                    .Bool(_) => "[object Boolean]"
+                    .Symbol(_) => "[object Symbol]"
+                    .BigInt(_) => "[object BigInt]"
+                    _ => "[object Object]"
+                }
             }
             "[object Object]"
         }
@@ -262,7 +277,7 @@ priv fn set_object_prop_with_accessors(
     val: Value,
     mut dom: vixen.dom.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> bool needs { Fetch } fails { ExecError } {
     // Walk prototype chain to find inherited or own setter / non-writable property.
     let cur: Option<ObjId> = .Some(oid)
     let steps: u32 = 0
@@ -273,11 +288,12 @@ priv fn set_object_prop_with_accessors(
             if meta.is_accessor {
                 if meta.setter is .Some(sfn) {
                     let _ = invoke_value(mut vm, sfn, receiver, [val], mut dom, has_dom)?
+                    return true
                 }
-                return
+                return false
             }
             if !meta.writable {
-                return
+                return false
             }
             break
         }
@@ -287,7 +303,12 @@ priv fn set_object_prop_with_accessors(
         cur = vm.heap.objects[idx].proto
         steps += 1
     }
+    let oidx = oid.raw.to_u64()
+    if !vm.heap.has_prop(oid, key) && oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
+        return false
+    }
     vm.heap.set_prop(oid, key, val)
+    true
 }
 
 priv fn delete_prop_on_value(mut vm: Vm, obj: Value, key: str) -> bool {
@@ -309,27 +330,25 @@ priv fn delete_prop_on_value(mut vm: Vm, obj: Value, key: str) -> bool {
         }
         .Array(aid) => {
             if key == "length" { return false }
-            if to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(idx) {
-                if idx < vm.heap.array_len(aid) {
-                    vm.heap.array_set(aid, idx, .Undefined)
-                }
-                return true
-            }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) {
+                if vm.heap.get_prop_meta(ep, key) is .Some(meta) && !meta.configurable {
+                    return false
+                }
                 let _ = vm.heap.delete_prop(ep, key)
+            }
+            if to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(idx) {
+                vm.heap.array_delete_index(aid, idx)
+                return true
             }
             true
         }
         .Function(fid) => {
-            if key == "prototype" { return false }
-            let fidx = fid.raw.to_u64()
-            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(pid) {
-                if vm.heap.get_prop_meta(pid, key) is .Some(meta) && !meta.configurable {
-                    return false
-                }
-                let _ = vm.heap.delete_prop(pid, key)
+            let pid = vm.heap.ensure_fn_props(fid)
+            if vm.heap.get_prop_meta(pid, key) is .Some(meta) && !meta.configurable {
+                return false
             }
+            let _ = vm.heap.delete_prop(pid, key)
             true
         }
         _ => true
@@ -370,6 +389,9 @@ priv fn object_define_property(
 
     let existed = vm.heap.has_prop(target_oid, key)
     let prev_meta = vm.heap.get_prop_meta(target_oid, key)
+    if !existed && !vm.heap.objects[target_oid.raw.to_u64()].extensible {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot define property $key, object is not extensible"))
+    }
     if existed {
         if prev_meta is .Some(pm) && !pm.configurable {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
@@ -481,11 +503,18 @@ priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value {
             for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
             .Array(vm.heap.alloc_array_with(move items))
         }
+        .Function(fid) => {
+            let pid = vm.heap.ensure_fn_props(fid)
+            let keys = vm.heap.object_own_prop_names(pid)
+            let items: Vec<Value> = Vec.with_capacity(keys.len())
+            for k in keys { items.push(.Str(vm.heap.alloc_str(k))) }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
         _ => .Array(vm.heap.alloc_array())
     }
 }
 
-priv fn object_has_own(vm: Vm, target: Value, key_val: Value) -> bool {
+priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
     let key = value_to_prop_key(key_val, vm.heap)
     match target {
         .Object(oid) => {
@@ -497,7 +526,7 @@ priv fn object_has_own(vm: Vm, target: Value, key_val: Value) -> bool {
         .Array(aid) => {
             if key == "length" { return true }
             if to_array_index(key_val, vm.heap) is .Some(idx) {
-                return idx < vm.heap.array_len(aid)
+                return vm.heap.array_has_index(aid, idx)
             }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) {
@@ -512,12 +541,18 @@ priv fn object_has_own(vm: Vm, target: Value, key_val: Value) -> bool {
             false
         }
         .Function(fid) => {
-            if key == "name" || key == "length" { return true }
-            let fidx = fid.raw.to_u64()
-            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(pid) {
-                return vm.heap.has_prop(pid, key)
+            let pid = vm.heap.ensure_fn_props(fid)
+            let idx = fid.raw.to_u64()
+            if key == "prototype"
+                && idx < vm.heap.functions.len()
+                && vm.heap.functions[idx].native_id == 0
+                && !vm.heap.functions[idx].is_arrow
+                && !vm.heap.functions[idx].is_async
+                && !vm.heap.has_prop(pid, "prototype")
+            {
+                let _ = vm.heap.ensure_fn_prototype(fid)
             }
-            false
+            vm.heap.has_prop(pid, key)
         }
         _ => false
     }
@@ -537,7 +572,8 @@ priv fn object_from_entries(
     for entry in items {
         let k = get_index(mut vm, entry, .Number(0.0), mut dom, has_dom)?
         let v = get_index(mut vm, entry, .Number(1.0), mut dom, has_dom)?
-        vm.heap.set_prop(out_oid, value_to_prop_key(k, vm.heap), v)
+        let pk = to_prop_key_vm(mut vm, k, mut dom, has_dom)?
+        vm.heap.set_prop(out_oid, pk, v)
     }
     .Object(out_oid)
 }
@@ -546,10 +582,16 @@ priv fn object_from_entries(
 // String.fromCharCode & String.fromCodePoint
 // =========================================================================
 
-priv fn string_from_char_code(mut vm: Vm, args: Vec<Value>) -> Value {
+priv fn string_from_char_code(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
     let units: Vec<u32> = Vec.with_capacity(args.len())
     for a in args {
-        units.push(js_to_uint32(a.to_number(vm.heap)) & 0xFFFFu32)
+        let n = to_number_vm(mut vm, a, mut dom, has_dom)?
+        units.push(js_to_uint32(n) & 0xFFFFu32)
     }
     let out = ""
     let i: u64 = 0
@@ -1337,8 +1379,8 @@ priv fn structured_clone_val(
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "structuredClone exceeded max depth"))
     }
     match val {
-        .Undefined | .Null | .Bool(_) | .Number(_) | .Str(_) => val
-        .Function(_) | .Symbol(_) | .Promise(_) | .WeakMap(_) | .WeakSet(_) | .Generator(_) => {
+        .Undefined | .Null | .Bool(_) | .Number(_) | .Str(_) | .BigInt(_) => val
+        .Function(_) | .Symbol(_) | .Promise(_) | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .Proxy(_) | .Uninitialized => {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "DataCloneError", "Value could not be cloned"))
         }
         .DomNode(_) | .DomClassList(_) | .DomStyle(_) => {
@@ -1747,14 +1789,18 @@ priv fn call_ext_native(
     has_dom: bool,
 ) -> Option<Value> needs { Fetch } fails { ExecError } {
     if native_id == NAT_OBJECT_DEFINE_PROPERTY {
-        return .Some(object_define_property(mut vm, args)?)
+        return .Some(object_define_property_full(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_OBJECT_GET_OWN_PROP_NAMES {
         return .Some(object_get_own_property_names(mut vm, args))
     }
     if native_id == NAT_OBJECT_HAS_OWN {
-        if args.len() < 2 { return .Some(.Bool(false)) }
-        return .Some(.Bool(object_has_own(vm, args[0], args[1])))
+        let target = if args.is_empty() { Value.Undefined } else { args[0] }
+        require_object_coercible(mut vm, target, "Object.hasOwn")?
+        let kv = if args.len() < 2 { Value.Undefined } else { args[1] }
+        let k = to_prop_key_vm(mut vm, kv, mut dom, has_dom)?
+        let k_val = prop_key_to_value(mut vm.heap, k)
+        return .Some(.Bool(object_has_own(mut vm, target, k_val)))
     }
     if native_id == NAT_OBJECT_FROM_ENTRIES {
         return .Some(object_from_entries(mut vm, args, mut dom, has_dom)?)
@@ -1769,11 +1815,14 @@ priv fn call_ext_native(
         return .Some(.Str(vm.heap.alloc_str(tag)))
     }
     if native_id == NAT_OBJECT_PROTO_HAS_OWN {
+        require_object_coercible(mut vm, receiver, "Object.prototype.hasOwnProperty")?
         let key = if args.is_empty() { Value.Undefined } else { args[0] }
-        return .Some(.Bool(object_has_own(vm, receiver, key)))
+        let k = to_prop_key_vm(mut vm, key, mut dom, has_dom)?
+        let k_val = prop_key_to_value(mut vm.heap, k)
+        return .Some(.Bool(object_has_own(mut vm, receiver, k_val)))
     }
     if native_id == NAT_STRING_FROM_CHAR_CODE {
-        return .Some(string_from_char_code(mut vm, args))
+        return .Some(string_from_char_code(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_STRING_FROM_CODE_POINT {
         return .Some(string_from_code_point(mut vm, args)?)

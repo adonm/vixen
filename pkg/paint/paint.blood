@@ -149,6 +149,74 @@ priv fn is_svg_tag(tag: str) -> bool {
     (b0 == 's' || b0 == 'S') && (b1 == 'v' || b1 == 'V') && (b2 == 'g' || b2 == 'G')
 }
 
+/// Parse a CSS color string for Canvas2D / paint primitives, returning `fallback` on invalid input.
+pub fn parse_paint_color(raw: str, fallback: vixen.style.Rgba) -> vixen.style.Rgba {
+    vixen.style.parse_color(raw) ?? fallback
+}
+
+priv fn emit_box_shadow(
+    rect: vixen.layout.Rect,
+    st: vixen.style.ComputedStyle,
+    radius: f32,
+    mut ops: Vec<Op>,
+) {
+    let .Some(sc) = st.shadow_color else { return }
+    if sc.a == 0 { return }
+    let rw = nonneg_f32(rect.width)
+    let rh = nonneg_f32(rect.height)
+    if rw <= 0.0 || rh <= 0.0 { return }
+
+    let blur = nonneg_f32(st.shadow_blur)
+    let spread = blur * 0.5
+    let scaled_a = if blur > 0.0 {
+        (sc.a.to_u64() * 55) / 100
+    } else {
+        (sc.a.to_u64() * 75) / 100
+    }
+    let alpha_u8: u8 = if scaled_a == 0 { 1 } else { std.num.min(scaled_a, 255).to_u8() }
+    let shadow_color = vixen.style.Rgba { r: sc.r, g: sc.g, b: sc.b, a: alpha_u8 }
+    let shadow_rect = vixen.layout.Rect {
+        x: rect.x - spread
+        y: rect.y + st.shadow_dy
+        width: rw + spread * 2.0
+        height: rh + spread
+    }
+    ops.push(.FillRect {
+        rect: shadow_rect
+        color: shadow_color
+        radius: radius + spread * 0.5
+    })
+}
+
+priv fn emit_strike_through(
+    text_rect: vixen.layout.Rect,
+    color: vixen.style.Rgba,
+    font_size: f32,
+    mut ops: Vec<Op>,
+) {
+    let w = nonneg_f32(text_rect.width)
+    if w <= 0.0 { return }
+    let h = nonneg_f32(text_rect.height)
+    let fs = nonneg_f32(font_size)
+    let band = if h > 0.0 && fs > 0.0 {
+        f32_min(h, fs)
+    } else if h > 0.0 {
+        h
+    } else {
+        fs
+    }
+    ops.push(.FillRect {
+        rect: vixen.layout.Rect {
+            x: text_rect.x
+            y: text_rect.y + band * 0.5
+            width: w
+            height: 1.0
+        }
+        color
+        radius: 0.0
+    })
+}
+
 priv fn has_any_border(st: vixen.style.ComputedStyle) -> bool {
     st.border_width > 0.0
         || st.border_top_width > 0.0
@@ -295,6 +363,7 @@ priv fn emit_stacking_children(
     children: Vec<vixen.layout.BlockId>,
     in_flex_or_grid: bool,
     palette: vixen.style.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
     mut ops: Vec<Op>,
     mut svg_count: u64,
     mut image_count: u64,
@@ -306,19 +375,19 @@ priv fn emit_stacking_children(
 
     neg.sort_by { a, b => compare_layer_entries(a, b) }
     for entry in neg {
-        emit_block(doc, entry.bid, true, palette, mut ops, mut svg_count, mut image_count)
+        emit_block(doc, entry.bid, true, palette, canvas_cmds, mut ops, mut svg_count, mut image_count)
     }
 
     for cid in children {
         let idx = cid.index()
         if idx >= doc.blocks.len() { continue }
         if is_positioned_block(doc.blocks[idx].style, in_flex_or_grid) { continue }
-        emit_block(doc, cid, false, palette, mut ops, mut svg_count, mut image_count)
+        emit_block(doc, cid, false, palette, canvas_cmds, mut ops, mut svg_count, mut image_count)
     }
 
     pos.sort_by { a, b => compare_layer_entries(a, b) }
     for entry in pos {
-        emit_block(doc, entry.bid, true, palette, mut ops, mut svg_count, mut image_count)
+        emit_block(doc, entry.bid, true, palette, canvas_cmds, mut ops, mut svg_count, mut image_count)
     }
 }
 
@@ -365,19 +434,23 @@ priv fn emit_paragraph_text(
                 .Right => content_x + nonneg_f32(max_w - line.width)
             }
             let lstyle = resolve_line_style(st, node.tag, runs, s, e)
+            let line_rect = vixen.layout.Rect {
+                x: line_x
+                y: line.y
+                width: nonneg_f32(line.width)
+                height: nonneg_f32(line.height)
+            }
             ops.push(.Text {
-                rect: vixen.layout.Rect {
-                    x: line_x
-                    y: line.y
-                    width: nonneg_f32(line.width)
-                    height: nonneg_f32(line.height)
-                }
+                rect: line_rect
                 text: move line_text
                 color: lstyle.color
                 font_size: st.font_size
                 bold: lstyle.bold
                 monospace: lstyle.monospace
             })
+            if st.line_through {
+                emit_strike_through(line_rect, lstyle.color, st.font_size, mut ops)
+            }
         }
     } else {
         let display_text = match list_marker {
@@ -388,14 +461,18 @@ priv fn emit_paragraph_text(
             let bold = st.font_weight == .Bold || is_bold_tag(node.tag) || all_runs_bold(runs)
             let monospace = st.monospace || all_runs_monospace(runs)
             let color = if runs.len() == 1 { runs[0].color } else { st.color }
+            let text_rect = inset_rect(rect, st.padding)
             ops.push(.Text {
-                rect: inset_rect(rect, st.padding)
+                rect: text_rect
                 text: move display_text
                 color
                 font_size: st.font_size
                 bold
                 monospace
             })
+            if st.line_through {
+                emit_strike_through(text_rect, color, st.font_size, mut ops)
+            }
         }
     }
 
@@ -412,6 +489,7 @@ priv fn emit_block(
     bid: vixen.layout.BlockId,
     as_stacking_root: bool,
     palette: vixen.style.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
     mut ops: Vec<Op>,
     mut svg_count: u64,
     mut image_count: u64,
@@ -438,6 +516,7 @@ priv fn emit_block(
     }
 
     if node.image is .Some(img) {
+        emit_box_shadow(rect, st, radius, mut ops)
         if st.background is .Some(bg) {
             ops.push(.FillRect { rect, color: bg, radius })
         }
@@ -456,6 +535,7 @@ priv fn emit_block(
         }
         emit_border(rect, st, radius, palette, mut ops)
     } else if node.svg_markup is .Some(markup) {
+        emit_box_shadow(rect, st, radius, mut ops)
         if st.background is .Some(bg) {
             ops.push(.FillRect { rect, color: bg, radius })
         }
@@ -473,6 +553,7 @@ priv fn emit_block(
         }
         emit_border(rect, st, radius, palette, mut ops)
     } else if node.form_control is .Some(fc) {
+        emit_box_shadow(rect, st, radius, mut ops)
         if st.background is .Some(bg) {
             ops.push(.FillRect { rect, color: bg, radius })
         }
@@ -488,7 +569,8 @@ priv fn emit_block(
             ops.push(.PopClip)
         }
         emit_border(rect, st, radius, palette, mut ops)
-    } else if node.tag == "canvas" {
+    } else if node.is_canvas || node.tag == "canvas" {
+        emit_box_shadow(rect, st, radius, mut ops)
         if st.background is .Some(bg) {
             ops.push(.FillRect { rect, color: bg, radius })
         }
@@ -496,10 +578,11 @@ priv fn emit_block(
         if clipped {
             ops.push(.PushClip { rect, radius })
         }
+        let cmds: Vec<CanvasDrawCmd> = canvas_cmds.lookup(node.dom_id.raw) ?? []
         ops.push(.CanvasDraw {
             rect: inset_rect(rect, st.padding)
             dom_id: node.dom_id.raw
-            cmds: []
+            cmds: move cmds
         })
         if clipped {
             ops.push(.PopClip)
@@ -508,6 +591,7 @@ priv fn emit_block(
     } else {
         match node.kind {
             .Rule => {
+                emit_box_shadow(rect, st, radius, mut ops)
                 let color = match st.border_color {
                     .Some(c) => c
                     .None => st.background ?? palette.border
@@ -519,20 +603,26 @@ priv fn emit_block(
                 let border_c = st.border_color ?? palette.border
                 let code_radius = if radius > 0.0 { radius } else { 8.0 }
                 let border_w = if st.border_width > 0.0 { st.border_width } else { 1.0 }
+                emit_box_shadow(rect, st, code_radius, mut ops)
                 ops.push(.FillRect { rect, color: bg, radius: code_radius })
                 ops.push(.PushClip { rect, radius: code_radius })
+                let text_rect = inset_rect(rect, st.padding)
                 ops.push(.Text {
-                    rect: inset_rect(rect, st.padding)
+                    rect: text_rect
                     text: text.clone()
                     color: st.color
                     font_size: st.font_size
                     bold: st.font_weight == .Bold
                     monospace: true
                 })
+                if st.line_through {
+                    emit_strike_through(text_rect, st.color, st.font_size, mut ops)
+                }
                 ops.push(.PopClip)
                 ops.push(.BorderRect { rect, color: border_c, width: border_w, radius: code_radius })
             }
             .Paragraph { text, runs, list_marker, .. } => {
+                emit_box_shadow(rect, st, radius, mut ops)
                 if st.background is .Some(bg) {
                     ops.push(.FillRect { rect, color: bg, radius })
                 }
@@ -554,6 +644,7 @@ priv fn emit_block(
                     _ => false
                 }
                 if !st.visibility_hidden {
+                    emit_box_shadow(rect, st, radius, mut ops)
                     if st.background is .Some(bg) {
                         ops.push(.FillRect { rect, color: bg, radius })
                     }
@@ -564,13 +655,31 @@ priv fn emit_block(
                 }
                 let is_local_sc = as_stacking_root || establishes_local_stacking_context(st, radius)
                 if is_local_sc {
-                    emit_stacking_children(doc, children, child_flex_or_grid, palette, mut ops, mut svg_count, mut image_count)
+                    emit_stacking_children(
+                        doc,
+                        children,
+                        child_flex_or_grid,
+                        palette,
+                        canvas_cmds,
+                        mut ops,
+                        mut svg_count,
+                        mut image_count,
+                    )
                 } else {
                     for cid in children {
                         let cidx = cid.index()
                         if cidx >= doc.blocks.len() { continue }
                         if is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
-                        emit_block(doc, cid, false, palette, mut ops, mut svg_count, mut image_count)
+                        emit_block(
+                            doc,
+                            cid,
+                            false,
+                            palette,
+                            canvas_cmds,
+                            mut ops,
+                            mut svg_count,
+                            mut image_count,
+                        )
                     }
                 }
                 if clipped {
@@ -588,12 +697,26 @@ priv fn emit_block(
     }
 }
 
-/// Build a flat GPU display list by walking `doc.root_blocks` in CSS stacking-context order.
-pub fn build_display_list(doc: vixen.layout.DisplayDoc, palette: vixen.style.Palette) -> DisplayList {
+/// Build a flat GPU display list by walking `doc.root_blocks` in CSS stacking-context order,
+/// attaching recorded Canvas2D draw commands keyed by DOM `NodeId.raw`.
+pub fn build_display_list_with_canvas(
+    doc: vixen.layout.DisplayDoc,
+    palette: vixen.style.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+) -> DisplayList {
     let ops: Vec<Op> = []
     let svg_count: u64 = 0
     let image_count: u64 = 0
-    emit_stacking_children(doc, doc.root_blocks, false, palette, mut ops, mut svg_count, mut image_count)
+    emit_stacking_children(
+        doc,
+        doc.root_blocks,
+        false,
+        palette,
+        canvas_cmds,
+        mut ops,
+        mut svg_count,
+        mut image_count,
+    )
     DisplayList {
         viewport_width: doc.viewport_width
         content_height: doc.content_height
@@ -602,6 +725,11 @@ pub fn build_display_list(doc: vixen.layout.DisplayDoc, palette: vixen.style.Pal
         svg_count
         image_count
     }
+}
+
+/// Build a flat GPU display list by walking `doc.root_blocks` in CSS stacking-context order.
+pub fn build_display_list(doc: vixen.layout.DisplayDoc, palette: vixen.style.Palette) -> DisplayList {
+    build_display_list_with_canvas(doc, palette, Map.new())
 }
 
 /// Verify that every `PushClip`/`PopClip` and `PushOpacity`/`PopOpacity` balances in LIFO order

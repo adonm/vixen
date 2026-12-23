@@ -79,7 +79,7 @@ priv fn compile_js_regexp(
     vm.heap.alloc_regexp(
         pattern,
         flags,
-        RegExpFlags { global, ignore_case, multiline, dot_all },
+        RegExpFlags { global, ignore_case, multiline, dot_all, sticky: seen_y, unicode: seen_u },
         move matcher,
     )
 }
@@ -92,7 +92,8 @@ priv fn regexp_exec_into_array(
     let idx = rid.raw.to_u64()
     if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Null }
     let is_global = vm.heap.regexps[idx].options.global
-    let start_byte: u64 = if is_global {
+    let is_sticky = vm.heap.regexps[idx].options.sticky
+    let start_byte: u64 = if is_global || is_sticky {
         let .Some(bo) = byte_offset_of_char(input, vm.heap.regexps[idx].last_index) else {
             vm.heap.regexps[idx].last_index = 0
             return .Null
@@ -106,12 +107,16 @@ priv fn regexp_exec_into_array(
         .None => .None
     }
     let .Some(caps) = move found else {
-        if is_global { vm.heap.regexps[idx].last_index = 0 }
+        if is_global || is_sticky { vm.heap.regexps[idx].last_index = 0 }
         return .Null
     }
     let match_lo: u64 = match caps.get(0) {
         .Some(sp) => {
-            if is_global {
+            if is_sticky && sp.lo != start_byte {
+                vm.heap.regexps[idx].last_index = 0
+                return .Null
+            }
+            if is_global || is_sticky {
                 vm.heap.regexps[idx].last_index = char_offset_of_byte(input, sp.hi)
             }
             sp.lo
@@ -146,7 +151,8 @@ priv fn call_regexp_method(
     if method == "test" {
         let input = if args.is_empty() { "undefined" } else { args[0].to_display(vm.heap) }
         let is_global = vm.heap.regexps[idx].options.global
-        let start_byte: u64 = if is_global {
+        let is_sticky = vm.heap.regexps[idx].options.sticky
+        let start_byte: u64 = if is_global || is_sticky {
             let .Some(bo) = byte_offset_of_char(input, vm.heap.regexps[idx].last_index) else {
                 vm.heap.regexps[idx].last_index = 0
                 return .Bool(false)
@@ -161,15 +167,19 @@ priv fn call_regexp_method(
         }
         return match move found {
             .Some(caps) => {
-                if is_global {
-                    if caps.get(0) is .Some(sp) {
+                if caps.get(0) is .Some(sp) {
+                    if is_sticky && sp.lo != start_byte {
+                        vm.heap.regexps[idx].last_index = 0
+                        return .Bool(false)
+                    }
+                    if is_global || is_sticky {
                         vm.heap.regexps[idx].last_index = char_offset_of_byte(input, sp.hi)
                     }
                 }
                 .Bool(true)
             }
             .None => {
-                if is_global { vm.heap.regexps[idx].last_index = 0 }
+                if is_global || is_sticky { vm.heap.regexps[idx].last_index = 0 }
                 .Bool(false)
             }
         }
@@ -353,12 +363,21 @@ priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option
         .Some(m) => m.captures_all(input)
         .None => []
     }
+    if input.is_empty() {
+        if !matches.is_empty() {
+            return .Array(vm.heap.alloc_array())
+        }
+        return .Array(vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(""))]))
+    }
     let items: Vec<Value> = []
     let cursor: u64 = 0
     for c in matches {
         if limit is .Some(lim) && items.len() >= lim { break }
         let .Some(sp) = c.get(0) else { continue }
         if sp.lo < cursor { continue }
+        if sp.lo == sp.hi && (sp.lo == cursor || sp.lo == input.len()) {
+            continue
+        }
         let seg_v: view str = input[cursor..sp.lo]
         items.push(.Str(vm.heap.alloc_str(seg_v.to_owned())))
         cursor = sp.hi
@@ -372,27 +391,26 @@ priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option
 
 // --- Map & Set ---
 
-priv fn construct_map(mut vm: Vm, args: Vec<Value>) -> Value {
+priv fn construct_map(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
     let mid = vm.heap.alloc_map()
-    if !args.is_empty() {
-        if args[0] is .Array(aid) {
-            let len = vm.heap.array_len(aid)
-            for i in 0..len {
-                let pair = vm.heap.array_get(aid, i)
-                if pair is .Array(paid) {
-                    let k = vm.heap.array_get(paid, 0)
-                    let v = vm.heap.array_get(paid, 1)
-                    map_set_entry(mut vm, mid, k, v)
-                }
+    if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
+        let adder = get_member(mut vm, .Map(mid), "set", mut dom, has_dom)?
+        if !(adder is .Function(_)) && !is_callable_proxy(vm, adder) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Map.prototype.set is not a function"))
+        }
+        let items = iterable_to_values(mut vm, args[0], mut dom, has_dom)?
+        for pair in items {
+            if !is_js_object_like(pair) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator value is not an entry object"))
             }
-        } else if args[0] is .Map(other) {
-            let oidx = other.raw.to_u64()
-            if oidx < vm.heap.maps.len() && vm.heap.maps[oidx].alive {
-                let entries = vm.heap.maps[oidx].entries.clone()
-                for e in entries {
-                    map_set_entry(mut vm, mid, e.key, e.value)
-                }
-            }
+            let k = get_index(mut vm, pair, .Number(0.0), mut dom, has_dom)?
+            let v = get_index(mut vm, pair, .Number(1.0), mut dom, has_dom)?
+            let _ = invoke_value(mut vm, adder, .Map(mid), [k, v], mut dom, has_dom)?
         }
     }
     .Map(mid)
@@ -499,21 +517,21 @@ priv fn set_add_item(mut vm: Vm, sid: SetId, val: Value) {
     vm.heap.sets[idx].items.push(val)
 }
 
-priv fn construct_set(mut vm: Vm, args: Vec<Value>) -> Value {
+priv fn construct_set(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
     let sid = vm.heap.alloc_set()
-    if !args.is_empty() {
-        if args[0] is .Array(aid) {
-            let len = vm.heap.array_len(aid)
-            for i in 0..len {
-                let v = vm.heap.array_get(aid, i)
-                set_add_item(mut vm, sid, v)
-            }
-        } else if args[0] is .Set(other) {
-            let oidx = other.raw.to_u64()
-            if oidx < vm.heap.sets.len() && vm.heap.sets[oidx].alive {
-                let items = vm.heap.sets[oidx].items.clone()
-                for item in items { set_add_item(mut vm, sid, item) }
-            }
+    if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
+        let adder = get_member(mut vm, .Set(sid), "add", mut dom, has_dom)?
+        if !(adder is .Function(_)) && !is_callable_proxy(vm, adder) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Set.prototype.add is not a function"))
+        }
+        let items = iterable_to_values(mut vm, args[0], mut dom, has_dom)?
+        for item in items {
+            let _ = invoke_value(mut vm, adder, .Set(sid), [item], mut dom, has_dom)?
         }
     }
     .Set(sid)
@@ -626,6 +644,18 @@ priv fn reject_promise(mut vm: Vm, pid: PromiseId, reason: Value) {
     }
 }
 
+priv fn enqueue_thenable_resolution(mut vm: Vm, pid: PromiseId, thenable: Value, then_fn: Value) {
+    let res_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_RESOLVE_BOUND, "resolve", .Some(.Promise(pid)))
+    let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_REJECT_BOUND, "reject", .Some(.Promise(pid)))
+    let job_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(job_oid, "thenable", thenable)
+    vm.heap.set_prop(job_oid, "then", then_fn)
+    vm.heap.set_prop(job_oid, "resolve", .Function(res_fn))
+    vm.heap.set_prop(job_oid, "reject", .Function(rej_fn))
+    let job_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THENABLE_JOB, "", .Some(.Object(job_oid)))
+    vm.microtasks.push(.Callback(.Function(job_fn)))
+}
+
 priv fn resolve_promise(mut vm: Vm, pid: PromiseId, val: Value) {
     let idx = pid.raw.to_u64()
     if idx >= vm.heap.promises.len() || !vm.heap.promises[idx].alive { return }
@@ -652,12 +682,56 @@ priv fn resolve_promise(mut vm: Vm, pid: PromiseId, val: Value) {
         }
         return
     }
+    if val is .Object(oid) {
+        let then_v = vm.heap.get_prop(oid, "then")
+        if then_v is .Function(_) || is_callable_proxy(vm, then_v) {
+            enqueue_thenable_resolution(mut vm, pid, val, then_v)
+            return
+        }
+    } else if val is .Function(fid) {
+        let fidx = fid.raw.to_u64()
+        if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(poid) {
+            let then_v = vm.heap.get_prop(poid, "then")
+            if then_v is .Function(_) || is_callable_proxy(vm, then_v) {
+                enqueue_thenable_resolution(mut vm, pid, val, then_v)
+                return
+            }
+        }
+    }
     fulfill_promise(mut vm, pid, val)
 }
 
 priv fn promise_resolve_value(mut vm: Vm, val: Value) -> PromiseId {
     if val is .Promise(pid) { return pid }
     let pid = vm.heap.alloc_promise()
+    resolve_promise(mut vm, pid, val)
+    pid
+}
+
+priv fn promise_resolve_value_vm(
+    mut vm: Vm,
+    val: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> PromiseId needs { Fetch } fails { ExecError } {
+    if val is .Promise(pid) { return pid }
+    let pid = vm.heap.alloc_promise()
+    if is_js_object_like(val) {
+        let gres = try get_member(mut vm, val, "then", mut dom, has_dom)
+        match move gres {
+            .Ok(then_v) => {
+                if then_v is .Function(_) || is_callable_proxy(vm, then_v) {
+                    enqueue_thenable_resolution(mut vm, pid, val, then_v)
+                    return pid
+                }
+            }
+            .Err(.JsThrow(thrown)) => {
+                reject_promise(mut vm, pid, thrown)
+                return pid
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
     fulfill_promise(mut vm, pid, val)
     pid
 }
@@ -2266,6 +2340,23 @@ priv fn parse_date_string_ms(raw: str) -> f64 {
         let days = std.time.days_from_civil(d)
         return normalize_date_ms((days * 86_400_000).to_f64())
     }
+    // ISO date-only forms: YYYY (e.g. "1970") or YYYY-MM (e.g. "1970-01")
+    if s.len() == 4 {
+        if (try std.num.parse_u64(s)).ok() is .Some(y) {
+            let days = civil_ymd_to_days(y.to_i64(), 1, 1)
+            return normalize_date_ms((days * 86_400_000).to_f64())
+        }
+    }
+    if s.len() == 7 && s.byte(4) == '-' {
+        let yv: view str = s[0..4]
+        let mv: view str = s[5..7]
+        let yp = (try std.num.parse_u64(yv.to_owned())).ok()
+        let mp = (try std.num.parse_u64(mv.to_owned())).ok()
+        if yp is .Some(y) && mp is .Some(m) && m >= 1 && m <= 12 {
+            let days = civil_ymd_to_days(y.to_i64(), m.to_i64(), 1)
+            return normalize_date_ms((days * 86_400_000).to_f64())
+        }
+    }
     std.f64.NAN
 }
 
@@ -2325,9 +2416,16 @@ priv fn format_date_iso_ms(ms: f64) -> Option<str> {
     .Some(move out)
 }
 
-priv fn construct_date(mut vm: Vm, args: Vec<Value>) -> Value {
+priv fn construct_date(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
     let ms: f64 = if args.is_empty() {
         vm_date_now_ms(vm)
+    } else if args.len() >= 2 {
+        date_utc_from_args(mut vm, args, mut dom, has_dom)?
     } else {
         match args[0] {
             .Str(sid) => parse_date_string_ms(vm.heap.get_str(sid))
@@ -2336,10 +2434,15 @@ priv fn construct_date(mut vm: Vm, args: Vec<Value>) -> Value {
                 if idx < vm.heap.objects.len() && vm.heap.objects[idx].date_ms is .Some(dm) {
                     dm
                 } else {
-                    normalize_date_ms(args[0].to_number(vm.heap))
+                    let prim = to_primitive_vm(mut vm, args[0], .Default, mut dom, has_dom)?
+                    if prim is .Str(psid) {
+                        parse_date_string_ms(vm.heap.get_str(psid))
+                    } else {
+                        normalize_date_ms(to_number_vm(mut vm, prim, mut dom, has_dom)?)
+                    }
                 }
             }
-            _ => normalize_date_ms(args[0].to_number(vm.heap))
+            _ => normalize_date_ms(to_number_vm(mut vm, args[0], mut dom, has_dom)?)
         }
     }
     let oid = vm.heap.alloc_object_with_proto(.Some(vm.date_proto))
@@ -2732,7 +2835,8 @@ priv fn dom_dispatch_event(
             oid
         }
     }
-    if vm.heap.get_proto(ev_oid).is_none() {
+    let cur_ev_proto = vm.heap.get_proto(ev_oid)
+    if cur_ev_proto.is_none() || cur_ev_proto == .Some(vm.object_proto) {
         vm.heap.set_proto(ev_oid, .Some(vm.event_proto))
     }
     let _ = vm.heap.delete_prop(ev_oid, "\0immediateStopped")
