@@ -149,6 +149,9 @@ priv fn set_to_string_tag(mut heap: Heap, obj: ObjId, sym_tag: SymId, tag: str) 
         configurable: true
         is_accessor: false
     })
+    if tag == "ShadowRealm" {
+        install_web_api_extensions(mut heap, sym_tag)
+    }
 }
 
 priv fn object_proto_to_string(
@@ -285,6 +288,24 @@ priv fn lookup_object_prop_with_accessors(
         if vm.heap.get_own_prop(cid, key) is .Some(v) {
             return v
         }
+        if has_dom && vm.heap.get_own_prop(cid, "\0cs_nid") is .Some(.Number(cs_n)) {
+            if !key.starts_with("\0")
+                && key != "getPropertyValue" && key != "setProperty" && key != "removeProperty"
+                && key != "getPropertyPriority" && key != "item" && key != "toString" && key != "valueOf"
+                && key != "constructor"
+            {
+                if key == "cssText" { return .Str(vm.heap.alloc_str("")) }
+                if key == "parentRule" { return .Null }
+                if key == "length" { return .Number(0.0) }
+                let pseudo_opt: Option<str> = match vm.heap.get_own_prop(cid, "\0cs_pseudo") {
+                    .Some(.Str(psid)) => .Some(vm.heap.get_str(psid).clone())
+                    _ => .None
+                }
+                let nid = vixen.dom.NodeId { raw: cs_n.to_u32() }
+                let resolved = compute_element_css_prop(vm, dom, nid, pseudo_opt, key)
+                return .Str(vm.heap.alloc_str(resolved))
+            }
+        }
         if has_dom && vm.heap.get_own_prop(cid, "\0hc_id") is .Some(.Number(hc_n)) {
             let hc_id = hc_n.to_u64()
             if to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(arr_idx) {
@@ -324,6 +345,34 @@ priv fn set_object_prop_with_accessors(
     mut dom: vixen.dom.Arena,
     has_dom: bool,
 ) -> bool needs { Fetch } fails { ExecError } {
+    // Handle URL instance setters (live searchParams sync & read-only searchParams/origin).
+    if vm.heap.get_proto(oid) == .Some(vm.url_proto) {
+        if handle_url_prop_set(mut vm, oid, key, val, mut dom, has_dom)? is .Some(handled) {
+            return handled
+        }
+    }
+    // Handle DOM prototype accessors (e.g. HTMLTableElement caption/tHead/tFoot setters)
+    // when vm.blood routes `.DomNode(nid)` writes to its extra-props object.
+    if has_dom && receiver is .DomNode(nid) && !vm.heap.has_prop(oid, key) && vm.heap.get_proto(oid).is_none() {
+        let proto = dom_prototype_for_node(vm, dom, has_dom, nid)
+        let pcur: Option<ObjId> = .Some(proto)
+        let psteps: u32 = 0
+        while pcur is .Some(pcid) && psteps < 32 {
+            let pidx = pcid.raw.to_u64()
+            if pidx >= vm.heap.objects.len() || !vm.heap.objects[pidx].alive { break }
+            if vm.heap.get_prop_meta(pcid, key) is .Some(pmeta) {
+                if pmeta.is_accessor {
+                    if pmeta.setter is .Some(sfn) {
+                        let _ = invoke_value(mut vm, sfn, receiver, [val], mut dom, has_dom)?
+                        return true
+                    }
+                    return false
+                }
+            }
+            pcur = vm.heap.objects[pidx].proto
+            psteps += 1
+        }
+    }
     // Walk prototype chain to find inherited or own setter / non-writable property.
     let cur: Option<ObjId> = .Some(oid)
     let steps: u32 = 0
@@ -1652,6 +1701,9 @@ priv fn construct_request(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecErr
     let url_sid = vm.heap.alloc_str(url)
     let method_sid = vm.heap.alloc_str(method)
     let body_sid = vm.heap.alloc_str(body)
+    let req_guard_sid = vm.heap.alloc_str("request")
+    vm.heap.set_prop(headers_oid, "\0guard", .Str(req_guard_sid))
+    filter_forbidden_request_headers(mut vm.heap, headers_oid)
     vm.heap.set_prop(req_oid, "url", .Str(url_sid))
     vm.heap.set_prop(req_oid, "method", .Str(method_sid))
     vm.heap.set_prop(req_oid, "headers", .Object(headers_oid))
@@ -1843,13 +1895,21 @@ priv fn construct_text_decoder(mut vm: Vm, args: Vec<Value>) -> Value {
     .Object(oid)
 }
 
-priv fn do_btoa(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
-    let raw = if args.is_empty() { "undefined" } else { args[0].to_display(vm.heap) }
+priv fn do_btoa(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "btoa requires 1 argument"))
+    }
+    let raw = to_string_vm(mut vm, args[0], mut dom, has_dom)?
     let bytes: Vec<u8> = Vec.with_capacity(raw.len())
     for c: u32 in raw.chars() {
         if c > 255 {
-            fail ExecError.JsThrow(make_js_error(
-                mut vm.heap,
+            fail ExecError.JsThrow(make_dom_exception(
+                mut vm,
                 "InvalidCharacterError",
                 "The string to be encoded contains characters outside of the Latin1 range.",
             ))
@@ -1860,8 +1920,16 @@ priv fn do_btoa(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
     .Str(vm.heap.alloc_str(encoded))
 }
 
-priv fn do_atob(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
-    let raw = if args.is_empty() { "undefined" } else { args[0].to_display(vm.heap) }
+priv fn do_atob(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "atob requires 1 argument"))
+    }
+    let raw = to_string_vm(mut vm, args[0], mut dom, has_dom)?
     let clean = std.bytes.Bytes.with_capacity(raw.len())
     for i in 0..raw.len() {
         let b = raw.byte(i)
@@ -1872,8 +1940,8 @@ priv fn do_atob(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
     }
     let rem = clean.len() % 4
     if rem == 1 {
-        fail ExecError.JsThrow(make_js_error(
-            mut vm.heap,
+        fail ExecError.JsThrow(make_dom_exception(
+            mut vm,
             "InvalidCharacterError",
             "The string to be decoded is not correctly encoded.",
         ))
@@ -1886,8 +1954,8 @@ priv fn do_atob(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
     }
     let decoded_res = try std.enc.base64_decode_vec(clean.view_of(), std.enc.Base64.Standard)
     let .Ok(decoded) = move decoded_res else {
-        fail ExecError.JsThrow(make_js_error(
-            mut vm.heap,
+        fail ExecError.JsThrow(make_dom_exception(
+            mut vm,
             "InvalidCharacterError",
             "The string to be decoded is not correctly encoded.",
         ))
@@ -2875,10 +2943,10 @@ priv fn call_ext_native(
         return .Some(.Str(vm.heap.alloc_str(text)))
     }
     if native_id == NAT_BTOA {
-        return .Some(do_btoa(mut vm, args)?)
+        return .Some(do_btoa(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_ATOB {
-        return .Some(do_atob(mut vm, args)?)
+        return .Some(do_atob(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_STRUCTURED_CLONE {
         let v = if args.is_empty() { Value.Undefined } else { args[0] }
