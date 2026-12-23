@@ -67,6 +67,14 @@ pub struct Bookmark {
     pub url: str
 }
 
+@derive(Eq, Show)
+pub struct OmniboxSuggestion {
+    pub title: str
+    pub url: str
+    pub kind: str
+    pub score: i64
+}
+
 pub struct PipelineResult {
     pub dom: vixen.dom.Arena = vixen.dom.Arena.new()
     pub vm: Option<vixen.js.Vm> = .None
@@ -93,12 +101,16 @@ pub struct State {
     pub find_query: str = ""
     pub find_open: bool = false
     pub inspector_open: bool = false
+    pub settings: vixen.storage.Settings = vixen.storage.Settings.default()
+    pub tz_name: str = "UTC"
+    pub tz_offset_minutes: i32 = 0
 }
 
 pub fn default_bookmarks() -> Vec<Bookmark> {
     [
         Bookmark { title: "Welcome", url: "vixen://welcome" }
         Bookmark { title: "Interactive", url: "vixen://interactive" }
+        Bookmark { title: "Settings", url: "vixen://settings" }
         Bookmark { title: "Processes", url: "vixen://processes" }
         Bookmark { title: "Conformance", url: "vixen://conformance" }
         Bookmark { title: "WebIDL", url: "vixen://webidl" }
@@ -112,6 +124,9 @@ pub fn default_bookmarks() -> Vec<Bookmark> {
 
 pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
     let policy = vixen.cap.PermissionPolicy.reading_default()
+    let settings = vixen.storage.Settings.default()
+    settings.dark_mode = dark_mode
+    settings.default_scripting = policy.default_scripting
     let origin_storage: Map<str, Map<str, str>> = Map.new()
     let welcome_url = (try vixen.cap.Url.parse("vixen://welcome")).ok() ?? vixen.cap.Url {
         scheme: "vixen"
@@ -151,11 +166,46 @@ pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
         bookmarks: default_bookmarks()
         policy
         origin_storage
+        settings
     }
 }
 
 pub fn State.palette(s: State) -> vixen.style.Palette {
     if s.dark_mode { vixen.style.Palette.dark() } else { vixen.style.Palette.light() }
+}
+
+pub fn State.set_timezone(mut s: State, name: str, offset_minutes: i32) {
+    s.tz_name = name.clone()
+    s.tz_offset_minutes = offset_minutes
+    let idx = s.active_tab
+    if idx < s.tabs.len() {
+        if std.mem.replace(mut s.tabs[idx].vm, .None) is .Some(vm) {
+            vm.set_timezone(name, offset_minutes)
+            s.tabs[idx].vm = .Some(move vm)
+        }
+    }
+}
+
+pub fn State.apply_settings(mut s: State, next: vixen.storage.Settings) {
+    let scripting_changed = s.policy.default_scripting != next.default_scripting
+    let clamped_zoom = if std.f32.is_nan(next.default_zoom) {
+        1.0
+    } else {
+        std.num.clamp(next.default_zoom, 0.75, 1.75)
+    }
+    let stored = next.clone()
+    stored.default_zoom = clamped_zoom
+    s.settings = move stored
+    s.dark_mode = s.settings.dark_mode
+    s.policy.default_scripting = s.settings.default_scripting
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab].zoom = clamped_zoom
+    }
+    if scripting_changed {
+        s.reparse_active()
+    } else {
+        s.relayout_active()
+    }
 }
 
 pub fn State.new_tab(mut s: State) -> TabId {
@@ -167,7 +217,7 @@ pub fn State.new_tab(mut s: State) -> TabId {
         path: "/"
     }
     let html = builtin_page(url) ?? ""
-    let built = run_pipeline_with_resources(
+    let built = run_pipeline_with_resources_tz(
         url,
         html,
         [],
@@ -178,6 +228,8 @@ pub fn State.new_tab(mut s: State) -> TabId {
         mut s.policy,
         mut s.origin_storage,
         0,
+        s.tz_name,
+        s.tz_offset_minutes,
     )
     s.tabs.push(TabState {
         id
@@ -193,6 +245,7 @@ pub fn State.new_tab(mut s: State) -> TabId {
         forms: move built.forms
         metrics: move built.metrics
         history: [move url]
+        zoom: s.settings.default_zoom
     })
     s.active_tab = s.tabs.len() - 1
     id
@@ -223,21 +276,26 @@ pub fn State.select_tab(mut s: State, index: u64) {
 
 pub fn State.toggle_theme(mut s: State) {
     s.dark_mode = !s.dark_mode
+    s.settings.dark_mode = s.dark_mode
     s.relayout_active()
 }
 
 pub fn State.toggle_scripting(mut s: State) {
     s.policy.default_scripting = !s.policy.default_scripting
+    s.settings.default_scripting = s.policy.default_scripting
     s.reparse_active()
 }
 
 pub fn State.adjust_zoom(mut s: State, delta: f32) {
     let cur = s.tabs[s.active_tab].zoom + delta
-    s.tabs[s.active_tab].zoom = std.num.clamp(cur, 0.75, 1.75)
+    let clamped = std.num.clamp(cur, 0.75, 1.75)
+    s.tabs[s.active_tab].zoom = clamped
+    s.settings.default_zoom = clamped
 }
 
 pub fn State.reset_zoom(mut s: State) {
     s.tabs[s.active_tab].zoom = 1.0
+    s.settings.default_zoom = 1.0
 }
 
 priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
@@ -286,13 +344,15 @@ priv fn State.reparse_active(mut s: State) {
     let url = s.tabs[idx].url.clone()
     let html = if url.scheme == "vixen" && url.host == "processes" {
         render_processes_page(s.process_table)
+    } else if url.scheme == "vixen" && url.host == "settings" {
+        render_settings_page(s.settings, s.tz_name)
     } else {
         s.tabs[idx].raw_html.clone()
     }
     let sheets = s.tabs[idx].external_sheets.clone()
     let scripts = s.tabs[idx].external_scripts.clone()
     let load_ms = s.tabs[idx].metrics.load_ms
-    let built = run_pipeline_with_resources(
+    let built = run_pipeline_with_resources_tz(
         url,
         html,
         sheets,
@@ -303,6 +363,8 @@ priv fn State.reparse_active(mut s: State) {
         mut s.policy,
         mut s.origin_storage,
         load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
     )
     s.tabs[idx].raw_html = move html
     s.tabs[idx].dom = move built.dom
@@ -319,8 +381,9 @@ priv fn State.reparse_active(mut s: State) {
 pub fn State.relayout_active(mut s: State) {
     let idx = s.active_tab
     if idx >= s.tabs.len() { return }
-    let is_processes = s.tabs[idx].url.scheme == "vixen" && s.tabs[idx].url.host == "processes"
-    if is_processes || s.tabs[idx].dom.nodes.is_empty() {
+    let is_dynamic_builtin = s.tabs[idx].url.scheme == "vixen"
+        && (s.tabs[idx].url.host == "processes" || s.tabs[idx].url.host == "settings")
+    if is_dynamic_builtin || s.tabs[idx].dom.nodes.is_empty() {
         s.reparse_active()
     } else {
         s.rerender_tab_from_live_dom(idx)
@@ -589,7 +652,7 @@ priv fn State.commit_page_at(
     push_history: bool,
     load_ms: u64,
 ) {
-    let built = run_pipeline_with_resources(
+    let built = run_pipeline_with_resources_tz(
         url,
         html,
         external_sheets,
@@ -600,6 +663,8 @@ priv fn State.commit_page_at(
         mut s.policy,
         mut s.origin_storage,
         load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
     )
     s.apply_built_page_at(
         idx,
@@ -622,7 +687,7 @@ priv fn State.commit_page_at_live(
     push_history: bool,
     load_ms: u64,
 ) needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
-    let built = run_pipeline_live(
+    let built = run_pipeline_live_tz(
         url,
         html,
         external_sheets,
@@ -633,6 +698,8 @@ priv fn State.commit_page_at_live(
         mut s.policy,
         mut s.origin_storage,
         load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
     )
     s.apply_built_page_at(
         idx,
@@ -661,6 +728,9 @@ pub fn State.commit_page_with_resources(
 priv fn State.resolve_fetched_html(s: State, url: vixen.cap.Url, move html: str) -> str {
     if url.scheme == "vixen" && url.host == "processes" {
         return render_processes_page(s.process_table)
+    }
+    if url.scheme == "vixen" && url.host == "settings" {
+        return render_settings_page(s.settings, s.tz_name)
     }
     html
 }
@@ -776,11 +846,56 @@ pub fn State.go_forward_url(mut s: State) -> Option<vixen.cap.Url> {
     .Some(s.tabs[idx].history[hi].clone())
 }
 
-/// Resolve omnibox text into a `Url` (`vixen://`, `http(s)://`, `file://`, domain, or search).
-pub fn resolve_omnibox(raw: str) -> vixen.cap.Url fails { vixen.cap.Error } {
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+priv fn encode_view_source_query_param(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let must_encode = b <= 0x20
+            || b >= 0x7F
+            || b == '%'
+            || b == '&'
+            || b == '='
+            || b == '+'
+            || b == '#'
+            || b == '?'
+            || b == '"'
+            || b == '<'
+            || b == '>'
+        if must_encode {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b / 16))
+            out.push_byte(hex_upper_nibble(b % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Resolve omnibox text into a `Url` using configured `Settings.search_engine`.
+pub fn resolve_omnibox_with_settings(
+    raw: str,
+    settings: vixen.storage.Settings,
+) -> vixen.cap.Url fails { vixen.cap.Error } {
     let s = raw.trim()
     if s.is_empty() {
         return try { vixen.cap.Url.parse("vixen://welcome")? } catch {
+            e => fail vixen.cap.Error.InvalidUrl(e.message())
+        }
+    }
+    let lower = vixen.cap.to_ascii_lower(s)
+    if lower.starts_with("view-source:") {
+        let inner_v: view str = s[12..]
+        let inner = inner_v.to_owned().trim()
+        if inner.is_empty() {
+            fail vixen.cap.Error.InvalidUrl("empty view-source target")
+        }
+        let encoded_target = encode_view_source_query_param(inner)
+        return try { vixen.cap.Url.parse("vixen://view-source?url=$encoded_target")? } catch {
             e => fail vixen.cap.Error.InvalidUrl(e.message())
         }
     }
@@ -789,7 +904,7 @@ pub fn resolve_omnibox(raw: str) -> vixen.cap.Url fails { vixen.cap.Error } {
             e => fail vixen.cap.Error.InvalidUrl(e.message())
         }
     }
-    if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || s.ends_with(".html") {
+    if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".pdf") {
         let norm = std.path.normalize(s)
         let target = if norm.starts_with("/") { "file://$norm" } else { "file:///$norm" }
         return try { vixen.cap.Url.parse(target)? } catch {
@@ -802,9 +917,134 @@ pub fn resolve_omnibox(raw: str) -> vixen.cap.Url fails { vixen.cap.Error } {
         }
     }
     let encoded = s.replace(" ", "+")
-    try { vixen.cap.Url.parse("https://html.duckduckgo.com/html/?q=$encoded")? } catch {
+    let raw_engine = settings.search_engine.trim()
+    let engine = if raw_engine.is_empty() {
+        "https://html.duckduckgo.com/html/?q="
+    } else {
+        raw_engine
+    }
+    let search_url = if engine.contains("%s") {
+        engine.replace("%s", encoded)
+    } else {
+        "${engine}${encoded}"
+    }
+    try { vixen.cap.Url.parse(search_url)? } catch {
         e => fail vixen.cap.Error.InvalidUrl(e.message())
     }
+}
+
+/// Resolve omnibox text into a `Url` (`vixen://`, `view-source:`, `http(s)://`, `file://`, domain, or search).
+pub fn resolve_omnibox(raw: str) -> vixen.cap.Url fails { vixen.cap.Error } {
+    resolve_omnibox_with_settings(raw, vixen.storage.Settings.default())?
+}
+
+priv fn push_unique_candidate(
+    mut out: Vec<OmniboxSuggestion>,
+    mut seen: Set<str>,
+    title: str,
+    url: str,
+    kind: str,
+) {
+    if seen.contains(url) { return }
+    let _ = seen.insert(url.clone())
+    out.push(OmniboxSuggestion {
+        title: title.clone()
+        url: url.clone()
+        kind: kind.clone()
+        score: 0
+    })
+}
+
+priv fn compare_suggestions(a: OmniboxSuggestion, b: OmniboxSuggestion) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    std.text.cmp(a.url, b.url)
+}
+
+/// Return scored fuzzy omnibox autocomplete suggestions from bookmarks, built-in `vixen://` pages, and history.
+pub fn State.suggest_omnibox(s: State, query: str, limit: u64) -> Vec<OmniboxSuggestion> {
+    if limit == 0 { return [] }
+    let q = query.trim()
+    if q.is_empty() {
+        let out: Vec<OmniboxSuggestion> = []
+        let seen: Set<str> = Set.new()
+        for bm in s.bookmarks {
+            if out.len() >= limit { break }
+            push_unique_candidate(mut out, mut seen, bm.title, bm.url, "bookmark")
+        }
+        return out
+    }
+
+    let candidates: Vec<OmniboxSuggestion> = []
+    let seen: Set<str> = Set.new()
+    for bm in s.bookmarks {
+        push_unique_candidate(mut candidates, mut seen, bm.title, bm.url, "bookmark")
+    }
+    push_unique_candidate(mut candidates, mut seen, "Welcome", "vixen://welcome", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "Interactive Playground", "vixen://interactive", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "Settings", "vixen://settings", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "Processes", "vixen://processes", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "Conformance", "vixen://conformance", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "WebIDL Bindings", "vixen://webidl", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "Blood Architecture", "vixen://blood", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "JS Demo", "vixen://script-demo", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "Canvas 2D Demo", "vixen://canvas-demo", "builtin")
+    push_unique_candidate(mut candidates, mut seen, "About Vixen", "vixen://about", "builtin")
+
+    for tab in s.tabs {
+        for hurl in tab.history {
+            let url_str = hurl.to_string()
+            if tab.url == hurl && !tab.title.is_empty() {
+                push_unique_candidate(mut candidates, mut seen, tab.title, url_str, "history")
+            } else {
+                push_unique_candidate(mut candidates, mut seen, url_str, url_str, "history")
+            }
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let needle = std.bytes.of_str(q)
+    let matched: Vec<OmniboxSuggestion> = []
+    for cand in move candidates {
+        let title_score = matcher.score_only(needle.view_of(), std.bytes.of_str(cand.title).view_of())
+        let url_score = matcher.score_only(needle.view_of(), std.bytes.of_str(cand.url).view_of())
+        let best_opt: Option<i64> = match (title_score, url_score) {
+            (.Some(ts), .Some(us)) => .Some(std.num.max(ts, us))
+            (.Some(ts), .None) => .Some(ts)
+            (.None, .Some(us)) => .Some(us)
+            (.None, .None) => .None
+        }
+        if best_opt is .Some(score) {
+            if score > 0 {
+                matched.push(OmniboxSuggestion {
+                    title: move cand.title
+                    url: move cand.url
+                    kind: move cand.kind
+                    score
+                })
+            }
+        }
+    }
+    matched.sort_by { a, b => compare_suggestions(a, b) }
+    if matched.len() > limit {
+        matched.truncate(limit)
+    }
+    matched
+}
+
+priv fn lang_hint_from_content_type(content_type: str) -> str {
+    let ct = vixen.cap.to_ascii_lower(content_type)
+    if ct.contains("json") { return "json" }
+    if ct.contains("javascript") || ct.contains("ecmascript") { return "js" }
+    if ct.contains("typescript") { return "ts" }
+    if ct.contains("css") { return "css" }
+    if ct.contains("html") || ct.contains("xml") || ct.contains("svg") { return "html" }
+    if ct.contains("text/plain") { return "auto" }
+    ""
+}
+
+priv fn is_pdf_response(content_type: str, body: str) -> bool {
+    vixen.cap.to_ascii_lower(content_type).contains("application/pdf") || body.starts_with("%PDF-")
 }
 
 /// Fetch a URL using Blood typed effects (`needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock }`).
@@ -813,6 +1053,40 @@ pub fn fetch_url(
     mut policy: vixen.cap.PermissionPolicy,
 ) -> vixen.cap.HttpResponse needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
     let now_ms = std.sys.Clock.now() / 1_000_000
+    if (url.scheme == "vixen" && url.host == "view-source") || url.scheme == "view-source" {
+        let target_raw = if url.scheme == "view-source" {
+            let out = std.bytes.Bytes.new()
+            out.push_str(url.path)
+            if url.query is .Some(q) {
+                out.push_byte('?')
+                out.push_str(q)
+            }
+            if url.fragment is .Some(frag) {
+                out.push_byte('#')
+                out.push_str(frag)
+            }
+            out.to_str() ?? ""
+        } else {
+            url.query_param("url") ?? (url.query_param("target") ?? "")
+        }
+        let target = target_raw.trim()
+        if target.is_empty() {
+            fail vixen.cap.Error.InvalidUrl("view-source requires a target URL")
+        }
+        let target_url = resolve_omnibox(target)?
+        if (target_url.scheme == "vixen" && target_url.host == "view-source") || target_url.scheme == "view-source" {
+            fail vixen.cap.Error.InvalidUrl("nested view-source is not supported")
+        }
+        let raw_resp = fetch_url(target_url, mut policy)?
+        let hint = lang_hint_from_content_type(raw_resp.content_type)
+        let body = render_view_source_html(raw_resp.final_url.to_string(), raw_resp.body, hint)
+        return vixen.cap.HttpResponse {
+            final_url: url.clone()
+            status: 200
+            content_type: "text/html; charset=utf-8"
+            body
+        }
+    }
     if url.scheme == "vixen" {
         let .Some(body) = builtin_page(url) else {
             fail vixen.cap.Error.InvalidUrl("unknown internal page: ${url.to_string()}")
@@ -838,6 +1112,18 @@ pub fn fetch_url(
         } else {
             raw_path
         }
+        if vixen.cap.to_ascii_lower(path).ends_with(".pdf") {
+            let raw_bytes = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { .. } => fail vixen.cap.Error.Filesystem("cannot read $path")
+            }
+            let body = render_pdf_viewer_html(url.to_string(), raw_bytes.view_of())
+            return vixen.cap.HttpResponse {
+                final_url: url.clone()
+                status: 200
+                content_type: "text/html; charset=utf-8"
+                body
+            }
+        }
         let body = try { std.sys.Fs.read_text(path)? } catch {
             std.sys.IoError { .. } => fail vixen.cap.Error.Filesystem("cannot read $path")
             std.Malformed { .. } => fail vixen.cap.Error.Filesystem("invalid UTF-8 in $path")
@@ -853,7 +1139,20 @@ pub fn fetch_url(
         if policy.check(url.origin(), .Network, now_ms) == .Deny {
             fail vixen.cap.Error.Denied { capability: "Net", origin: url.origin() }
         }
-        return vixen.cap.Net.get(url)?
+        let resp = vixen.cap.Net.get(url)?
+        if is_pdf_response(resp.content_type, resp.body) {
+            let raw_bytes = std.bytes.of_str(resp.body)
+            let body = render_pdf_viewer_html(resp.final_url.to_string(), raw_bytes.view_of())
+            return vixen.cap.HttpResponse {
+                final_url: resp.final_url
+                status: resp.status
+                content_type: "text/html; charset=utf-8"
+                cache_control: resp.cache_control
+                etag: resp.etag
+                body
+            }
+        }
+        return resp
     }
     fail vixen.cap.Error.UnsupportedScheme(url.scheme.clone())
 }
@@ -988,12 +1287,10 @@ priv fn fetch_external_scripts(
     scripts
 }
 
-/// Fetch a page together with its external CSS stylesheets (up to 40) and external scripts (up to 16).
-pub fn fetch_page(
-    input: str,
+priv fn fetch_page_url(
+    url: vixen.cap.Url,
     mut policy: vixen.cap.PermissionPolicy,
 ) -> FetchedPage needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
-    let url = resolve_omnibox(input)?
     let start_ms = std.sys.Clock.now() / 1_000_000
     let resp = fetch_url(url, mut policy)?
     let external_sheets = fetch_external_stylesheets(resp.final_url, resp.body, mut policy)
@@ -1009,19 +1306,33 @@ pub fn fetch_page(
     }
 }
 
+/// Fetch a page together with its external CSS stylesheets (up to 40) and external scripts (up to 16).
+pub fn fetch_page(
+    input: str,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> FetchedPage needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let url = resolve_omnibox(input)?
+    fetch_page_url(url, mut policy)?
+}
+
 /// Navigate the active tab end-to-end using explicit Blood capabilities and live JS `fetch()`.
 pub fn State.navigate(
     mut s: State,
     input: str,
     push_history: bool,
 ) -> () needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
-    let url = resolve_omnibox(input)?
+    let url = resolve_omnibox_with_settings(input, s.settings)?
     if url.scheme == "vixen" && url.host == "processes" {
         let html = render_processes_page(s.process_table)
         s.commit_page_at_live(s.active_tab, url, move html, [], Map.new(), push_history, 0)
         return
     }
-    let page = fetch_page(input, mut s.policy)?
+    if url.scheme == "vixen" && url.host == "settings" {
+        let html = render_settings_page(s.settings, s.tz_name)
+        s.commit_page_at_live(s.active_tab, url, move html, [], Map.new(), push_history, 0)
+        return
+    }
+    let page = fetch_page_url(url, mut s.policy)?
     s.commit_fetched_page_live(move page, push_history)
 }
 
@@ -1213,6 +1524,8 @@ priv fn run_pipeline_core(
     mut policy: vixen.cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
     load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
 ) -> PipelineResult needs { vixen.js.Fetch } {
     let dom = vixen.dom.parse_html(html)
     let origin = url.origin()
@@ -1249,6 +1562,7 @@ priv fn run_pipeline_core(
     if allow_js {
         let vm = vixen.js.Vm.new()
         vm.set_location(url.to_string())
+        vm.set_timezone(tz_name, tz_offset_minutes)
         let allow_storage = if has_scripts || has_inline_handlers {
             policy.check(origin, .LocalStorage, load_ms) == .Allow
         } else {
@@ -1317,6 +1631,71 @@ priv fn run_pipeline_core(
     }
 }
 
+priv fn run_pipeline_with_resources_tz(
+    url: vixen.cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: vixen.layout.FontMetricsSpec,
+    mut policy: vixen.cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+) -> PipelineResult {
+    provide { vixen.js.Fetch.Offline } {
+        run_pipeline_core(
+            url,
+            html,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+        )
+    }
+}
+
+priv fn run_pipeline_live_tz(
+    url: vixen.cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: vixen.layout.FontMetricsSpec,
+    mut policy: vixen.cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+) -> PipelineResult needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    let policy_snapshot = policy.clone()
+    provide { BrowserJsFetch(url, policy_snapshot) } {
+        run_pipeline_core(
+            url,
+            html,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+        )
+    }
+}
+
 /// Execute the full pure page pipeline: `HTML -> Arena -> Vm -> Tree -> DisplayDoc -> DisplayList`.
 pub fn run_pipeline(
     url: vixen.cap.Url,
@@ -1369,20 +1748,20 @@ pub fn run_pipeline_with_resources(
     mut origin_storage: Map<str, Map<str, str>>,
     load_ms: u64,
 ) -> PipelineResult {
-    provide { vixen.js.Fetch.Offline } {
-        run_pipeline_core(
-            url,
-            html,
-            external_sheets,
-            external_scripts,
-            viewport_width,
-            dark_mode,
-            font_metrics,
-            mut policy,
-            mut origin_storage,
-            load_ms,
-        )
-    }
+    run_pipeline_with_resources_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+    )
 }
 
 /// Execute the full live page pipeline with `BrowserJsFetch` backed by `vixen.cap.Net` / `std.sys.Fs`.
@@ -1398,19 +1777,18 @@ pub fn run_pipeline_live(
     mut origin_storage: Map<str, Map<str, str>>,
     load_ms: u64,
 ) -> PipelineResult needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
-    let policy_snapshot = policy.clone()
-    provide { BrowserJsFetch(url, policy_snapshot) } {
-        run_pipeline_core(
-            url,
-            html,
-            external_sheets,
-            external_scripts,
-            viewport_width,
-            dark_mode,
-            font_metrics,
-            mut policy,
-            mut origin_storage,
-            load_ms,
-        )
-    }
+    run_pipeline_live_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+    )
 }

@@ -153,8 +153,62 @@ priv layer NetStub: vixen.cap.Net {
                     """
             }
         }
+        if url.host == "example.org" && url.path == "/doc.pdf" {
+            let pdf_bytes = build_test_pdf()
+            let pdf_body = try { std.text.from_utf8(pdf_bytes)? } catch {
+                std.Malformed { .. } => fail vixen.cap.Error.Network("invalid test pdf utf-8")
+            }
+            return vixen.cap.HttpResponse {
+                final_url: url.clone()
+                status: 200
+                content_type: "application/pdf"
+                body: move pdf_body
+            }
+        }
         fail vixen.cap.Error.Network("404: ${url.to_string()}")
     }
+}
+
+priv fn build_test_pdf() -> Vec<u8> {
+    let stream1 = "BT /F1 12 Tf 72 720 Td (Hello from Blood PDF page 1) Tj ET"
+    let stream2 = "BT /F1 12 Tf 72 720 Td (Second page text) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >>"
+        "<< /Length ${stream1.len()} >>\nstream\n$stream1\nendstream"
+        "<< /Length ${stream2.len()} >>\nstream\n$stream2\nendstream"
+        "<< /Title (Vixen Spec PDF) /Author (Vixen Engine) >>"
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offs: Vec<u64> = [0]
+    for i in 0..objs.len() {
+        offs.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objs[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref_off = out.len()
+    let sz = offs.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(sz)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 1..sz {
+        let s = "${offs[i]}"
+        let pad = 10 - s.len()
+        for _ in 0..pad { out.push_byte('0') }
+        out.push_str(s)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(sz)
+    out.push_str(" /Root 1 0 R /Info 7 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
 }
 
 test "navigates via Blood typed effect layers and runs inline script" {
@@ -673,5 +727,216 @@ test "dispatch_dom_event_live and tick_active_tab_live execute live BrowserJsFet
         assert state.tabs[0].metrics.js_errors.is_empty()
         assert state.tabs[0].doc.dump_text().contains("timer:hello-from-live-fetch")
         assert !state.active_tab_has_pending_work()
+    }
+}
+
+test "vixen://settings renders live TOML and apply_settings updates theme, JS, zoom, and search engine" {
+    provide { vixen.cap.Net.Offline, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        let has_settings_bm = for bm in state.bookmarks {
+            if bm.title == "Settings" && bm.url == "vixen://settings" { break true }
+        } else {
+            false
+        }
+        assert has_settings_bm
+
+        state.navigate("vixen://settings", true)?
+        let initial_text = state.tabs[0].doc.dump_text()
+        assert state.tabs[0].title.contains("Settings")
+        assert initial_text.contains("dark_mode = true")
+        assert initial_text.contains("default_scripting = true")
+        assert initial_text.contains("vixen.toml")
+        assert initial_text.contains("VIXEN_")
+        assert state.tabs[0].display_list.is_balanced()
+
+        let next = vixen.storage.Settings {
+            dark_mode: false
+            default_scripting: false
+            homepage: "vixen://interactive"
+            default_zoom: 1.25
+            render_compositor: false
+            search_engine: "https://search.example/?q="
+        }
+        state.apply_settings(next)
+        assert !state.dark_mode
+        assert !state.settings.dark_mode
+        assert !state.policy.default_scripting
+        assert !state.settings.default_scripting
+        assert state.tabs[0].zoom == 1.25
+        assert state.settings.default_zoom == 1.25
+        assert state.tabs[0].doc.canvas_background == .Some(vixen.style.Rgba.rgb(255, 255, 255))
+
+        let updated_text = state.tabs[0].doc.dump_text()
+        assert updated_text.contains("dark_mode = false")
+        assert updated_text.contains("default_scripting = false")
+        assert updated_text.contains("default_zoom = 1.25")
+        assert updated_text.contains("https://search.example/?q=")
+
+        // Verify resolve_omnibox_with_settings uses custom search_engine while resolve_omnibox stays default.
+        let custom_search = resolve_omnibox_with_settings("pure blood", state.settings)?
+        assert custom_search.to_string() == "https://search.example/?q=pure+blood"
+        let default_search = resolve_omnibox("pure blood")?
+        assert default_search.to_string() == "https://html.duckduckgo.com/html/?q=pure+blood"
+
+        // Verify state helpers keep state.settings synchronized.
+        state.toggle_theme()
+        assert state.dark_mode
+        assert state.settings.dark_mode
+        state.toggle_scripting()
+        assert state.policy.default_scripting
+        assert state.settings.default_scripting
+        state.adjust_zoom(0.25)
+        assert state.tabs[0].zoom == 1.5
+        assert state.settings.default_zoom == 1.5
+        state.reset_zoom()
+        assert state.tabs[0].zoom == 1.0
+        assert state.settings.default_zoom == 1.0
+    }
+}
+
+test "State.set_timezone flows into newly created and active page JS VMs" {
+    provide { vixen.cap.Net.Offline, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let html = """
+            <html><head><title>TZ Test</title></head><body>
+                <p id="tz-out">pending</p>
+                <button id="refresh">Refresh</button>
+                <script>
+                    function readTz() {
+                        const off = new Date().getTimezoneOffset();
+                        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                        document.getElementById("tz-out").textContent = tz + "|" + off;
+                    }
+                    readTz();
+                    document.getElementById("refresh").addEventListener("click", readTz);
+                </script>
+            </body></html>
+            """
+        std.sys.write_text("tz.html", html)?
+
+        let state = State.new(860.0, true)
+        state.set_timezone("Asia/Singapore", -480)
+        assert state.tz_name == "Asia/Singapore"
+        assert state.tz_offset_minutes == -480
+
+        state.navigate("tz.html", true)?
+        let tab = state.tabs[0]
+        assert tab.metrics.js_errors.is_empty()
+        let .Some(out_id) = tab.dom.get_element_by_id("tz-out") else { assert false; return }
+        assert tab.dom.text_content(out_id) == "Asia/Singapore|-480"
+
+        // Updating timezone on an already-live tab updates its active VM immediately.
+        state.set_timezone("America/New_York", 300)
+        let .Some(btn_id) = state.tabs[0].dom.get_element_by_id("refresh") else { assert false; return }
+        assert state.dispatch_dom_event(btn_id.raw, "click", "", "")
+        assert state.tabs[0].metrics.js_errors.is_empty()
+        assert state.tabs[0].dom.text_content(out_id) == "America/New_York|300"
+    }
+}
+
+test "view-source:vixen://script-demo resolves, fetches, and syntax-highlights with line numbers" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let resolved = resolve_omnibox("view-source:vixen://script-demo")?
+        assert resolved.scheme == "vixen"
+        assert resolved.host == "view-source"
+        assert resolved.query_param("url") == .Some("vixen://script-demo")
+
+        let state = State.new(860.0, true)
+        state.navigate("view-source:vixen://script-demo", true)?
+        let tab = state.tabs[0]
+        assert tab.title.contains("View Source")
+        assert tab.title.contains("vixen://script-demo")
+        assert tab.metrics.js_instructions == 0
+        assert tab.display_list.is_balanced()
+
+        // Raw view-source HTML includes line numbers and syntax.Tone semantic token classes.
+        assert tab.raw_html.contains("class=\"src-ln\"")
+        assert tab.raw_html.contains("class=\"tok-keyword\"")
+        assert tab.raw_html.contains("class=\"tok-string\"")
+        assert tab.raw_html.contains("class=\"tok-number\"")
+
+        // Rendered document contains escaped HTML source lines and line numbers.
+        let dump = tab.doc.dump_text()
+        assert dump.contains("<!doctype html>")
+        assert dump.contains("function fib(n)")
+        assert dump.contains("1 ")
+
+        // Also supports remote http(s) targets via view-source:.
+        state.navigate("view-source:https://example.org/hello", true)?
+        let remote_tab = state.tabs[0]
+        assert remote_tab.title.contains("https://example.org/hello")
+        assert remote_tab.raw_html.contains("class=\"tok-string\"")
+        assert remote_tab.doc.dump_text().contains("<title>Hi</title>")
+    }
+}
+
+test "render_pdf_viewer_html and fetch_url parse valid PDFs and render error cards on corrupt bytes" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let valid_pdf = build_test_pdf()
+        let html = render_pdf_viewer_html("https://example.org/spec.pdf", valid_pdf.view_of())
+        assert html.contains("Vixen Spec PDF")
+        assert html.contains("PDF • 2 pages")
+        assert html.contains("Page 1")
+        assert html.contains("Hello from Blood PDF page 1")
+        assert html.contains("Page 2")
+        assert html.contains("Second page text")
+
+        // Corrupt bytes render a clean Oat error card instead of crashing.
+        let corrupt = std.bytes.of_str("not a valid pdf header at all")
+        let err_html = render_pdf_viewer_html("https://example.org/broken.pdf", corrupt.view_of())
+        assert err_html.contains("Unable to Open PDF")
+        assert err_html.contains("PDF Parse Error")
+
+        // Local file:// .pdf navigation reads raw bytes via std.sys.Fs.read and renders viewer.
+        std.sys.Fs.write("sample.pdf", valid_pdf)?
+        let state = State.new(860.0, true)
+        state.navigate("sample.pdf", true)?
+        let file_dump = state.tabs[0].doc.dump_text()
+        assert state.tabs[0].title.contains("Vixen Spec PDF")
+        assert file_dump.contains("PDF • 2 pages")
+        assert file_dump.contains("Hello from Blood PDF page 1")
+        assert state.tabs[0].display_list.is_balanced()
+
+        // HTTP application/pdf response renders through the built-in PDF viewer.
+        state.navigate("https://example.org/doc.pdf", true)?
+        let http_dump = state.tabs[0].doc.dump_text()
+        assert http_dump.contains("PDF • 2 pages")
+        assert http_dump.contains("Second page text")
+        assert state.tabs[0].display_list.is_balanced()
+    }
+}
+
+test "State.suggest_omnibox ranks interactive, settings, and history via Blood fuzzy matcher" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+
+        let intr = state.suggest_omnibox("intrctv", 5)
+        assert !intr.is_empty()
+        assert intr.len() <= 5
+        assert intr[0].url == "vixen://interactive"
+        assert intr[0].score > 0
+
+        let sett = state.suggest_omnibox("sett", 5)
+        assert !sett.is_empty()
+        assert sett[0].url == "vixen://settings"
+        assert sett[0].score > 0
+
+        // Scores are sorted strictly descending (ties broken by URL).
+        for i in 1..sett.len() {
+            assert sett[i - 1].score >= sett[i].score
+        }
+
+        // Empty query returns top bookmarks up to limit.
+        let empty = state.suggest_omnibox("", 3)
+        assert empty.len() == 3
+        assert empty[0].url == "vixen://welcome"
+        assert empty[0].kind == "bookmark"
+
+        // Visited history pages surface as deduplicated suggestions.
+        state.navigate("https://example.org/hello", true)?
+        let hist = state.suggest_omnibox("example.org/hello", 5)
+        assert !hist.is_empty()
+        assert hist[0].url == "https://example.org/hello"
+        assert hist[0].kind == "history"
+        assert hist[0].score > 0
     }
 }

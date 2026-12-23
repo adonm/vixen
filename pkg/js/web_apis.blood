@@ -4027,6 +4027,18 @@ priv const NAT_RANGE_EXTRACT_CONTENTS: u32 = 1070
 priv const NAT_RANGE_INSERT_NODE: u32 = 1071
 priv const NAT_RANGE_SURROUND_CONTENTS: u32 = 1072
 
+// Phase 12 Wave 1C: Intl.DateTimeFormat, WebSocket, EventSource, MessageEvent, CloseEvent (1100..1129)
+priv const NAT_INTL_DTF_CTOR: u32 = 1100
+priv const NAT_INTL_DTF_RESOLVED_OPTIONS: u32 = 1101
+priv const NAT_INTL_DTF_FORMAT: u32 = 1102
+priv const NAT_WEBSOCKET_CTOR: u32 = 1110
+priv const NAT_WS_SEND: u32 = 1111
+priv const NAT_WS_CLOSE: u32 = 1112
+priv const NAT_EVENT_SOURCE_CTOR: u32 = 1115
+priv const NAT_ES_CLOSE: u32 = 1116
+priv const NAT_MESSAGE_EVENT_CTOR: u32 = 1120
+priv const NAT_CLOSE_EVENT_CTOR: u32 = 1121
+
 // --- DOM Side-Table Structs ---
 
 priv struct DocTypeData {
@@ -4614,7 +4626,47 @@ priv fn hc_eval_elements(vm: Vm, dom: vixen.dom.Arena, hc_id: u64) -> Vec<vixen.
             }
             out
         }
-        .TagName => dom.get_elements_by_tag_name(hc.root, hc.filter)
+        .TagName => {
+            let root_doc = vm.sub_documents.lookup(hc.root.raw) ?? dom_owner_doc_oid(vm, hc.root)
+            if dom_doc_is_xml(vm, root_doc) {
+                let out: Vec<vixen.dom.NodeId> = []
+                let match_all = hc.filter == "*"
+                let stack: Vec<vixen.dom.NodeId> = []
+                let kids = dom.children_ids(hc.root)
+                loop (k: u64 = kids.len()) {
+                    if k == 0 { break }
+                    let idx = k - 1
+                    stack.push(kids[idx])
+                    continue(idx)
+                }
+                while !stack.is_empty() {
+                    let last = stack.len() - 1
+                    let cid = stack[last]
+                    stack.truncate(last)
+                    if dom.nodes[cid.index()].kind is .Element(el) {
+                        if match_all {
+                            out.push(cid)
+                        } else {
+                            let qn = match vm.node_el_prefix.lookup(cid.raw) {
+                                .Some(p) => "$p:${el.tag}"
+                                .None => el.tag.clone()
+                            }
+                            if qn == hc.filter { out.push(cid) }
+                        }
+                    }
+                    let sub = dom.children_ids(cid)
+                    loop (k: u64 = sub.len()) {
+                        if k == 0 { break }
+                        let idx = k - 1
+                        stack.push(sub[idx])
+                        continue(idx)
+                    }
+                }
+                out
+            } else {
+                dom.get_elements_by_tag_name(hc.root, hc.filter)
+            }
+        }
         .ClassName => dom.get_elements_by_class_name(hc.root, hc.filter)
         .TagNameNS => {
             let out: Vec<vixen.dom.NodeId> = []
@@ -5976,11 +6028,11 @@ priv fn dom_node_has_idl_prop(vm: Vm, dom: vixen.dom.Arena, has_dom: bool, nid: 
         {
             return true
         }
-    } else if nt == 3 || nt == 8 || nt == 7 {
+    } else if nt == 3 || nt == 4 || nt == 8 || nt == 7 {
         if key == "data" || key == "length" || key == "previousElementSibling" || key == "nextElementSibling" {
             return true
         }
-        if nt == 3 && key == "wholeText" { return true }
+        if (nt == 3 || nt == 4) && key == "wholeText" { return true }
         if nt == 7 && key == "target" { return true }
     } else if nt == 10 {
         if key == "name" || key == "publicId" || key == "systemId" { return true }
@@ -6060,8 +6112,12 @@ priv fn call_dom_native(
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Unsupported MIME type '$mime'"))
         }
         let (doc_oid, doc_nid) = alloc_sub_document(mut vm, mut dom, is_xml, mime, "about:blank")
-        let parsed = if is_xml { vixen.dom.parse_html_fragment(raw) } else { vixen.dom.parse_html(raw) }
-        dom_import_arena_into(mut vm, mut dom, parsed, doc_nid, doc_oid)
+        if is_xml {
+            dom_parse_xml_into_doc(mut vm, mut dom, doc_nid, doc_oid, raw)
+        } else {
+            let parsed = vixen.dom.parse_html(raw)
+            dom_import_arena_into(mut vm, mut dom, parsed, doc_nid, doc_oid)
+        }
         return .Some(.Object(doc_oid))
     }
     if native_id == NAT_RANGE_CTOR {
@@ -7940,5 +7996,1036 @@ priv fn call_dom_native(
         return .Some(.Str(vm.heap.alloc_str("")))
     }
 
+    if native_id >= 1100 {
+        return call_phase12_native(mut vm, native_id, receiver, args, mut dom, has_dom)?
+    }
+
+    .None
+}
+
+// =========================================================================
+// Phase 12 Wave 1C: Real XML DOMParser (`xml`), Intl.DateTimeFormat,
+// WebSocket, & EventSource (SSE)
+// =========================================================================
+
+priv struct XmlOpenElem {
+    nid: vixen.dom.NodeId
+    qname: str
+    ns_bindings: Vec<(Option<str>, str)> = []
+}
+
+priv fn xml_bytes_to_str(bytes: [u8]) -> str {
+    (try std.text.from_utf8_slice(bytes)).ok() ?? ""
+}
+
+priv fn xml_is_only_ws(bytes: [u8]) -> bool {
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn xml_normalize_crlf(s: str) -> str {
+    if !s.contains("\r") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < n && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn xml_split_qname_strict(qname: str) -> Option<(Option<str>, str)> {
+    if qname.is_empty() { return .None }
+    let colon_count: u64 = 0
+    let colon_pos: u64 = 0
+    for i in 0..qname.len() {
+        if qname.byte(i) == ':' {
+            colon_count += 1
+            colon_pos = i
+        }
+    }
+    if colon_count == 0 {
+        return .Some((.None, qname.clone()))
+    }
+    if colon_count > 1 || colon_pos == 0 || colon_pos + 1 >= qname.len() {
+        return .None
+    }
+    let pv: view str = qname[0..colon_pos]
+    let lv: view str = qname[(colon_pos + 1)..]
+    .Some((.Some(pv.to_owned()), lv.to_owned()))
+}
+
+priv fn xml_resolve_ns(
+    stack: Vec<XmlOpenElem>,
+    cur_bindings: Vec<(Option<str>, str)>,
+    prefix: Option<str>,
+) -> Option<str> {
+    if prefix == .Some("xml") {
+        return .Some("http://www.w3.org/XML/1998/namespace")
+    }
+    if prefix == .Some("xmlns") {
+        return .Some("http://www.w3.org/2000/xmlns/")
+    }
+    loop (i: u64 = cur_bindings.len()) {
+        if i == 0 { break }
+        let idx = i - 1
+        let (p, uri) = cur_bindings[idx]
+        if p == prefix {
+            return if uri.is_empty() { .None } else { .Some(uri.clone()) }
+        }
+        continue(idx)
+    }
+    loop (s: u64 = stack.len()) {
+        if s == 0 { break }
+        let sidx = s - 1
+        let frame = stack[sidx]
+        loop (j: u64 = frame.ns_bindings.len()) {
+            if j == 0 { break }
+            let jidx = j - 1
+            let (p, uri) = frame.ns_bindings[jidx]
+            if p == prefix {
+                return if uri.is_empty() { .None } else { .Some(uri.clone()) }
+            }
+            continue(jidx)
+        }
+        continue(sidx)
+    }
+    .None
+}
+
+priv fn xml_format_error(err: xml.Error) -> str {
+    match err {
+        .Malformed { at, fault } => "Malformed XML at byte $at ($fault)"
+        .Truncated { at } => "Unexpected end of XML input at byte $at"
+        .TooLarge { at, cap } => "XML token exceeds limit ($cap bytes) at byte $at"
+        .TooManyAttributes { at, cap } => "XML tag exceeds attribute limit ($cap) at byte $at"
+        .WrongState { at } => "XML scanner state error at byte $at"
+    }
+}
+
+priv fn dom_make_xml_parsererror(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    doc_nid: vixen.dom.NodeId,
+    doc_oid: ObjId,
+    err_msg: str,
+) {
+    let old_kids = dom.children_ids(doc_nid)
+    for k in old_kids {
+        let _ = dom.remove_child(doc_nid, k)
+    }
+    let ns_uri = "http://www.mozilla.org/newlayout/xml/parsererror.xml"
+    let pe_nid = dom.alloc(.Element(vixen.dom.ElementData {
+        tag: "parsererror"
+        attrs: [vixen.dom.Attr { name: "xmlns", value: ns_uri.clone() }]
+        r#namespace: ns_uri.clone()
+    }))
+    vm.node_owner_doc.insert(pe_nid.raw, doc_oid)
+    vm.node_attrs.insert(pe_nid.raw, [DomAttrEntry {
+        name: "xmlns"
+        local_name: "xmlns"
+        prefix: .None
+        r#namespace: .Some("http://www.w3.org/2000/xmlns/")
+        value: ns_uri
+        attr_oid: .None
+    }])
+    let txt_nid = dom.create_text("XML Parsing Error: $err_msg")
+    vm.node_owner_doc.insert(txt_nid.raw, doc_oid)
+    dom.append_child(pe_nid, txt_nid)
+    dom.append_child(doc_nid, pe_nid)
+}
+
+priv fn xml_extract_doctype_name(body: str) -> str {
+    let trimmed = body.trim()
+    let rest = if trimmed.starts_with("DOCTYPE") {
+        let rv: view str = trimmed[7..]
+        rv.to_owned().trim()
+    } else {
+        trimmed
+    }
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '[' || b == '>' {
+            break
+        }
+        end += 1
+    }
+    let nv: view str = rest[0..end]
+    nv.to_owned()
+}
+
+priv fn dom_parse_xml_into_doc(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    doc_nid: vixen.dom.NodeId,
+    doc_oid: ObjId,
+    raw: str,
+) {
+    let input_bytes = std.bytes.of_str(raw)
+    let start_off: u64 = if input_bytes.len() >= 3
+        && input_bytes[0] == 0xEFu8
+        && input_bytes[1] == 0xBBu8
+        && input_bytes[2] == 0xBFu8
+    {
+        3
+    } else {
+        0
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(input_bytes.view_of()[start_off..input_bytes.len()])
+    scanner.finish()
+
+    let stack: Vec<XmlOpenElem> = []
+    let seen_root = false
+    let seen_any_token = false
+    let parse_err: Option<str> = .None
+
+    loop {
+        let step_res = try scanner.next()
+        let step = match move step_res {
+            .Ok(st) => st
+            .Err(err) => {
+                parse_err = .Some(xml_format_error(err))
+                break
+            }
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Pi => {
+                        let target = xml_bytes_to_str(token.qualified(buf))
+                        let data = xml_normalize_crlf(xml_bytes_to_str(token.content(buf)).trim())
+                        let lower_target = std.text.ascii_lower_str(target)
+                        if target == "xml" {
+                            if seen_any_token || !stack.is_empty() || seen_root {
+                                parse_err = .Some("XML declaration allowed only at the start of the document")
+                                break
+                            }
+                            seen_any_token = true
+                            continue
+                        }
+                        if lower_target == "xml" {
+                            parse_err = .Some("Invalid processing instruction target '$target'")
+                            break
+                        }
+                        seen_any_token = true
+                        let parent = if stack.is_empty() { doc_nid } else { stack[stack.len() - 1].nid }
+                        let pi_nid = dom.create_comment(data)
+                        vm.pi_nodes.insert(pi_nid.raw, PiData { target })
+                        vm.node_owner_doc.insert(pi_nid.raw, doc_oid)
+                        dom.append_child(parent, pi_nid)
+                    }
+                    .Declaration => {
+                        seen_any_token = true
+                        if !stack.is_empty() || seen_root {
+                            parse_err = .Some("DOCTYPE declaration is only valid before the root element")
+                            break
+                        }
+                        let kw = xml_bytes_to_str(token.qualified(buf))
+                        if kw == "DOCTYPE" {
+                            let body = xml_bytes_to_str(token.content(buf))
+                            let dt_name = xml_extract_doctype_name(body)
+                            if dt_name.is_empty() {
+                                parse_err = .Some("Malformed DOCTYPE declaration")
+                                break
+                            }
+                            let dt_nid = dom.create_comment("")
+                            vm.doctype_nodes.insert(dt_nid.raw, DocTypeData {
+                                name: dt_name
+                                public_id: ""
+                                system_id: ""
+                            })
+                            vm.node_owner_doc.insert(dt_nid.raw, doc_oid)
+                            dom.append_child(doc_nid, dt_nid)
+                        } else {
+                            parse_err = .Some("Unexpected markup declaration '<!$kw>'")
+                            break
+                        }
+                    }
+                    .Comment => {
+                        seen_any_token = true
+                        let text = xml_normalize_crlf(xml_bytes_to_str(token.content(buf)))
+                        let parent = if stack.is_empty() { doc_nid } else { stack[stack.len() - 1].nid }
+                        let cid = dom.create_comment(text)
+                        vm.node_owner_doc.insert(cid.raw, doc_oid)
+                        dom.append_child(parent, cid)
+                    }
+                    .Cdata => {
+                        seen_any_token = true
+                        if stack.is_empty() {
+                            parse_err = .Some("CDATA section is not allowed outside the root element")
+                            break
+                        }
+                        let text = xml_normalize_crlf(xml_bytes_to_str(token.content(buf)))
+                        let nid = dom.create_text(text)
+                        vm.cdata_nodes.insert(nid.raw, true)
+                        vm.node_owner_doc.insert(nid.raw, doc_oid)
+                        dom.append_child(stack[stack.len() - 1].nid, nid)
+                    }
+                    .Text => {
+                        let raw_bytes = token.content(buf)
+                        seen_any_token = true
+                        if stack.is_empty() {
+                            if !xml_is_only_ws(raw_bytes) {
+                                parse_err = .Some("Character data is not allowed outside the root element")
+                                break
+                            }
+                            continue
+                        }
+                        let decoded = xml_normalize_crlf(xml.decode(raw_bytes))
+                        let nid = dom.create_text(decoded)
+                        vm.node_owner_doc.insert(nid.raw, doc_oid)
+                        dom.append_child(stack[stack.len() - 1].nid, nid)
+                    }
+                    .StartTag | .EmptyTag => {
+                        seen_any_token = true
+                        if stack.is_empty() && seen_root {
+                            parse_err = .Some("Extra content at the end of the document (multiple root elements)")
+                            break
+                        }
+                        let qname = xml_bytes_to_str(token.qualified(buf))
+                        let .Some((elem_prefix, local_name)) = xml_split_qname_strict(qname) else {
+                            parse_err = .Some("Invalid XML qualified element name '$qname'")
+                            break
+                        }
+
+                        // First pass: collect namespace declarations on this element.
+                        let cur_bindings: Vec<(Option<str>, str)> = []
+                        let attr_it1 = token.attrs(buf)
+                        let attr_bad = false
+                        while attr_it1.next(buf) is .Some(attr) {
+                            let aqname = xml_bytes_to_str(attr.qualified(buf))
+                            let .Some((apref, alocal)) = xml_split_qname_strict(aqname) else {
+                                parse_err = .Some("Invalid XML attribute name '$aqname'")
+                                attr_bad = true
+                                break
+                            }
+                            let aval = xml_normalize_crlf(attr.value(buf))
+                            if aqname == "xmlns" {
+                                cur_bindings.push((.None, aval))
+                            } else if apref == .Some("xmlns") {
+                                cur_bindings.push((.Some(alocal), aval))
+                            }
+                        }
+                        if attr_bad { break }
+
+                        // Resolve element namespace.
+                        let elem_ns = xml_resolve_ns(stack, cur_bindings, elem_prefix)
+                        if elem_ns.is_none() {
+                            if elem_prefix is .Some(ep) {
+                                parse_err = .Some("Unbound namespace prefix '$ep' on element '<$qname>'")
+                                break
+                            }
+                        }
+                        let stored_ns = elem_ns ?? "\0null"
+
+                        // Second pass: materialize attributes preserving exact case and namespaces.
+                        let dom_attrs: Vec<vixen.dom.Attr> = []
+                        let attr_entries: Vec<DomAttrEntry> = []
+                        let attr_it2 = token.attrs(buf)
+                        while attr_it2.next(buf) is .Some(attr) {
+                            let aqname = xml_bytes_to_str(attr.qualified(buf))
+                            let .Some((apref, alocal)) = xml_split_qname_strict(aqname) else {
+                                parse_err = .Some("Invalid XML attribute name '$aqname'")
+                                attr_bad = true
+                                break
+                            }
+                            let aval = xml_normalize_crlf(attr.value(buf))
+                            let attr_ns: Option<str> = if aqname == "xmlns" || apref == .Some("xmlns") {
+                                .Some("http://www.w3.org/2000/xmlns/")
+                            } else if apref is .Some(ap) {
+                                let resolved = xml_resolve_ns(stack, cur_bindings, .Some(ap.clone()))
+                                if resolved.is_none() {
+                                    parse_err = .Some("Unbound namespace prefix '$ap' on attribute '$aqname'")
+                                    attr_bad = true
+                                    break
+                                }
+                                resolved
+                            } else {
+                                .None
+                            }
+                            dom_attrs.push(vixen.dom.Attr { name: aqname.clone(), value: aval.clone() })
+                            attr_entries.push(DomAttrEntry {
+                                name: aqname
+                                local_name: alocal
+                                prefix: apref
+                                r#namespace: attr_ns
+                                value: aval
+                                attr_oid: .None
+                            })
+                        }
+                        if attr_bad { break }
+
+                        let parent = if stack.is_empty() { doc_nid } else { stack[stack.len() - 1].nid }
+                        let el_nid = dom.alloc(.Element(vixen.dom.ElementData {
+                            tag: local_name
+                            attrs: move dom_attrs
+                            r#namespace: stored_ns
+                        }))
+                        vm.node_owner_doc.insert(el_nid.raw, doc_oid)
+                        if elem_prefix is .Some(ep) {
+                            vm.node_el_prefix.insert(el_nid.raw, ep)
+                        }
+                        if !attr_entries.is_empty() {
+                            vm.node_attrs.insert(el_nid.raw, move attr_entries)
+                        }
+                        dom.append_child(parent, el_nid)
+
+                        if token.kind is .StartTag {
+                            stack.push(XmlOpenElem {
+                                nid: el_nid
+                                qname
+                                ns_bindings: move cur_bindings
+                            })
+                        } else if stack.is_empty() {
+                            seen_root = true
+                        }
+                    }
+                    .EndTag => {
+                        seen_any_token = true
+                        let qname = xml_bytes_to_str(token.qualified(buf))
+                        if stack.is_empty() {
+                            parse_err = .Some("Unexpected closing tag '</$qname>'")
+                            break
+                        }
+                        let last_idx = stack.len() - 1
+                        let expected = stack[last_idx].qname.clone()
+                        if expected != qname {
+                            parse_err = .Some("Mismatched closing tag: expected '</$expected>', found '</$qname>'")
+                            break
+                        }
+                        stack.truncate(last_idx)
+                        if stack.is_empty() {
+                            seen_root = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if parse_err.is_none() {
+        if !stack.is_empty() {
+            let unclosed = stack[stack.len() - 1].qname.clone()
+            parse_err = .Some("Unclosed element '<$unclosed>' at end of document")
+        } else if !seen_root {
+            parse_err = .Some("No root element found")
+        }
+    }
+
+    if parse_err is .Some(msg) {
+        dom_make_xml_parsererror(mut vm, mut dom, doc_nid, doc_oid, msg)
+    }
+}
+
+// --- Intl.DateTimeFormat ---
+
+priv fn construct_intl_dtf(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let locale = "en-US"
+    if !args.is_empty() && !(args[0] is .Undefined) {
+        if args[0] is .Array(aid) && vm.heap.array_len(aid) > 0 {
+            let first = vm.heap.array_get(aid, 0)
+            if !(first is .Undefined) {
+                let s = to_string_vm(mut vm, first, mut dom, has_dom)?
+                if !s.is_empty() { locale = s }
+            }
+        } else {
+            let s = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+            if !s.is_empty() { locale = s }
+        }
+    }
+    let tz = vm.tz_name.clone()
+    let tz_off = vm.tz_offset_minutes
+    let show_time = false
+    if args.len() >= 2 && !(args[1] is .Undefined) {
+        if !is_js_object_like(args[1]) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Intl.DateTimeFormat options must be an object"))
+        }
+        let tz_v = get_member(mut vm, args[1], "timeZone", mut dom, has_dom)?
+        if !(tz_v is .Undefined) {
+            let explicit_tz = to_string_vm(mut vm, tz_v, mut dom, has_dom)?
+            if explicit_tz.is_empty() {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid time zone specified: ''"))
+            }
+            if explicit_tz == "UTC" || explicit_tz == "GMT" || explicit_tz == "Etc/UTC" {
+                tz = "UTC"
+                tz_off = 0
+            } else {
+                tz = explicit_tz
+            }
+        }
+        let hr_v = get_member(mut vm, args[1], "hour", mut dom, has_dom)?
+        let mn_v = get_member(mut vm, args[1], "minute", mut dom, has_dom)?
+        let sc_v = get_member(mut vm, args[1], "second", mut dom, has_dom)?
+        let ts_v = get_member(mut vm, args[1], "timeStyle", mut dom, has_dom)?
+        if !(hr_v is .Undefined) || !(mn_v is .Undefined) || !(sc_v is .Undefined) || !(ts_v is .Undefined) {
+            show_time = true
+        }
+    }
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.intl_dtf_proto))
+    vm.heap.set_prop(oid, "\0dtf_locale", .Str(vm.heap.alloc_str(locale)))
+    vm.heap.set_prop(oid, "\0dtf_tz", .Str(vm.heap.alloc_str(tz)))
+    vm.heap.set_prop(oid, "\0dtf_tz_off", .Number(tz_off.to_f64()))
+    vm.heap.set_prop(oid, "\0dtf_show_time", .Bool(show_time))
+    .Object(oid)
+}
+
+priv fn intl_dtf_resolved_options(mut vm: Vm, receiver: Value) -> Value fails { ExecError } {
+    let .Object(oid) = receiver else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Intl.DateTimeFormat.prototype.resolvedOptions called on incompatible receiver"))
+    }
+    let .Some(tz_v) = vm.heap.get_own_prop(oid, "\0dtf_tz") else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Intl.DateTimeFormat.prototype.resolvedOptions called on incompatible receiver"))
+    }
+    let locale_v = vm.heap.get_own_prop(oid, "\0dtf_locale") ?? .Str(vm.heap.alloc_str("en-US"))
+    let out = vm.heap.alloc_object()
+    vm.heap.set_prop(out, "locale", locale_v)
+    vm.heap.set_prop(out, "calendar", .Str(vm.heap.alloc_str("gregory")))
+    vm.heap.set_prop(out, "numberingSystem", .Str(vm.heap.alloc_str("latn")))
+    vm.heap.set_prop(out, "timeZone", tz_v)
+    .Object(out)
+}
+
+priv fn intl_dtf_format(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let tz_off = vm.tz_offset_minutes
+    let show_time = false
+    if receiver is .Object(oid) {
+        if vm.heap.get_own_prop(oid, "\0dtf_tz_off") is .Some(.Number(n)) {
+            tz_off = n.to_i32()
+        }
+        if vm.heap.get_own_prop(oid, "\0dtf_show_time") is .Some(.Bool(b)) {
+            show_time = b
+        }
+    }
+    let utc_ms = if args.is_empty() || args[0] is .Undefined {
+        vm_date_now_ms(vm)
+    } else if receiver_date_ms(vm, args[0]) is .Some(dms) {
+        dms
+    } else {
+        to_number_vm(mut vm, args[0], mut dom, has_dom)?
+    }
+    if std.f64.is_nan(normalize_date_ms(utc_ms)) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid time value"))
+    }
+    // JS timezone offset convention: UTC - local (in minutes), so local = UTC - offset * 60_000.
+    let local_ms = utc_ms - tz_off.to_f64() * 60_000.0
+    let .Some(p) = date_decompose_utc(local_ms) else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid time value"))
+    }
+    let out = "${p.month0 + 1}/${p.day}/${p.year}"
+    if show_time {
+        out.push(", ")
+        push_zero_padded(mut out, p.hour.to_u64(), 2)
+        out.push(":")
+        push_zero_padded(mut out, p.min.to_u64(), 2)
+        out.push(":")
+        push_zero_padded(mut out, p.sec.to_u64(), 2)
+    }
+    .Str(vm.heap.alloc_str(out))
+}
+
+// --- MessageEvent, CloseEvent, WebSocket, & EventSource (SSE) ---
+
+priv fn origin_from_url(vm: Vm, raw_url: str) -> str {
+    let scheme_res = try raw_url.find("://")
+    if scheme_res is .Ok(sep) {
+        let auth_start = sep + 3
+        let end = auth_start
+        while end < raw_url.len() {
+            let b = raw_url.byte(end)
+            if b == '/' || b == '?' || b == '#' { break }
+            end += 1
+        }
+        let ov: view str = raw_url[0..end]
+        return ov.to_owned()
+    }
+    vm.heap.get_prop(vm.location_obj, "origin").to_display(vm.heap)
+}
+
+priv fn make_message_event_object(
+    mut vm: Vm,
+    ev_type: str,
+    data: Value,
+    origin: str,
+    last_event_id: str,
+    is_trusted: bool,
+) -> ObjId {
+    let ev_oid = make_event_object(mut vm, ev_type, false, false, false, false, .Undefined, true)
+    vm.heap.set_proto(ev_oid, .Some(vm.message_event_proto))
+    vm.heap.set_prop(ev_oid, "data", data)
+    vm.heap.set_prop(ev_oid, "origin", .Str(vm.heap.alloc_str(origin)))
+    vm.heap.set_prop(ev_oid, "lastEventId", .Str(vm.heap.alloc_str(last_event_id)))
+    vm.heap.set_prop(ev_oid, "source", .Null)
+    vm.heap.set_prop(ev_oid, "ports", .Array(vm.heap.alloc_array()))
+    vm.heap.set_prop(ev_oid, "isTrusted", .Bool(is_trusted))
+    ev_oid
+}
+
+priv fn make_close_event_object(
+    mut vm: Vm,
+    code: f64,
+    reason: str,
+    was_clean: bool,
+    is_trusted: bool,
+) -> ObjId {
+    let ev_oid = make_event_object(mut vm, "close", false, false, false, false, .Undefined, true)
+    vm.heap.set_proto(ev_oid, .Some(vm.close_event_proto))
+    vm.heap.set_prop(ev_oid, "code", .Number(code))
+    vm.heap.set_prop(ev_oid, "reason", .Str(vm.heap.alloc_str(reason)))
+    vm.heap.set_prop(ev_oid, "wasClean", .Bool(was_clean))
+    vm.heap.set_prop(ev_oid, "isTrusted", .Bool(is_trusted))
+    ev_oid
+}
+
+priv fn construct_message_event(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'MessageEvent': 1 argument required"))
+    }
+    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let data: Value = .Null
+    let origin = ""
+    let last_event_id = ""
+    if args.len() >= 2 && is_js_object_like(args[1]) {
+        let dv = get_member(mut vm, args[1], "data", mut dom, has_dom)?
+        if !(dv is .Undefined) { data = dv }
+        let ov = get_member(mut vm, args[1], "origin", mut dom, has_dom)?
+        if !(ov is .Undefined) { origin = to_string_vm(mut vm, ov, mut dom, has_dom)? }
+        let lv = get_member(mut vm, args[1], "lastEventId", mut dom, has_dom)?
+        if !(lv is .Undefined) { last_event_id = to_string_vm(mut vm, lv, mut dom, has_dom)? }
+    }
+    .Object(make_message_event_object(mut vm, ev_type, data, origin, last_event_id, false))
+}
+
+priv fn construct_close_event(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'CloseEvent': 1 argument required"))
+    }
+    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let code = 0.0
+    let reason = ""
+    let was_clean = false
+    if args.len() >= 2 && is_js_object_like(args[1]) {
+        let cv = get_member(mut vm, args[1], "code", mut dom, has_dom)?
+        if !(cv is .Undefined) { code = to_number_vm(mut vm, cv, mut dom, has_dom)? }
+        let rv = get_member(mut vm, args[1], "reason", mut dom, has_dom)?
+        if !(rv is .Undefined) { reason = to_string_vm(mut vm, rv, mut dom, has_dom)? }
+        let wv = get_member(mut vm, args[1], "wasClean", mut dom, has_dom)?
+        was_clean = wv.is_truthy(vm.heap)
+    }
+    let ev_oid = make_close_event_object(mut vm, code, reason, was_clean, false)
+    vm.heap.set_prop(ev_oid, "type", .Str(vm.heap.alloc_str(ev_type)))
+    .Object(ev_oid)
+}
+
+priv fn construct_websocket(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'WebSocket': 1 argument required"))
+    }
+    let raw_url = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let url = if raw_url.starts_with("http://") {
+        let rest_v: view str = raw_url[7..]
+        "ws://${rest_v.to_owned()}"
+    } else if raw_url.starts_with("https://") {
+        let rest_v: view str = raw_url[8..]
+        "wss://${rest_v.to_owned()}"
+    } else {
+        raw_url.clone()
+    }
+    if !url.starts_with("ws://") && !url.starts_with("wss://") {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "Invalid WebSocket URL '$raw_url'"))
+    }
+    let id = vm.next_ws_id
+    vm.next_ws_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.websocket_proto))
+    vm.heap.set_prop(oid, "\0ws_id", .Number(id.to_f64()))
+    vm.heap.set_prop_meta(oid, "\0ws_id", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(oid, "url", .Str(vm.heap.alloc_str(url)))
+    vm.heap.set_prop(oid, "readyState", .Number(0.0))
+    vm.heap.set_prop(oid, "bufferedAmount", .Number(0.0))
+    vm.heap.set_prop(oid, "extensions", .Str(vm.heap.alloc_str("")))
+    vm.heap.set_prop(oid, "protocol", .Str(vm.heap.alloc_str("")))
+    vm.heap.set_prop(oid, "binaryType", .Str(vm.heap.alloc_str("blob")))
+    vm.heap.set_prop(oid, "onopen", .Null)
+    vm.heap.set_prop(oid, "onmessage", .Null)
+    vm.heap.set_prop(oid, "onerror", .Null)
+    vm.heap.set_prop(oid, "onclose", .Null)
+    vm.web_sockets.push(WebSocketEntry {
+        id
+        obj_id: oid
+        url
+        ready_state: 0
+        sent_messages: []
+    })
+    .Object(oid)
+}
+
+priv fn ws_find_index(vm: Vm, ws_id: u32) -> Option<u64> {
+    for i in 0..vm.web_sockets.len() {
+        if vm.web_sockets[i].id == ws_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn es_find_index(vm: Vm, es_id: u32) -> Option<u64> {
+    for i in 0..vm.event_sources.len() {
+        if vm.event_sources[i].id == es_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ws_send(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let .Object(oid) = receiver else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
+    }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0ws_id") else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
+    }
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'send' on 'WebSocket': 1 argument required"))
+    }
+    let .Some(idx) = ws_find_index(vm, id_n.to_u32()) else {
+        return .Undefined
+    }
+    let st = vm.web_sockets[idx].ready_state
+    if st == 0 {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state."))
+    }
+    if st == 1 {
+        let data = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        vm.web_sockets[idx].sent_messages.push(move data)
+    }
+    .Undefined
+}
+
+priv fn ws_close(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let .Object(oid) = receiver else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
+    }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0ws_id") else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
+    }
+    let code = if !args.is_empty() && !(args[0] is .Undefined) {
+        to_number_vm(mut vm, args[0], mut dom, has_dom)?
+    } else {
+        1000.0
+    }
+    let reason = if args.len() >= 2 && !(args[1] is .Undefined) {
+        to_string_vm(mut vm, args[1], mut dom, has_dom)?
+    } else {
+        ""
+    }
+    let .Some(idx) = ws_find_index(vm, id_n.to_u32()) else {
+        return .Undefined
+    }
+    if vm.web_sockets[idx].ready_state == 3 {
+        return .Undefined
+    }
+    vm.web_sockets[idx].ready_state = 3
+    vm.heap.set_prop(oid, "readyState", .Number(3.0))
+
+    let ev_oid = make_close_event_object(mut vm, code, reason, true, true)
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", .Object(oid))
+    vm.heap.set_prop(ev_oid, "srcElement", .Object(oid))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array_with([.Object(oid)])))
+
+    invoke_obj_listeners_phase(mut vm, oid, ev_oid, "close", true, 2.0, mut dom, has_dom)?
+    if !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+        let onclose = vm.heap.get_prop(oid, "onclose")
+        if onclose is .Function(_) || is_callable_proxy(vm, onclose) {
+            vm.heap.set_prop(ev_oid, "currentTarget", .Object(oid))
+            vm.heap.set_prop(ev_oid, "eventPhase", .Number(2.0))
+            vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+            let _ = invoke_value(mut vm, onclose, .Object(oid), [.Object(ev_oid)], mut dom, has_dom)?
+        }
+    }
+    if !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+        invoke_obj_listeners_phase(mut vm, oid, ev_oid, "close", false, 2.0, mut dom, has_dom)?
+    }
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0stopProp", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array()))
+    vm.heap.set_prop(ev_oid, "currentTarget", .Null)
+    vm.heap.set_prop(ev_oid, "eventPhase", .Number(0.0))
+    .Undefined
+}
+
+priv fn construct_event_source(
+    mut vm: Vm,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'EventSource': 1 argument required"))
+    }
+    let url = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let with_creds = if args.len() >= 2 && is_js_object_like(args[1]) {
+        get_member(mut vm, args[1], "withCredentials", mut dom, has_dom)?.is_truthy(vm.heap)
+    } else {
+        false
+    }
+    let id = vm.next_es_id
+    vm.next_es_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.event_source_proto))
+    vm.heap.set_prop(oid, "\0es_id", .Number(id.to_f64()))
+    vm.heap.set_prop_meta(oid, "\0es_id", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(oid, "url", .Str(vm.heap.alloc_str(url)))
+    vm.heap.set_prop(oid, "readyState", .Number(0.0))
+    vm.heap.set_prop(oid, "withCredentials", .Bool(with_creds))
+    vm.heap.set_prop(oid, "onopen", .Null)
+    vm.heap.set_prop(oid, "onmessage", .Null)
+    vm.heap.set_prop(oid, "onerror", .Null)
+    vm.event_sources.push(EventSourceEntry {
+        id
+        obj_id: oid
+        url
+        ready_state: 0
+    })
+    .Object(oid)
+}
+
+priv fn es_close(mut vm: Vm, receiver: Value) -> Value fails { ExecError } {
+    let .Object(oid) = receiver else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on EventSource"))
+    }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0es_id") else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on EventSource"))
+    }
+    if es_find_index(vm, id_n.to_u32()) is .Some(idx) {
+        vm.event_sources[idx].ready_state = 2
+    }
+    vm.heap.set_prop(oid, "readyState", .Number(2.0))
+    .Undefined
+}
+
+priv fn dispatch_target_event_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    target_oid: ObjId,
+    ev_oid: ObjId,
+    ev_type: str,
+) -> EventReport needs { Fetch } {
+    let start_dom_epoch = vm.dom_mutation_epoch
+    let start_canvas_epoch = vm.canvas_mutation_epoch
+    let listeners_invoked: u64 = 0
+    let errors: Vec<str> = []
+
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", .Object(target_oid))
+    vm.heap.set_prop(ev_oid, "srcElement", .Object(target_oid))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array_with([.Object(target_oid)])))
+
+    let fuel_stopped = invoke_user_obj_listeners_phase(
+        mut vm, target_oid, ev_oid, ev_type, true, 2.0, mut dom, mut listeners_invoked, mut errors,
+    )
+
+    if !fuel_stopped && !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+        let handler = vm.heap.get_prop(target_oid, "on$ev_type")
+        if handler is .Function(_) || is_callable_proxy(vm, handler) {
+            vm.heap.set_prop(ev_oid, "currentTarget", .Object(target_oid))
+            vm.heap.set_prop(ev_oid, "eventPhase", .Number(2.0))
+            vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+            listeners_invoked += 1
+            fuel_stopped = invoke_user_event_listener(
+                mut vm, handler, .Object(target_oid), .Object(ev_oid), mut dom, mut errors,
+            )
+        }
+    }
+
+    if !fuel_stopped && !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
+        fuel_stopped = invoke_user_obj_listeners_phase(
+            mut vm, target_oid, ev_oid, ev_type, false, 2.0, mut dom, mut listeners_invoked, mut errors,
+        )
+    }
+
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0stopProp", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array()))
+    vm.heap.set_prop(ev_oid, "currentTarget", .Null)
+    vm.heap.set_prop(ev_oid, "eventPhase", .Number(0.0))
+    let default_prevented = vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap)
+
+    if !fuel_stopped && vm.instructions <= vm.max_instructions {
+        let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+        if mt is .Err(e) {
+            errors.push(e.message())
+        }
+    }
+
+    EventReport {
+        default_prevented
+        listeners_invoked
+        dom_mutated: vm.dom_mutation_epoch != start_dom_epoch
+        canvas_mutated: vm.canvas_mutation_epoch != start_canvas_epoch
+        errors
+    }
+}
+
+priv fn ws_open_fetch(mut vm: Vm, mut dom: vixen.dom.Arena, ws_id: u32) -> EventReport needs { Fetch } {
+    let .Some(idx) = ws_find_index(vm, ws_id) else {
+        return EventReport {}
+    }
+    if vm.web_sockets[idx].ready_state == 3 {
+        return EventReport {}
+    }
+    let target_oid = vm.web_sockets[idx].obj_id
+    vm.web_sockets[idx].ready_state = 1
+    vm.heap.set_prop(target_oid, "readyState", .Number(1.0))
+    let ev_oid = make_event_object(mut vm, "open", false, false, false, false, .Undefined, true)
+    vm.heap.set_prop(ev_oid, "isTrusted", .Bool(true))
+    dispatch_target_event_fetch(mut vm, mut dom, target_oid, ev_oid, "open")
+}
+
+priv fn ws_deliver_message_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    ws_id: u32,
+    data: str,
+) -> EventReport needs { Fetch } {
+    let .Some(idx) = ws_find_index(vm, ws_id) else {
+        return EventReport {}
+    }
+    if vm.web_sockets[idx].ready_state != 1 {
+        return EventReport {}
+    }
+    let target_oid = vm.web_sockets[idx].obj_id
+    let origin = origin_from_url(vm, vm.web_sockets[idx].url)
+    let data_sid = vm.heap.alloc_str(data)
+    let ev_oid = make_message_event_object(mut vm, "message", .Str(data_sid), origin, "", true)
+    dispatch_target_event_fetch(mut vm, mut dom, target_oid, ev_oid, "message")
+}
+
+priv fn sse_deliver_event_fetch(
+    mut vm: Vm,
+    mut dom: vixen.dom.Arena,
+    es_id: u32,
+    event_type: str,
+    data: str,
+    last_event_id: str,
+) -> EventReport needs { Fetch } {
+    let .Some(idx) = es_find_index(vm, es_id) else {
+        return EventReport {}
+    }
+    if vm.event_sources[idx].ready_state == 2 {
+        return EventReport {}
+    }
+    let target_oid = vm.event_sources[idx].obj_id
+    if vm.event_sources[idx].ready_state == 0 {
+        vm.event_sources[idx].ready_state = 1
+        vm.heap.set_prop(target_oid, "readyState", .Number(1.0))
+    }
+    let eff_type = if event_type.is_empty() { "message" } else { event_type.clone() }
+    let ev_oid = if eff_type == "open" || eff_type == "error" {
+        let oid = make_event_object(mut vm, eff_type, false, false, false, false, .Undefined, true)
+        vm.heap.set_prop(oid, "isTrusted", .Bool(true))
+        oid
+    } else {
+        let origin = origin_from_url(vm, vm.event_sources[idx].url)
+        let data_sid = vm.heap.alloc_str(data)
+        make_message_event_object(mut vm, eff_type, .Str(data_sid), origin, last_event_id, true)
+    }
+    dispatch_target_event_fetch(mut vm, mut dom, target_oid, ev_oid, eff_type)
+}
+
+priv fn call_phase12_native(
+    mut vm: Vm,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Option<Value> needs { Fetch } fails { ExecError } {
+    if native_id == NAT_INTL_DTF_CTOR {
+        return .Some(construct_intl_dtf(mut vm, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_INTL_DTF_RESOLVED_OPTIONS {
+        return .Some(intl_dtf_resolved_options(mut vm, receiver)?)
+    }
+    if native_id == NAT_INTL_DTF_FORMAT {
+        return .Some(intl_dtf_format(mut vm, receiver, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_WEBSOCKET_CTOR {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'WebSocket': Please use the 'new' operator"))
+    }
+    if native_id == NAT_WS_SEND {
+        return .Some(ws_send(mut vm, receiver, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_WS_CLOSE {
+        return .Some(ws_close(mut vm, receiver, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_EVENT_SOURCE_CTOR {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'EventSource': Please use the 'new' operator"))
+    }
+    if native_id == NAT_ES_CLOSE {
+        return .Some(es_close(mut vm, receiver)?)
+    }
+    if native_id == NAT_MESSAGE_EVENT_CTOR {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'MessageEvent': Please use the 'new' operator"))
+    }
+    if native_id == NAT_CLOSE_EVENT_CTOR {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'CloseEvent': Please use the 'new' operator"))
+    }
     .None
 }
