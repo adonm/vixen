@@ -193,6 +193,9 @@ pub enum Op {
     SuperCallSpread
     SuperGetProp(u32)
     SuperGetIndex
+    SuperSetProp(u32)
+    SuperSetIndex
+    SuperCheckThis
     SuperCallMethod(u32, u32)
     SuperCallMethodSpread(u32)
     Jump(u32)
@@ -228,6 +231,7 @@ pub struct Chunk {
     pub is_strict: bool = false
     pub uses_arguments: bool = false
     pub has_param_exprs: bool = false
+    pub param_bound_names: Vec<str> = []
     pub arity: Option<u32> = .None
     pub params: Vec<str> = []
     pub rest_param: str = ""
@@ -714,7 +718,7 @@ priv fn is_ident_cont(b: u8) -> bool {
 
 priv fn is_unicode_id_start(cp: u32) -> bool {
     if cp < 128 { return is_ident_start(cp.to_u8()) }
-    if cp <= 0x00BF || cp == 0x00D7 || cp == 0x00F7 { return false }
+    if cp <= 0x00BF || cp == 0x00D7 || cp == 0x00F7 || cp == 0x180E { return false }
     if cp >= 0x2000 && cp <= 0x206F { return false }
     if cp >= 0x2190 && cp <= 0x27BF { return false }
     if cp >= 0x2E00 && cp <= 0x2E7F { return false }
@@ -919,11 +923,26 @@ priv fn parse_regexp_group_name(pat: str, start: u64) -> (str, u64) fails { Erro
                 fail Error.Syntax("Invalid RegExp group name escape")
             }
             i = next_i
-            code
+            if code >= 0xD800 && code <= 0xDBFF && i < n && pat.byte(i) == '\\' {
+                if decode_ident_escape(pat, i) is .Some((lo, next_i2)) && lo >= 0xDC00 && lo <= 0xDFFF {
+                    i = next_i2
+                    0x10000u32 + ((code - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                } else {
+                    code
+                }
+            } else {
+                code
+            }
         } else {
             let dec = std.text.decode_char(pat, i)
             i += dec.len
             dec.c
+        }
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            fail Error.Syntax("Invalid surrogate in RegExp group name")
+        }
+        if cp >= 0x10F000 && cp <= 0x10F7FF {
+            fail Error.Syntax("Invalid lone surrogate in RegExp group name")
         }
         if is_first {
             if !is_unicode_id_start(cp) {
@@ -976,6 +995,11 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
     let class_depth: u32 = 0
     let class_neg_stack: Vec<bool> = []
     let branch_stack: Vec<RegExpBranchState> = [RegExpBranchState {}]
+    let group_is_lookbehind: Vec<bool> = []
+    let group_is_assertion: Vec<bool> = []
+    let defined_groups: Vec<str> = []
+    let named_backrefs: Vec<str> = []
+    let prev_can_quant = false
     let class_prev_atom: u8 = 0 // 0=none, 1=char, 2=class_escape, 3=dash_after_char, 4=dash_after_class_escape
 
     while i < n {
@@ -985,6 +1009,26 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
             if b == '\\' {
                 if i + 1 >= n { fail Error.Syntax("Unterminated escape in RegExp class") }
                 let nxt = pattern.byte(i + 1)
+                if unicode_mode && nxt == 'u' && i + 2 < n && pattern.byte(i + 2) == '{' {
+                    let ui = i + 3
+                    let code: u32 = 0
+                    let digits: u32 = 0
+                    while ui < n && pattern.byte(ui) != '}' {
+                        let hb = pattern.byte(ui)
+                        if !is_hex_digit(hb) { fail Error.Syntax("Invalid Unicode escape in RegExp") }
+                        code = code * 16 + hex_val(hb)
+                        if code > 0x10FFFF { fail Error.Syntax("Unicode escape out of range in RegExp") }
+                        digits += 1
+                        ui += 1
+                    }
+                    if digits == 0 || ui >= n || pattern.byte(ui) != '}' {
+                        fail Error.Syntax("Invalid Unicode escape in RegExp")
+                    }
+                    if class_prev_atom == 4 { fail Error.Syntax("Invalid character class range") }
+                    class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
+                    i = ui + 1
+                    continue
+                }
                 if unicode_mode && (nxt == 'p' || nxt == 'P') {
                     let next_i = validate_regexp_prop_escape(pattern, i + 2, nxt == 'P', in_neg, seen_v)?
                     if class_prev_atom == 3 || class_prev_atom == 4 {
@@ -997,20 +1041,33 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 if seen_v && nxt == 'q' && i + 2 < n && pattern.byte(i + 2) == '{' {
                     let qi = i + 3
                     let found_close = false
+                    let alt_len: u32 = 0
+                    let has_multi_or_empty = false
                     while qi < n {
-                        if pattern.byte(qi) == '\\' && qi + 1 < n {
+                        let qb = pattern.byte(qi)
+                        if qb == '\\' && qi + 1 < n {
+                            alt_len += 1
                             qi += 2
                             continue
                         }
-                        if pattern.byte(qi) == '}' {
+                        if qb == '|' {
+                            if alt_len != 1 { has_multi_or_empty = true }
+                            alt_len = 0
+                            qi += 1
+                            continue
+                        }
+                        if qb == '}' {
+                            if alt_len != 1 { has_multi_or_empty = true }
                             found_close = true
                             qi += 1
                             break
                         }
-                        qi += 1
+                        let dec_q = std.text.decode_char(pattern, qi)
+                        alt_len += 1
+                        qi += dec_q.len
                     }
                     if !found_close { fail Error.Syntax("Unterminated \\q{} in RegExp") }
-                    if in_neg { fail Error.Syntax("String literal in negated unicodeSets class") }
+                    if in_neg && has_multi_or_empty { fail Error.Syntax("String literal in negated unicodeSets class") }
                     class_prev_atom = 2
                     i = qi
                     continue
@@ -1031,9 +1088,15 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 continue
             }
             if b == ']' {
+                if seen_v && (class_prev_atom == 3 || class_prev_atom == 4) {
+                    fail Error.Syntax("Invalid trailing '-' in unicodeSets character class")
+                }
                 class_depth -= 1
                 let _ = class_neg_stack.try_pop()
-                class_prev_atom = 0
+                class_prev_atom = if class_depth > 0 { 2 } else { 0 }
+                if class_depth == 0 {
+                    prev_can_quant = true
+                }
                 i += 1
                 continue
             }
@@ -1049,16 +1112,28 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 fail Error.Syntax("Invalid unescaped punctuator in unicodeSets character class")
             }
             if seen_v && b == '&' && i + 1 < n && pattern.byte(i + 1) == '&' {
+                if class_prev_atom == 0 { fail Error.Syntax("Invalid '&&' in unicodeSets character class") }
                 class_prev_atom = 0
                 i += 2
                 continue
             }
             if seen_v && b == '-' && i + 1 < n && pattern.byte(i + 1) == '-' {
+                if class_prev_atom == 0 { fail Error.Syntax("Invalid '--' in unicodeSets character class") }
                 class_prev_atom = 0
                 i += 2
                 continue
             }
+            if seen_v && i + 1 < n && pattern.byte(i + 1) == b
+                && (b == '!' || b == '#' || b == '$' || b == '%' || b == '*' || b == '+' || b == ',' || b == '.'
+                    || b == ':' || b == ';' || b == '<' || b == '=' || b == '>' || b == '?' || b == '@' || b == '^'
+                    || b == '`' || b == '~')
+            {
+                fail Error.Syntax("Invalid double punctuator in unicodeSets character class")
+            }
             if b == '-' && unicode_mode {
+                if seen_v && class_prev_atom == 0 {
+                    fail Error.Syntax("Invalid unescaped '-' in unicodeSets character class")
+                }
                 if class_prev_atom == 2 {
                     class_prev_atom = 4
                     i += 1
@@ -1080,8 +1155,28 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
         if b == '\\' {
             if i + 1 >= n { fail Error.Syntax("Trailing backslash in RegExp") }
             let nxt = pattern.byte(i + 1)
+            if unicode_mode && nxt == 'u' && i + 2 < n && pattern.byte(i + 2) == '{' {
+                let ui = i + 3
+                let code: u32 = 0
+                let digits: u32 = 0
+                while ui < n && pattern.byte(ui) != '}' {
+                    let hb = pattern.byte(ui)
+                    if !is_hex_digit(hb) { fail Error.Syntax("Invalid Unicode escape in RegExp") }
+                    code = code * 16 + hex_val(hb)
+                    if code > 0x10FFFF { fail Error.Syntax("Unicode escape out of range in RegExp") }
+                    digits += 1
+                    ui += 1
+                }
+                if digits == 0 || ui >= n || pattern.byte(ui) != '}' {
+                    fail Error.Syntax("Invalid Unicode escape in RegExp")
+                }
+                prev_can_quant = true
+                i = ui + 1
+                continue
+            }
             if unicode_mode && (nxt == 'p' || nxt == 'P') {
                 i = validate_regexp_prop_escape(pattern, i + 2, nxt == 'P', false, seen_v)?
+                prev_can_quant = true
                 continue
             }
             if unicode_mode && (nxt == 'A' || nxt == 'z' || nxt == 'Z') {
@@ -1091,15 +1186,32 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                         fail Error.Syntax("Nothing to repeat")
                     }
                 }
+                prev_can_quant = false
                 i += 2
                 continue
             }
-            if nxt == 'k' && i + 2 < n && pattern.byte(i + 2) == '<' {
-                let (_, next_i) = parse_regexp_group_name(pattern, i + 3)?
-                i = next_i
+            if nxt == 'b' || nxt == 'B' {
+                prev_can_quant = false
+                i += 2
+                continue
+            }
+            if nxt == 'k' {
+                if i + 2 < n && pattern.byte(i + 2) == '<' {
+                    let (gname, next_i) = parse_regexp_group_name(pattern, i + 3)?
+                    named_backrefs.push(move gname)
+                    prev_can_quant = true
+                    i = next_i
+                    continue
+                }
+                if unicode_mode {
+                    fail Error.Syntax("Invalid \\k escape in Unicode RegExp")
+                }
+                prev_can_quant = true
+                i += 2
                 continue
             }
             let dec = std.text.decode_char(pattern, i + 1)
+            prev_can_quant = true
             i += 1 + dec.len
             continue
         }
@@ -1108,35 +1220,51 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
             let is_neg = i + 1 < n && pattern.byte(i + 1) == '^'
             class_neg_stack.push(is_neg)
             class_prev_atom = 0
+            prev_can_quant = false
             i += if is_neg { 2 } else { 1 }
             continue
         }
         if b == '(' {
             branch_stack.push(RegExpBranchState {})
+            prev_can_quant = false
             if i + 1 < n && pattern.byte(i + 1) == '?' {
                 if i + 2 >= n { fail Error.Syntax("Invalid RegExp group") }
                 let c2 = pattern.byte(i + 2)
-                if c2 == ':' || c2 == '=' || c2 == '!' {
+                if c2 == ':' {
+                    group_is_lookbehind.push(false)
+                    group_is_assertion.push(false)
+                    i += 3
+                    continue
+                }
+                if c2 == '=' || c2 == '!' {
+                    group_is_lookbehind.push(false)
+                    group_is_assertion.push(true)
                     i += 3
                     continue
                 }
                 if c2 == '<' {
                     if i + 3 < n && (pattern.byte(i + 3) == '=' || pattern.byte(i + 3) == '!') {
+                        group_is_lookbehind.push(true)
+                        group_is_assertion.push(true)
                         i += 4
                         continue
                     }
+                    group_is_lookbehind.push(false)
+                    group_is_assertion.push(false)
                     let (gname, next_i) = parse_regexp_group_name(pattern, i + 3)?
-                    // Check for duplicate in enclosing branch (parent of this group's frame)
                     let enclosing_idx = branch_stack.len() - 2
                     for bi in 0..=enclosing_idx {
                         if branch_stack[bi].cur_alt.contains(gname) {
                             fail Error.Syntax("Duplicate capture group name `$gname`")
                         }
                     }
+                    defined_groups.push(gname.clone())
                     branch_stack[enclosing_idx].cur_alt.push(move gname)
                     i = next_i
                     continue
                 }
+                group_is_lookbehind.push(false)
+                group_is_assertion.push(false)
                 // Modifier group: (?ims-ims:...)
                 let j = i + 2
                 let add_i = false
@@ -1190,6 +1318,8 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 i = j + 1
                 continue
             }
+            group_is_lookbehind.push(false)
+            group_is_assertion.push(false)
             i += 1
             continue
         }
@@ -1201,6 +1331,7 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 }
             }
             branch_stack[top].cur_alt.clear()
+            prev_can_quant = false
             i += 1
             continue
         }
@@ -1219,11 +1350,67 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                     branch_stack[parent].cur_alt.push(nm.clone())
                 }
             }
+            let was_lb = group_is_lookbehind.try_pop() ?? false
+            let was_as = group_is_assertion.try_pop() ?? false
+            prev_can_quant = !was_lb && !(unicode_mode && was_as)
             i += 1
             continue
         }
+        if b == '^' || b == '$' {
+            prev_can_quant = false
+            i += 1
+            continue
+        }
+        if b == '*' || b == '+' || b == '?' {
+            if !prev_can_quant {
+                fail Error.Syntax("Nothing to repeat")
+            }
+            prev_can_quant = false
+            i += 1
+            if i < n && pattern.byte(i) == '?' { i += 1 }
+            continue
+        }
+        if b == '{' {
+            let qi = i + 1
+            let d1: u32 = 0
+            while qi < n && is_digit(pattern.byte(qi)) { qi += 1; d1 += 1 }
+            let is_quant = false
+            if d1 > 0 && qi < n {
+                if pattern.byte(qi) == '}' {
+                    is_quant = true
+                    qi += 1
+                } else if pattern.byte(qi) == ',' {
+                    qi += 1
+                    while qi < n && is_digit(pattern.byte(qi)) { qi += 1 }
+                    if qi < n && pattern.byte(qi) == '}' {
+                        is_quant = true
+                        qi += 1
+                    }
+                }
+            }
+            if is_quant {
+                if !prev_can_quant {
+                    fail Error.Syntax("Nothing to repeat")
+                }
+                prev_can_quant = false
+                i = qi
+                if i < n && pattern.byte(i) == '?' { i += 1 }
+                continue
+            }
+            if unicode_mode {
+                fail Error.Syntax("Lone quantifier bracket in Unicode RegExp")
+            }
+        }
         let dec = std.text.decode_char(pattern, i)
+        prev_can_quant = true
         i += dec.len
+    }
+    if !named_backrefs.is_empty() && (unicode_mode || !defined_groups.is_empty()) {
+        for br in named_backrefs {
+            if !defined_groups.contains(br) {
+                fail Error.Syntax("Invalid named backreference `\\k<$br>`")
+            }
+        }
     }
 }
 
@@ -1286,7 +1473,20 @@ priv fn can_start_regex(tokens: Vec<Tok>, last_rparen_kind: u8, last_rbrace_is_e
         .Number(_) | .BigInt(_) | .Str(_) | .TplNoSub { .. } | .TplTail { .. } | .RegExp { .. } | .PrivateIdent(_) | .RBracket | .PlusPlus | .MinusMinus => false
         .RParen => last_rparen_kind == 1
         .RBrace => !last_rbrace_is_expr
-        .Ident(w) => is_regex_preceding_kw(w)
+        .Ident(w) => {
+            if w == "of" {
+                if tokens.len() >= 2 {
+                    match tokens[tokens.len() - 2].kind {
+                        .Slash | .Plus | .Minus | .Star | .Percent | .StarStar | .Assign | .Comma | .LParen | .LBracket | .EqEq | .EqEqEq | .BangEq | .BangEqEq | .Lt | .Le | .Gt | .Ge | .Amp | .Pipe | .Caret | .AndAnd | .OrOr | .QuestionQuestion => false
+                        _ => true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                is_regex_preceding_kw(w)
+            }
+        }
         _ => true
     }
 }
@@ -1302,7 +1502,20 @@ priv fn is_expr_before_brace(tokens: Vec<Tok>, last_rparen_kind: u8) -> bool {
         | .Bang | .EqEq | .BangEq | .EqEqEq | .BangEqEq | .Lt | .Le | .Gt | .Ge
         | .AndAnd | .AndAndEq | .OrOr | .OrOrEq | .QuestionQuestion | .QuestionQuestionEq => true
         .RParen => last_rparen_kind == 2
-        .Ident(w) => is_regex_preceding_kw(w)
+        .Ident(w) => {
+            if w == "of" {
+                if tokens.len() >= 2 {
+                    match tokens[tokens.len() - 2].kind {
+                        .Slash | .Plus | .Minus | .Star | .Percent | .StarStar | .Assign | .Comma | .LParen | .LBracket | .EqEq | .EqEqEq | .BangEq | .BangEqEq | .Lt | .Le | .Gt | .Ge | .Amp | .Pipe | .Caret | .AndAnd | .OrOr | .QuestionQuestion => false
+                        _ => true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                is_regex_preceding_kw(w)
+            }
+        }
         _ => false
     }
 }
@@ -1496,6 +1709,22 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
     let i: u64 = 0
     let line: u32 = 1
 
+    // Hashbang comment (#!...) allowed at start of script/eval/module
+    if n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' {
+        i = 2
+        while i < n {
+            let cb = src.byte(i)
+            if cb == '\n' || cb == '\r' { break }
+            if cb >= 0x80 {
+                let dec = std.text.decode_char(src, i)
+                if is_unicode_line_term(dec.c) { break }
+                i += dec.len
+            } else {
+                i += 1
+            }
+        }
+    }
+
     while i < n {
         let b = src.byte(i)
         if is_ws(b) {
@@ -1532,9 +1761,15 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
         }
         if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
             i += 2
-            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') {
+            let closed_comment = false
+            while i + 1 < n {
+                if src.byte(i) == '*' && src.byte(i + 1) == '/' {
+                    i += 2
+                    closed_comment = true
+                    break
+                }
                 let cb = src.byte(i)
-                if cb == '\n' { line += 1; i += 1 }
+                if cb == '\n' || cb == '\r' { line += 1; i += 1 }
                 else if cb >= 0x80 {
                     let dec = std.text.decode_char(src, i)
                     if is_unicode_line_term(dec.c) { line += 1 }
@@ -1543,7 +1778,9 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                     i += 1
                 }
             }
-            i = std.num.min(n, i + 2)
+            if !closed_comment {
+                fail Error.Syntax("unterminated comment")
+            }
             continue
         }
         if b == '/' && can_start_regex(tokens, last_rparen_kind, last_rbrace_is_expr) {
@@ -1586,6 +1823,9 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                     break
                 }
                 let dec = std.text.decode_char(src, i)
+                if is_unicode_line_term(dec.c) {
+                    fail Error.Syntax("unterminated regular expression")
+                }
                 std.text.push_char(mut pat, dec.c)
                 i += dec.len
             }
@@ -1887,14 +2127,18 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
                 continue
             }
             let has_dot = false
-            if i < n && src.byte(i) == '.' && (i + 1 >= n || is_digit(src.byte(i + 1)) || !is_ident_start(src.byte(i + 1))) {
-                has_dot = true
-                i += 1
-                let frac_start = i
-                while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
-                if i > frac_start {
-                    let fv: view str = src[frac_start..i]
-                    if !validate_num_seps(fv.to_owned()) { fail Error.Syntax("invalid numeric separator") }
+            if i < n && src.byte(i) == '.' {
+                let nb_dot = if i + 1 < n { src.byte(i + 1) } else { 0u8 }
+                let is_dot_part = i + 1 >= n || is_digit(nb_dot) || nb_dot == '_' || nb_dot == 'e' || nb_dot == 'E' || !is_ident_start(nb_dot)
+                if is_dot_part {
+                    has_dot = true
+                    i += 1
+                    let frac_start = i
+                    while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+                    if i > frac_start {
+                        let fv: view str = src[frac_start..i]
+                        if !validate_num_seps(fv.to_owned()) { fail Error.Syntax("invalid numeric separator") }
+                    }
                 }
             }
             let has_exp = false
@@ -1925,6 +2169,8 @@ priv fn tokenize(src: str) -> Vec<Tok> fails { Error } {
             } else {
                 let nv: view str = src[s..i]
                 let raw = nv.to_owned().replace("_", "")
+                if raw.contains(".e") { raw = raw.replace(".e", ".0e") }
+                if raw.contains(".E") { raw = raw.replace(".E", ".0E") }
                 try { std.num.parse_f64(raw)? } catch {
                     std.Malformed { .. } => fail Error.Syntax("invalid number `$raw`")
                 }
@@ -2199,6 +2445,7 @@ priv struct Parser {
     in_generator: bool = false
     disallow_yield_expr: bool = false
     in_strict: bool = false
+    allow_new_target: bool = false
     allow_super_call: bool = false
     allow_super_prop: bool = false
     in_field_init: bool = false
@@ -2308,7 +2555,6 @@ priv fn expect(mut p: Parser, wanted: Token) -> () fails { Error } {
 priv fn block_has_use_strict(p: Parser, start_idx: u64) -> bool {
     let idx = start_idx
     while idx < p.tokens.len() {
-        if p.tokens[idx].kind == .Semi { idx += 1; continue }
         if p.tokens[idx].kind is .Str(s) {
             let nxt_idx = idx + 1
             let end_ln = if p.tokens[idx].end_line != 0 { p.tokens[idx].end_line } else { p.tokens[idx].line }
@@ -2390,7 +2636,7 @@ priv fn validate_label_ident(p: Parser, name: str) -> () fails { Error } {
     if p.in_strict && is_strict_reserved_word(name) {
         fail Error.Syntax("Unexpected strict mode reserved word `$name` as label")
     }
-    if p.in_async && name == "await" {
+    if (p.in_async || p.in_static_block) && name == "await" {
         fail Error.Syntax("`await` cannot be used as a label in an async function")
     }
     if p.in_generator && name == "yield" {
@@ -2524,7 +2770,7 @@ priv fn parse_program(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails { E
     }
     let out: Vec<StmtId> = []
     while peek(p) != .Eof {
-        if peek(p) == .Semi { let _ = bump(mut p); continue }
+        if peek(p) == .Semi { let _ = bump(mut p); out.push(ast.add_stmt(.Empty)); continue }
         out.push(parse_stmt(mut p, mut ast)?)
     }
     out
@@ -2785,7 +3031,7 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
     p.in_strict = true
     let name = if !peek_kw(p, "extends") && peek(p) is .Ident(nm) {
         let _ = bump(mut p)
-        validate_binding_ident(nm, true, true, p.in_async, p.in_generator)?
+        validate_binding_ident(nm, true, true, p.in_async || p.in_static_block, p.in_generator)?
         nm
     } else if require_name {
         p.in_strict = prev_strict
@@ -3051,7 +3297,13 @@ priv fn is_let_decl_start(p: Parser) -> bool {
 priv fn is_let_decl_start_in_single_stmt(p: Parser) -> bool {
     if !peek_kw(p, "let") { return false }
     let nxt = peek_at(p, 1)
-    if nxt == .LBrace || nxt == .LBracket { return true }
+    if nxt == .LBrace {
+        if !p.in_strict && (p.pos + 1 < p.tokens.len()) && p.tokens[p.pos + 1].line != p.tokens[p.pos].line {
+            return false
+        }
+        return true
+    }
+    if nxt == .LBracket { return true }
     if nxt is .Ident(nm) {
         if !p.in_strict && (p.pos + 1 < p.tokens.len()) && p.tokens[p.pos + 1].line != p.tokens[p.pos].line {
             return false
@@ -3406,7 +3658,10 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             p.allow_super_prop = false
             p.in_field_init = false
             let params = parse_param_list(mut p, mut ast)?
-            let body = parse_checked_fn_body(mut p, mut ast, name, params, false, false, true, is_generator, false, false, false)?
+            if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
+                validate_binding_ident(name, true, false, prev_async, prev_gen)?
+            }
+            let body = parse_checked_fn_body(mut p, mut ast, "", params, false, false, true, is_generator, false, false, false)?
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
@@ -3445,7 +3700,10 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             p.allow_super_prop = false
             p.in_field_init = false
             let params = parse_param_list(mut p, mut ast)?
-            let body = parse_checked_fn_body(mut p, mut ast, name, params, false, false, false, is_generator, false, false, false)?
+            if peek(p) == .LBrace && block_has_use_strict(p, p.pos + 1) {
+                validate_binding_ident(name, true, false, prev_async, prev_gen)?
+            }
+            let body = parse_checked_fn_body(mut p, mut ast, "", params, false, false, false, is_generator, false, false, false)?
             p.in_async = prev_async
             p.disallow_await_expr = prev_no_await
             p.in_generator = prev_gen
@@ -3866,7 +4124,7 @@ priv fn parse_block_stmts(mut p: Parser, mut ast: AstArena) -> Vec<StmtId> fails
     p.in_switch_clause = false
     let stmts: Vec<StmtId> = []
     while peek(p) != .RBrace && peek(p) != .Eof {
-        if peek(p) == .Semi { let _ = bump(mut p); continue }
+        if peek(p) == .Semi { let _ = bump(mut p); stmts.push(ast.add_stmt(.Empty)); continue }
         stmts.push(parse_stmt(mut p, mut ast)?)
     }
     p.in_switch_clause = prev_sw
@@ -3881,11 +4139,22 @@ priv enum ArrowLookahead {
     Paren { is_async: bool }
 }
 
-priv fn is_arrow_disallowed_ident(s: str) -> bool {
+priv fn is_arrow_disallowed_ident(p: Parser, s: str) -> bool {
     s == "true" || s == "false" || s == "null" || s == "undefined"
         || s == "function" || s == "typeof" || s == "new" || s == "class"
-        || s == "return" || s == "throw" || s == "await" || s == "void"
-        || s == "delete" || s == "yield"
+        || s == "return" || s == "throw" || s == "void"
+        || s == "delete"
+        || (s == "await" && (p.in_async || p.in_static_block))
+        || (s == "yield" && (p.in_generator || p.in_strict))
+}
+
+priv fn tok_end_line(p: Parser, idx: u64) -> u32 {
+    if idx < p.tokens.len() {
+        let el = p.tokens[idx].end_line
+        if el != 0 { el } else { p.tokens[idx].line }
+    } else {
+        0
+    }
 }
 
 priv fn is_paren_arrow_at(p: Parser, lparen_idx: u64) -> bool {
@@ -3905,13 +4174,21 @@ priv fn is_paren_arrow_at(p: Parser, lparen_idx: u64) -> bool {
         }
         idx += 1
     }
-    depth == 0 && idx < p.tokens.len() && p.tokens[idx].kind == .Arrow
+    depth == 0
+        && idx < p.tokens.len()
+        && p.tokens[idx].kind == .Arrow
+        && tok_end_line(p, idx - 1) == p.tokens[idx].line
 }
 
 priv fn detect_arrow(p: Parser) -> Option<ArrowLookahead> {
-    if peek_kw(p, "async") {
-        if peek_at(p, 1) is .Ident(single) && peek_at(p, 2) == .Arrow {
-            if !is_arrow_disallowed_ident(single) {
+    if peek_kw(p, "async") && !peek_had_escape(p) && p.pos + 1 < p.tokens.len()
+        && tok_end_line(p, p.pos) == p.tokens[p.pos + 1].line
+    {
+        if peek_at(p, 1) is .Ident(single) && peek_at(p, 2) == .Arrow
+            && p.pos + 2 < p.tokens.len()
+            && tok_end_line(p, p.pos + 1) == p.tokens[p.pos + 2].line
+        {
+            if !is_arrow_disallowed_ident(p, single) {
                 return .Some(.Single { is_async: true })
             }
         }
@@ -3919,8 +4196,11 @@ priv fn detect_arrow(p: Parser) -> Option<ArrowLookahead> {
             return .Some(.Paren { is_async: true })
         }
     }
-    if peek(p) is .Ident(single) && peek_at(p, 1) == .Arrow {
-        if !is_arrow_disallowed_ident(single) {
+    if peek(p) is .Ident(single) && peek_at(p, 1) == .Arrow
+        && p.pos + 1 < p.tokens.len()
+        && tok_end_line(p, p.pos) == p.tokens[p.pos + 1].line
+    {
+        if !is_arrow_disallowed_ident(p, single) {
             return .Some(.Single { is_async: false })
         }
     }
@@ -3934,7 +4214,7 @@ priv fn expr_to_assign_pattern(mut ast: AstArena, eid: ExprId) -> Option<PatId> 
     let expr = ast.exprs[eid.raw.to_u64()].clone()
     match expr {
         .Ident(nm) => .Some(ast.add_pat(.Ident(move nm)))
-        .Member { .. } | .Index { .. } => .Some(ast.add_pat(.Target(eid)))
+        .Member { .. } | .Index { .. } | .SuperMember(_) | .SuperIndex(_) => .Some(ast.add_pat(.Target(eid)))
         .ArrayLit(items) => {
             let out_items: Vec<ArrPatEntry> = []
             let rest: Option<PatId> = .None
@@ -4032,7 +4312,7 @@ priv fn expr_to_assign_pattern(mut ast: AstArena, eid: ExprId) -> Option<PatId> 
 priv fn is_assign_target(ast: AstArena, id: ExprId) -> bool {
     match ast.exprs[id.raw.to_u64()] {
         .Ident(nm) => nm != "this"
-        .Member { .. } | .Index { .. } => true
+        .Member { .. } | .Index { .. } | .SuperMember(_) | .SuperIndex(_) => true
         _ => false
     }
 }
@@ -4491,7 +4771,7 @@ priv fn parse_new_callee(mut p: Parser, mut ast: AstArena) -> ExprId fails { Err
 priv fn parse_new_expr(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error } {
     let _ = bump(mut p)
     if peek(p) == .Dot && peek_at_kw(p, 1, "target") {
-        if !p.in_function {
+        if !p.in_function && !p.allow_new_target {
             fail Error.Syntax("new.target expression is not allowed here")
         }
         let _ = bump(mut p)
@@ -4670,9 +4950,15 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             if has_oct && p.in_strict {
                 fail Error.Syntax("Octal escape sequences are not allowed in strict mode")
             }
-            ast.add_expr(.Str(move s))
+            let is_esc_strict = had_esc && s == "use strict"
+            let sid = ast.add_expr(.Str(move s))
+            if is_esc_strict { ast.add_expr(.Seq([sid])) } else { sid }
         }
-        .TplNoSub { cooked, .. } => ast.add_expr(.Str(move cooked))
+        .TplNoSub { cooked, .. } => {
+            let is_strict_str = cooked == "use strict"
+            let sid = ast.add_expr(.Str(move cooked))
+            if is_strict_str { ast.add_expr(.Seq([sid])) } else { sid }
+        }
         .TplHead { cooked, .. } => {
             let acc = ast.add_expr(.Str(move cooked))
             loop {
@@ -4788,7 +5074,11 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
             let inner = parse_comma_expr(mut p, mut ast)?
             p.no_in = prev_no_in
             expect(mut p, .RParen)?
-            inner
+            if ast.exprs[inner.raw.to_u64()] is .ArrayLit(_) || ast.exprs[inner.raw.to_u64()] is .ObjectLit(_) {
+                ast.add_expr(.Seq([inner]))
+            } else {
+                inner
+            }
         }
         .LBracket => {
             let items: Vec<ArrayItem> = []
@@ -5102,6 +5392,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     })
                     entries.push(.Prop { key: move key, val })
                 } else if !method_async && !method_gen && key_is_ident && peek(p) == .Assign {
+                    if key == "this" { fail Error.Syntax("Unexpected token 'this'") }
                     validate_ident_ref(p, key, key_had_esc)?
                     if key == "arguments" && p.in_field_init {
                         fail Error.Syntax("'arguments' is not allowed in class field initializer")
@@ -5113,6 +5404,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     p.no_in = prev_no_in
                     entries.push(.ShorthandInit { key: move key, default_val: def_e })
                 } else if !method_async && !method_gen && key_is_ident {
+                    if key == "this" { fail Error.Syntax("Unexpected token 'this'") }
                     validate_ident_ref(p, key, key_had_esc)?
                     if key == "arguments" && p.in_field_init {
                         fail Error.Syntax("'arguments' is not allowed in class field initializer")
@@ -5292,8 +5584,30 @@ priv fn compile_source_with_strict(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> u32 fails { Error } {
+    compile_source_with_eval_ctx(source, outer_strict, false, false, false, mut ast, mut chunks, mut heap)?
+}
+
+priv fn compile_source_with_eval_ctx(
+    source: str,
+    outer_strict: bool,
+    allow_super_prop: bool,
+    allow_super_call: bool,
+    allow_new_target: bool,
+    mut ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> u32 fails { Error } {
     let tokens = tokenize(source)?
-    let p = Parser { src: source.clone(), tokens: move tokens, pos: 0, in_strict: outer_strict }
+    let p = Parser {
+        src: source.clone()
+        tokens: move tokens
+        pos: 0
+        in_strict: outer_strict
+        in_function: false
+        allow_new_target
+        allow_super_call
+        allow_super_prop
+    }
     let roots = parse_program(mut p, mut ast)?
     compile_stmts_to_chunk(
         "<script>",
@@ -5379,6 +5693,25 @@ priv fn compile_default_expr(
         let _ = comp.chunk.emit(.MakeClosure(cid))
         return
     }
+    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && name.is_empty() {
+        compile_class_common(
+            mut comp,
+            vname,
+            class_id,
+            super_expr,
+            ctor_params,
+            ctor_body,
+            methods,
+            fields,
+            static_blocks,
+            decorators,
+            source_text,
+            ast,
+            mut chunks,
+            mut heap,
+        )?
+        return
+    }
     compile_expr(mut comp, def_e, ast, mut chunks, mut heap)?
 }
 
@@ -5439,6 +5772,22 @@ priv fn compile_pattern_bind(
                     compile_expr(mut comp, index, ast, mut chunks, mut heap)?
                     let _ = comp.chunk.emit(.LoadVar(vni))
                     let _ = comp.chunk.emit(.SetIndex)
+                    let _ = comp.chunk.emit(.Pop)
+                }
+                .SuperMember(property) => {
+                    let pni = comp.chunk.add_name(property)
+                    let _ = comp.chunk.emit(.SuperSetProp(pni))
+                    let _ = comp.chunk.emit(.Pop)
+                }
+                .SuperIndex(index) => {
+                    let seq = comp.temp_seq
+                    comp.temp_seq += 1
+                    let vni = comp.chunk.add_name("\0tv_$seq")
+                    let _ = comp.chunk.emit(.DefineLet(vni))
+                    let _ = comp.chunk.emit(.SuperCheckThis)
+                    compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.LoadVar(vni))
+                    let _ = comp.chunk.emit(.SuperSetIndex)
                     let _ = comp.chunk.emit(.Pop)
                 }
                 _ => fail Error.Syntax("invalid assignment target")
@@ -6311,9 +6660,11 @@ priv fn compile_stmts_to_chunk(
     let arity_count: u32 = 0
     let arity_stopped = false
     let has_param_exprs = false
+    let param_bound_names: Vec<str> = []
     for i in 0..params.len() {
         let p = params[i]
         if p.default_val.is_some() || !(ast.pats[p.pat.raw.to_u64()] is .Ident(_)) { has_param_exprs = true }
+        collect_pat_names(ast, p.pat, mut param_bound_names)
         if p.is_rest {
             arity_stopped = true
             if ast.pats[p.pat.raw.to_u64()] is .Ident(nm) {
@@ -6342,6 +6693,7 @@ priv fn compile_stmts_to_chunk(
             is_generator
             is_strict
             has_param_exprs
+            param_bound_names: move param_bound_names
             arity: .Some(arity_count)
             params: move param_names
             rest_param: rest_param.clone()
@@ -6377,33 +6729,56 @@ priv fn compile_stmts_to_chunk(
         comp.local_scopes.push(move scope0)
     } else {
         // Emit default parameter initializers and destructuring parameter bindings.
-        let pos_idx: u64 = 0
-        for i in 0..params.len() {
-            let p = params[i]
-            if p.is_rest { continue }
-            let pname = comp.chunk.params[pos_idx].clone()
-            let pni = comp.chunk.add_name(pname)
-            if p.default_val is .Some(def_e) {
-                let _ = comp.chunk.emit(.LoadVar(pni))
-                let _ = comp.chunk.emit(.Undefined)
-                let _ = comp.chunk.emit(.StrictEq)
-                let skip = comp.chunk.emit(.JumpIfFalse(0))
-                compile_expr(mut comp, def_e, ast, mut chunks, mut heap)?
-                let _ = comp.chunk.emit(.StoreVar(pni))
-                let _ = comp.chunk.emit(.Pop)
-                let after = comp.chunk.ops.len().to_u32()
-                comp.chunk.patch_jump(skip, after)
-            }
-            if !(ast.pats[p.pat.raw.to_u64()] is .Ident(_)) {
-                let _ = comp.chunk.emit(.LoadVar(pni))
+        if has_param_exprs {
+            let pos_idx: u64 = 0
+            for i in 0..params.len() {
+                let p = params[i]
+                if p.is_rest { continue }
+                let raw_ni = comp.chunk.add_name("\0parg_$pos_idx")
+                let _ = comp.chunk.emit(.LoadVar(raw_ni))
+                if p.default_val is .Some(def_e) {
+                    emit_apply_default(mut comp, .Some(def_e), p.pat, ast, mut chunks, mut heap)?
+                }
                 compile_pattern_bind(mut comp, p.pat, .Let, ast, mut chunks, mut heap)?
+                pos_idx += 1
             }
-            pos_idx += 1
-        }
-        if rest_pat_opt is .Some(rpat) {
-            let rni = comp.chunk.add_name(rest_param)
-            let _ = comp.chunk.emit(.LoadVar(rni))
-            compile_pattern_bind(mut comp, rpat, .Let, ast, mut chunks, mut heap)?
+            for i in 0..params.len() {
+                let p = params[i]
+                if p.is_rest {
+                    let rni = comp.chunk.add_name("\0prest")
+                    let _ = comp.chunk.emit(.LoadVar(rni))
+                    compile_pattern_bind(mut comp, p.pat, .Let, ast, mut chunks, mut heap)?
+                }
+            }
+        } else {
+            let pos_idx: u64 = 0
+            for i in 0..params.len() {
+                let p = params[i]
+                if p.is_rest { continue }
+                let pname = comp.chunk.params[pos_idx].clone()
+                let pni = comp.chunk.add_name(pname)
+                if p.default_val is .Some(def_e) {
+                    let _ = comp.chunk.emit(.LoadVar(pni))
+                    let _ = comp.chunk.emit(.Undefined)
+                    let _ = comp.chunk.emit(.StrictEq)
+                    let skip = comp.chunk.emit(.JumpIfFalse(0))
+                    compile_expr(mut comp, def_e, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.StoreVar(pni))
+                    let _ = comp.chunk.emit(.Pop)
+                    let after = comp.chunk.ops.len().to_u32()
+                    comp.chunk.patch_jump(skip, after)
+                }
+                if !(ast.pats[p.pat.raw.to_u64()] is .Ident(_)) {
+                    let _ = comp.chunk.emit(.LoadVar(pni))
+                    compile_pattern_bind(mut comp, p.pat, .Let, ast, mut chunks, mut heap)?
+                }
+                pos_idx += 1
+            }
+            if rest_pat_opt is .Some(rpat) {
+                let rni = comp.chunk.add_name(rest_param)
+                let _ = comp.chunk.emit(.LoadVar(rni))
+                compile_pattern_bind(mut comp, rpat, .Let, ast, mut chunks, mut heap)?
+            }
         }
 
         if is_generator && has_param_exprs {
@@ -7147,10 +7522,15 @@ priv fn compile_stmt_labeled(
         }
         .VarDecl { kind, decls } => {
             let is_using = kind == .Using || kind == .AwaitUsing
-            let mode: BindMode = if kind == .Var { .Var } else if is_const_var_kind(kind) { .Const } else { .Let }
+            let base_mode: BindMode = if kind == .Var { .Var } else if is_const_var_kind(kind) { .Const } else { .Let }
             for d in decls {
-                if kind == .Var && d.init.is_none() && comp.is_fast_frame {
+                if kind == .Var && d.init.is_none() && ast.pats[d.pat.raw.to_u64()] is .Ident(_) {
                     continue
+                }
+                let mode: BindMode = if kind == .Var && d.init.is_some() && comp.with_depth > 0 { .Assign } else { base_mode }
+                if mode == .Assign && ast.pats[d.pat.raw.to_u64()] is .Ident(vname) {
+                    let vni = comp.chunk.add_name(vname)
+                    let _ = comp.chunk.emit(.ResolveWithRef(vni))
                 }
                 match d.init {
                     .Some(eid) => {
@@ -7205,7 +7585,13 @@ priv fn compile_stmt_labeled(
                     let _ = comp.chunk.emit(.LoadVar(disp_ni))
                     let _ = comp.chunk.emit(.AddDisposable(kind == .AwaitUsing))
                 }
-                compile_pattern_bind(mut comp, d.pat, mode, ast, mut chunks, mut heap)?
+                if mode == .Assign && ast.pats[d.pat.raw.to_u64()] is .Ident(vname) {
+                    let vni = comp.chunk.add_name(vname)
+                    let _ = comp.chunk.emit(.PutWithRef(vni))
+                    let _ = comp.chunk.emit(.Pop)
+                } else {
+                    compile_pattern_bind(mut comp, d.pat, mode, ast, mut chunks, mut heap)?
+                }
             }
         }
         .FnDecl { name, params, body, is_async, is_generator, source_text } => {
@@ -7776,7 +8162,11 @@ priv fn compile_stmt_labeled(
                     } else {
                         let _ = comp.chunk.emit(.Pop)
                     }
+                    let _ = comp.chunk.emit(.PushEnv)
+                    comp.env_depth += 1
                     compile_stmt_list(mut comp, c_stmts, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.PopEnv)
+                    comp.env_depth -= 1
                     let _ = comp.chunk.emit(.PopEnv)
                     comp.env_depth -= 1
                     let after_catch = comp.chunk.ops.len().to_u32()
@@ -7837,7 +8227,11 @@ priv fn compile_stmt_labeled(
                 } else {
                     let _ = comp.chunk.emit(.Pop)
                 }
+                let _ = comp.chunk.emit(.PushEnv)
+                comp.env_depth += 1
                 compile_stmt_list(mut comp, c_stmts, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.PopEnv)
+                comp.env_depth -= 1
                 let _ = comp.chunk.emit(.PopEnv)
                 comp.env_depth -= 1
                 let end_pc = comp.chunk.ops.len().to_u32()
@@ -8122,19 +8516,31 @@ priv fn compile_for_iter(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { Error } {
+    let head_lex_names: Vec<str> = []
     if target is .Decl { kind, pat } && (kind == .Let || kind == .Const) {
-        let hnames: Vec<str> = []
-        collect_pat_names(ast, pat, mut hnames)
-        validate_no_dup_names(hnames)?
+        collect_pat_names(ast, pat, mut head_lex_names)
+        validate_no_dup_names(head_lex_names)?
         let body_vars: Vec<str> = []
         collect_var_decls_stmt(ast, body, mut body_vars)
         for bv in body_vars {
-            if hnames.contains(bv) {
+            if head_lex_names.contains(bv) {
                 fail Error.Syntax("Identifier '$bv' has already been declared")
             }
         }
     }
-    compile_expr(mut comp, source_expr, ast, mut chunks, mut heap)?
+    if !head_lex_names.is_empty() {
+        let _ = comp.chunk.emit(.PushEnv)
+        comp.env_depth += 1
+        for hn in head_lex_names {
+            let hni = comp.chunk.add_name(hn)
+            let _ = comp.chunk.emit(.DefineLetUninit(hni))
+        }
+        compile_expr(mut comp, source_expr, ast, mut chunks, mut heap)?
+        let _ = comp.chunk.emit(.PopEnv)
+        comp.env_depth -= 1
+    } else {
+        compile_expr(mut comp, source_expr, ast, mut chunks, mut heap)?
+    }
     let _ = comp.chunk.emit(prep_op)
     let _ = comp.chunk.emit(.PushEnv)
     comp.env_depth += 1
@@ -8719,16 +9125,19 @@ priv fn compile_expr(
                     }
                     .GetterComputed { key_expr, val } => {
                         compile_expr(mut comp, key_expr, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.ToPropKey)
                         compile_expr(mut comp, val, ast, mut chunks, mut heap)?
                         let _ = comp.chunk.emit(.DefineGetterComputed)
                     }
                     .SetterComputed { key_expr, val } => {
                         compile_expr(mut comp, key_expr, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.ToPropKey)
                         compile_expr(mut comp, val, ast, mut chunks, mut heap)?
                         let _ = comp.chunk.emit(.DefineSetterComputed)
                     }
                     .Computed { key_expr, val } => {
                         compile_expr(mut comp, key_expr, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.ToPropKey)
                         compile_expr(mut comp, val, ast, mut chunks, mut heap)?
                         let _ = comp.chunk.emit(.SetIndexInit)
                     }
@@ -8979,7 +9388,7 @@ priv fn compile_expr(
                         }
                     } else {
                         let ni = comp.chunk.add_name(name)
-                        if comp.with_depth > 0 {
+                        if comp.with_depth > 0 || comp.chunk.is_strict {
                             let _ = comp.chunk.emit(.ResolveWithRef(ni))
                             let _ = comp.chunk.emit(.GetWithRef(ni))
                             let _ = comp.chunk.emit(.ToNumeric)
@@ -9164,7 +9573,8 @@ priv fn compile_expr(
                         let end_pc = comp.chunk.ops.len().to_u32()
                         comp.chunk.patch_jump(skip, end_pc)
                     } else if op == .Set {
-                        if local_opt.is_none() && comp.with_depth > 0 {
+                        let use_ref = local_opt.is_none() && (comp.with_depth > 0 || comp.chunk.is_strict)
+                        if use_ref {
                             let ni = comp.chunk.add_name(name)
                             let _ = comp.chunk.emit(.ResolveWithRef(ni))
                         }
@@ -9179,7 +9589,7 @@ priv fn compile_expr(
                         }
                         if local_opt is .Some((slot, is_const, _)) {
                             let _ = comp.chunk.emit(.StoreLocal(slot, is_const))
-                        } else if comp.with_depth > 0 {
+                        } else if use_ref {
                             let ni = comp.chunk.add_name(name)
                             let _ = comp.chunk.emit(.PutWithRef(ni))
                         } else {
@@ -9195,7 +9605,7 @@ priv fn compile_expr(
                         compile_expr(mut comp, value, ast, mut chunks, mut heap)?
                         emit_assign_arith(mut comp, op)
                         let _ = comp.chunk.emit(.StoreLocal(slot, is_const))
-                    } else if comp.with_depth > 0 {
+                    } else if comp.with_depth > 0 || comp.chunk.is_strict {
                         let ni = comp.chunk.add_name(name)
                         let _ = comp.chunk.emit(.ResolveWithRef(ni))
                         let _ = comp.chunk.emit(.GetWithRef(ni))
@@ -9292,6 +9702,76 @@ priv fn compile_expr(
                         let _ = comp.chunk.emit(.SetIndex)
                     }
                 }
+                .SuperMember(property) => {
+                    let ni = comp.chunk.add_name(property)
+                    if op == .And || op == .Or || op == .Nullish {
+                        let _ = comp.chunk.emit(.SuperCheckThis)
+                        let _ = comp.chunk.emit(.SuperGetProp(ni))
+                        let skip = if op == .Nullish {
+                            comp.chunk.emit(.JumpIfNotNullishKeep(0))
+                        } else if op == .And {
+                            comp.chunk.emit(.JumpIfFalseKeep(0))
+                        } else {
+                            comp.chunk.emit(.JumpIfTrueKeep(0))
+                        }
+                        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.SuperSetProp(ni))
+                        let end_pc = comp.chunk.ops.len().to_u32()
+                        comp.chunk.patch_jump(skip, end_pc)
+                    } else if op == .Set {
+                        let _ = comp.chunk.emit(.SuperCheckThis)
+                        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.SuperSetProp(ni))
+                    } else {
+                        let _ = comp.chunk.emit(.SuperCheckThis)
+                        let _ = comp.chunk.emit(.SuperGetProp(ni))
+                        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+                        emit_assign_arith(mut comp, op)
+                        let _ = comp.chunk.emit(.SuperSetProp(ni))
+                    }
+                }
+                .SuperIndex(index) => {
+                    let _ = comp.chunk.emit(.SuperCheckThis)
+                    if op == .And || op == .Or || op == .Nullish {
+                        let seq = comp.temp_seq
+                        comp.temp_seq += 1
+                        let _ = comp.chunk.emit(.PushEnv)
+                        comp.env_depth += 1
+                        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.ToPropKey)
+                        let idx_ni = comp.chunk.add_name("\0si_$seq")
+                        let _ = comp.chunk.emit(.DefineLet(idx_ni))
+                        let _ = comp.chunk.emit(.LoadVar(idx_ni))
+                        let _ = comp.chunk.emit(.SuperGetIndex)
+                        let skip = if op == .Nullish {
+                            comp.chunk.emit(.JumpIfNotNullishKeep(0))
+                        } else if op == .And {
+                            comp.chunk.emit(.JumpIfFalseKeep(0))
+                        } else {
+                            comp.chunk.emit(.JumpIfTrueKeep(0))
+                        }
+                        let _ = comp.chunk.emit(.LoadVar(idx_ni))
+                        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.SuperSetIndex)
+                        let end_pc = comp.chunk.ops.len().to_u32()
+                        comp.chunk.patch_jump(skip, end_pc)
+                        let _ = comp.chunk.emit(.PopEnv)
+                        comp.env_depth -= 1
+                    } else if op == .Set {
+                        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.ToPropKey)
+                        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.SuperSetIndex)
+                    } else {
+                        compile_expr(mut comp, index, ast, mut chunks, mut heap)?
+                        let _ = comp.chunk.emit(.ToPropKey)
+                        let _ = comp.chunk.emit(.Dup)
+                        let _ = comp.chunk.emit(.SuperGetIndex)
+                        compile_expr(mut comp, value, ast, mut chunks, mut heap)?
+                        emit_assign_arith(mut comp, op)
+                        let _ = comp.chunk.emit(.SuperSetIndex)
+                    }
+                }
                 _ => fail Error.Syntax("invalid assignment target")
             }
         }
@@ -9353,6 +9833,22 @@ priv fn compile_expr(
                         compile_expr(mut comp, a.expr, ast, mut chunks, mut heap)?
                     }
                     let _ = comp.chunk.emit(.SuperCallMethod(ni, argc))
+                }
+            } else if callee_expr is .SuperIndex(idx_e) {
+                let this_ni = comp.chunk.add_name("this")
+                let _ = comp.chunk.emit(.LoadVar(this_ni))
+                let _ = comp.chunk.emit(.SuperCheckThis)
+                compile_expr(mut comp, idx_e, ast, mut chunks, mut heap)?
+                let _ = comp.chunk.emit(.SuperGetIndex)
+                if has_spread_arg(args) {
+                    compile_spread_args(mut comp, args, ast, mut chunks, mut heap)?
+                    let _ = comp.chunk.emit(.CallBoundSpread)
+                } else {
+                    let argc = args.len().to_u32()
+                    for a in args {
+                        compile_expr(mut comp, a.expr, ast, mut chunks, mut heap)?
+                    }
+                    let _ = comp.chunk.emit(.CallBound(argc))
                 }
             } else if callee_expr is .Ident(nm) && nm == "eval" {
                 compile_expr(mut comp, callee, ast, mut chunks, mut heap)?

@@ -240,6 +240,7 @@ pub struct ArrayBufferData {
     pub immutable: bool = false
     pub max_byte_length: u64 = 0
     pub extra_props: Option<ObjId> = .None
+    pub custom_proto: Option<ObjId> = .None
 }
 
 @derive(Copy)
@@ -295,6 +296,8 @@ pub struct Object {
 pub struct Array {
     pub alive: bool = true
     pub items: Vec<Value> = []
+    pub virtual_len: Option<u64> = .None
+    pub sparse: Option<Map<u64, Value>> = .None
     pub extra_props: Option<ObjId> = .None
     pub custom_proto: Option<ObjId> = .None
     pub proto_proxy: Option<ProxyId> = .None
@@ -309,6 +312,7 @@ pub struct Env {
     pub bindings: Map<str, Value> = Map.new()
     pub const_bindings: Set<str> = Set.new()
     pub sloppy_immut_bindings: Set<str> = Set.new()
+    pub lexical_bindings: Set<str> = Set.new()
 }
 
 pub struct Function {
@@ -332,6 +336,8 @@ pub struct Function {
     pub arity: Option<u32> = .None
     pub fn_proto_override: Option<Value> = .None
     pub field_init_chunk: Option<u32> = .None
+    pub length_deleted: bool = false
+    pub name_deleted: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -383,10 +389,13 @@ pub struct RegExp {
     pub flags: str = ""
     pub options: RegExpFlags = RegExpFlags {}
     pub last_index: u64 = 0
+    pub last_index_val: Value = .Number(0.0)
+    pub last_index_is_custom: bool = false
     pub matcher: Option<regex.Matcher> = .None
     pub use_bt: bool = false
     pub fast_kind: u8 = 0
     pub extra_props: Option<ObjId> = .None
+    pub custom_proto: Option<ObjId> = .None
 }
 
 @derive(Copy, Eq)
@@ -398,11 +407,13 @@ pub struct MapEntry {
 pub struct ValueMap {
     pub alive: bool = true
     pub entries: Vec<MapEntry> = []
+    pub custom_proto: Option<ObjId> = .None
 }
 
 pub struct ValueSet {
     pub alive: bool = true
     pub items: Vec<Value> = []
+    pub custom_proto: Option<ObjId> = .None
 }
 
 pub struct UrlParamPair {
@@ -924,7 +935,12 @@ pub fn Heap.proto_chain_has_meta(h: Heap, obj: ObjId) -> bool {
     while cur is .Some(oid) && steps < 64 {
         let idx = oid.raw.to_u64()
         if idx >= h.objects.len() || !h.objects[idx].alive { return false }
-        if h.objects[idx].prop_meta.is_some() { return true }
+        if h.objects[idx].prop_meta.is_some()
+            || h.objects[idx].proto_proxy.is_some()
+            || h.objects[idx].proto_arr.is_some()
+        {
+            return true
+        }
         cur = h.objects[idx].proto
         steps += 1
     }
@@ -1250,7 +1266,12 @@ pub fn Heap.alloc_array_with(mut h: Heap, move items: Vec<Value>) -> ArrId {
         let i = raw.to_u64()
         h.arrays[i].alive = true
         h.arrays[i].items = move items
+        h.arrays[i].virtual_len = .None
+        h.arrays[i].sparse = .None
         h.arrays[i].extra_props = .None
+        h.arrays[i].custom_proto = .None
+        h.arrays[i].proto_proxy = .None
+        h.arrays[i].proto_is_null = false
         return ArrId { raw }
     }
     let id = ArrId { raw: h.arrays.len().to_u32() }
@@ -1261,7 +1282,7 @@ pub fn Heap.alloc_array_with(mut h: Heap, move items: Vec<Value>) -> ArrId {
 pub fn Heap.array_len(h: Heap, arr: ArrId) -> u64 {
     let idx = arr.raw.to_u64()
     if idx < h.arrays.len() && h.arrays[idx].alive {
-        h.arrays[idx].items.len()
+        h.arrays[idx].virtual_len ?? h.arrays[idx].items.len()
     } else {
         0
     }
@@ -1269,44 +1290,100 @@ pub fn Heap.array_len(h: Heap, arr: ArrId) -> u64 {
 
 pub fn Heap.array_get(h: Heap, arr: ArrId, pos: u64) -> Value {
     let idx = arr.raw.to_u64()
-    if idx < h.arrays.len() && h.arrays[idx].alive && pos < h.arrays[idx].items.len() {
-        let v = h.arrays[idx].items[pos]
-        if v is .Uninitialized { .Undefined } else { v }
-    } else {
-        .Undefined
+    if idx < h.arrays.len() && h.arrays[idx].alive {
+        if pos < h.arrays[idx].items.len() {
+            let v = h.arrays[idx].items[pos]
+            return if v is .Uninitialized { .Undefined } else { v }
+        }
+        if h.arrays[idx].sparse is .Some(sp) {
+            if sp.lookup(pos) is .Some(v) {
+                return if v is .Uninitialized { .Undefined } else { v }
+            }
+        }
     }
+    .Undefined
 }
 
 pub fn Heap.array_has_index(h: Heap, arr: ArrId, pos: u64) -> bool {
     let idx = arr.raw.to_u64()
-    if idx < h.arrays.len() && h.arrays[idx].alive && pos < h.arrays[idx].items.len() {
-        !(h.arrays[idx].items[pos] is .Uninitialized)
-    } else {
-        false
+    if idx < h.arrays.len() && h.arrays[idx].alive {
+        if pos < h.arrays[idx].items.len() {
+            return !(h.arrays[idx].items[pos] is .Uninitialized)
+        }
+        if h.arrays[idx].sparse is .Some(sp) {
+            if sp.lookup(pos) is .Some(v) {
+                return !(v is .Uninitialized)
+            }
+        }
     }
+    false
 }
 
 pub fn Heap.array_delete_index(mut h: Heap, arr: ArrId, pos: u64) {
     let idx = arr.raw.to_u64()
-    if idx < h.arrays.len() && h.arrays[idx].alive && pos < h.arrays[idx].items.len() {
-        h.arrays[idx].items[pos] = .Uninitialized
+    if idx < h.arrays.len() && h.arrays[idx].alive {
+        if pos < h.arrays[idx].items.len() {
+            h.arrays[idx].items[pos] = .Uninitialized
+        } else if h.arrays[idx].sparse.is_some() {
+            let .Some(sp) = std.mem.take(mut h.arrays[idx].sparse) else { return }
+            let _ = sp.remove(pos)
+            h.arrays[idx].sparse = .Some(move sp)
+        }
     }
 }
 
 pub fn Heap.array_set(mut h: Heap, arr: ArrId, pos: u64, val: Value) {
     let idx = arr.raw.to_u64()
     if idx >= h.arrays.len() || !h.arrays[idx].alive { return }
+    let cur_dense = h.arrays[idx].items.len()
+    let cur_len = h.arrays[idx].virtual_len ?? cur_dense
+    if h.arrays[idx].virtual_len.is_some() && pos >= cur_dense {
+        let sp = match std.mem.take(mut h.arrays[idx].sparse) {
+            .Some(existing) => existing
+            .None => Map.new()
+        }
+        sp.insert(pos, val)
+        h.arrays[idx].sparse = .Some(move sp)
+        if pos + 1 > cur_len {
+            h.arrays[idx].virtual_len = .Some(pos + 1)
+        }
+        return
+    }
+    if pos >= cur_dense + 4096 {
+        let sp = match std.mem.take(mut h.arrays[idx].sparse) {
+            .Some(existing) => existing
+            .None => Map.new()
+        }
+        sp.insert(pos, val)
+        h.arrays[idx].sparse = .Some(move sp)
+        h.arrays[idx].virtual_len = .Some(pos + 1)
+        return
+    }
     while h.arrays[idx].items.len() <= pos {
         h.arrays[idx].items.push(.Uninitialized)
     }
     h.arrays[idx].items[pos] = val
+    if h.arrays[idx].virtual_len is .Some(vl) && h.arrays[idx].items.len() >= vl {
+        h.arrays[idx].virtual_len = .None
+    }
 }
 
 pub fn Heap.array_set_len(mut h: Heap, arr: ArrId, new_len: u64) {
     let idx = arr.raw.to_u64()
     if idx >= h.arrays.len() || !h.arrays[idx].alive { return }
-    if new_len < h.arrays[idx].items.len() {
+    if h.arrays[idx].sparse.is_some() {
+        let .Some(sp) = std.mem.take(mut h.arrays[idx].sparse) else { return }
+        let kept: Map<u64, Value> = Map.new()
+        sp.for_each { k, v => {
+            if k < new_len { kept.insert(k, v) }
+        } }
+        h.arrays[idx].sparse = if kept.is_empty() { .None } else { .Some(move kept) }
+    }
+    if new_len <= h.arrays[idx].items.len() {
         h.arrays[idx].items.truncate(new_len)
+        h.arrays[idx].virtual_len = .None
+    } else if new_len > 65536 || h.arrays[idx].virtual_len.is_some() {
+        h.arrays[idx].virtual_len = .Some(new_len)
     } else {
         while h.arrays[idx].items.len() < new_len {
             h.arrays[idx].items.push(.Uninitialized)
@@ -1317,6 +1394,16 @@ pub fn Heap.array_set_len(mut h: Heap, arr: ArrId, new_len: u64) {
 pub fn Heap.array_push(mut h: Heap, arr: ArrId, val: Value) -> u64 {
     let idx = arr.raw.to_u64()
     if idx >= h.arrays.len() || !h.arrays[idx].alive { return 0 }
+    if h.arrays[idx].virtual_len is .Some(vl) {
+        let sp = match std.mem.take(mut h.arrays[idx].sparse) {
+            .Some(existing) => existing
+            .None => Map.new()
+        }
+        sp.insert(vl, val)
+        h.arrays[idx].sparse = .Some(move sp)
+        h.arrays[idx].virtual_len = .Some(vl + 1)
+        return vl + 1
+    }
     h.arrays[idx].items.push(val)
     h.arrays[idx].items.len()
 }
@@ -1324,6 +1411,19 @@ pub fn Heap.array_push(mut h: Heap, arr: ArrId, val: Value) -> u64 {
 pub fn Heap.array_pop(mut h: Heap, arr: ArrId) -> Value {
     let idx = arr.raw.to_u64()
     if idx >= h.arrays.len() || !h.arrays[idx].alive { return .Undefined }
+    if h.arrays[idx].virtual_len is .Some(vl) {
+        if vl == 0 { return .Undefined }
+        let new_vl = vl - 1
+        let out = h.array_get(arr, new_vl)
+        h.array_delete_index(arr, new_vl)
+        if new_vl <= h.arrays[idx].items.len() {
+            h.arrays[idx].items.truncate(new_vl)
+            h.arrays[idx].virtual_len = .None
+        } else {
+            h.arrays[idx].virtual_len = .Some(new_vl)
+        }
+        return out
+    }
     h.arrays[idx].items.try_pop() ?? .Undefined
 }
 
@@ -1360,6 +1460,7 @@ pub fn Heap.alloc_env(mut h: Heap, parent: Option<EnvId>) -> EnvId {
         h.envs[i].bindings.clear()
         h.envs[i].const_bindings.clear()
         h.envs[i].sloppy_immut_bindings.clear()
+        h.envs[i].lexical_bindings.clear()
         h.env_epoch = h.env_epoch.wrapping_add(1u32)
         return EnvId { raw }
     }
@@ -2109,6 +2210,9 @@ pub fn Heap.collect_garbage_with_envs(
                         for item in h.arrays[idx].items {
                             val_work.push(item)
                         }
+                        if h.arrays[idx].sparse is .Some(sp) {
+                            sp.for_each { _, sv => { val_work.push(sv) } }
+                        }
                     }
                 }
                 .Function(fid) => {
@@ -2151,8 +2255,11 @@ pub fn Heap.collect_garbage_with_envs(
                 }
                 .RegExp(rid) => {
                     let idx = rid.raw.to_u64()
-                    if idx < h.regexps.len() && h.regexps[idx].alive {
+                    if idx < h.regexps.len() && h.regexps[idx].alive && !marked_regexps[idx] {
                         marked_regexps[idx] = true
+                        val_work.push(h.regexps[idx].last_index_val)
+                        if h.regexps[idx].extra_props is .Some(ep) { val_work.push(.Object(ep)) }
+                        if h.regexps[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                     }
                 }
                 .Map(mid) => {
@@ -2163,6 +2270,7 @@ pub fn Heap.collect_garbage_with_envs(
                             val_work.push(e.key)
                             val_work.push(e.value)
                         }
+                        if h.maps[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                     }
                 }
                 .Set(sid) => {
@@ -2172,12 +2280,15 @@ pub fn Heap.collect_garbage_with_envs(
                         for item in h.sets[idx].items {
                             val_work.push(item)
                         }
+                        if h.sets[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                     }
                 }
                 .ArrayBuffer(bid) => {
                     let idx = bid.raw.to_u64()
-                    if idx < h.array_buffers.len() && h.array_buffers[idx].alive {
+                    if idx < h.array_buffers.len() && h.array_buffers[idx].alive && !marked_bufs[idx] {
                         marked_bufs[idx] = true
+                        if h.array_buffers[idx].extra_props is .Some(ep) { val_work.push(.Object(ep)) }
+                        if h.array_buffers[idx].custom_proto is .Some(cp) { val_work.push(.Object(cp)) }
                     }
                 }
                 .Uint8Array(uid) => {
@@ -2337,6 +2448,8 @@ pub fn Heap.collect_garbage_with_envs(
             } else {
                 h.arrays[i].alive = false
                 h.arrays[i].items = []
+                h.arrays[i].virtual_len = .None
+                h.arrays[i].sparse = .None
                 h.arrays[i].extra_props = .None
                 h.free_arrays.push(i.to_u32())
                 reclaimed_arrs += 1
@@ -2360,6 +2473,7 @@ pub fn Heap.collect_garbage_with_envs(
                 h.envs[i].bindings.clear()
                 h.envs[i].const_bindings.clear()
                 h.envs[i].sloppy_immut_bindings.clear()
+                h.envs[i].lexical_bindings.clear()
                 h.free_envs.push(i.to_u32())
                 reclaimed_envs += 1
             }
@@ -2820,6 +2934,10 @@ priv fn str_to_js_number(raw: str) -> f64 {
         let parsed: Option<u64> = try std.num.parse_u64_radix(oct, 8)
         return if parsed is .Some(u) { u.to_f64() } else { std.f64.NAN }
     }
+    let first_idx: u64 = if s.byte(0) == '+' || s.byte(0) == '-' { 1 } else { 0 }
+    if first_idx >= s.len() { return std.f64.NAN }
+    let fb = s.byte(first_idx)
+    if !((fb >= '0' && fb <= '9') || fb == '.') { return std.f64.NAN }
     (try std.num.parse_f64(s)).ok() ?? std.f64.NAN
 }
 
