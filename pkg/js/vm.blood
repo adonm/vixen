@@ -244,6 +244,19 @@ pub struct Vm {
     pub tz_offset_minutes: i32 = 0
     pub web_sockets: Vec<WebSocketEntry> = []
     pub event_sources: Vec<EventSourceEntry> = []
+    pub viewport_width: f64 = 900.0
+    pub viewport_height: f64 = 600.0
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    pub modules: Map<str, ObjId> = Map.new()
+    priv module_sources: Map<str, str> = Map.new()
+    priv doc_adopted_sheets: Map<u32, ArrId> = Map.new()
+    priv shadow_adopted_sheets: Map<u32, ArrId> = Map.new()
+    priv adopted_style_nodes: Map<u32, Vec<vixen.dom.NodeId>> = Map.new()
+    priv realm_envs: Map<u32, EnvId> = Map.new()
+    priv realm_by_env: Map<u32, ObjId> = Map.new()
+    priv realm_globals: Map<u32, ObjId> = Map.new()
+    priv current_realm_global: Option<ObjId> = .None
     priv next_ws_id: u32 = 1
     priv next_es_id: u32 = 1
     priv webidl_specs: vixen.webidl.IdlFile
@@ -404,6 +417,8 @@ pub struct Vm {
     priv event_source_proto: ObjId
     priv message_channel_proto: ObjId
     priv message_port_proto: ObjId
+    priv css_stylesheet_proto: ObjId
+    priv shadow_realm_proto: ObjId
     priv sym_iterator: SymId
     priv sym_to_string_tag: SymId
     priv sym_to_primitive: SymId
@@ -686,6 +701,7 @@ priv fn init_dom_protos(
     bind_builtin_method(mut heap, element_proto, "append", NAT_EL_APPEND, 0)
     bind_builtin_method(mut heap, element_proto, "replaceChildren", NAT_EL_REPLACE_CHILDREN, 0)
     bind_builtin_method(mut heap, element_proto, "attachShadow", NAT_EL_ATTACH_SHADOW, 1)
+    bind_builtin_method(mut heap, element_proto, "getBoundingClientRect", NAT_EL_GET_BOUNDING_CLIENT_RECT, 0)
     bind_builtin_method(mut heap, html_element_proto, "getContext", NAT_EL_GET_CONTEXT, 1)
     bind_builtin_method(mut heap, html_element_proto, "checkValidity", NAT_EL_CHECK_VALIDITY, 0)
     bind_builtin_method(mut heap, html_element_proto, "reportValidity", NAT_EL_CHECK_VALIDITY, 0)
@@ -1688,6 +1704,7 @@ pub fn Vm.new() -> Vm {
     let _ = bind_native_global_meta(mut heap, global_env, "atob", NAT_ATOB, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "structuredClone", NAT_STRUCTURED_CLONE, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "postMessage", NAT_WINDOW_POST_MESSAGE, 2, false)
+    init_window_viewport_globals(mut heap, global_env)
 
     // 13. Number & Number.prototype
     let num_ctor = bind_native_global_meta(mut heap, global_env, "Number", NAT_NUMBER, 1, true)
@@ -2041,6 +2058,7 @@ pub fn Vm.new() -> Vm {
         dp.event_target_proto,
         sym_to_string_tag,
     )
+    let (css_stylesheet_proto, shadow_realm_proto) = init_sprint2_protos(mut heap, global_env, sym_to_string_tag)
 
     // 21. Error Hierarchy (Error, TypeError, SyntaxError, RangeError, ReferenceError, URIError, EvalError, AggregateError)
     bind_builtin_method(mut heap, error_proto, "toString", NAT_ERROR_TO_STRING, 0)
@@ -2369,6 +2387,8 @@ pub fn Vm.new() -> Vm {
         event_source_proto: p12.event_source_proto
         message_channel_proto: p12.message_channel_proto
         message_port_proto: p12.message_port_proto
+        css_stylesheet_proto
+        shadow_realm_proto
         html_elem_protos: move dp.html_elem_protos
         sym_iterator
         sym_to_string_tag
@@ -2570,7 +2590,13 @@ pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats {
         .Object(vm.event_source_proto),
         .Object(vm.message_channel_proto),
         .Object(vm.message_port_proto),
+        .Object(vm.css_stylesheet_proto),
+        .Object(vm.shadow_realm_proto),
     ]
+    vm.modules.for_each { _, moid => roots.push(.Object(moid)) }
+    vm.doc_adopted_sheets.for_each { _, aid => roots.push(.Array(aid)) }
+    vm.shadow_adopted_sheets.for_each { _, aid => roots.push(.Array(aid)) }
+    vm.realm_globals.for_each { _, rg => roots.push(.Object(rg)) }
     vm.iframe_docs.for_each { _, idoc => roots.push(.Object(idoc)) }
     vm.iframe_wins.for_each { _, iwin => roots.push(.Object(iwin)) }
     for ws in vm.web_sockets { roots.push(.Object(ws.obj_id)) }
@@ -2601,6 +2627,11 @@ pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats {
         roots.push(.Array(laid))
     }
     let env_roots: Vec<EnvId> = [vm.global_env]
+    vm.realm_envs.for_each { _, renv => env_roots.push(renv) }
+    vm.realm_by_env.for_each { _, goid => roots.push(.Object(goid)) }
+    if vm.current_realm_global is .Some(cgoid) {
+        roots.push(.Object(cgoid))
+    }
 
     for task in vm.microtasks {
         match task {
@@ -2710,9 +2741,91 @@ pub fn Vm.run_scripts(mut vm: Vm, scripts: Vec<str>, mut dom: vixen.dom.Arena) -
     }
 }
 
-/// Execute all inline `<script>` tags on a `vixen.dom.Arena` and run a mark-sweep GC pass.
+/// Execute all inline `<script>` tags on a `vixen.dom.Arena` (including `<script type="module">`)
+/// and run a mark-sweep GC pass.
 pub fn Vm.run_document_scripts(mut vm: Vm, mut dom: vixen.dom.Arena) -> Report {
-    vm.run_scripts(dom.inline_scripts(), mut dom)
+    let last: Value = .Undefined
+    let errors: Vec<str> = []
+    let script_ids = dom.get_elements_by_tag_name(vixen.dom.ROOT_NODE, "script")
+    let mod_idx: u64 = 0
+    for sid in script_ids {
+        if dom.get_element_attr(sid, "src").is_some() { continue }
+        let raw_type = (dom.get_element_attr(sid, "type") ?? "").trim()
+        let is_mod = vixen.cap.eq_ignore_ascii_case(raw_type, "module")
+        if !is_mod && !raw_type.is_empty()
+            && !vixen.cap.eq_ignore_ascii_case(raw_type, "text/javascript")
+            && !vixen.cap.eq_ignore_ascii_case(raw_type, "application/javascript")
+            && !vixen.cap.eq_ignore_ascii_case(raw_type, "text/ecmascript")
+        {
+            continue
+        }
+        let body = dom.text_content(sid)
+        if body.trim().is_empty() { continue }
+        if is_mod {
+            let spec = "<inline-module-$mod_idx>"
+            mod_idx += 1
+            let res = try {
+                let ns = vm.eval_module(spec, body, mut dom)?
+                Value.Object(ns)
+            } catch {
+                e => {
+                    errors.push(e.message())
+                    Value.Undefined
+                }
+            }
+            last = res
+        } else {
+            let res = try { vm.eval(body, mut dom)? } catch {
+                e => {
+                    errors.push(e.message())
+                    Value.Undefined
+                }
+            }
+            last = res
+        }
+    }
+
+    let gc_stats = vm.collect_garbage()
+    Report {
+        last_value: last.to_display(vm.heap)
+        console_logs: vm.console_logs.clone()
+        instructions: vm.instructions
+        gc_stats
+        errors
+        canvas_cmds: vm.canvas_cmds.clone()
+    }
+}
+
+/// Register an ES module's source code under `specifier` for `import`/`export` resolution.
+pub fn Vm.register_module(mut vm: Vm, specifier: str, source: str) {
+    let _ = vm.modules.remove(specifier)
+    vm.module_sources.insert(specifier.clone(), source.clone())
+}
+
+/// Evaluate an ES module source in a fresh strict module environment and cache its namespace object.
+pub fn Vm.eval_module(
+    mut vm: Vm,
+    specifier: str,
+    source: str,
+    mut dom: vixen.dom.Arena,
+) -> ObjId fails { Error } {
+    vm.register_module(specifier, source)
+    provide { Fetch.Offline } {
+        let res = try load_or_eval_module(mut vm, specifier, mut dom, true)
+        let ns = match move res {
+            .Ok(oid) => oid
+            .Err(.VmError(e)) => fail e
+            .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
+        }
+        drain_event_loop(mut vm, mut dom, true)?
+        ns
+    }
+}
+
+/// Create an isolated JS Realm global object with distinct intrinsic constructors & prototypes.
+pub fn Vm.create_realm(mut vm: Vm) -> ObjId {
+    let (goid, _) = create_isolated_realm(mut vm)
+    goid
 }
 
 /// Return true if any active (non-cancelled) timer, interval, animation frame callback,
@@ -2861,6 +2974,119 @@ pub fn Vm.snapshot_report(vm: Vm) -> Report {
         }
         canvas_cmds: vm.canvas_cmds.clone()
     }
+}
+
+priv fn realm_global_of_env(vm: Vm, env: EnvId) -> Option<ObjId> {
+    if vm.realm_by_env.is_empty() { return .None }
+    let cur = env
+    let guard: u32 = 0
+    while guard < 256 {
+        let idx = cur.raw.to_u64()
+        if idx >= vm.heap.envs.len() || !vm.heap.envs[idx].alive { return .None }
+        if vm.heap.envs[idx].parent is .Some(p) {
+            cur = p
+            guard += 1
+        } else {
+            return vm.realm_by_env.lookup(cur.raw)
+        }
+    }
+    .None
+}
+
+priv fn fn_realm_global(vm: Vm, fid: FnId) -> Option<ObjId> {
+    if vm.realm_by_env.is_empty() { return .None }
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { return .None }
+    if vm.heap.functions[idx].env is .Some(e) {
+        return realm_global_of_env(vm, e)
+    }
+    if vm.heap.functions[idx].bound_data is .Some(.Object(oid)) {
+        if vm.realm_envs.contains(oid.raw) { return .Some(oid) }
+        if vm.heap.get_own_prop(oid, "\0realm_global") is .Some(.Object(goid)) { return .Some(goid) }
+    }
+    if vm.heap.functions[idx].props is .Some(poid) {
+        if vm.heap.get_own_prop(poid, "\0realm_global") is .Some(.Object(goid)) { return .Some(goid) }
+    }
+    .None
+}
+
+priv fn realm_intrinsic_proto_val(vm: Vm, realm_global: Option<ObjId>, ctor_name: str, fallback: Value) -> Value {
+    if realm_global is .Some(goid) {
+        if vm.heap.get_own_prop(goid, ctor_name) is .Some(.Function(cfid)) {
+            if realm_ctor_proto(vm, cfid) is .Some(poid) {
+                return .Object(poid)
+            }
+        }
+    }
+    fallback
+}
+
+priv fn make_realm_js_error(mut vm: Vm, realm_global: Option<ObjId>, kind: str, msg: str) -> Value {
+    if realm_global is .Some(goid) {
+        if vm.heap.get_own_prop(goid, kind) is .Some(.Function(cfid)) {
+            if realm_ctor_proto(vm, cfid) is .Some(eproto) {
+                let oid = vm.heap.alloc_object_with_proto(.Some(eproto))
+                vm.heap.set_prop(oid, "\0is_error", .Bool(true))
+                vm.heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
+                let ks = vm.heap.alloc_str(kind)
+                let ms = vm.heap.alloc_str(msg)
+                vm.heap.set_prop(oid, "name", .Str(ks))
+                vm.heap.set_prop_meta(oid, "name", PropMeta { writable: true, enumerable: false, configurable: true })
+                vm.heap.set_prop(oid, "message", .Str(ms))
+                vm.heap.set_prop_meta(oid, "message", PropMeta { writable: true, enumerable: false, configurable: true })
+                return .Object(oid)
+            }
+        }
+    }
+    make_js_error(mut vm.heap, kind, msg)
+}
+
+priv fn get_function_realm_global(mut vm: Vm, val: Value) -> Option<ObjId> fails { ExecError } {
+    let cur = val
+    let steps: u32 = 0
+    while steps < 64 {
+        match cur {
+            .Function(fid) => {
+                let idx = fid.raw.to_u64()
+                if idx < vm.heap.functions.len() && vm.heap.functions[idx].alive {
+                    if vm.heap.functions[idx].native_id == NAT_BOUND_FN {
+                        if vm.heap.functions[idx].bound_data is .Some(.Object(soid)) {
+                            cur = vm.heap.get_prop(soid, "fn")
+                            steps += 1
+                            continue
+                        }
+                    }
+                }
+                return fn_realm_global(vm, fid)
+            }
+            .Proxy(pid) => {
+                let pidx = pid.raw.to_u64()
+                if pidx >= vm.heap.proxies.len() || !vm.heap.proxies[pidx].alive || vm.heap.proxies[pidx].revoked {
+                    fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot get function realm of revoked proxy"))
+                }
+                cur = vm.heap.proxies[pidx].target
+                steps += 1
+            }
+            _ => return vm.current_realm_global
+        }
+    }
+    vm.current_realm_global
+}
+
+priv fn get_prototype_from_constructor(
+    mut vm: Vm,
+    new_target: Value,
+    default_ctor: str,
+    fallback_proto: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let proto_val = get_member(mut vm, new_target, "prototype", mut dom, has_dom)?
+    if is_js_object_like(proto_val) {
+        return proto_val
+    }
+    let r_global = get_function_realm_global(mut vm, new_target)?
+    realm_intrinsic_proto_val(vm, r_global, default_ctor, fallback_proto)
 }
 
 priv fn make_js_error(mut heap: Heap, kind: str, msg: str) -> Value {
@@ -3018,10 +3244,20 @@ priv fn construct_value_with_new_target(
         return call_es_native(mut vm, fid, NAT_ARRAY_CTOR, .Undefined, args, mut dom, has_dom)? ?? .Array(vm.heap.alloc_array())
     }
     if nat == NAT_FUNCTION_CTOR {
-        return construct_function_from_strings(mut vm, args, false, mut dom, has_dom)?
+        let fn_v = construct_function_from_strings(mut vm, args, false, mut dom, has_dom)?
+        if !new_target.strict_eq(.Function(fid), vm.heap) && fn_v is .Function(rfid) {
+            let p = get_prototype_from_constructor(mut vm, new_target, "Function", .Function(vm.function_proto_fn), mut dom, has_dom)?
+            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+        }
+        return fn_v
     }
     if nat == NAT_ASYNC_FUNCTION_CTOR {
-        return construct_function_from_strings(mut vm, args, true, mut dom, has_dom)?
+        let fn_v = construct_function_from_strings(mut vm, args, true, mut dom, has_dom)?
+        if !new_target.strict_eq(.Function(fid), vm.heap) && fn_v is .Function(rfid) {
+            let p = get_prototype_from_constructor(mut vm, new_target, "AsyncFunction", .Object(vm.async_function_proto), mut dom, has_dom)?
+            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+        }
+        return fn_v
     }
     if nat == NAT_PROXY_CTOR {
         return construct_proxy(mut vm, args)?
@@ -3185,14 +3421,15 @@ priv fn construct_value_with_new_target(
                 for i in 0..n { combined.push(vm.heap.array_get(aid, i)) }
             }
             for a in args { combined.push(a) }
-            return construct_value(mut vm, target_fn, combined, mut dom, has_dom)?
+            let eff_nt = if new_target.strict_eq(.Function(fid), vm.heap) { target_fn } else { new_target }
+            return construct_value_with_new_target(mut vm, target_fn, combined, eff_nt, mut dom, has_dom)?
         }
     }
     if nat != 0 {
         return call_native(mut vm, fid, nat, .Undefined, args, mut dom, has_dom)?
     }
 
-    let proto_val = get_member(mut vm, new_target, "prototype", mut dom, has_dom)?
+    let proto_val = get_prototype_from_constructor(mut vm, new_target, "Object", .Object(vm.object_proto), mut dom, has_dom)?
     let inst_oid: ObjId = match proto_val {
         .Object(poid) => vm.heap.alloc_object_with_proto(.Some(poid))
         .Proxy(ppid) => {
@@ -3209,10 +3446,7 @@ priv fn construct_value_with_new_target(
             let pp = vm.heap.ensure_fn_props(pfid)
             vm.heap.alloc_object_with_proto(.Some(pp))
         }
-        _ => {
-            let fallback = vm.heap.ensure_fn_prototype(fid)
-            vm.heap.alloc_object_with_proto(.Some(fallback))
-        }
+        _ => vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
     }
     let is_derived = vm.heap.functions[idx].super_ctor.is_some()
     if !is_derived {
@@ -4109,6 +4343,59 @@ priv fn exec_fallible_op(
         .DeleteSuper => {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "ReferenceError", "Unsupported reference to 'super'"))
         }
+        .UpdateVar(ni, is_inc, is_prefix) => {
+            .Some(exec_update_var(mut vm, cid, ni, is_inc, is_prefix, cur_env, mut dom, has_dom)?)
+        }
+        .UpdateVarDiscard(ni, is_inc) => {
+            let _ = exec_update_var(mut vm, cid, ni, is_inc, true, cur_env, mut dom, has_dom)?
+            .None
+        }
+        .ApplyClassDecorator(ni) => {
+            let dec_fn = stack.try_pop() ?? .Undefined
+            let cls_val = stack.try_pop() ?? .Undefined
+            .Some(exec_apply_class_decorator(mut vm, cid, ni, cls_val, dec_fn, mut dom, has_dom)?)
+        }
+        .LoadModule(ni) => {
+            let spec = vm.chunks[cid].names[ni.to_u64()].clone()
+            let ns_oid = load_or_eval_module(mut vm, spec, mut dom, has_dom)?
+            .Some(.Object(ns_oid))
+        }
+        .ExportBinding(ni) => {
+            let exp_name = vm.chunks[cid].names[ni.to_u64()].clone()
+            let val = stack.try_pop() ?? .Undefined
+            let exp_obj: ObjId = match vm.heap.env_get(fn_env, "\0module_exports") {
+                .Some(.Object(moid)) => moid
+                _ => {
+                    let fresh = vm.heap.alloc_object_with_proto(.None)
+                    vm.heap.env_define(fn_env, "\0module_exports", .Object(fresh))
+                    fresh
+                }
+            }
+            vm.heap.set_prop(exp_obj, exp_name, val)
+            .None
+        }
+        .ExportStar => {
+            let ns_val = stack.try_pop() ?? .Undefined
+            let exp_obj: ObjId = match vm.heap.env_get(fn_env, "\0module_exports") {
+                .Some(.Object(moid)) => moid
+                _ => {
+                    let fresh = vm.heap.alloc_object_with_proto(.None)
+                    vm.heap.env_define(fn_env, "\0module_exports", .Object(fresh))
+                    fresh
+                }
+            }
+            if ns_val is .Object(noid) {
+                let keys = vm.heap.object_keys(noid)
+                for k in keys {
+                    if k != "default" && !k.starts_with("\0") {
+                        if vm.heap.get_own_prop(noid, k) is .Some(v) {
+                            vm.heap.set_prop(exp_obj, k, v)
+                        }
+                    }
+                }
+            }
+            .None
+        }
         .SetupClass => {
             let ctor_val = stack.try_pop() ?? .Undefined
             let super_val = stack.try_pop() ?? .Undefined
@@ -4200,6 +4487,7 @@ priv fn exec_fallible_op(
             vm.heap.set_prop(w, "\0iter", iter)
             vm.heap.set_prop(w, "\0next", next_fn)
             vm.heap.set_prop(w, "\0done", .Bool(false))
+            vm.heap.set_prop(w, "\0is_first", .Bool(true))
             .Some(.Object(w))
         }
         .GetAsyncIterator => {
@@ -4230,6 +4518,7 @@ priv fn exec_fallible_op(
             vm.heap.set_prop(w, "\0next", next_fn)
             vm.heap.set_prop(w, "\0done", .Bool(false))
             vm.heap.set_prop(w, "\0is_async", .Bool(is_async_iter))
+            vm.heap.set_prop(w, "\0is_first", .Bool(true))
             .Some(.Object(w))
         }
         .CheckIndexBase => {
@@ -4557,6 +4846,16 @@ priv fn exec_fallible_op(
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only or non-extensible property"))
             }
             .Some(val)
+        }
+        .SetIndexDiscard => {
+            let val = stack.try_pop() ?? .Undefined
+            let key = stack.try_pop() ?? .Undefined
+            let obj = stack.try_pop() ?? .Undefined
+            let ok = set_index(mut vm, obj, key, val, mut dom, has_dom)?
+            if !ok && vm.chunks[cid].is_strict {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only or non-extensible property"))
+            }
+            .None
         }
         .PostIncProp(ni) => {
             let obj = stack.try_pop() ?? .Undefined
@@ -4906,6 +5205,9 @@ priv fn run_chunk_from(
     }
     vm.call_depth += 1
     defer { vm.call_depth -= 1 }
+    let prev_realm = vm.current_realm_global
+    vm.current_realm_global = realm_global_of_env(vm, init_fn_env)
+    defer { vm.current_realm_global = prev_realm }
 
     let fn_env = init_fn_env
     let cid = chunk_id.to_u64()
@@ -5302,6 +5604,52 @@ priv fn run_chunk_from(
                 vm.heap.functions[fi].source_text = vm.chunks[fidx].source_text.clone()
                 stack.push(.Function(fid))
             }
+            .YieldStarNext(target) => {
+                let w_val = stack.try_pop() ?? .Undefined
+                let sent_val = stack.try_pop() ?? .Undefined
+                let step_res = try exec_yield_star_next(mut vm, cid, w_val, sent_val, mut dom, has_dom)
+                match move step_res {
+                    .Ok((v, done)) => {
+                        stack.push(v)
+                        if done { pc = target.to_u64() }
+                    }
+                    .Err(.JsThrow(thrown)) => {
+                        if w_val is .Object(w) { vm.heap.set_prop(w, "\0done", .Bool(true)) }
+                        if handlers.try_pop() is .Some(h) {
+                            stack.truncate(h.stack_len)
+                            cur_env = h.env
+                            stack.push(thrown)
+                            pc = h.catch_pc.to_u64()
+                            continue
+                        }
+                        fail ExecError.JsThrow(thrown)
+                    }
+                    .Err(.VmError(e)) => fail ExecError.VmError(e)
+                }
+            }
+            .YieldStarThrow(target) => {
+                let w_val = stack.try_pop() ?? .Undefined
+                let thrown_val = stack.try_pop() ?? .Undefined
+                let step_res = try exec_yield_star_throw(mut vm, cid, w_val, thrown_val, mut dom, has_dom)
+                match move step_res {
+                    .Ok((v, done)) => {
+                        stack.push(v)
+                        if done { pc = target.to_u64() }
+                    }
+                    .Err(.JsThrow(thrown)) => {
+                        if w_val is .Object(w) { vm.heap.set_prop(w, "\0done", .Bool(true)) }
+                        if handlers.try_pop() is .Some(h) {
+                            stack.truncate(h.stack_len)
+                            cur_env = h.env
+                            stack.push(thrown)
+                            pc = h.catch_pc.to_u64()
+                            continue
+                        }
+                        fail ExecError.JsThrow(thrown)
+                    }
+                    .Err(.VmError(e)) => fail ExecError.VmError(e)
+                }
+            }
             .IterNextOrJump(target) => {
                 let w_val = if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }
                 let step_res: Result<Option<Value>, ExecError> = try {
@@ -5500,10 +5848,17 @@ priv fn run_chunk_from(
             | .RunStaticFields(_)
             | .GetIndex
             | .SetIndex
+            | .SetIndexDiscard
             | .PostIncProp(_)
             | .PostDecProp(_)
             | .PostIncIndex
             | .PostDecIndex
+            | .UpdateVar(_, _, _)
+            | .UpdateVarDiscard(_, _)
+            | .ApplyClassDecorator(_)
+            | .LoadModule(_)
+            | .ExportBinding(_)
+            | .ExportStar
             | .ToNumeric
             | .Inc
             | .Dec
@@ -5666,7 +6021,8 @@ priv fn call_fn(
         fail ExecError.VmError(Error.Runtime("invalid function handle"))
     }
     if vm.heap.functions[idx].is_class_ctor {
-        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Class constructor cannot be invoked without 'new'"))
+        let err = make_realm_js_error(mut vm, fn_realm_global(vm, fid), "TypeError", "Class constructor cannot be invoked without 'new'")
+        fail ExecError.JsThrow(err)
     }
     let native_id = vm.heap.functions[idx].native_id
     if native_id != 0 {
@@ -6116,15 +6472,27 @@ priv fn get_member(
                 if has_dom && doc_nid.index() < dom.nodes.len() {
                     if prop == "doctype" {
                         for cid in dom.children_ids(doc_nid) {
-                            if dom_is_doctype_node(vm, cid) { return .DomNode(cid) }
+                            if dom_is_doctype_in(vm, dom, cid) { return .DomNode(cid) }
+                        }
+                        if doc_nid == vixen.dom.ROOT_NODE && dom.doctype_node() is .Some(dt) {
+                            return .DomNode(dt)
                         }
                         if doc_nid == vixen.dom.ROOT_NODE && dom.doctype_name is .Some(dtn) {
-                            let dt_nid = dom.create_comment("")
+                            let dt_nid = dom.create_doctype(dtn, "", "")
                             vm.doctype_nodes.insert(dt_nid.raw, DocTypeData { name: dtn.clone(), public_id: "", system_id: "" })
-                            dom_insert_before(mut dom, vixen.dom.ROOT_NODE, dt_nid, dom.nodes[0].first_child)
+                            let first_el: Option<vixen.dom.NodeId> = for cid in dom.children_ids(vixen.dom.ROOT_NODE) {
+                                if dom.nodes[cid.index()].kind is .Element(_) { break .Some(cid) }
+                            } else {
+                                .None
+                            }
+                            let ref_node = if first_el.is_some() { first_el } else { dom.nodes[0].first_child }
+                            dom_insert_before(mut dom, vixen.dom.ROOT_NODE, dt_nid, ref_node)
                             return .DomNode(dt_nid)
                         }
                         return .Null
+                    }
+                    if prop == "adoptedStyleSheets" {
+                        return .Array(get_or_init_doc_adopted_sheets(mut vm, id))
                     }
                     if prop == "title" {
                         if dom_find_first_tag_in(dom, doc_nid, "title") is .Some(tid) {
@@ -6150,6 +6518,7 @@ priv fn get_member(
                     if prop == "documentElement" {
                         let kids = dom.children_ids(doc_nid)
                         for cid in kids {
+                            if dom_is_doctype_in(vm, dom, cid) || dom_is_pi_node(vm, cid) { continue }
                             if dom.nodes[cid.index()].kind is .Element(_) {
                                 return .DomNode(cid)
                             }
@@ -6310,6 +6679,10 @@ priv fn get_member(
                     if prop == "name" || prop == "nodeName" { return .Str(vm.heap.alloc_str(dt.name)) }
                     if prop == "publicId" { return .Str(vm.heap.alloc_str(dt.public_id)) }
                     if prop == "systemId" { return .Str(vm.heap.alloc_str(dt.system_id)) }
+                } else if dom.is_doctype(nid) {
+                    if prop == "name" || prop == "nodeName" { return .Str(vm.heap.alloc_str(dom.doctype_name_of(nid) ?? "")) }
+                    if prop == "publicId" { return .Str(vm.heap.alloc_str(dom.nodes[nid.index()].doctype_public_id.clone())) }
+                    if prop == "systemId" { return .Str(vm.heap.alloc_str(dom.nodes[nid.index()].doctype_system_id.clone())) }
                 }
                 if prop == "nodeValue" || prop == "textContent" { return .Null }
             }
@@ -6348,6 +6721,9 @@ priv fn get_member(
                 return .Str(vm.heap.alloc_str(msg))
             }
             if prop == "shadowRoot" && nt == 1 {
+                if dom.shadow_root(nid) is .Some(sr) {
+                    return .DomNode(sr)
+                }
                 if vm.shadow_roots.lookup(nid.raw) is .Some(sr) {
                     if vm.shadow_root_modes.lookup(sr.raw) == .Some("open") {
                         return .DomNode(sr)
@@ -6355,15 +6731,22 @@ priv fn get_member(
                 }
                 return .Null
             }
-            if dom_is_shadow_root(vm, nid) {
+            if nt == 1 && (prop == "offsetHeight" || prop == "offsetWidth" || prop == "clientHeight" || prop == "clientWidth" || prop == "offsetTop" || prop == "offsetLeft") {
+                return .Number(dom_compute_element_metric(vm, dom, nid, prop))
+            }
+            if dom_is_shadow_root(vm, nid) || dom.is_shadow_root(nid) {
                 if prop == "host" {
+                    if dom.shadow_host(nid) is .Some(h) { return .DomNode(h) }
                     return match vm.shadow_root_hosts.lookup(nid.raw) {
                         .Some(h) => .DomNode(h)
                         .None => .Null
                     }
                 }
                 if prop == "mode" {
-                    return .Str(vm.heap.alloc_str(vm.shadow_root_modes.lookup(nid.raw) ?? "open"))
+                    return .Str(vm.heap.alloc_str(vm.shadow_root_modes.lookup(nid.raw) ?? (if dom.nodes[nid.index()].shadow_open { "open" } else { "closed" })))
+                }
+                if prop == "adoptedStyleSheets" {
+                    return .Array(get_or_init_shadow_adopted_sheets(mut vm, nid))
                 }
             }
             if prop == "id" && nt == 1 {
@@ -6404,15 +6787,23 @@ priv fn get_member(
                 }
             }
             if prop == "content" && nt == 1 && dom.tag_of(nid) == .Some("template") && hc_element_is_html(dom, nid) {
-                let frag = match vm.template_contents.lookup(nid.raw) {
-                    .Some(existing) => existing
-                    .None => {
-                        let f = dom.alloc(.Document)
-                        vm.node_owner_doc.insert(f.raw, dom_owner_doc_oid(vm, nid))
-                        let kids = dom.children_ids(nid)
-                        for k in kids { dom.append_child(f, k) }
-                        vm.template_contents.insert(nid.raw, f)
-                        f
+                let frag = match dom.template_content_id(nid) {
+                    .Some(tc) => {
+                        if !vm.node_owner_doc.contains(tc.raw) {
+                            vm.node_owner_doc.insert(tc.raw, dom_owner_doc_oid(vm, nid))
+                        }
+                        tc
+                    }
+                    .None => match vm.template_contents.lookup(nid.raw) {
+                        .Some(existing) => existing
+                        .None => {
+                            let f = dom.create_document_fragment()
+                            vm.node_owner_doc.insert(f.raw, dom_owner_doc_oid(vm, nid))
+                            let kids = dom.children_ids(nid)
+                            for k in kids { dom.append_child(f, k) }
+                            vm.template_contents.insert(nid.raw, f)
+                            f
+                        }
                     }
                 }
                 return .DomNode(frag)
@@ -6841,6 +7232,12 @@ priv fn set_member(
                     vm.heap.set_prop(id, "currentNode", val)
                     return true
                 }
+                if prop == "adoptedStyleSheets" {
+                    if is_js_document_obj(vm, id) is .Some(doc_nid) {
+                        set_doc_adopted_sheets(mut vm, mut dom, id, doc_nid, val, has_dom)?
+                        return true
+                    }
+                }
             }
             if is_js_document_obj(vm, id) is .Some(doc_nid) {
                 if prop == "textContent" || prop == "nodeValue" {
@@ -6988,6 +7385,8 @@ priv fn set_member(
             } else if (prop == "width" || prop == "height") && dom.tag_of(nid) == .Some("canvas") {
                 let v = to_string_vm(mut vm, val, mut dom, has_dom)?
                 dom_attrs_set_simple(mut vm, mut dom, nid, prop, v)
+            } else if prop == "adoptedStyleSheets" && (dom_is_shadow_root(vm, nid) || dom.is_shadow_root(nid)) {
+                set_shadow_adopted_sheets(mut vm, mut dom, nid, val, has_dom)?
             } else {
                 let ep = match vm.node_extra_props.lookup(nid.raw) {
                     .Some(existing) => existing
@@ -8273,6 +8672,7 @@ priv fn call_native(
     if native_id == NAT_OBJECT_KEYS {
         if args.is_empty() { return .Array(vm.heap.alloc_array()) }
         return match args[0] {
+            .Proxy(pid) => eval_enum_keys_proxy(mut vm, pid, mut dom, has_dom)?
             .Object(oid) => {
                 if has_dom && vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
                     let elems = hc_eval_elements(vm, dom, hc_n.to_u64())
@@ -9762,4 +10162,258 @@ priv fn js_to_lower_str(s: str) -> str {
         }
     }
     out
+}
+
+priv fn exec_update_var(
+    mut vm: Vm,
+    cid: u64,
+    ni: u32,
+    is_inc: bool,
+    is_prefix: bool,
+    cur_env: EnvId,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let name = vm.chunks[cid].names[ni.to_u64()].clone()
+    let cur: Option<EnvId> = .Some(cur_env)
+    let found_env: Option<EnvId> = .None
+    let raw_val = Value.Undefined
+    while cur is .Some(eid) {
+        let idx = eid.raw.to_u64()
+        if idx >= vm.heap.envs.len() || !vm.heap.envs[idx].alive { break }
+        if vm.heap.envs[idx].bindings.get_cloned(name) is .Some(v) {
+            if v is .Uninitialized {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "ReferenceError", "Cannot access '$name' before initialization"))
+            }
+            found_env = .Some(eid)
+            raw_val = v
+            break
+        }
+        cur = vm.heap.envs[idx].parent
+    }
+    let from_global_obj = false
+    if found_env.is_none() {
+        if vm.heap.get_own_prop(vm.global_obj, name) is .Some(gv) {
+            raw_val = gv
+            from_global_obj = true
+        } else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "ReferenceError", "$name is not defined"))
+        }
+    }
+    let (old_num, new_val): (Value, Value) = match raw_val {
+        .Number(n) => (.Number(n), .Number(if is_inc { n + 1.0 } else { n - 1.0 }))
+        .BigInt(bi) => {
+            let one = vm.heap.alloc_bigint_i64(1)
+            let nv = if is_inc { bigint_add(mut vm.heap, bi, one) } else { bigint_sub(mut vm.heap, bi, one) }
+            (.BigInt(bi), .BigInt(nv))
+        }
+        _ => {
+            let prim = to_primitive_vm(mut vm, raw_val, .Number, mut dom, has_dom)?
+            match prim {
+                .BigInt(bi) => {
+                    let one = vm.heap.alloc_bigint_i64(1)
+                    let nv = if is_inc { bigint_add(mut vm.heap, bi, one) } else { bigint_sub(mut vm.heap, bi, one) }
+                    (.BigInt(bi), .BigInt(nv))
+                }
+                _ => {
+                    let n = to_number_vm(mut vm, prim, mut dom, has_dom)?
+                    (.Number(n), .Number(if is_inc { n + 1.0 } else { n - 1.0 }))
+                }
+            }
+        }
+    }
+    if found_env is .Some(eid) {
+        let idx = eid.raw.to_u64()
+        if vm.heap.env_is_const(eid, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Assignment to constant variable '$name'"))
+        }
+        if vm.heap.env_is_sloppy_immut(eid, name) {
+            if vm.chunks[cid].is_strict {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Assignment to constant variable '$name'"))
+            }
+        } else {
+            let can_write = if eid == vm.global_env {
+                if vm.heap.get_prop_meta(vm.global_obj, name) is .Some(gm) && !gm.writable {
+                    if vm.chunks[cid].is_strict {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$name'"))
+                    }
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            if can_write {
+                vm.heap.envs[idx].bindings.insert(name.clone(), new_val)
+            }
+        }
+    } else if from_global_obj {
+        let ok = set_object_prop_with_accessors(mut vm, vm.global_obj, .Object(vm.global_obj), name, new_val, mut dom, has_dom)?
+        if !ok && vm.chunks[cid].is_strict {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$name'"))
+        }
+    }
+    if is_prefix { new_val } else { old_num }
+}
+
+priv fn exec_apply_class_decorator(
+    mut vm: Vm,
+    cid: u64,
+    ni: u32,
+    cls_val: Value,
+    dec_fn: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let cls_name = vm.chunks[cid].names[ni.to_u64()].clone()
+    if !is_callable_value(vm, dec_fn) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Class decorator is not a function"))
+    }
+    let ctx_oid = vm.heap.alloc_object()
+    let kind_sid = vm.heap.alloc_str("class")
+    vm.heap.set_prop(ctx_oid, "kind", .Str(kind_sid))
+    if cls_name.is_empty() {
+        vm.heap.set_prop(ctx_oid, "name", .Undefined)
+    } else {
+        let nm_sid = vm.heap.alloc_str(cls_name)
+        vm.heap.set_prop(ctx_oid, "name", .Str(nm_sid))
+    }
+    let res = invoke_value(mut vm, dec_fn, .Undefined, [cls_val, .Object(ctx_oid)], mut dom, has_dom)?
+    if res is .Undefined {
+        cls_val
+    } else if is_callable_value(vm, res) {
+        res
+    } else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Class decorator must return a function or undefined"))
+    }
+}
+
+priv fn unwrap_async_iter_step(vm: Vm, is_async: bool, raw_step: Value) -> Value fails { ExecError } {
+    if !is_async { return raw_step }
+    if raw_step is .Promise(spid) {
+        let spidx = spid.raw.to_u64()
+        if spidx < vm.heap.promises.len() && vm.heap.promises[spidx].alive {
+            return match vm.heap.promises[spidx].state {
+                .Fulfilled => vm.heap.promises[spidx].value
+                .Rejected => fail ExecError.JsThrow(vm.heap.promises[spidx].value)
+                .Pending => raw_step
+            }
+        }
+    }
+    raw_step
+}
+
+priv fn exec_yield_star_next(
+    mut vm: Vm,
+    cid: u64,
+    w_val: Value,
+    sent_val: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> (Value, bool) needs { Fetch } fails { ExecError } {
+    let .Object(w) = w_val else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "yield* target is not an iterator"))
+    }
+    let iter = vm.heap.get_own_prop(w, "\0iter") ?? .Undefined
+    let next_fn = vm.heap.get_own_prop(w, "\0next") ?? .Undefined
+    let is_first = (vm.heap.get_own_prop(w, "\0is_first") ?? .Bool(false)).is_truthy(vm.heap)
+    let call_args: Vec<Value> = if is_first {
+        vm.heap.set_prop(w, "\0is_first", .Bool(false))
+        []
+    } else {
+        [sent_val]
+    }
+    let raw_step = invoke_value(mut vm, next_fn, iter, call_args, mut dom, has_dom)?
+    let step = unwrap_async_iter_step(vm, vm.chunks[cid].is_async, raw_step)?
+    if !is_js_object_like(step) {
+        vm.heap.set_prop(w, "\0done", .Bool(true))
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+    }
+    let done = get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap)
+    let val = get_member(mut vm, step, "value", mut dom, has_dom)?
+    if done {
+        vm.heap.set_prop(w, "\0done", .Bool(true))
+    }
+    (val, done)
+}
+
+priv fn exec_yield_star_throw(
+    mut vm: Vm,
+    cid: u64,
+    w_val: Value,
+    thrown_val: Value,
+    mut dom: vixen.dom.Arena,
+    has_dom: bool,
+) -> (Value, bool) needs { Fetch } fails { ExecError } {
+    let .Object(w) = w_val else {
+        fail ExecError.JsThrow(thrown_val)
+    }
+    let iter = vm.heap.get_own_prop(w, "\0iter") ?? .Undefined
+    let throw_fn = get_member(mut vm, iter, "throw", mut dom, has_dom)?
+    if throw_fn is .Undefined || throw_fn is .Null {
+        let ret_fn = get_member(mut vm, iter, "return", mut dom, has_dom)?
+        if !(ret_fn is .Undefined) && !(ret_fn is .Null) {
+            if !is_callable_value(vm, ret_fn) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator return is not a function"))
+            }
+            let _ = invoke_value(mut vm, ret_fn, iter, [], mut dom, has_dom)?
+        }
+        vm.heap.set_prop(w, "\0done", .Bool(true))
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "The iterator does not provide a 'throw' method"))
+    }
+    if !is_callable_value(vm, throw_fn) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator throw is not a function"))
+    }
+    let raw_step = invoke_value(mut vm, throw_fn, iter, [thrown_val], mut dom, has_dom)?
+    let step = unwrap_async_iter_step(vm, vm.chunks[cid].is_async, raw_step)?
+    if !is_js_object_like(step) {
+        vm.heap.set_prop(w, "\0done", .Bool(true))
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+    }
+    let done = get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap)
+    let val = get_member(mut vm, step, "value", mut dom, has_dom)?
+    if done {
+        vm.heap.set_prop(w, "\0done", .Bool(true))
+    }
+    (val, done)
+}
+
+priv fn init_window_viewport_globals(mut heap: Heap, global_env: EnvId) {
+    let _ = bind_native_global_meta(mut heap, global_env, "scrollTo", NAT_WIN_SCROLL_TO, 2, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "scroll", NAT_WIN_SCROLL_TO, 2, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "scrollBy", NAT_WIN_SCROLL_BY, 2, false)
+    heap.env_define(global_env, "innerWidth", .Number(900.0))
+    heap.env_define(global_env, "innerHeight", .Number(600.0))
+    heap.env_define(global_env, "outerWidth", .Number(900.0))
+    heap.env_define(global_env, "outerHeight", .Number(600.0))
+    heap.env_define(global_env, "scrollX", .Number(0.0))
+    heap.env_define(global_env, "scrollY", .Number(0.0))
+    heap.env_define(global_env, "pageXOffset", .Number(0.0))
+    heap.env_define(global_env, "pageYOffset", .Number(0.0))
+}
+
+priv fn init_sprint2_protos(
+    mut heap: Heap,
+    global_env: EnvId,
+    sym_to_string_tag: SymId,
+) -> (ObjId, ObjId) {
+    let css_stylesheet_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, css_stylesheet_proto, sym_to_string_tag, "CSSStyleSheet")
+    bind_builtin_method(mut heap, css_stylesheet_proto, "replaceSync", NAT_CSS_STYLESHEET_REPLACE_SYNC, 1)
+    bind_builtin_method(mut heap, css_stylesheet_proto, "replace", NAT_CSS_STYLESHEET_REPLACE, 1)
+    let css_sheet_ctor = bind_native_global_meta(mut heap, global_env, "CSSStyleSheet", NAT_CSS_STYLESHEET_CTOR, 0, true)
+    let css_sheet_props = heap.ensure_fn_props(css_sheet_ctor)
+    heap.set_prop(css_sheet_props, "prototype", .Object(css_stylesheet_proto))
+    heap.set_prop(css_stylesheet_proto, "constructor", .Function(css_sheet_ctor))
+
+    let shadow_realm_proto = heap.alloc_object()
+    set_to_string_tag(mut heap, shadow_realm_proto, sym_to_string_tag, "ShadowRealm")
+    bind_builtin_method(mut heap, shadow_realm_proto, "evaluate", NAT_SHADOW_REALM_EVALUATE, 1)
+    bind_builtin_method(mut heap, shadow_realm_proto, "importValue", NAT_SHADOW_REALM_IMPORT_VALUE, 2)
+    let sr_ctor = bind_native_global_meta(mut heap, global_env, "ShadowRealm", NAT_SHADOW_REALM_CTOR, 0, true)
+    let sr_props = heap.ensure_fn_props(sr_ctor)
+    heap.set_prop(sr_props, "prototype", .Object(shadow_realm_proto))
+    heap.set_prop(shadow_realm_proto, "constructor", .Function(sr_ctor))
+    (css_stylesheet_proto, shadow_realm_proto)
 }

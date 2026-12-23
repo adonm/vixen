@@ -30,6 +30,13 @@ pub struct PendingTexture {
     pub rgba: Vec<u8>
 }
 
+/// Parsed `@font-face` webfont ready to register into `WaylandWindow.fonts` (`vixen.font.FaceSet`).
+pub struct PendingFontFace {
+    pub family: str
+    pub bold: bool
+    pub font: vixen.font.Font
+}
+
 /// Probe image header dimensions and format using Blood's pure `pkg/image`.
 pub fn probe_image_summary(raw: [u8]) -> Option<str> {
     if image.probe(raw, image.Caps.default()) is .Some(hdr) {
@@ -154,6 +161,103 @@ pub fn extract_html_image_urls(base_url: vixen.cap.Url, html: str) -> Vec<str> {
     out
 }
 
+priv fn resolve_local_asset_path(u: vixen.cap.Url) -> str needs { std.sys.Fs } {
+    let raw_path = u.to_file_path() ?? u.path.clone()
+    if std.sys.Fs.exists(raw_path) ?? false {
+        return raw_path
+    }
+    if raw_path.starts_with("/") {
+        let trimmed_v: view str = raw_path[1..]
+        let trimmed = trimmed_v.to_owned()
+        if std.sys.Fs.exists(trimmed) ?? false {
+            return trimmed
+        }
+    }
+    raw_path
+}
+
+/// Fetch and parse up to 8 unique `@font-face` webfonts (`WOFF2`, `WOFF1`, `TTF`, `OTF`)
+/// over `http://`/`https://` (`AssetNet.get_bytes`) or local `file://` (`std.sys.Fs.read`).
+pub fn fetch_and_parse_webfonts(
+    faces: Vec<vixen.browser.ResolvedFontFace>,
+    mut pending_fonts: Vec<PendingFontFace>,
+) needs { vixen.cap.AssetNet, std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let fetched: u64 = 0
+    for face in faces {
+        if fetched >= 8 { break }
+        let raw_url = face.url.trim()
+        if raw_url.is_empty() || seen.contains(raw_url) { continue }
+        if (try vixen.cap.Url.parse(raw_url)).ok() is .Some(u) {
+            if u.scheme == "http" || u.scheme == "https" {
+                let _ = seen.insert(raw_url.clone())
+                fetched += 1
+                if (try vixen.cap.AssetNet.get_bytes(u)).ok() is .Some(raw) {
+                    if raw.status >= 200u16 && raw.status < 300u16 {
+                        if (try vixen.font.Font.parse(raw.body.view_of(), 0u32)).ok() is .Some(font) {
+                            pending_fonts.push(PendingFontFace {
+                                family: face.family.clone()
+                                bold: face.bold
+                                font: move font
+                            })
+                        }
+                    }
+                }
+            } else if u.scheme == "file" {
+                let _ = seen.insert(raw_url.clone())
+                fetched += 1
+                let path = resolve_local_asset_path(u)
+                if (try std.sys.Fs.read(path)).ok() is .Some(bytes) {
+                    if (try vixen.font.Font.parse(bytes.view_of(), 0u32)).ok() is .Some(font) {
+                        pending_fonts.push(PendingFontFace {
+                            family: face.family.clone()
+                            bold: face.bold
+                            font: move font
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract resolved `@font-face` rules (`http://`, `https://`, `file://`) from `html` + `external_sheets`
+/// for off-thread background prefetching in `run_nav_worker`.
+pub fn extract_html_font_faces(
+    base_url: vixen.cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+) -> Vec<vixen.browser.ResolvedFontFace> {
+    let probe = vixen.dom.parse_html(html)
+    let rules = vixen.style.collect_font_faces(probe, external_sheets)
+    let out: Vec<vixen.browser.ResolvedFontFace> = []
+    for rule in rules {
+        let family = rule.family.trim()
+        if family.is_empty() { continue }
+        let picked: Option<str> = .None
+        for raw in rule.src_urls {
+            if (try base_url.resolve(raw)).ok() is .Some(resolved) {
+                if resolved.scheme == "http" || resolved.scheme == "https" || resolved.scheme == "file" {
+                    picked = .Some(resolved.without_fragment())
+                    break
+                }
+            }
+        }
+        if picked is .Some(url) {
+            let entry = vixen.browser.ResolvedFontFace {
+                family: move family
+                bold: rule.weight_bold
+                italic: rule.italic
+                url: move url
+            }
+            if !out.contains(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
 priv fn set_req_header(mut req: http.ClientRequest, name: str, value: str) {
     let _ = try { req.headers.set(name, value)?; true } catch {
         http.InvalidHeader.EmptyName
@@ -183,6 +287,27 @@ pub fn build_http_get_request(
         }
     }
     req
+}
+
+/// Build an HTTP POST request for `pkg/http` with `Content-Type`, optional `Cookie`, and body.
+pub fn build_http_post_request(
+    raw_url: str,
+    content_type: str,
+    body: str,
+    cookie_header: Option<str>,
+) -> http.ClientRequest {
+    let req = http.ClientRequest.post(raw_url).with_max_response_bytes(8 * 1024 * 1024)
+    set_req_header(mut req, "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+    set_req_header(mut req, "Accept-Encoding", "gzip, deflate, br, zstd")
+    let ct = content_type.trim()
+    let effective_ct = if ct.is_empty() { "application/x-www-form-urlencoded" } else { ct }
+    set_req_header(mut req, "Content-Type", effective_ct)
+    if cookie_header is .Some(cookie_val) {
+        if !cookie_val.is_empty() {
+            set_req_header(mut req, "Cookie", cookie_val)
+        }
+    }
+    req.with_text_body(body)
 }
 
 priv struct HttpCacheState {
@@ -401,6 +526,7 @@ pub struct NavRequest {
     pub target: str
     pub push_history: bool
     pub allow_scripting: bool
+    pub post_submission: Option<vixen.storage.FormSubmission> = .None
 }
 
 /// Outcome of an off-thread background page fetch.
@@ -417,6 +543,7 @@ pub struct NavResult {
     pub outcome: NavOutcome
     pub image_info: Map<str, str> = Map.new()
     pub decoded_textures: Vec<PendingTexture> = []
+    pub decoded_fonts: Vec<PendingFontFace> = []
 }
 
 /// UI-thread-owned async navigation ticket tracker backed by `ui.inbox.TicketTable`.
@@ -658,27 +785,20 @@ priv struct ResolvedScriptRef {
     dedup_key: str
 }
 
-/// Fetch an HTTP(S) page via `LiveNet` and concurrently batch-fetch all deduplicated external
-/// screen stylesheets and external scripts via `http.Client.execute_all` (falling back to
-/// `LiveNet` on 3xx/401/403 so redirects and cookies work seamlessly).
-pub fn fetch_page_concurrent(
-    input: str,
+/// Concurrently batch-fetch deduplicated external screen stylesheets and scripts for an HTML response.
+priv fn fetch_subresources_concurrent(
+    final_url: vixen.cap.Url,
+    move html: str,
+    start_ms: u64,
     mut policy: vixen.cap.PermissionPolicy,
-) -> vixen.browser.FetchedPage needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
-    let url = vixen.browser.resolve_omnibox(input)?
-    if url.scheme != "http" && url.scheme != "https" {
-        return vixen.browser.fetch_page(input, mut policy)?
-    }
-
-    let start_ms = std.sys.Clock.now() / 1_000_000
-    let resp = vixen.browser.fetch_url(url, mut policy)?
-    let probe = vixen.dom.parse_html(resp.body)
+) -> vixen.browser.FetchedPage needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    let probe = vixen.dom.parse_html(html)
 
     let css_urls: Vec<vixen.cap.Url> = []
     let css_seen: Set<str> = Set.new()
     for raw_href in collect_screen_stylesheet_hrefs(probe) {
         if css_urls.len() >= vixen.browser.MAX_EXTERNAL_STYLESHEETS { break }
-        if (try resp.final_url.resolve(raw_href)).ok() is .Some(css_url) {
+        if (try final_url.resolve(raw_href)).ok() is .Some(css_url) {
             if css_url.scheme == "http" || css_url.scheme == "https" {
                 let key = css_url.without_fragment()
                 if !css_seen.contains(key) {
@@ -694,11 +814,11 @@ pub fn fetch_page_concurrent(
     let allow_js = if raw_script_srcs.is_empty() {
         false
     } else {
-        policy.check(resp.final_url.origin(), .Scripting, start_ms) == .Allow
+        policy.check(final_url.origin(), .Scripting, start_ms) == .Allow
     }
     if allow_js {
         for raw_src in raw_script_srcs {
-            if (try resp.final_url.resolve(raw_src)).ok() is .Some(js_url) {
+            if (try final_url.resolve(raw_src)).ok() is .Some(js_url) {
                 if js_url.scheme == "http" || js_url.scheme == "https" {
                     let dedup_key = js_url.without_fragment()
                     script_refs.push(ResolvedScriptRef {
@@ -797,27 +917,148 @@ pub fn fetch_page_concurrent(
     let end_ms = std.sys.Clock.now() / 1_000_000
     let elapsed = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
     vixen.browser.FetchedPage {
-        final_url: resp.final_url
-        html: move resp.body
+        final_url: final_url.clone()
+        html
         external_sheets
         external_scripts
         load_ms: elapsed
     }
 }
 
-/// Execute a single `NavRequest` (page + concurrent external CSS/JS + decoded `<img>` RGBA textures).
+/// Fetch an HTTP(S) page via `LiveNet` and concurrently batch-fetch all deduplicated external
+/// screen stylesheets and external scripts via `http.Client.execute_all` (falling back to
+/// `LiveNet` on 3xx/401/403 so redirects and cookies work seamlessly).
+pub fn fetch_page_concurrent(
+    input: str,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> vixen.browser.FetchedPage needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let url = vixen.browser.resolve_omnibox(input)?
+    if url.scheme != "http" && url.scheme != "https" {
+        return vixen.browser.fetch_page(input, mut policy)?
+    }
+
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let resp = vixen.browser.fetch_url(url, mut policy)?
+    fetch_subresources_concurrent(resp.final_url, move resp.body, start_ms, mut policy)
+}
+
+/// Submit an HTTP `POST` form submission via `http.Client.execute`, capturing/attaching cookies
+/// in `cookies`, handling `301`/`302`/`303` (`POST` -> `GET`) and `307`/`308` (preserve `POST`),
+/// blocking `https` -> `http` downgrades, decompressing the response, and fetching external subresources.
+pub fn submit_http_post_with_cookies(
+    sub: vixen.storage.FormSubmission,
+    mut policy: vixen.cap.PermissionPolicy,
+    mut cookies: vixen.storage.CookieJar,
+) -> vixen.browser.FetchedPage needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let start_url = sub.url.clone()
+    if start_url.scheme != "http" && start_url.scheme != "https" {
+        fail vixen.cap.Error.UnsupportedScheme(start_url.scheme)
+    }
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    if policy.check(start_url.origin(), .Network, start_ms) == .Deny {
+        fail vixen.cap.Error.Denied { capability: "Net", origin: start_url.origin() }
+    }
+
+    let cur_url = start_url
+    let cur_is_post = true
+    let cur_body = sub.body.clone()
+    let cur_ct = sub.content_type.clone()
+    let hop: u32 = 0u32
+
+    let resp: http.ClientResponse = loop {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let cookie_hdr = cookies.cookie_header_for(cur_url, now_ms)
+        let req = if cur_is_post {
+            build_http_post_request(cur_url.to_string(), cur_ct, cur_body, cookie_hdr)
+        } else {
+            build_http_get_request(cur_url.to_string(), true, cookie_hdr)
+        }
+        let r = try { http.Client.execute(req)? } catch {
+            e => fail vixen.cap.Error.Network(format_http_error(e))
+        }
+        let hop_cookies = r.headers.get_all("set-cookie")
+        for raw_cookie in hop_cookies {
+            cookies.store_header(raw_cookie, cur_url, now_ms)
+        }
+        let is_redir = r.status == 301u16
+            || r.status == 302u16
+            || r.status == 303u16
+            || r.status == 307u16
+            || r.status == 308u16
+        if is_redir {
+            if r.headers.get("location") is .Some(raw_loc) {
+                let loc = raw_loc.trim()
+                if !loc.is_empty() {
+                    if hop >= 10u32 {
+                        fail vixen.cap.Error.Network("too many redirects (>10) from ${cur_url.to_string()}")
+                    }
+                    let next_url = try { cur_url.resolve(loc)? } catch {
+                        e => fail vixen.cap.Error.InvalidUrl(e.message())
+                    }
+                    if next_url.scheme != "http" && next_url.scheme != "https" {
+                        fail vixen.cap.Error.UnsupportedScheme(next_url.scheme)
+                    }
+                    if vixen.cap.eq_ignore_ascii_case(cur_url.scheme, "https")
+                        && vixen.cap.eq_ignore_ascii_case(next_url.scheme, "http")
+                    {
+                        fail vixen.cap.Error.Network("blocked https->http redirect to ${next_url.to_string()}")
+                    }
+                    if policy.check(next_url.origin(), .Network, now_ms) == .Deny {
+                        fail vixen.cap.Error.Denied { capability: "Net", origin: next_url.origin() }
+                    }
+                    if r.status == 301u16 || r.status == 302u16 || r.status == 303u16 {
+                        cur_is_post = false
+                        cur_body = ""
+                        cur_ct = ""
+                    }
+                    cur_url = move next_url
+                    hop += 1u32
+                    continue
+                }
+            }
+        }
+        break r
+    }
+
+    let final_url = if resp.url.is_empty() {
+        cur_url.clone()
+    } else {
+        (try vixen.cap.Url.parse(resp.url)).ok() ?? cur_url.clone()
+    }
+    let content_encoding = resp.headers.get("content-encoding") ?? ""
+    let decoded = decode_http_body(resp.body.view_of(), content_encoding, 16 * 1024 * 1024)?
+    let html = std.text.from_utf8_lossy(decoded.view_of())
+    fetch_subresources_concurrent(final_url, move html, start_ms, mut policy)
+}
+
+/// Submit an HTTP `POST` form submission via `http.Client.execute` with redirect & cookie support.
+pub fn submit_http_post(
+    sub: vixen.storage.FormSubmission,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> vixen.browser.FetchedPage needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let cookies = vixen.storage.CookieJar.new()
+    submit_http_post_with_cookies(sub, mut policy, mut cookies)?
+}
+
+/// Execute a single `NavRequest` (GET or POST page + concurrent external CSS/JS + decoded `<img>` RGBA textures + `@font-face` webfonts).
 pub fn execute_nav_request(
     req: NavRequest,
 ) -> NavResult needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
     let policy = vixen.cap.PermissionPolicy.reading_default()
     policy.default_scripting = req.allow_scripting
-    let fetched = try fetch_page_concurrent(req.target, mut policy)
+    let fetched = match req.post_submission {
+        .Some(sub) => try submit_http_post(sub, mut policy)
+        .None => try fetch_page_concurrent(req.target, mut policy)
+    }
     match move fetched {
         .Ok(page) => {
             let image_info: Map<str, str> = Map.new()
             let decoded_textures: Vec<PendingTexture> = []
+            let decoded_fonts: Vec<PendingFontFace> = []
             let img_urls = extract_html_image_urls(page.final_url, page.html)
             fetch_and_decode_images(img_urls, mut image_info, mut decoded_textures)
+            let font_faces = extract_html_font_faces(page.final_url, page.html, page.external_sheets)
+            fetch_and_parse_webfonts(font_faces, mut decoded_fonts)
             NavResult {
                 ticket_raw: req.ticket_raw
                 tab_id: req.tab_id
@@ -825,11 +1066,15 @@ pub fn execute_nav_request(
                 outcome: .Loaded(move page)
                 image_info
                 decoded_textures
+                decoded_fonts
             }
         }
         .Err(e) => {
-            let fallback_url = (try vixen.browser.resolve_omnibox(req.target)).ok()
-                ?? vixen.cap.Url { scheme: "vixen", host: "error", path: "/" }
+            let fallback_url = match req.post_submission {
+                .Some(sub) => sub.url.clone()
+                .None => (try vixen.browser.resolve_omnibox(req.target)).ok()
+                    ?? vixen.cap.Url { scheme: "vixen", host: "error", path: "/" }
+            }
             NavResult {
                 ticket_raw: req.ticket_raw
                 tab_id: req.tab_id

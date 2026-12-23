@@ -23,6 +23,15 @@ pub struct PageMetrics {
     pub load_ms: u64 = 0
 }
 
+/// Resolved CSS `@font-face` rule with an absolute fetchable URL (`http://`, `https://`, or `file://`).
+@derive(Eq, Show)
+pub struct ResolvedFontFace {
+    pub family: str
+    pub bold: bool
+    pub italic: bool
+    pub url: str
+}
+
 pub struct TabState {
     pub id: TabId
     pub url: vixen.cap.Url
@@ -37,6 +46,7 @@ pub struct TabState {
     pub display_list: vixen.paint.DisplayList
     pub canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
     pub forms: Vec<vixen.storage.FormInfo> = []
+    pub font_faces: Vec<ResolvedFontFace> = []
     pub metrics: PageMetrics
     pub history: Vec<vixen.cap.Url>
     pub history_index: u64 = 0
@@ -61,6 +71,11 @@ pub fn TabState.can_forward(t: TabState) -> bool {
     t.history_index + 1 < t.history.len()
 }
 
+/// Return the resolved `@font-face` entries (`http://`, `https://`, `file://`) for this tab.
+pub fn TabState.font_face_urls(t: TabState) -> Vec<ResolvedFontFace> {
+    t.font_faces.clone()
+}
+
 @derive(Eq, Show)
 pub struct Bookmark {
     pub title: str
@@ -82,6 +97,7 @@ pub struct PipelineResult {
     pub display_list: vixen.paint.DisplayList
     pub canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
     pub forms: Vec<vixen.storage.FormInfo> = []
+    pub font_faces: Vec<ResolvedFontFace> = []
     pub metrics: PageMetrics
 }
 
@@ -156,6 +172,7 @@ pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
         display_list: move built.display_list
         canvas_cmds: move built.canvas_cmds
         forms: move built.forms
+        font_faces: move built.font_faces
         metrics: move built.metrics
         history: [move welcome_url]
     }
@@ -243,6 +260,7 @@ pub fn State.new_tab(mut s: State) -> TabId {
         display_list: move built.display_list
         canvas_cmds: move built.canvas_cmds
         forms: move built.forms
+        font_faces: move built.font_faces
         metrics: move built.metrics
         history: [move url]
         zoom: s.settings.default_zoom
@@ -322,6 +340,12 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     }
     let display_list = vixen.paint.build_display_list_with_canvas(doc, palette, canvas_cmds)
     let forms = vixen.storage.extract_forms(s.tabs[idx].dom)
+    let font_faces = resolve_font_faces(
+        s.tabs[idx].dom,
+        s.tabs[idx].external_sheets,
+        s.tabs[idx].url,
+        media,
+    )
 
     s.tabs[idx].title = doc.title.clone()
     s.tabs[idx].metrics.dom_nodes = doc.dom_nodes
@@ -336,6 +360,7 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     s.tabs[idx].display_list = move display_list
     s.tabs[idx].canvas_cmds = move canvas_cmds
     s.tabs[idx].forms = move forms
+    s.tabs[idx].font_faces = move font_faces
 }
 
 priv fn State.reparse_active(mut s: State) {
@@ -375,6 +400,7 @@ priv fn State.reparse_active(mut s: State) {
     s.tabs[idx].display_list = move built.display_list
     s.tabs[idx].canvas_cmds = move built.canvas_cmds
     s.tabs[idx].forms = move built.forms
+    s.tabs[idx].font_faces = move built.font_faces
     s.tabs[idx].metrics = move built.metrics
 }
 
@@ -621,6 +647,7 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].display_list = move built.display_list
     s.tabs[idx].canvas_cmds = move built.canvas_cmds
     s.tabs[idx].forms = move built.forms
+    s.tabs[idx].font_faces = move built.font_faces
     s.tabs[idx].metrics = move built.metrics
     s.tabs[idx].loading = false
     s.tabs[idx].error = .None
@@ -1336,23 +1363,36 @@ pub fn State.navigate(
     s.commit_fetched_page_live(move page, push_history)
 }
 
+/// Resolve and encode an HTML `<form>` submission (`GET` query URL or `POST` form-urlencoded payload)
+/// on the active tab so callers (`app/`, `vixen-net`) can dispatch both `GET` and `POST` requests.
+pub fn State.prepare_form_submission(
+    s: State,
+    form_index: u64,
+    overrides: Map<str, str>,
+) -> vixen.storage.FormSubmission fails { vixen.cap.Error } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() {
+        fail vixen.cap.Error.InvalidUrl("no active tab")
+    }
+    if form_index >= s.tabs[idx].forms.len() {
+        fail vixen.cap.Error.InvalidUrl("form index $form_index out of range")
+    }
+    let form = s.tabs[idx].forms[form_index].clone()
+    let base_url = s.tabs[idx].url.clone()
+    try {
+        vixen.storage.build_submission(form, base_url, overrides)?
+    } catch {
+        e => fail vixen.cap.Error.InvalidUrl(e.message())
+    }
+}
+
 /// Build and submit an HTML `<form>` on the active tab (`GET` navigates to the resolved query URL).
 pub fn State.submit_form(
     mut s: State,
     form_index: u64,
     overrides: Map<str, str>,
 ) -> () needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
-    let idx = s.active_tab
-    if form_index >= s.tabs[idx].forms.len() {
-        fail vixen.cap.Error.InvalidUrl("form index $form_index out of range")
-    }
-    let form = s.tabs[idx].forms[form_index].clone()
-    let base_url = s.tabs[idx].url.clone()
-    let sub = try {
-        vixen.storage.build_submission(form, base_url, overrides)?
-    } catch {
-        e => fail vixen.cap.Error.InvalidUrl(e.message())
-    }
+    let sub = s.prepare_form_submission(form_index, overrides)?
     if sub.method == "GET" {
         s.navigate(sub.url.to_string(), true)?
         return
@@ -1497,6 +1537,45 @@ priv fn convert_canvas_cmds(
     out
 }
 
+priv fn is_fetchable_font_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "file"
+}
+
+priv fn resolve_font_faces(
+    dom: vixen.dom.Arena,
+    external_sheets: Vec<str>,
+    base_url: vixen.cap.Url,
+    media: vixen.style.MediaContext,
+) -> Vec<ResolvedFontFace> {
+    let rules = vixen.style.collect_font_faces_with_context(dom, external_sheets, media)
+    let out: Vec<ResolvedFontFace> = []
+    for rule in rules {
+        let family = rule.family.trim()
+        if family.is_empty() { continue }
+        let picked: Option<str> = .None
+        for raw in rule.src_urls {
+            if (try base_url.resolve(raw)).ok() is .Some(resolved) {
+                if is_fetchable_font_scheme(resolved.scheme) {
+                    picked = .Some(resolved.without_fragment())
+                    break
+                }
+            }
+        }
+        if picked is .Some(resolved_url) {
+            let entry = ResolvedFontFace {
+                family: move family
+                bold: rule.weight_bold
+                italic: rule.italic
+                url: move resolved_url
+            }
+            if !out.contains(entry) {
+                out.push(move entry)
+            }
+        }
+    }
+    out
+}
+
 priv fn has_inline_event_handlers(dom: vixen.dom.Arena) -> bool {
     for node in dom.nodes {
         if node.kind is .Element(el) {
@@ -1604,6 +1683,7 @@ priv fn run_pipeline_core(
     let doc = vixen.layout.build_display_doc_with_metrics(dom, styles, url, viewport_width, font_metrics)
     let display_list = vixen.paint.build_display_list_with_canvas(doc, palette, canvas_cmds)
     let forms = vixen.storage.extract_forms(dom)
+    let font_faces = resolve_font_faces(dom, external_sheets, url, media)
 
     let metrics = PageMetrics {
         dom_nodes: doc.dom_nodes
@@ -1627,6 +1707,7 @@ priv fn run_pipeline_core(
         display_list
         canvas_cmds
         forms
+        font_faces
         metrics
     }
 }

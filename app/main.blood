@@ -104,6 +104,23 @@ pub fn release_all_wayland_textures(mut s: AppModel, mut sh: vixen.linux_host.Wa
     }
 }
 
+/// Register any decoded `@font-face` webfonts from `s.pending_fonts` into `WaylandWindow.fonts`.
+/// Returns `true` if at least one custom family slot (`>= 8`) was registered.
+pub fn sync_wayland_fonts(mut s: AppModel, mut sh: vixen.linux_host.WaylandWindow) -> bool {
+    if !sh.is_open() || s.pending_fonts.is_empty() {
+        return false
+    }
+    let pending = std.mem.replace(mut s.pending_fonts, [])
+    let registered = false
+    for pf in move pending {
+        let slot = sh.fonts.register_family(pf.family, pf.bold, pf.font)
+        if slot >= 8u8 {
+            registered = true
+        }
+    }
+    registered
+}
+
 /// Compute the effective CSS layout viewport width for the active document given the window width
 /// and whether the Inspector sidebar is open.
 pub fn compute_content_viewport_width(win_w: u32, inspector_open: bool) -> f32 {
@@ -143,7 +160,9 @@ pub fn AppModel.new(
     }
     let image_info: Map<str, str> = Map.new()
     let pending_textures: Vec<PendingTexture> = []
+    let pending_fonts: Vec<PendingFontFace> = []
     fetch_and_decode_images(browser.tabs[browser.active_tab].doc.image_urls(), mut image_info, mut pending_textures)
+    fetch_and_parse_webfonts(browser.tabs[browser.active_tab].font_face_urls(), mut pending_fonts)
     let svg_info: Map<u64, str> = Map.new()
     rasterize_tab_svgs(browser.tabs[browser.active_tab].doc, mut svg_info, mut pending_textures)
     let omnibox_text = browser.tabs[browser.active_tab].url.to_string()
@@ -154,6 +173,7 @@ pub fn AppModel.new(
         image_info
         svg_info
         pending_textures
+        pending_fonts
         form_inputs: Map.new()
     }
 }
@@ -161,8 +181,10 @@ pub fn AppModel.new(
 priv fn sync_active_tab_ui(mut s: AppModel, reset_forms: bool) needs { vixen.cap.AssetNet, std.sys.Fs } {
     s.queue_release_gpu_images()
     s.pending_textures.clear()
+    s.pending_fonts.clear()
     let tab = s.browser.tabs[s.browser.active_tab]
     fetch_and_decode_images(tab.doc.image_urls(), mut s.image_info, mut s.pending_textures)
+    fetch_and_parse_webfonts(tab.font_face_urls(), mut s.pending_fonts)
     rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
     if reset_forms {
         s.form_inputs.clear()
@@ -375,6 +397,42 @@ pub fn dispatch_async_nav(
     }
 }
 
+/// Enqueue a non-blocking background HTTP `POST` form submission on `req_ch`, updating loading UI immediately.
+pub fn dispatch_async_post(
+    mut s: AppModel,
+    sub: vixen.storage.FormSubmission,
+    push_history: bool,
+    req_ch: std.sync.Channel<NavRequest>,
+) -> bool {
+    let idx = s.browser.active_tab
+    let tab_id = s.browser.tabs[idx].id
+    let .Some(ticket) = s.nav_tracker.begin_nav(tab_id) else {
+        s.status_notice = "Navigation queue full"
+        return false
+    }
+    let target = sub.url.to_string()
+    s.browser.tabs[idx].loading = true
+    s.omnibox_text = target.clone()
+    s.status_notice = "Submitting to $target..."
+    let req = NavRequest {
+        ticket_raw: ticket.raw()
+        tab_id
+        target
+        push_history
+        allow_scripting: s.browser.policy.default_scripting
+        post_submission: .Some(sub.clone())
+    }
+    match req_ch.try_send(move req) {
+        .Ok(()) => true
+        .Err(_) => {
+            let _ = s.nav_tracker.cancel_tab(tab_id)
+            s.browser.tabs[idx].loading = false
+            s.status_notice = "Navigation worker unavailable"
+            false
+        }
+    }
+}
+
 /// Apply one completed `NavResult` if its `ui.inbox.Ticket` is still live (ignores stale/cancelled tickets).
 pub fn apply_async_nav_result(
     mut s: AppModel,
@@ -405,6 +463,7 @@ pub fn apply_async_nav_result(
     if active_id == res.tab_id {
         s.queue_release_gpu_images()
         s.pending_textures.clear()
+        s.pending_fonts.clear()
         s.form_inputs.clear()
         let img_keys = res.image_info.keys_view()
         for k in img_keys {
@@ -415,10 +474,17 @@ pub fn apply_async_nav_result(
         for tex in res.decoded_textures {
             s.pending_textures.push(tex.clone())
         }
+        for pf in move res.decoded_fonts {
+            s.pending_fonts.push(move pf)
+        }
         let tab = s.browser.tabs[s.browser.active_tab]
         rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
         s.omnibox_text = tab.url.to_string()
         s.status_notice = move err_msg
+    } else {
+        for pf in move res.decoded_fonts {
+            s.pending_fonts.push(move pf)
+        }
     }
     true
 }
@@ -485,27 +551,20 @@ pub fn handle_msg_live(
             }
         }
         .SubmitForm(form_idx) => {
-            let idx = s.browser.active_tab
-            if form_idx >= s.browser.tabs[idx].forms.len() {
-                s.status_notice = "Form index out of range"
-            } else {
-                let form = s.browser.tabs[idx].forms[form_idx].clone()
-                let base_url = s.browser.tabs[idx].url.clone()
-                let built = try vixen.storage.build_submission(form, base_url, s.form_inputs)
-                match move built {
-                    .Ok(sub) => {
-                        if sub.method == "GET" {
-                            let dest = sub.url.to_string()
-                            if !dispatch_async_nav(mut s, dest, true, req_ch) {
-                                s.deferred_msgs.push(.Navigate(move dest))
-                            }
-                        } else {
-                            s.status_notice = "HTTP POST form submission is not supported by read-only Net"
+            let built = try s.browser.prepare_form_submission(form_idx, s.form_inputs)
+            match move built {
+                .Ok(sub) => {
+                    if sub.method == "GET" {
+                        let dest = sub.url.to_string()
+                        if !dispatch_async_nav(mut s, dest, true, req_ch) {
+                            s.deferred_msgs.push(.Navigate(move dest))
                         }
+                    } else if !dispatch_async_post(mut s, sub, true, req_ch) {
+                        s.deferred_msgs.push(.SubmitForm(form_idx))
                     }
-                    .Err(e) => {
-                        s.status_notice = e.message()
-                    }
+                }
+                .Err(e) => {
+                    s.status_notice = e.message()
                 }
             }
         }
@@ -559,10 +618,16 @@ priv fn navigate_model(
 priv fn submit_form_model(
     mut s: AppModel,
     form_index: u64,
-) needs { vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+) needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
     let overrides = s.form_inputs.clone()
     let err_msg = try {
-        s.browser.submit_form(form_index, overrides)?
+        let sub = s.browser.prepare_form_submission(form_index, overrides)?
+        if sub.method == "GET" {
+            s.browser.navigate(sub.url.to_string(), true)?
+        } else {
+            let page = submit_http_post_with_cookies(sub, mut s.browser.policy, mut s.browser.cookies)?
+            s.browser.commit_fetched_page_live(move page, true)
+        }
         ""
     } catch {
         e => {
@@ -581,7 +646,7 @@ pub fn handle_msg(
     mut s: AppModel,
     move msg: Msg,
     mut cmds: ui.Cmds<Msg>,
-) needs { vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+) needs { http.Client, vixen.cap.Net, vixen.cap.AssetNet, std.sys.Fs, std.sys.Clock } {
     let needs_sync_reset = match msg {
         .NewTab | .SelectTab(_) | .CloseTab(_) => true
         _ => false
@@ -1197,7 +1262,7 @@ priv fn usage_text() -> str {
     Usage:
       vixen [TARGET]                 Launch native GPU browser window (default: vixen://welcome)
       vixen --dump [text|json] URL   Fetch, execute scripts, lay out, and dump text or JSON
-      vixen --paint <TARGET>         Build flat GPU DisplayList and print deterministic JSON
+      vixen --paint [--light] <TARGET>    Build flat GPU DisplayList and print deterministic JSON
       vixen --screenshot <OUT.png> [TARGET]
                                      Render full browser window with pure-Blood fonts to PNG
       vixen --processes [json]       Verify live OS multi-process isolation (vixen-net + vixen-tab)
@@ -1239,10 +1304,37 @@ priv fn navigate_cli_target(
     browser.navigate(target, true)?
 }
 
-priv fn run_paint_cli(
+/// Parse `--paint [--light] <TARGET>` (or `--paint <TARGET> --light`) CLI arguments.
+pub fn parse_paint_args(args: Vec<str>) -> Result<(str, bool), str> {
+    let light_mode = false
+    let target: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--light" {
+            light_mode = true
+        } else if arg.starts_with("--") {
+            return .Err("vixen: unknown flag `$arg` for --paint")
+        } else if target.is_none() {
+            target = .Some(arg.clone())
+        } else {
+            return .Err("vixen: unexpected argument `$arg` for --paint")
+        }
+        i += 1
+    }
+    let .Some(t) = move target else {
+        return .Err("vixen: --paint requires [--light] <target>")
+    }
+    .Ok((move t, light_mode))
+}
+
+/// Build and print a deterministic `DisplayList` JSON for `target` (default dark theme, or W3C
+/// CSS standard light canvas `#ffffff` / text `#000000` when `light_mode` is `true`).
+pub fn run_paint_cli(
     target: str,
+    light_mode: bool,
 ) -> u8 needs { http.Client, vixen.cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let browser = vixen.browser.State.new(900.0, true)
+    let browser = vixen.browser.State.new(900.0, !light_mode)
     let err = try {
         navigate_cli_target(mut browser, target)?
         ""
@@ -1254,7 +1346,27 @@ priv fn run_paint_cli(
         return 1u8
     }
     let tab = browser.tabs[browser.active_tab]
-    write_stdout("${tab.display_list.to_json()}\n")
+    if !light_mode {
+        write_stdout("${tab.display_list.to_json()}\n")
+        return 0u8
+    }
+    let base_light = vixen.style.Palette.light()
+    let w3c_light = vixen.style.Palette {
+        bg: vixen.style.Rgba.rgb(255, 255, 255)
+        text: vixen.style.Rgba.rgb(0, 0, 0)
+        ..base_light
+    }
+    let media = vixen.style.MediaContext { viewport_width: browser.viewport_width, dark_mode: false }
+    let styles = vixen.style.resolve_styles_with_context(tab.dom, tab.external_sheets, w3c_light, media)
+    let doc = vixen.layout.build_display_doc_with_metrics(
+        tab.dom,
+        styles,
+        tab.url,
+        browser.viewport_width,
+        browser.font_metrics,
+    )
+    let dl = vixen.paint.build_display_list_with_canvas(doc, w3c_light, tab.canvas_cmds)
+    write_stdout("${dl.to_json()}\n")
     0u8
 }
 
@@ -1803,6 +1915,7 @@ priv fn run_screenshot_cli(
     if metrics_changed || vp_changed {
         sync_active_tab_ui(mut model, false)
     }
+    let _ = sync_wayland_fonts(mut model, mut sh)
     let _ = sync_wayland_textures(mut model, mut sh)
     let scene = ui.Scene.open<Msg>(16384, 1220.0, 820.0)
     let _ = sh.step_with(mut scene, model, draw_app)
@@ -1980,7 +2093,9 @@ priv fn run_gpu_window(
                     }
                 }
             }
-            if sync_wayland_textures(mut model, mut sh) {
+            let fonts_synced = sync_wayland_fonts(mut model, mut sh)
+            let tex_synced = sync_wayland_textures(mut model, mut sh)
+            if fonts_synced || tex_synced {
                 scene.invalidate()
             }
             let next_title = format_window_title(model)
@@ -2329,11 +2444,13 @@ pub fn main() -> u8 {
                 return run_conformance_cli(fmt)
             }
             if cmd == "--paint" {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("vixen: --paint requires <target>")
-                    return 2u8
+                return match parse_paint_args(args) {
+                    .Ok((target, light_mode)) => run_paint_cli(target, light_mode)
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        2u8
+                    }
                 }
-                return run_paint_cli(args[1])
             }
             if cmd == "--screenshot" {
                 if args.len() < 2 {

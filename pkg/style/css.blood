@@ -74,11 +74,13 @@ priv enum PseudoClass {
     Has(Vec<RelativeSelector>)
     Host
     HostFn(ComplexSelector)
+    HostContext(ComplexSelector)
     Never
 }
 
 priv struct SimpleSelector {
     tag: Option<str>
+    has_universal: bool = false
     ids: Vec<str>
     classes: Vec<str>
     attrs: Vec<AttrSelector>
@@ -179,6 +181,8 @@ priv struct ApplyContext {
     bg_current: bool = false
     border_current: bool = false
     shadow_current: bool = false
+    border_style_explicit: bool = false
+    border_width_explicit: bool = false
 }
 
 @derive(Copy)
@@ -1583,7 +1587,7 @@ priv fn compute_simple_specificity(s: SimpleSelector) -> Specificity {
                 }
                 spec = spec_add(spec, best)
             }
-            .HostFn(inner) => {
+            .HostFn(inner) | .HostContext(inner) => {
                 spec.cls += 1
                 spec = spec_add(spec, Specificity {
                     id: inner.spec_id
@@ -1999,6 +2003,7 @@ priv fn parse_compound_selector(
     let n = s.len()
     let i = start
     let tag: Option<str> = .None
+    let has_universal = false
     let ids: Vec<str> = []
     let classes: Vec<str> = []
     let attrs: Vec<AttrSelector> = []
@@ -2013,6 +2018,7 @@ priv fn parse_compound_selector(
             if i >= n { return .None }
             if s.byte(i) == '*' {
                 i += 1
+                has_universal = true
                 matched_any = true
             } else if is_ident_char(s.byte(i)) || s.byte(i) == '\\' {
                 let .Some(parsed_tag) = parse_css_ident(s, i) else { return .None }
@@ -2024,6 +2030,7 @@ priv fn parse_compound_selector(
             }
         } else {
             i += 1
+            has_universal = true
             matched_any = true
         }
     } else if i < n && s.byte(i) == '|' {
@@ -2190,7 +2197,11 @@ priv fn parse_compound_selector(
                         return .None
                     }
                     if cs.pseudo_element != .None || cs.parts.len() != 1 { return .None }
-                    pseudos.push(.HostFn(move cs))
+                    if pname == "host" {
+                        pseudos.push(.HostFn(move cs))
+                    } else {
+                        pseudos.push(.HostContext(move cs))
+                    }
                 } else if pname == "has" {
                     if in_has || arg.trim().is_empty() { return .None }
                     let items = split_top_level(arg, ',')
@@ -2282,7 +2293,7 @@ priv fn parse_compound_selector(
 
     if !matched_any { return .None }
     .Some(CompoundParsed {
-        simple: SimpleSelector { tag, ids, classes, attrs, pseudos }
+        simple: SimpleSelector { tag, has_universal, ids, classes, attrs, pseudos }
         pseudo_element
         next_i: i
     })
@@ -2383,7 +2394,11 @@ priv fn next_element_sibling(dom: vixen.dom.Arena, id: vixen.dom.NodeId) -> Opti
 priv fn is_root_element(dom: vixen.dom.Arena, id: vixen.dom.NodeId) -> bool {
     match dom.nodes[id.index()].parent {
         .None => true
-        .Some(p) => dom.nodes[p.index()].kind is .Document
+        .Some(p) => {
+            dom.nodes[p.index()].kind is .Document
+                && !dom.nodes[p.index()].is_fragment
+                && dom.nodes[p.index()].shadow_host.is_none()
+        }
     }
 }
 
@@ -3509,14 +3524,49 @@ priv fn attr_matches(el: vixen.dom.ElementData, a: AttrSelector) -> bool {
     }
 }
 
+@derive(Copy, Eq)
+priv struct MatchCtx {
+    scope_id: Option<vixen.dom.NodeId> = .None
+    shadow_root: Option<vixen.dom.NodeId> = .None
+    shadow_host: Option<vixen.dom.NodeId> = .None
+    featureless_host: bool = false
+    in_featureless_not: bool = false
+}
+
+priv fn host_context_matches(
+    dom: vixen.dom.Arena,
+    host_id: vixen.dom.NodeId,
+    inner: ComplexSelector,
+) -> bool {
+    let cur: Option<vixen.dom.NodeId> = .Some(host_id)
+    let steps: u64 = 0
+    let limit = dom.nodes.len()
+    while cur is .Some(anc) {
+        if selector_matches_ctx(dom, anc, inner, MatchCtx {}) { return true }
+        if steps >= limit { break }
+        steps += 1
+        cur = match dom.nodes[anc.index()].parent {
+            .Some(p) => {
+                if dom.nodes[p.index()].shadow_host is .Some(outer_host) {
+                    .Some(outer_host)
+                } else {
+                    .Some(p)
+                }
+            }
+            .None => .None
+        }
+    }
+    false
+}
+
 priv fn matches_any_selector(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     list: Vec<ComplexSelector>,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
     for cs in list {
-        if selector_matches_scoped(dom, id, cs, scope_id) { return true }
+        if selector_matches_ctx(dom, id, cs, ctx) { return true }
     }
     false
 }
@@ -3525,13 +3575,13 @@ priv fn element_filtered_index_from_start(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     list: Vec<ComplexSelector>,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> Option<i64> {
-    if !matches_any_selector(dom, id, list, scope_id) { return .None }
+    if !matches_any_selector(dom, id, list, ctx) { return .None }
     let idx: i64 = 1
     let cur = prev_element_sibling(dom, id)
     while cur is .Some(prev) {
-        if matches_any_selector(dom, prev, list, scope_id) {
+        if matches_any_selector(dom, prev, list, ctx) {
             idx += 1
         }
         cur = prev_element_sibling(dom, prev)
@@ -3543,13 +3593,13 @@ priv fn element_filtered_index_from_end(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     list: Vec<ComplexSelector>,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> Option<i64> {
-    if !matches_any_selector(dom, id, list, scope_id) { return .None }
+    if !matches_any_selector(dom, id, list, ctx) { return .None }
     let idx: i64 = 1
     let cur = next_element_sibling(dom, id)
     while cur is .Some(nxt) {
-        if matches_any_selector(dom, nxt, list, scope_id) {
+        if matches_any_selector(dom, nxt, list, ctx) {
             idx += 1
         }
         cur = next_element_sibling(dom, nxt)
@@ -3562,12 +3612,12 @@ priv fn match_relative_step(
     cand_id: vixen.dom.NodeId,
     parts: Vec<SelectorPart>,
     idx: u64,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
-    if !simple_matches_scoped(dom, cand_id, parts[idx].simple, scope_id) { return false }
+    if !simple_matches_ctx(dom, cand_id, parts[idx].simple, ctx) { return false }
     if idx + 1 >= parts.len() { return true }
     let next_comb = parts[idx + 1].comb ?? .Descendant
-    match_relative_from(dom, cand_id, parts, idx + 1, next_comb, scope_id)
+    match_relative_from(dom, cand_id, parts, idx + 1, next_comb, ctx)
 }
 
 priv fn match_relative_from(
@@ -3576,14 +3626,32 @@ priv fn match_relative_from(
     parts: Vec<SelectorPart>,
     idx: u64,
     comb: Combinator,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
+    let effective_anchor = anchor
+    let child_ctx = ctx
+    if ctx.featureless_host {
+        match comb {
+            .AdjacentSibling | .GeneralSibling => return false
+            .Child | .Descendant => {
+                let .Some(sr) = ctx.shadow_root else { return false }
+                effective_anchor = sr
+                child_ctx = MatchCtx {
+                    scope_id: ctx.scope_id
+                    shadow_root: ctx.shadow_root
+                    shadow_host: ctx.shadow_host
+                    featureless_host: false
+                    in_featureless_not: false
+                }
+            }
+        }
+    }
     match comb {
         .Child => {
-            let cur = dom.nodes[anchor.index()].first_child
+            let cur = dom.nodes[effective_anchor.index()].first_child
             while cur is .Some(cid) {
                 if dom.nodes[cid.index()].kind is .Element(_) {
-                    if match_relative_step(dom, cid, parts, idx, scope_id) { return true }
+                    if match_relative_step(dom, cid, parts, idx, child_ctx) { return true }
                 }
                 cur = dom.nodes[cid.index()].next_sibling
             }
@@ -3591,7 +3659,7 @@ priv fn match_relative_from(
         }
         .Descendant => {
             let stack: Vec<vixen.dom.NodeId> = []
-            let kids = dom.children_ids(anchor)
+            let kids = dom.children_ids(effective_anchor)
             loop (k: u64 = kids.len()) {
                 if k == 0 { break }
                 let j = k - 1
@@ -3603,7 +3671,7 @@ priv fn match_relative_from(
                 let cid = stack[last]
                 stack.truncate(last)
                 if dom.nodes[cid.index()].kind is .Element(_) {
-                    if match_relative_step(dom, cid, parts, idx, scope_id) { return true }
+                    if match_relative_step(dom, cid, parts, idx, child_ctx) { return true }
                 }
                 let sub = dom.children_ids(cid)
                 loop (k: u64 = sub.len()) {
@@ -3616,13 +3684,13 @@ priv fn match_relative_from(
             false
         }
         .AdjacentSibling => {
-            let .Some(nxt) = next_element_sibling(dom, anchor) else { return false }
-            match_relative_step(dom, nxt, parts, idx, scope_id)
+            let .Some(nxt) = next_element_sibling(dom, effective_anchor) else { return false }
+            match_relative_step(dom, nxt, parts, idx, child_ctx)
         }
         .GeneralSibling => {
-            let cur = next_element_sibling(dom, anchor)
+            let cur = next_element_sibling(dom, effective_anchor)
             while cur is .Some(sib) {
-                if match_relative_step(dom, sib, parts, idx, scope_id) { return true }
+                if match_relative_step(dom, sib, parts, idx, child_ctx) { return true }
                 cur = next_element_sibling(dom, sib)
             }
             false
@@ -3630,15 +3698,56 @@ priv fn match_relative_from(
     }
 }
 
-priv fn pseudo_matches_scoped(
+priv fn pseudo_matches_ctx(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     p: PseudoClass,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
+    if ctx.featureless_host {
+        return match p {
+            .Host => ctx.shadow_host == .Some(id)
+            .HostFn(inner) => {
+                ctx.shadow_host == .Some(id) && selector_matches_ctx(dom, id, inner, MatchCtx {})
+            }
+            .HostContext(inner) => {
+                ctx.shadow_host == .Some(id) && host_context_matches(dom, id, inner)
+            }
+            .Not(inner) => {
+                let not_ctx = MatchCtx {
+                    scope_id: ctx.scope_id
+                    shadow_root: ctx.shadow_root
+                    shadow_host: ctx.shadow_host
+                    featureless_host: true
+                    in_featureless_not: true
+                }
+                for cs in inner {
+                    if selector_matches_ctx(dom, id, cs, not_ctx) { return false }
+                }
+                true
+            }
+            .Is(inner) | .Where(inner) => {
+                for cs in inner {
+                    if selector_matches_ctx(dom, id, cs, ctx) { return true }
+                }
+                false
+            }
+            .Has(rels) => {
+                for rel in rels {
+                    if !rel.selector.parts.is_empty() {
+                        if match_relative_from(dom, id, rel.selector.parts, 0, rel.leading, ctx) {
+                            return true
+                        }
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+    }
     match p {
         .Root => is_root_element(dom, id)
-        .Scope => match scope_id {
+        .Scope => match ctx.scope_id {
             .Some(sid) => id == sid
             .None => is_root_element(dom, id)
         }
@@ -3661,14 +3770,14 @@ priv fn pseudo_matches_scoped(
         .Empty => is_empty_element(dom, id)
         .NthChild(nc) => match nc.of_list {
             .None => nth_matches(nc.formula, element_index_from_start(dom, id))
-            .Some(list) => match element_filtered_index_from_start(dom, id, list, scope_id) {
+            .Some(list) => match element_filtered_index_from_start(dom, id, list, ctx) {
                 .Some(idx) => nth_matches(nc.formula, idx)
                 .None => false
             }
         }
         .NthLastChild(nc) => match nc.of_list {
             .None => nth_matches(nc.formula, element_index_from_end(dom, id))
-            .Some(list) => match element_filtered_index_from_end(dom, id, list, scope_id) {
+            .Some(list) => match element_filtered_index_from_end(dom, id, list, ctx) {
                 .Some(idx) => nth_matches(nc.formula, idx)
                 .None => false
             }
@@ -3714,37 +3823,65 @@ priv fn pseudo_matches_scoped(
         .Lang(langs) => element_lang_matches(dom, id, langs)
         .Not(inner) => {
             for cs in inner {
-                if selector_matches_scoped(dom, id, cs, scope_id) { return false }
+                if selector_matches_ctx(dom, id, cs, ctx) { return false }
             }
             true
         }
         .Is(inner) | .Where(inner) => {
             for cs in inner {
-                if selector_matches_scoped(dom, id, cs, scope_id) { return true }
+                if selector_matches_ctx(dom, id, cs, ctx) { return true }
             }
             false
         }
         .Has(rels) => {
             for rel in rels {
                 if !rel.selector.parts.is_empty() {
-                    if match_relative_from(dom, id, rel.selector.parts, 0, rel.leading, scope_id) {
+                    if match_relative_from(dom, id, rel.selector.parts, 0, rel.leading, ctx) {
                         return true
                     }
                 }
             }
             false
         }
-        .Host | .HostFn(_) | .Never => false
+        .Host | .HostFn(_) | .HostContext(_) | .Never => false
     }
 }
 
-priv fn simple_matches_scoped(
+priv fn simple_matches_ctx(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     sel: SimpleSelector,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
     let .Element(el) = dom.nodes[id.index()].kind else { return false }
+    if ctx.featureless_host {
+        if ctx.shadow_host != .Some(id) { return false }
+        if sel.tag.is_some()
+            || sel.has_universal
+            || !sel.ids.is_empty()
+            || !sel.classes.is_empty()
+            || !sel.attrs.is_empty()
+            || sel.pseudos.is_empty()
+        {
+            return false
+        }
+        let has_positive_host = false
+        for p in sel.pseudos {
+            if !pseudo_matches_ctx(dom, id, p, ctx) { return false }
+            match p {
+                .Host | .HostFn(_) | .HostContext(_) | .Is(_) | .Where(_) => {
+                    has_positive_host = true
+                }
+                .Has(_) => {
+                    if ctx.in_featureless_not {
+                        has_positive_host = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        return has_positive_host
+    }
     if sel.tag is .Some(t) {
         if !tag_matches_element(el, t) { return false }
     }
@@ -3759,43 +3896,70 @@ priv fn simple_matches_scoped(
         if !attr_matches(el, a) { return false }
     }
     for p in sel.pseudos {
-        if !pseudo_matches_scoped(dom, id, p, scope_id) { return false }
+        if !pseudo_matches_ctx(dom, id, p, ctx) { return false }
     }
     true
 }
 
-priv fn selector_matches_at_scoped(
+priv fn selector_matches_at_ctx(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     parts: Vec<SelectorPart>,
     idx: u64,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
-    if !simple_matches_scoped(dom, id, parts[idx].simple, scope_id) { return false }
+    if !simple_matches_ctx(dom, id, parts[idx].simple, ctx) { return false }
     if idx == 0 { return true }
+    if ctx.featureless_host { return false }
     let comb = parts[idx].comb ?? .Descendant
     let prev_idx = idx - 1
     match comb {
         .Child => {
             let .Some(parent) = dom.nodes[id.index()].parent else { return false }
-            selector_matches_at_scoped(dom, parent, parts, prev_idx, scope_id)
+            if ctx.shadow_root == .Some(parent) {
+                let .Some(host_id) = ctx.shadow_host else { return false }
+                let host_ctx = MatchCtx {
+                    scope_id: ctx.scope_id
+                    shadow_root: ctx.shadow_root
+                    shadow_host: ctx.shadow_host
+                    featureless_host: true
+                    in_featureless_not: false
+                }
+                return selector_matches_at_ctx(dom, host_id, parts, prev_idx, host_ctx)
+            }
+            selector_matches_at_ctx(dom, parent, parts, prev_idx, ctx)
         }
         .Descendant => {
             let anc = dom.nodes[id.index()].parent
             while anc is .Some(a) {
-                if selector_matches_at_scoped(dom, a, parts, prev_idx, scope_id) { return true }
+                if ctx.shadow_root == .Some(a) {
+                    if ctx.shadow_host is .Some(host_id) {
+                        let host_ctx = MatchCtx {
+                            scope_id: ctx.scope_id
+                            shadow_root: ctx.shadow_root
+                            shadow_host: ctx.shadow_host
+                            featureless_host: true
+                            in_featureless_not: false
+                        }
+                        if selector_matches_at_ctx(dom, host_id, parts, prev_idx, host_ctx) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                if selector_matches_at_ctx(dom, a, parts, prev_idx, ctx) { return true }
                 anc = dom.nodes[a.index()].parent
             }
             false
         }
         .AdjacentSibling => {
             let .Some(prev) = prev_element_sibling(dom, id) else { return false }
-            selector_matches_at_scoped(dom, prev, parts, prev_idx, scope_id)
+            selector_matches_at_ctx(dom, prev, parts, prev_idx, ctx)
         }
         .GeneralSibling => {
             let sib = prev_element_sibling(dom, id)
             while sib is .Some(s) {
-                if selector_matches_at_scoped(dom, s, parts, prev_idx, scope_id) { return true }
+                if selector_matches_at_ctx(dom, s, parts, prev_idx, ctx) { return true }
                 sib = prev_element_sibling(dom, s)
             }
             false
@@ -3803,18 +3967,14 @@ priv fn selector_matches_at_scoped(
     }
 }
 
-priv fn selector_matches_scoped(
+priv fn selector_matches_ctx(
     dom: vixen.dom.Arena,
     id: vixen.dom.NodeId,
     sel: ComplexSelector,
-    scope_id: Option<vixen.dom.NodeId>,
+    ctx: MatchCtx,
 ) -> bool {
     if sel.parts.is_empty() { return false }
-    selector_matches_at_scoped(dom, id, sel.parts, sel.parts.len() - 1, scope_id)
-}
-
-priv fn selector_matches(dom: vixen.dom.Arena, id: vixen.dom.NodeId, sel: ComplexSelector) -> bool {
-    selector_matches_scoped(dom, id, sel, .None)
+    selector_matches_at_ctx(dom, id, sel.parts, sel.parts.len() - 1, ctx)
 }
 
 priv fn parse_selector_list_strict(raw: str) -> Result<Vec<ComplexSelector>, str> {
@@ -3843,9 +4003,9 @@ pub fn matches_selector(
     let list = parse_selector_list_strict(selector)?
     if nid.index() >= dom.nodes.len() { return .Ok(false) }
     if !(dom.nodes[nid.index()].kind is .Element(_)) { return .Ok(false) }
-    let scope_id: Option<vixen.dom.NodeId> = .Some(nid)
+    let ctx = MatchCtx { scope_id: .Some(nid) }
     for cs in list {
-        if cs.pseudo_element == .None && selector_matches_scoped(dom, nid, cs, scope_id) {
+        if cs.pseudo_element == .None && selector_matches_ctx(dom, nid, cs, ctx) {
             return .Ok(true)
         }
     }
@@ -3867,6 +4027,15 @@ pub fn query_selector_all(
     } else {
         .None
     }
+    let sh_opt = dom.nodes[root.index()].shadow_host
+    let sr_opt: Option<vixen.dom.NodeId> = if sh_opt.is_some() { .Some(root) } else { .None }
+    let ctx = MatchCtx {
+        scope_id
+        shadow_root: sr_opt
+        shadow_host: sh_opt
+        featureless_host: false
+        in_featureless_not: false
+    }
     let stack: Vec<vixen.dom.NodeId> = []
     let root_kids = dom.children_ids(root)
     loop (k: u64 = root_kids.len()) {
@@ -3881,7 +4050,7 @@ pub fn query_selector_all(
         stack.truncate(last)
         if dom.nodes[cid.index()].kind is .Element(_) {
             let matched = for cs in list {
-                if cs.pseudo_element == .None && selector_matches_scoped(dom, cid, cs, scope_id) {
+                if cs.pseudo_element == .None && selector_matches_ctx(dom, cid, cs, ctx) {
                     break true
                 }
             } else {
@@ -4115,6 +4284,7 @@ priv fn build_layer_rank_table(sheets: Vec<Stylesheet>) -> LayerRankTable {
 
 @derive(Copy, Eq)
 priv struct MatchedRule {
+    context_rank: u8 = 1
     layer_rank: u32 = 0
     spec_id: u32
     spec_class: u32
@@ -4122,6 +4292,12 @@ priv struct MatchedRule {
     order: u64
     sheet_idx: u64
     rule_idx: u64
+}
+
+@derive(Copy, Eq)
+priv struct CascadeBucket {
+    ctx: u8
+    layer: u32
 }
 
 priv fn compare_spec_order(a: MatchedRule, b: MatchedRule) -> Ordering {
@@ -4132,6 +4308,10 @@ priv fn compare_spec_order(a: MatchedRule, b: MatchedRule) -> Ordering {
 }
 
 priv fn compare_matched_normal(a: MatchedRule, b: MatchedRule) -> Ordering {
+    // CSS Cascade Level 5: outer tree context (1) beats inner shadow context (0) for normal declarations.
+    if a.context_rank != b.context_rank {
+        return if a.context_rank < b.context_rank { .Less } else { .Greater }
+    }
     if a.layer_rank != b.layer_rank {
         return if a.layer_rank < b.layer_rank { .Less } else { .Greater }
     }
@@ -4139,7 +4319,10 @@ priv fn compare_matched_normal(a: MatchedRule, b: MatchedRule) -> Ordering {
 }
 
 priv fn compare_matched_important(a: MatchedRule, b: MatchedRule) -> Ordering {
-    // CSS Cascade Level 5: `!important` inverts layer priority (earlier layers beat later layers).
+    // CSS Cascade Level 5: `!important` inverts encapsulation context & layer priority.
+    if a.context_rank != b.context_rank {
+        return if a.context_rank > b.context_rank { .Less } else { .Greater }
+    }
     if a.layer_rank != b.layer_rank {
         return if a.layer_rank > b.layer_rank { .Less } else { .Greater }
     }
@@ -4249,21 +4432,32 @@ priv fn parse_content_value(val: str, el: vixen.dom.ElementData) -> ContentValue
 priv fn resolve_pseudo_content(
     matched_normal: Vec<MatchedRule>,
     matched_important: Vec<MatchedRule>,
-    sheets: Vec<Stylesheet>,
+    outer_sheets: Vec<Stylesheet>,
+    shadow_sheets: Vec<Stylesheet>,
     base_vars: Map<str, VarVal>,
     el: vixen.dom.ElementData,
 ) -> Option<str> {
     if matched_normal.is_empty() && matched_important.is_empty() { return .None }
     let vars = base_vars.clone()
     for mr in matched_normal {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if !d.important && d.property.starts_with("--") {
                 vars.insert(d.property.clone(), .Valid(d.value.clone()))
             }
         }
     }
     for mr in matched_important {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if d.important && d.property.starts_with("--") {
                 vars.insert(d.property.clone(), .Valid(d.value.clone()))
             }
@@ -4272,7 +4466,12 @@ priv fn resolve_pseudo_content(
 
     let out: Option<str> = .None
     for mr in matched_normal {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if !d.important && d.property == "content" {
                 if resolve_vars(d.value, vars) is .Some(resolved) {
                     match parse_content_value(resolved, el) {
@@ -4285,7 +4484,12 @@ priv fn resolve_pseudo_content(
         }
     }
     for mr in matched_important {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if d.important && d.property == "content" {
                 if resolve_vars(d.value, vars) is .Some(resolved) {
                     match parse_content_value(resolved, el) {
@@ -4303,7 +4507,8 @@ priv fn resolve_pseudo_content(
 priv fn resolve_first_line_color(
     matched_normal: Vec<MatchedRule>,
     matched_important: Vec<MatchedRule>,
-    sheets: Vec<Stylesheet>,
+    outer_sheets: Vec<Stylesheet>,
+    shadow_sheets: Vec<Stylesheet>,
     base_vars: Map<str, VarVal>,
     host_color: Rgba,
     dark_mode: bool,
@@ -4311,14 +4516,24 @@ priv fn resolve_first_line_color(
     if matched_normal.is_empty() && matched_important.is_empty() { return .None }
     let vars = base_vars.clone()
     for mr in matched_normal {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if !d.important && d.property.starts_with("--") {
                 vars.insert(d.property.clone(), .Valid(d.value.clone()))
             }
         }
     }
     for mr in matched_important {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if d.important && d.property.starts_with("--") {
                 vars.insert(d.property.clone(), .Valid(d.value.clone()))
             }
@@ -4327,7 +4542,12 @@ priv fn resolve_first_line_color(
 
     let out: Option<Rgba> = .None
     for mr in matched_normal {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if !d.important && d.property == "color" {
                 if resolve_vars(d.value, vars) is .Some(resolved) {
                     let lw = vixen.cap.to_ascii_lower(resolved.trim())
@@ -4341,7 +4561,12 @@ priv fn resolve_first_line_color(
         }
     }
     for mr in matched_important {
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if d.important && d.property == "color" {
                 if resolve_vars(d.value, vars) is .Some(resolved) {
                     let lw = vixen.cap.to_ascii_lower(resolved.trim())
@@ -4363,7 +4588,12 @@ priv fn apply_custom_prop_decl(
     mut raw_vars: Map<str, VarVal>,
     prev_layer_vars: Map<str, VarVal>,
     parent_vars: Map<str, VarVal>,
+    mut prev_layer_for_prop: Map<str, VarVal>,
 ) {
+    match prev_layer_vars.get_cloned_str(prop) {
+        .Some(v) => prev_layer_for_prop.insert(prop.clone(), move v)
+        .None => { let _ = prev_layer_for_prop.remove(prop) }
+    }
     let lw = vixen.cap.to_ascii_lower(raw.trim())
     if lw == "revert-layer" {
         match prev_layer_vars.get_cloned_str(prop) {
@@ -4388,24 +4618,36 @@ priv fn apply_custom_prop_decl(
 
 priv fn resolve_element_vars(
     matched_normal: Vec<MatchedRule>,
-    matched_important: Vec<MatchedRule>,
+    matched_outer_imp: Vec<MatchedRule>,
+    matched_shadow_imp: Vec<MatchedRule>,
     inline_decls: Vec<Declaration>,
-    sheets: Vec<Stylesheet>,
+    outer_sheets: Vec<Stylesheet>,
+    shadow_sheets: Vec<Stylesheet>,
     parent_vars: Map<str, VarVal>,
 ) -> Map<str, VarVal> {
     let raw_vars = parent_vars.clone()
     let prev_layer = parent_vars.clone()
-    let cur_layer: Option<u32> = .None
+    let prev_layer_for_prop: Map<str, VarVal> = Map.new()
+    let cur_bucket: Option<CascadeBucket> = .None
     let touched: Vec<str> = []
 
     for mr in matched_normal {
-        if cur_layer != .Some(mr.layer_rank) {
+        let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+        if cur_bucket != .Some(b) {
             prev_layer = raw_vars.clone()
-            cur_layer = .Some(mr.layer_rank)
+            cur_bucket = .Some(b)
         }
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        let decls = if mr.context_rank == 0 {
+            shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        } else {
+            outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+        }
+        for d in decls {
             if !d.important && d.property.starts_with("--") {
-                apply_custom_prop_decl(d.property, d.value, mut raw_vars, prev_layer, parent_vars)
+                apply_custom_prop_decl(
+                    d.property, d.value, mut raw_vars, prev_layer, parent_vars,
+                    mut prev_layer_for_prop,
+                )
                 if !touched.contains(d.property) { touched.push(d.property.clone()) }
             }
         }
@@ -4420,21 +4662,28 @@ priv fn resolve_element_vars(
         prev_layer = raw_vars.clone()
         for d in inline_decls {
             if !d.important && d.property.starts_with("--") {
-                apply_custom_prop_decl(d.property, d.value, mut raw_vars, prev_layer, parent_vars)
+                apply_custom_prop_decl(
+                    d.property, d.value, mut raw_vars, prev_layer, parent_vars,
+                    mut prev_layer_for_prop,
+                )
                 if !touched.contains(d.property) { touched.push(d.property.clone()) }
             }
         }
     }
 
-    cur_layer = .None
-    for mr in matched_important {
-        if cur_layer != .Some(mr.layer_rank) {
+    cur_bucket = .None
+    for mr in matched_outer_imp {
+        let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+        if cur_bucket != .Some(b) {
             prev_layer = raw_vars.clone()
-            cur_layer = .Some(mr.layer_rank)
+            cur_bucket = .Some(b)
         }
-        for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+        for d in outer_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
             if d.important && d.property.starts_with("--") {
-                apply_custom_prop_decl(d.property, d.value, mut raw_vars, prev_layer, parent_vars)
+                apply_custom_prop_decl(
+                    d.property, d.value, mut raw_vars, prev_layer, parent_vars,
+                    mut prev_layer_for_prop,
+                )
                 if !touched.contains(d.property) { touched.push(d.property.clone()) }
             }
         }
@@ -4449,7 +4698,28 @@ priv fn resolve_element_vars(
         prev_layer = raw_vars.clone()
         for d in inline_decls {
             if d.important && d.property.starts_with("--") {
-                apply_custom_prop_decl(d.property, d.value, mut raw_vars, prev_layer, parent_vars)
+                apply_custom_prop_decl(
+                    d.property, d.value, mut raw_vars, prev_layer, parent_vars,
+                    mut prev_layer_for_prop,
+                )
+                if !touched.contains(d.property) { touched.push(d.property.clone()) }
+            }
+        }
+    }
+
+    cur_bucket = .None
+    for mr in matched_shadow_imp {
+        let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+        if cur_bucket != .Some(b) {
+            prev_layer = raw_vars.clone()
+            cur_bucket = .Some(b)
+        }
+        for d in shadow_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+            if d.important && d.property.starts_with("--") {
+                apply_custom_prop_decl(
+                    d.property, d.value, mut raw_vars, prev_layer, parent_vars,
+                    mut prev_layer_for_prop,
+                )
                 if !touched.contains(d.property) { touched.push(d.property.clone()) }
             }
         }
@@ -4465,8 +4735,13 @@ priv fn resolve_element_vars(
                     match resolve_vars_with_val_map(raw_val, raw_vars, 0, visiting) {
                         .Ok(resolved) => {
                             let rlw = vixen.cap.to_ascii_lower(resolved.trim())
-                            if rlw == "inherit" || rlw == "unset" {
+                            if rlw == "inherit" || rlw == "unset" || rlw == "revert" {
                                 match parent_vars.get_cloned_str(name) {
+                                    .Some(pv) => computed.insert(name.clone(), move pv)
+                                    .None => { let _ = computed.remove(name) }
+                                }
+                            } else if rlw == "revert-layer" {
+                                match prev_layer_for_prop.get_cloned_str(name) {
                                     .Some(pv) => computed.insert(name.clone(), move pv)
                                     .None => { let _ = computed.remove(name) }
                                 }
@@ -4514,6 +4789,8 @@ priv fn copy_property_from(
         ctx.bg_current = false
         ctx.border_current = false
         ctx.shadow_current = false
+        ctx.border_style_explicit = false
+        ctx.border_width_explicit = false
         return
     }
     if prop == "direction" {
@@ -4635,21 +4912,35 @@ priv fn copy_property_from(
         st.border_color = src.border_color
         meta.border_expr = src_meta.border_expr.clone()
         ctx.border_current = false
+    } else if prop == "border-style" || prop == "border-top-style"
+        || prop == "border-right-style" || prop == "border-bottom-style"
+        || prop == "border-left-style" || prop == "border-block-start-style"
+        || prop == "border-block-end-style" || prop == "border-inline-start-style"
+        || prop == "border-inline-end-style"
+    {
+        st.border_style = src.border_style
+        ctx.border_style_explicit = true
     } else if prop == "border-width" {
         st.border_width = src.border_width
         st.border_top_width = src.border_top_width
         st.border_right_width = src.border_right_width
         st.border_bottom_width = src.border_bottom_width
         st.border_left_width = src.border_left_width
+        ctx.border_width_explicit = true
     } else if prop == "border-top-width" || prop == "border-block-start-width" {
         st.border_top_width = src.border_top_width
+        ctx.border_width_explicit = true
     } else if prop == "border-right-width" || prop == "border-inline-end-width" {
         st.border_right_width = src.border_right_width
+        ctx.border_width_explicit = true
     } else if prop == "border-bottom-width" || prop == "border-block-end-width" {
         st.border_bottom_width = src.border_bottom_width
+        ctx.border_width_explicit = true
     } else if prop == "border-left-width" || prop == "border-inline-start-width" {
         st.border_left_width = src.border_left_width
+        ctx.border_width_explicit = true
     } else if prop == "border" {
+        st.border_style = src.border_style
         st.border_width = src.border_width
         st.border_top_width = src.border_top_width
         st.border_right_width = src.border_right_width
@@ -4658,22 +4949,28 @@ priv fn copy_property_from(
         st.border_color = src.border_color
         meta.border_expr = src_meta.border_expr.clone()
         ctx.border_current = false
+        ctx.border_style_explicit = true
+        ctx.border_width_explicit = true
     } else if prop == "border-top" || prop == "border-block-start" {
+        st.border_style = src.border_style
         st.border_top_width = src.border_top_width
         st.border_color = src.border_color
         meta.border_expr = src_meta.border_expr.clone()
         ctx.border_current = false
     } else if prop == "border-right" || prop == "border-inline-end" {
+        st.border_style = src.border_style
         st.border_right_width = src.border_right_width
         st.border_color = src.border_color
         meta.border_expr = src_meta.border_expr.clone()
         ctx.border_current = false
     } else if prop == "border-bottom" || prop == "border-block-end" {
+        st.border_style = src.border_style
         st.border_bottom_width = src.border_bottom_width
         st.border_color = src.border_color
         meta.border_expr = src_meta.border_expr.clone()
         ctx.border_current = false
     } else if prop == "border-left" || prop == "border-inline-start" {
+        st.border_style = src.border_style
         st.border_left_width = src.border_left_width
         st.border_color = src.border_color
         meta.border_expr = src_meta.border_expr.clone()
@@ -5044,6 +5341,533 @@ pub fn resolve_styles_with_sheets(
     resolve_styles_with_context(dom, external_sheets, palette, media_from_palette(palette))
 }
 
+priv fn collect_subtree_stylesheets(dom: vixen.dom.Arena, root: vixen.dom.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if root.index() >= dom.nodes.len() { return out }
+    let stack: Vec<vixen.dom.NodeId> = [root]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if id != root {
+            if dom.nodes[id.index()].kind is .Element(el) {
+                if el.tag == "style" {
+                    out.push(dom.text_content(id))
+                }
+            }
+        }
+        let kids = dom.children_ids(id)
+        loop (k: u64 = kids.len()) {
+            if k == 0 { break }
+            let idx = k - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}
+
+priv fn match_sheets_for_element(
+    dom: vixen.dom.Arena,
+    id: vixen.dom.NodeId,
+    sheets: Vec<Stylesheet>,
+    layer_table: LayerRankTable,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) {
+    let order: u64 = 0
+    for si in 0..sheets.len() {
+        for ri in 0..sheets[si].rules.len() {
+            let lr = layer_table.rule_ranks[si][ri]
+            let best_el: Option<MatchedRule> = .None
+            let best_before: Option<MatchedRule> = .None
+            let best_after: Option<MatchedRule> = .None
+            let best_first_line: Option<MatchedRule> = .None
+            for sel in sheets[si].rules[ri].selectors {
+                if selector_matches_ctx(dom, id, sel, match_ctx) {
+                    let cand = MatchedRule {
+                        context_rank
+                        layer_rank: lr
+                        spec_id: sel.spec_id
+                        spec_class: sel.spec_class
+                        spec_tag: sel.spec_tag
+                        order
+                        sheet_idx: si
+                        rule_idx: ri
+                    }
+                    match sel.pseudo_element {
+                        .None => { best_el = pick_higher_matched(best_el, cand) }
+                        .Before => { best_before = pick_higher_matched(best_before, cand) }
+                        .After => { best_after = pick_higher_matched(best_after, cand) }
+                        .FirstLine => { best_first_line = pick_higher_matched(best_first_line, cand) }
+                    }
+                }
+                order += 1
+            }
+            if best_el is .Some(mr) { matched.push(mr) }
+            if best_before is .Some(mr) { matched_before.push(mr) }
+            if best_after is .Some(mr) { matched_after.push(mr) }
+            if best_first_line is .Some(mr) { matched_first_line.push(mr) }
+        }
+    }
+}
+
+priv fn resolve_tree_scope(
+    dom: vixen.dom.Arena,
+    scope_root: vixen.dom.NodeId,
+    shadow_host: Option<vixen.dom.NodeId>,
+    sheets: Vec<Stylesheet>,
+    layer_table: LayerRankTable,
+    palette: Palette,
+    media: MediaContext,
+    shadow_depth: u32,
+    mut root_font: f32,
+    mut styles: Vec<ComputedStyle>,
+    mut node_vars: Vec<Map<str, VarVal>>,
+    mut node_meta: Vec<NodeColorMeta>,
+) {
+    if scope_root.index() >= dom.nodes.len() || shadow_depth > 16 { return }
+    let scope_ctx = MatchCtx {
+        scope_id: .None
+        shadow_root: if shadow_host.is_some() { .Some(scope_root) } else { .None }
+        shadow_host
+        featureless_host: false
+        in_featureless_not: false
+    }
+
+    let stack: Vec<vixen.dom.NodeId> = [scope_root]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+
+        let parent_style = match dom.nodes[id.index()].parent {
+            .Some(p) => styles[p.index()].clone()
+            .None => match shadow_host {
+                .Some(hid) => if id == scope_root {
+                    styles[hid.index()].clone()
+                } else {
+                    ComputedStyle.root_default(palette)
+                }
+                .None => ComputedStyle.root_default(palette)
+            }
+        }
+        let parent_vars: Map<str, VarVal> = match dom.nodes[id.index()].parent {
+            .Some(p) => node_vars[p.index()].clone()
+            .None => match shadow_host {
+                .Some(hid) => if id == scope_root {
+                    node_vars[hid.index()].clone()
+                } else {
+                    Map.new()
+                }
+                .None => Map.new()
+            }
+        }
+        let parent_meta: NodeColorMeta = match dom.nodes[id.index()].parent {
+            .Some(p) => node_meta[p.index()].clone()
+            .None => match shadow_host {
+                .Some(hid) => if id == scope_root {
+                    node_meta[hid.index()].clone()
+                } else {
+                    NodeColorMeta {}
+                }
+                .None => NodeColorMeta {}
+            }
+        }
+
+        let el_vars: Map<str, VarVal> = Map.new()
+        let el_meta = NodeColorMeta {}
+        let own_sr = dom.nodes[id.index()].shadow_root
+        let sr_sheets: Vec<Stylesheet> = []
+        let sr_layer_table = LayerRankTable { rule_ranks: [], unlayered_rank: 0 }
+        let has_sr = false
+
+        let computed = match dom.nodes[id.index()].kind {
+            .Document => {
+                if shadow_host.is_some() && id == scope_root {
+                    el_vars = parent_vars.clone()
+                    el_meta = parent_meta.clone()
+                    parent_style.clone()
+                } else {
+                    ComputedStyle.root_default(palette)
+                }
+            }
+            .Text(_) | .Comment(_) => {
+                el_meta.color_scheme = parent_meta.color_scheme
+                ComputedStyle.inherit_from(parent_style)
+            }
+            .Element(el) => {
+                let ua_st = ComputedStyle.inherit_from(parent_style)
+                apply_ua_defaults(el, mut ua_st, palette)
+
+                if own_sr is .Some(sr) {
+                    if sr.index() < dom.nodes.len() {
+                        has_sr = true
+                        let sr_raw = collect_subtree_stylesheets(dom, sr)
+                        for raw in sr_raw {
+                            sr_sheets.push(parse_stylesheet_with_context(raw, media))
+                        }
+                        sr_layer_table = build_layer_rank_table(sr_sheets)
+                    }
+                }
+
+                let matched: Vec<MatchedRule> = []
+                let matched_before: Vec<MatchedRule> = []
+                let matched_after: Vec<MatchedRule> = []
+                let matched_first_line: Vec<MatchedRule> = []
+
+                // Match shadow root `:host` / `:host(...)` / `:host-context(...)` rules (context_rank = 0).
+                if has_sr {
+                    if own_sr is .Some(sr) {
+                        let host_ctx = MatchCtx {
+                            scope_id: .None
+                            shadow_root: .Some(sr)
+                            shadow_host: .Some(id)
+                            featureless_host: true
+                            in_featureless_not: false
+                        }
+                        match_sheets_for_element(
+                            dom, id, sr_sheets, sr_layer_table, 0, host_ctx,
+                            mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                        )
+                    }
+                }
+
+                // Match outer/current tree scope rules (context_rank = 1).
+                match_sheets_for_element(
+                    dom, id, sheets, layer_table, 1, scope_ctx,
+                    mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                )
+
+                let matched_outer_imp: Vec<MatchedRule> = []
+                let matched_shadow_imp: Vec<MatchedRule> = []
+                for mr in matched {
+                    if mr.context_rank == 0 {
+                        matched_shadow_imp.push(mr)
+                    } else {
+                        matched_outer_imp.push(mr)
+                    }
+                }
+                matched.sort_by { a, b => compare_matched_normal(a, b) }
+                matched_outer_imp.sort_by { a, b => compare_matched_important(a, b) }
+                matched_shadow_imp.sort_by { a, b => compare_matched_important(a, b) }
+
+                let matched_before_imp = matched_before.clone()
+                matched_before.sort_by { a, b => compare_matched_normal(a, b) }
+                matched_before_imp.sort_by { a, b => compare_matched_important(a, b) }
+
+                let matched_after_imp = matched_after.clone()
+                matched_after.sort_by { a, b => compare_matched_normal(a, b) }
+                matched_after_imp.sort_by { a, b => compare_matched_important(a, b) }
+
+                let matched_fl_imp = matched_first_line.clone()
+                matched_first_line.sort_by { a, b => compare_matched_normal(a, b) }
+                matched_fl_imp.sort_by { a, b => compare_matched_important(a, b) }
+
+                let inline_decls: Vec<Declaration> = match el.attr("style") {
+                    .Some(inline_css) => parse_declarations(inline_css)
+                    .None => []
+                }
+
+                // 1. Cascade and substitute custom properties (--*).
+                el_vars = resolve_element_vars(
+                    matched,
+                    matched_outer_imp,
+                    matched_shadow_imp,
+                    inline_decls,
+                    sheets,
+                    sr_sheets,
+                    parent_vars,
+                )
+
+                let ctx = ApplyContext {
+                    parent_font: parent_style.font_size
+                    own_font: ua_st.font_size
+                    root_font
+                    parent_color: parent_style.color
+                    root_default_color: palette.text
+                    dark_mode: media.dark_mode
+                    parent_text_transform: parent_style.text_transform
+                    parent_visibility_hidden: parent_style.visibility_hidden
+                    parent_underline: parent_style.underline
+                    parent_line_through: parent_style.line_through
+                    parent_cursor_pointer: parent_style.cursor_pointer
+                    parent_break_word: parent_style.break_word
+                    viewport_width: media.viewport_width
+                    viewport_height: media.viewport_height
+                }
+
+                // 2. Pass 1: resolve element's own computed `font_size` and `color-scheme` so
+                // `em` and `light-dark(...)` resolve cleanly regardless of declaration order.
+                let fs_st = ua_st.clone()
+                let prev_fs = ua_st.clone()
+                let cs = parent_meta.color_scheme
+                let prev_cs = parent_meta.color_scheme
+                let cur_bucket: Option<CascadeBucket> = .None
+                for mr in matched {
+                    let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+                    if cur_bucket != .Some(b) {
+                        prev_fs = fs_st.clone()
+                        prev_cs = cs
+                        cur_bucket = .Some(b)
+                    }
+                    let decls = if mr.context_rank == 0 {
+                        sr_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+                    } else {
+                        sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+                    }
+                    for d in decls {
+                        if !d.important && !d.property.starts_with("--") {
+                            apply_font_pass_decl(
+                                d, el_vars, parent_style, ua_st, prev_fs, palette,
+                                parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
+                            )
+                        }
+                    }
+                }
+                prev_fs = fs_st.clone()
+                prev_cs = cs
+                for d in inline_decls {
+                    if !d.important && !d.property.starts_with("--") {
+                        apply_font_pass_decl(
+                            d, el_vars, parent_style, ua_st, prev_fs, palette,
+                            parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
+                        )
+                    }
+                }
+                cur_bucket = .None
+                for mr in matched_outer_imp {
+                    let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+                    if cur_bucket != .Some(b) {
+                        prev_fs = fs_st.clone()
+                        prev_cs = cs
+                        cur_bucket = .Some(b)
+                    }
+                    for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_font_pass_decl(
+                                d, el_vars, parent_style, ua_st, prev_fs, palette,
+                                parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
+                            )
+                        }
+                    }
+                }
+                prev_fs = fs_st.clone()
+                prev_cs = cs
+                for d in inline_decls {
+                    if d.important && !d.property.starts_with("--") {
+                        apply_font_pass_decl(
+                            d, el_vars, parent_style, ua_st, prev_fs, palette,
+                            parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
+                        )
+                    }
+                }
+                cur_bucket = .None
+                for mr in matched_shadow_imp {
+                    let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+                    if cur_bucket != .Some(b) {
+                        prev_fs = fs_st.clone()
+                        prev_cs = cs
+                        cur_bucket = .Some(b)
+                    }
+                    for d in sr_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_font_pass_decl(
+                                d, el_vars, parent_style, ua_st, prev_fs, palette,
+                                parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
+                            )
+                        }
+                    }
+                }
+                ctx.own_font = fs_st.font_size
+                ctx.dark_mode = match cs {
+                    .Auto => media.dark_mode
+                    .Light => false
+                    .Dark => true
+                }
+
+                // 3. Pass 2: cascade all properties bucket-by-bucket with context & layer snapshots.
+                let st = ua_st.clone()
+                let prev_st = ua_st.clone()
+                let prev_meta = NodeColorMeta {}
+                ctx.border_style_explicit = false
+                ctx.border_width_explicit = false
+                cur_bucket = .None
+                for mr in matched {
+                    let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+                    if cur_bucket != .Some(b) {
+                        prev_st = st.clone()
+                        prev_meta = el_meta.clone()
+                        cur_bucket = .Some(b)
+                    }
+                    let decls = if mr.context_rank == 0 {
+                        sr_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+                    } else {
+                        sheets[mr.sheet_idx].rules[mr.rule_idx].declarations
+                    }
+                    for d in decls {
+                        if !d.important && !d.property.starts_with("--") {
+                            apply_decl_full(
+                                d, el_vars, parent_style, ua_st, prev_st, palette,
+                                parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
+                            )
+                        }
+                    }
+                }
+                prev_st = st.clone()
+                prev_meta = el_meta.clone()
+                for d in inline_decls {
+                    if !d.important && !d.property.starts_with("--") {
+                        apply_decl_full(
+                            d, el_vars, parent_style, ua_st, prev_st, palette,
+                            parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
+                        )
+                    }
+                }
+                cur_bucket = .None
+                for mr in matched_outer_imp {
+                    let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+                    if cur_bucket != .Some(b) {
+                        prev_st = st.clone()
+                        prev_meta = el_meta.clone()
+                        cur_bucket = .Some(b)
+                    }
+                    for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_decl_full(
+                                d, el_vars, parent_style, ua_st, prev_st, palette,
+                                parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
+                            )
+                        }
+                    }
+                }
+                prev_st = st.clone()
+                prev_meta = el_meta.clone()
+                for d in inline_decls {
+                    if d.important && !d.property.starts_with("--") {
+                        apply_decl_full(
+                            d, el_vars, parent_style, ua_st, prev_st, palette,
+                            parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
+                        )
+                    }
+                }
+                cur_bucket = .None
+                for mr in matched_shadow_imp {
+                    let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
+                    if cur_bucket != .Some(b) {
+                        prev_st = st.clone()
+                        prev_meta = el_meta.clone()
+                        cur_bucket = .Some(b)
+                    }
+                    for d in sr_sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_decl_full(
+                                d, el_vars, parent_style, ua_st, prev_st, palette,
+                                parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
+                            )
+                        }
+                    }
+                }
+
+                st.before_content = resolve_pseudo_content(
+                    matched_before, matched_before_imp, sheets, sr_sheets, el_vars, el,
+                )
+                st.after_content = resolve_pseudo_content(
+                    matched_after, matched_after_imp, sheets, sr_sheets, el_vars, el,
+                )
+                st.first_line_color = resolve_first_line_color(
+                    matched_first_line, matched_fl_imp, sheets, sr_sheets, el_vars, st.color, ctx.dark_mode,
+                )
+
+                // Finalize border-style / border-width interaction per CSS Backgrounds & Borders §4.1-4.3.
+                if ctx.border_style_explicit && !is_visible_border_style_val(st.border_style) {
+                    st.border_width = 0.0
+                    st.border_top_width = 0.0
+                    st.border_right_width = 0.0
+                    st.border_bottom_width = 0.0
+                    st.border_left_width = 0.0
+                } else if is_visible_border_style_val(st.border_style)
+                    && !ctx.border_width_explicit
+                    && st.border_width <= 0.0
+                    && st.border_top_width <= 0.0
+                    && st.border_right_width <= 0.0
+                    && st.border_bottom_width <= 0.0
+                    && st.border_left_width <= 0.0
+                {
+                    st.border_width = 3.0
+                }
+
+                // Resolve used-value `currentColor` expressions (including `color-mix(..., currentColor, ...)`
+                // and CSS Backgrounds & Borders §4.1 initial `border-color: currentColor`).
+                el_meta.color_scheme = cs
+                if el_meta.bg_expr is .Some(expr) {
+                    st.background = parse_color_with_current(expr, .Some(st.color), ctx.dark_mode)
+                } else if ctx.bg_current {
+                    st.background = .Some(st.color)
+                }
+                if el_meta.border_expr is .Some(expr) {
+                    st.border_color = parse_color_with_current(expr, .Some(st.color), ctx.dark_mode)
+                } else if ctx.border_current {
+                    st.border_color = .Some(st.color)
+                } else if st.border_color.is_none()
+                    && (st.border_width > 0.0
+                        || st.border_top_width > 0.0
+                        || st.border_right_width > 0.0
+                        || st.border_bottom_width > 0.0
+                        || st.border_left_width > 0.0)
+                {
+                    st.border_color = .Some(st.color)
+                }
+                if el_meta.shadow_expr is .Some(expr) {
+                    st.shadow_color = parse_color_with_current(expr, .Some(st.color), ctx.dark_mode)
+                } else if ctx.shadow_current {
+                    st.shadow_color = .Some(st.color)
+                }
+                if is_root_element(dom, id) && el.tag == "html" {
+                    root_font = st.font_size
+                }
+                st
+            }
+        }
+
+        styles[id.index()] = move computed
+        node_vars[id.index()] = move el_vars
+        node_meta[id.index()] = move el_meta
+
+        // Resolve attached shadow tree with encapsulated shadow stylesheets (inheriting from host).
+        if has_sr {
+            if own_sr is .Some(sr) {
+                resolve_tree_scope(
+                    dom,
+                    sr,
+                    .Some(id),
+                    sr_sheets,
+                    sr_layer_table,
+                    palette,
+                    media,
+                    shadow_depth + 1,
+                    mut root_font,
+                    mut styles,
+                    mut node_vars,
+                    mut node_meta,
+                )
+            }
+        }
+
+        let kids = dom.children_ids(id)
+        loop (k: u64 = kids.len()) {
+            if k == 0 { break }
+            let idx = k - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+}
+
 /// Resolve UA + external stylesheets + inline `<style>` + inline `style=""` cascade with an explicit `MediaContext`.
 pub fn resolve_styles_with_context(
     dom: vixen.dom.Arena,
@@ -5071,289 +5895,20 @@ pub fn resolve_styles_with_context(
     }
 
     let root_font: f32 = 16.0
-    let stack: Vec<vixen.dom.NodeId> = [vixen.dom.ROOT_NODE]
-    while !stack.is_empty() {
-        let last = stack.len() - 1
-        let id = stack[last]
-        stack.truncate(last)
-
-        let parent_style = match dom.nodes[id.index()].parent {
-            .Some(p) => styles[p.index()].clone()
-            .None => ComputedStyle.root_default(palette)
-        }
-        let parent_vars: Map<str, VarVal> = match dom.nodes[id.index()].parent {
-            .Some(p) => node_vars[p.index()].clone()
-            .None => Map.new()
-        }
-        let parent_meta: NodeColorMeta = match dom.nodes[id.index()].parent {
-            .Some(p) => node_meta[p.index()].clone()
-            .None => NodeColorMeta {}
-        }
-
-        let el_vars: Map<str, VarVal> = Map.new()
-        let el_meta = NodeColorMeta {}
-        let computed = match dom.nodes[id.index()].kind {
-            .Document => ComputedStyle.root_default(palette)
-            .Text(_) | .Comment(_) => {
-                el_meta.color_scheme = parent_meta.color_scheme
-                ComputedStyle.inherit_from(parent_style)
-            }
-            .Element(el) => {
-                let ua_st = ComputedStyle.inherit_from(parent_style)
-                apply_ua_defaults(el, mut ua_st, palette)
-
-                let matched: Vec<MatchedRule> = []
-                let matched_before: Vec<MatchedRule> = []
-                let matched_after: Vec<MatchedRule> = []
-                let matched_first_line: Vec<MatchedRule> = []
-                let order: u64 = 0
-                for si in 0..sheets.len() {
-                    for ri in 0..sheets[si].rules.len() {
-                        let lr = layer_table.rule_ranks[si][ri]
-                        let best_el: Option<MatchedRule> = .None
-                        let best_before: Option<MatchedRule> = .None
-                        let best_after: Option<MatchedRule> = .None
-                        let best_first_line: Option<MatchedRule> = .None
-                        for sel in sheets[si].rules[ri].selectors {
-                            if selector_matches(dom, id, sel) {
-                                let cand = MatchedRule {
-                                    layer_rank: lr
-                                    spec_id: sel.spec_id
-                                    spec_class: sel.spec_class
-                                    spec_tag: sel.spec_tag
-                                    order
-                                    sheet_idx: si
-                                    rule_idx: ri
-                                }
-                                match sel.pseudo_element {
-                                    .None => { best_el = pick_higher_matched(best_el, cand) }
-                                    .Before => { best_before = pick_higher_matched(best_before, cand) }
-                                    .After => { best_after = pick_higher_matched(best_after, cand) }
-                                    .FirstLine => { best_first_line = pick_higher_matched(best_first_line, cand) }
-                                }
-                            }
-                            order += 1
-                        }
-                        if best_el is .Some(mr) { matched.push(mr) }
-                        if best_before is .Some(mr) { matched_before.push(mr) }
-                        if best_after is .Some(mr) { matched_after.push(mr) }
-                        if best_first_line is .Some(mr) { matched_first_line.push(mr) }
-                    }
-                }
-                let matched_important = matched.clone()
-                matched.sort_by { a, b => compare_matched_normal(a, b) }
-                matched_important.sort_by { a, b => compare_matched_important(a, b) }
-
-                let matched_before_imp = matched_before.clone()
-                matched_before.sort_by { a, b => compare_matched_normal(a, b) }
-                matched_before_imp.sort_by { a, b => compare_matched_important(a, b) }
-
-                let matched_after_imp = matched_after.clone()
-                matched_after.sort_by { a, b => compare_matched_normal(a, b) }
-                matched_after_imp.sort_by { a, b => compare_matched_important(a, b) }
-
-                let matched_fl_imp = matched_first_line.clone()
-                matched_first_line.sort_by { a, b => compare_matched_normal(a, b) }
-                matched_fl_imp.sort_by { a, b => compare_matched_important(a, b) }
-
-                let inline_decls: Vec<Declaration> = match el.attr("style") {
-                    .Some(inline_css) => parse_declarations(inline_css)
-                    .None => []
-                }
-
-                // 1. Cascade and substitute custom properties (--*).
-                el_vars = resolve_element_vars(
-                    matched,
-                    matched_important,
-                    inline_decls,
-                    sheets,
-                    parent_vars,
-                )
-
-                let ctx = ApplyContext {
-                    parent_font: parent_style.font_size
-                    own_font: ua_st.font_size
-                    root_font
-                    parent_color: parent_style.color
-                    root_default_color: palette.text
-                    dark_mode: media.dark_mode
-                    parent_text_transform: parent_style.text_transform
-                    parent_visibility_hidden: parent_style.visibility_hidden
-                    parent_underline: parent_style.underline
-                    parent_line_through: parent_style.line_through
-                    parent_cursor_pointer: parent_style.cursor_pointer
-                    parent_break_word: parent_style.break_word
-                    viewport_width: media.viewport_width
-                    viewport_height: media.viewport_height
-                }
-
-                // 2. Pass 1: resolve element's own computed `font_size` and `color-scheme` so
-                // `em` and `light-dark(...)` resolve cleanly regardless of declaration order.
-                let fs_st = ua_st.clone()
-                let prev_fs = ua_st.clone()
-                let cs = parent_meta.color_scheme
-                let prev_cs = parent_meta.color_scheme
-                let cur_layer: Option<u32> = .None
-                for mr in matched {
-                    if cur_layer != .Some(mr.layer_rank) {
-                        prev_fs = fs_st.clone()
-                        prev_cs = cs
-                        cur_layer = .Some(mr.layer_rank)
-                    }
-                    for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
-                        if !d.important && !d.property.starts_with("--") {
-                            apply_font_pass_decl(
-                                d, el_vars, parent_style, ua_st, prev_fs, palette,
-                                parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
-                            )
-                        }
-                    }
-                }
-                prev_fs = fs_st.clone()
-                prev_cs = cs
-                for d in inline_decls {
-                    if !d.important && !d.property.starts_with("--") {
-                        apply_font_pass_decl(
-                            d, el_vars, parent_style, ua_st, prev_fs, palette,
-                            parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
-                        )
-                    }
-                }
-                cur_layer = .None
-                for mr in matched_important {
-                    if cur_layer != .Some(mr.layer_rank) {
-                        prev_fs = fs_st.clone()
-                        prev_cs = cs
-                        cur_layer = .Some(mr.layer_rank)
-                    }
-                    for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
-                        if d.important && !d.property.starts_with("--") {
-                            apply_font_pass_decl(
-                                d, el_vars, parent_style, ua_st, prev_fs, palette,
-                                parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
-                            )
-                        }
-                    }
-                }
-                prev_fs = fs_st.clone()
-                prev_cs = cs
-                for d in inline_decls {
-                    if d.important && !d.property.starts_with("--") {
-                        apply_font_pass_decl(
-                            d, el_vars, parent_style, ua_st, prev_fs, palette,
-                            parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
-                        )
-                    }
-                }
-                ctx.own_font = fs_st.font_size
-                ctx.dark_mode = match cs {
-                    .Auto => media.dark_mode
-                    .Light => false
-                    .Dark => true
-                }
-
-                // 3. Pass 2: cascade all properties bucket-by-bucket with layer snapshots.
-                let st = ua_st.clone()
-                let prev_st = ua_st.clone()
-                let prev_meta = NodeColorMeta {}
-                cur_layer = .None
-                for mr in matched {
-                    if cur_layer != .Some(mr.layer_rank) {
-                        prev_st = st.clone()
-                        prev_meta = el_meta.clone()
-                        cur_layer = .Some(mr.layer_rank)
-                    }
-                    for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
-                        if !d.important && !d.property.starts_with("--") {
-                            apply_decl_full(
-                                d, el_vars, parent_style, ua_st, prev_st, palette,
-                                parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
-                            )
-                        }
-                    }
-                }
-                prev_st = st.clone()
-                prev_meta = el_meta.clone()
-                for d in inline_decls {
-                    if !d.important && !d.property.starts_with("--") {
-                        apply_decl_full(
-                            d, el_vars, parent_style, ua_st, prev_st, palette,
-                            parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
-                        )
-                    }
-                }
-                cur_layer = .None
-                for mr in matched_important {
-                    if cur_layer != .Some(mr.layer_rank) {
-                        prev_st = st.clone()
-                        prev_meta = el_meta.clone()
-                        cur_layer = .Some(mr.layer_rank)
-                    }
-                    for d in sheets[mr.sheet_idx].rules[mr.rule_idx].declarations {
-                        if d.important && !d.property.starts_with("--") {
-                            apply_decl_full(
-                                d, el_vars, parent_style, ua_st, prev_st, palette,
-                                parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
-                            )
-                        }
-                    }
-                }
-                prev_st = st.clone()
-                prev_meta = el_meta.clone()
-                for d in inline_decls {
-                    if d.important && !d.property.starts_with("--") {
-                        apply_decl_full(
-                            d, el_vars, parent_style, ua_st, prev_st, palette,
-                            parent_meta, prev_meta, mut st, mut el_meta, mut ctx,
-                        )
-                    }
-                }
-
-                st.before_content = resolve_pseudo_content(
-                    matched_before, matched_before_imp, sheets, el_vars, el,
-                )
-                st.after_content = resolve_pseudo_content(
-                    matched_after, matched_after_imp, sheets, el_vars, el,
-                )
-                st.first_line_color = resolve_first_line_color(
-                    matched_first_line, matched_fl_imp, sheets, el_vars, st.color, ctx.dark_mode,
-                )
-
-                // Resolve used-value `currentColor` expressions (including `color-mix(..., currentColor, ...)`).
-                el_meta.color_scheme = cs
-                if el_meta.bg_expr is .Some(expr) {
-                    st.background = parse_color_with_current(expr, .Some(st.color), ctx.dark_mode)
-                } else if ctx.bg_current {
-                    st.background = .Some(st.color)
-                }
-                if el_meta.border_expr is .Some(expr) {
-                    st.border_color = parse_color_with_current(expr, .Some(st.color), ctx.dark_mode)
-                } else if ctx.border_current {
-                    st.border_color = .Some(st.color)
-                }
-                if el_meta.shadow_expr is .Some(expr) {
-                    st.shadow_color = parse_color_with_current(expr, .Some(st.color), ctx.dark_mode)
-                } else if ctx.shadow_current {
-                    st.shadow_color = .Some(st.color)
-                }
-                if is_root_element(dom, id) && el.tag == "html" {
-                    root_font = st.font_size
-                }
-                st
-            }
-        }
-
-        styles[id.index()] = move computed
-        node_vars[id.index()] = move el_vars
-        node_meta[id.index()] = move el_meta
-        let kids = dom.children_ids(id)
-        loop (k: u64 = kids.len()) {
-            if k == 0 { break }
-            let idx = k - 1
-            stack.push(kids[idx])
-            continue(idx)
-        }
-    }
+    resolve_tree_scope(
+        dom,
+        vixen.dom.ROOT_NODE,
+        .None,
+        sheets,
+        layer_table,
+        palette,
+        media,
+        0,
+        mut root_font,
+        mut styles,
+        mut node_vars,
+        mut node_meta,
+    )
 
     Tree { styles }
 }
@@ -5413,6 +5968,7 @@ priv fn apply_ua_defaults(el: vixen.dom.ElementData, mut st: ComputedStyle, pale
         st.color = palette.muted
         st.background = .Some(palette.surface)
         st.border_color = .Some(palette.accent)
+        st.border_style = .Solid
         st.border_left_width = 3.0
         st.border_radius = 6.0
         st.margin = Edges { top: 8.0, right: 0.0, bottom: 14.0, left: 0.0 }
@@ -5425,6 +5981,7 @@ priv fn apply_ua_defaults(el: vixen.dom.ElementData, mut st: ComputedStyle, pale
         st.line_height = 1.45
         st.background = .Some(palette.code_bg)
         st.border_color = .Some(palette.border)
+        st.border_style = .Solid
         st.border_width = 1.0
         st.border_radius = 8.0
         st.margin = Edges { top: 8.0, right: 0.0, bottom: 14.0, left: 0.0 }
@@ -5453,11 +6010,13 @@ priv fn apply_ua_defaults(el: vixen.dom.ElementData, mut st: ComputedStyle, pale
     } else if tag == "hr" {
         st.display = .Block
         st.border_color = .Some(palette.border)
+        st.border_style = .Solid
         st.border_width = 1.0
         st.margin = Edges.xy(0.0, 14.0)
     } else if tag == "table" {
         st.display = .Block
         st.border_color = .Some(palette.border)
+        st.border_style = .Solid
         st.border_width = 1.0
         st.border_radius = 8.0
         st.margin = Edges { top: 8.0, right: 0.0, bottom: 16.0, left: 0.0 }
@@ -5872,15 +6431,29 @@ priv fn parse_border_width(raw: str, uc: UnitCtx) -> Option<f32> {
 
 priv struct BorderSideParsed {
     width: Option<f32> = .None
+    style: Option<BorderStyle> = .None
     color: Option<Rgba> = .None
     color_expr: Option<str> = .None
     cleared: bool = false
     has_visible_style: bool = false
 }
 
-priv fn is_visible_border_style(tl: str) -> bool {
-    tl == "solid" || tl == "dashed" || tl == "dotted" || tl == "double"
-        || tl == "groove" || tl == "ridge" || tl == "inset" || tl == "outset"
+priv fn parse_border_style_token(tl: str) -> Option<BorderStyle> {
+    if tl == "none" { return .Some(.None) }
+    if tl == "hidden" { return .Some(.Hidden) }
+    if tl == "solid" { return .Some(.Solid) }
+    if tl == "dashed" { return .Some(.Dashed) }
+    if tl == "dotted" { return .Some(.Dotted) }
+    if tl == "double" { return .Some(.Double) }
+    if tl == "groove" { return .Some(.Groove) }
+    if tl == "ridge" { return .Some(.Ridge) }
+    if tl == "inset" { return .Some(.Inset) }
+    if tl == "outset" { return .Some(.Outset) }
+    .None
+}
+
+priv fn is_visible_border_style_val(bs: BorderStyle) -> bool {
+    bs != .None && bs != .Hidden
 }
 
 priv fn parse_border_shorthand(
@@ -5893,11 +6466,14 @@ priv fn parse_border_shorthand(
     let toks = split_ws_top_level(val)
     for tok in toks {
         let tl = vixen.cap.to_ascii_lower(tok)
-        if tl == "none" || tl == "hidden" {
-            res.width = .Some(0.0)
-            res.cleared = true
-        } else if is_visible_border_style(tl) {
-            res.has_visible_style = true
+        if parse_border_style_token(tl) is .Some(bs) {
+            res.style = .Some(bs)
+            if is_visible_border_style_val(bs) {
+                res.has_visible_style = true
+            } else {
+                res.width = .Some(0.0)
+                res.cleared = true
+            }
         } else if parse_border_width(tok, uc) is .Some(px) {
             res.width = .Some(px)
             if px == 0.0 { res.cleared = true }
@@ -6905,6 +7481,73 @@ priv fn apply_declaration_resolved(
             meta.border_expr = .None
             ctx.border_current = false
         }
+    } else if prop == "border-style" {
+        let toks = split_ws_top_level(lw)
+        let styles_parsed: Vec<BorderStyle> = []
+        let ok = for t in toks {
+            if parse_border_style_token(t) is .Some(bs) {
+                styles_parsed.push(bs)
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok && !styles_parsed.is_empty() && styles_parsed.len() <= 4 {
+            let chosen = styles_parsed[0]
+            for bs in styles_parsed {
+                if is_visible_border_style_val(bs) {
+                    chosen = bs
+                    break
+                }
+            }
+            st.border_style = chosen
+            ctx.border_style_explicit = true
+        }
+    } else if prop == "border-top-style" || prop == "border-block-start-style" {
+        if parse_border_style_token(lw) is .Some(bs) {
+            if is_visible_border_style_val(bs) {
+                st.border_style = bs
+                if st.border_top_width <= 0.0 && st.border_width <= 0.0 && !ctx.border_width_explicit {
+                    st.border_top_width = 3.0
+                }
+            } else {
+                st.border_top_width = 0.0
+            }
+        }
+    } else if prop == "border-right-style" || prop == "border-inline-end-style" {
+        if parse_border_style_token(lw) is .Some(bs) {
+            if is_visible_border_style_val(bs) {
+                st.border_style = bs
+                if st.border_right_width <= 0.0 && st.border_width <= 0.0 && !ctx.border_width_explicit {
+                    st.border_right_width = 3.0
+                }
+            } else {
+                st.border_right_width = 0.0
+            }
+        }
+    } else if prop == "border-bottom-style" || prop == "border-block-end-style" {
+        if parse_border_style_token(lw) is .Some(bs) {
+            if is_visible_border_style_val(bs) {
+                st.border_style = bs
+                if st.border_bottom_width <= 0.0 && st.border_width <= 0.0 && !ctx.border_width_explicit {
+                    st.border_bottom_width = 3.0
+                }
+            } else {
+                st.border_bottom_width = 0.0
+            }
+        }
+    } else if prop == "border-left-style" || prop == "border-inline-start-style" {
+        if parse_border_style_token(lw) is .Some(bs) {
+            if is_visible_border_style_val(bs) {
+                st.border_style = bs
+                if st.border_left_width <= 0.0 && st.border_width <= 0.0 && !ctx.border_width_explicit {
+                    st.border_left_width = 3.0
+                }
+            } else {
+                st.border_left_width = 0.0
+            }
+        }
     } else if prop == "border-width" {
         let toks = split_ws_top_level(val)
         let widths: Vec<f32> = []
@@ -6919,6 +7562,7 @@ priv fn apply_declaration_resolved(
         }
         if ok && widths.len() == 1 {
             st.border_width = widths[0]
+            ctx.border_width_explicit = true
             if widths[0] == 0.0 {
                 st.border_top_width = 0.0
                 st.border_right_width = 0.0
@@ -6930,29 +7574,52 @@ priv fn apply_declaration_resolved(
             st.border_right_width = widths[1]
             st.border_bottom_width = widths[0]
             st.border_left_width = widths[1]
+            ctx.border_width_explicit = true
         } else if ok && widths.len() == 3 {
             st.border_top_width = widths[0]
             st.border_right_width = widths[1]
             st.border_bottom_width = widths[2]
             st.border_left_width = widths[1]
+            ctx.border_width_explicit = true
         } else if ok && widths.len() == 4 {
             st.border_top_width = widths[0]
             st.border_right_width = widths[1]
             st.border_bottom_width = widths[2]
             st.border_left_width = widths[3]
+            ctx.border_width_explicit = true
         }
     } else if prop == "border-top-width" || prop == "border-block-start-width" {
-        if parse_border_width(val, uc) is .Some(px) { st.border_top_width = px }
+        if parse_border_width(val, uc) is .Some(px) {
+            st.border_top_width = px
+            ctx.border_width_explicit = true
+        }
     } else if prop == "border-right-width" || prop == "border-inline-end-width" {
-        if parse_border_width(val, uc) is .Some(px) { st.border_right_width = px }
+        if parse_border_width(val, uc) is .Some(px) {
+            st.border_right_width = px
+            ctx.border_width_explicit = true
+        }
     } else if prop == "border-bottom-width" || prop == "border-block-end-width" {
-        if parse_border_width(val, uc) is .Some(px) { st.border_bottom_width = px }
+        if parse_border_width(val, uc) is .Some(px) {
+            st.border_bottom_width = px
+            ctx.border_width_explicit = true
+        }
     } else if prop == "border-left-width" || prop == "border-inline-start-width" {
-        if parse_border_width(val, uc) is .Some(px) { st.border_left_width = px }
+        if parse_border_width(val, uc) is .Some(px) {
+            st.border_left_width = px
+            ctx.border_width_explicit = true
+        }
     } else if prop == "border" {
         let parsed = parse_border_shorthand(val, uc, st.color, ctx.dark_mode)
+        if parsed.style is .Some(bs) {
+            st.border_style = bs
+            ctx.border_style_explicit = true
+        } else if parsed.cleared {
+            st.border_style = .None
+            ctx.border_style_explicit = true
+        }
         if parsed.width is .Some(px) {
             st.border_width = px
+            ctx.border_width_explicit = true
             if parsed.cleared {
                 st.border_top_width = 0.0
                 st.border_right_width = 0.0
@@ -6963,19 +7630,43 @@ priv fn apply_declaration_resolved(
         apply_border_color_from_parsed(parsed, true, mut st, mut meta, mut ctx)
     } else if prop == "border-top" || prop == "border-block-start" {
         let parsed = parse_border_shorthand(val, uc, st.color, ctx.dark_mode)
-        if parsed.width is .Some(px) { st.border_top_width = px }
+        if parsed.style is .Some(bs) {
+            if is_visible_border_style_val(bs) { st.border_style = bs }
+        }
+        if parsed.width is .Some(px) {
+            st.border_top_width = px
+            ctx.border_width_explicit = true
+        }
         apply_border_color_from_parsed(parsed, false, mut st, mut meta, mut ctx)
     } else if prop == "border-right" || prop == "border-inline-end" {
         let parsed = parse_border_shorthand(val, uc, st.color, ctx.dark_mode)
-        if parsed.width is .Some(px) { st.border_right_width = px }
+        if parsed.style is .Some(bs) {
+            if is_visible_border_style_val(bs) { st.border_style = bs }
+        }
+        if parsed.width is .Some(px) {
+            st.border_right_width = px
+            ctx.border_width_explicit = true
+        }
         apply_border_color_from_parsed(parsed, false, mut st, mut meta, mut ctx)
     } else if prop == "border-bottom" || prop == "border-block-end" {
         let parsed = parse_border_shorthand(val, uc, st.color, ctx.dark_mode)
-        if parsed.width is .Some(px) { st.border_bottom_width = px }
+        if parsed.style is .Some(bs) {
+            if is_visible_border_style_val(bs) { st.border_style = bs }
+        }
+        if parsed.width is .Some(px) {
+            st.border_bottom_width = px
+            ctx.border_width_explicit = true
+        }
         apply_border_color_from_parsed(parsed, false, mut st, mut meta, mut ctx)
     } else if prop == "border-left" || prop == "border-inline-start" {
         let parsed = parse_border_shorthand(val, uc, st.color, ctx.dark_mode)
-        if parsed.width is .Some(px) { st.border_left_width = px }
+        if parsed.style is .Some(bs) {
+            if is_visible_border_style_val(bs) { st.border_style = bs }
+        }
+        if parsed.width is .Some(px) {
+            st.border_left_width = px
+            ctx.border_width_explicit = true
+        }
         apply_border_color_from_parsed(parsed, false, mut st, mut meta, mut ctx)
     } else if prop == "border-radius" {
         if parse_length(val, uc) is .Some(px) { st.border_radius = px }
