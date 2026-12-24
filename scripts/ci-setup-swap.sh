@@ -13,7 +13,7 @@ if [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
 fi
 
 total_kb="$(awk '/^MemTotal:|^SwapTotal:/ { s += $2 } END { print s + 0 }' /proc/meminfo)"
-target_kb=$((36 * 1024 * 1024))
+target_kb=$((56 * 1024 * 1024))
 if (( total_kb >= target_kb )); then
   echo "==> Sufficient virtual memory already available ($((total_kb / 1024 / 1024)) GiB)"
   free -h
@@ -35,7 +35,7 @@ best_free_gb() {
 }
 
 read -r swap_dir free_gb <<<"$(best_free_gb)"
-if (( free_gb < 32 )); then
+if (( free_gb < 52 )); then
   echo "==> Reclaiming unused preinstalled runner SDKs for swap headroom (${swap_dir}: ${free_gb} GiB free)..."
   sudo rm -rf \
     /usr/share/dotnet \
@@ -47,8 +47,8 @@ if (( free_gb < 32 )); then
 fi
 
 swap_gb=$((free_gb - 8))
-if (( swap_gb > 24 )); then
-  swap_gb=24
+if (( swap_gb > 44 )); then
+  swap_gb=44
 fi
 
 if (( swap_gb < 4 )); then
