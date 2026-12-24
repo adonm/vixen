@@ -67,9 +67,9 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building vixen (pure-Blood fonts + Wayland wl_shm), vixen-net, and vixen-tab..."
   (
     cd "$ROOT_DIR"
-    blood build vixen.main -o .tmp/vixen
-    blood build vixen_net.main -o .tmp/vixen-net
-    blood build vixen_tab.main -o .tmp/vixen-tab
+    blood build --opt 2 --lto off vixen_net.main -o .tmp/vixen-net
+    blood build --opt 2 --lto off vixen_tab.main -o .tmp/vixen-tab
+    blood build --opt 2 --lto off vixen.main -o .tmp/vixen
   )
 fi
 

@@ -31,11 +31,11 @@ if (-not $SkipBuild) {
     try {
         & blood --version
         if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
-        & blood build vixen_net.main -o ".tmp\vixen-net.exe"
+        & blood build --opt 2 --lto off vixen_net.main -o ".tmp\vixen-net.exe"
         if ($LASTEXITCODE -ne 0) { throw "blood build vixen_net.main failed ($LASTEXITCODE)" }
-        & blood build vixen_tab.main -o ".tmp\vixen-tab.exe"
+        & blood build --opt 2 --lto off vixen_tab.main -o ".tmp\vixen-tab.exe"
         if ($LASTEXITCODE -ne 0) { throw "blood build vixen_tab.main failed ($LASTEXITCODE)" }
-        & blood build vixen.main -o ".tmp\vixen.exe"
+        & blood build --opt 2 --lto off vixen.main -o ".tmp\vixen.exe"
         if ($LASTEXITCODE -ne 0) { throw "blood build vixen.main failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location

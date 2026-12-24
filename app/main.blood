@@ -2962,11 +2962,411 @@ priv fn run_native_ui_window(
     0u8
 }
 
+priv enum LiveNetAction {
+    Paint { target: str, light_mode: bool }
+    Dump { fmt: str, target: str }
+    Screenshot { out_path: str, target: str }
+    Window { initial: Option<str> }
+}
+
+priv struct IpcNetWorkItem {
+    method: http.Method
+    url: str
+    headers: Vec<browser_ipc.KeyValue>
+    body: str
+    origin: str
+    binary: bool
+}
+
+priv linear enum IpcNetMsg {
+    Single {
+        item: IpcNetWorkItem
+        reply: std.sync.Sink<Result<http.ClientResponse, http.ClientError>>
+    }
+    Batch {
+        items: Vec<IpcNetWorkItem>
+        reply: std.sync.Sink<Vec<Result<http.ClientResponse, http.ClientError>>>
+    }
+}
+
+priv fn drop_ipc_net_msg(move msg: IpcNetMsg) {
+    match move msg {
+        .Single { reply, .. } => {
+            reply.close()
+            std.sync.Sink.release(move reply)
+        }
+        .Batch { reply, .. } => {
+            reply.close()
+            std.sync.Sink.release(move reply)
+        }
+    }
+}
+
+priv struct IpcBodySlot {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn http_method_wire(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn build_ipc_work_item(req: http.ClientRequest) -> IpcNetWorkItem {
+    let headers: Vec<browser_ipc.KeyValue> = []
+    let has_accept_encoding = false
+    for entry in req.headers.entries() {
+        let lower_name = web_cap.to_ascii_lower(entry.name)
+        if lower_name == "accept-encoding" {
+            has_accept_encoding = true
+        }
+        headers.push(browser_ipc.KeyValue {
+            key: entry.name.clone()
+            value: std.text.from_utf8_lossy(entry.value.view_of())
+        })
+    }
+    let body = match req.body {
+        .Empty => ""
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of())
+    }
+    let origin = match (try web_cap.Url.parse(req.url)).ok() {
+        .Some(u) => u.origin()
+        .None => ""
+    }
+    let binary = req.method == .Get && !has_accept_encoding
+    IpcNetWorkItem {
+        method: req.method
+        url: req.url.clone()
+        headers
+        body
+        origin
+        binary
+    }
+}
+
+priv fn execute_ipc_work_item(
+    mut sup: ProcessSupervisor,
+    item: IpcNetWorkItem,
+) -> Result<http.ClientResponse, http.ClientError> needs { std.sys.Process } {
+    if item.binary {
+        let resp = match try sup.fetch_bytes(item.url) {
+            .Ok(r) => r
+            .Err(e) => return .Err(http.ClientError.Request {
+                method: item.method
+                url: item.url.clone()
+                kind: .Transport { detail: e.message() }
+            })
+        }
+        match move resp {
+            .BytesResult { ok, status, content_type, body_b64, error, .. } => {
+                if !ok {
+                    return .Err(http.ClientError.Request {
+                        method: item.method
+                        url: item.url.clone()
+                        kind: .Transport { detail: if error.is_empty() { "vixen-net fetch failed" } else { error } }
+                    })
+                }
+                let raw_bytes = match try browser_ipc.decode_base64(body_b64) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(http.ClientError.Request {
+                        method: item.method
+                        url: item.url.clone()
+                        kind: .BodyRead { detail: e.message() }
+                    })
+                }
+                let resp_headers = http.ClientHeaders.new()
+                if !content_type.is_empty() {
+                    try { resp_headers.set("content-type", content_type)? } catch {
+                        err => { let _ = err }
+                    }
+                }
+                .Ok(http.ClientResponse {
+                    status
+                    url: item.url.clone()
+                    headers: resp_headers
+                    body: move raw_bytes
+                })
+            }
+            .Error { message, .. } => .Err(http.ClientError.Request {
+                method: item.method
+                url: item.url.clone()
+                kind: .Transport { detail: message }
+            })
+            other => .Err(http.ClientError.Request {
+                method: item.method
+                url: item.url.clone()
+                kind: .Transport { detail: "unexpected vixen-net reply: ${std.text.show(other)}" }
+            })
+        }
+    } else {
+        let resp = match try sup.fetch_text(
+            item.url,
+            http_method_wire(item.method),
+            item.headers,
+            item.body,
+            item.origin,
+        ) {
+            .Ok(r) => r
+            .Err(e) => return .Err(http.ClientError.Request {
+                method: item.method
+                url: item.url.clone()
+                kind: .Transport { detail: e.message() }
+            })
+        }
+        match move resp {
+            .TextResult { ok, status, final_url, content_type, body, error, .. } => {
+                if !ok {
+                    return .Err(http.ClientError.Request {
+                        method: item.method
+                        url: item.url.clone()
+                        kind: .Transport { detail: if error.is_empty() { "vixen-net fetch failed" } else { error } }
+                    })
+                }
+                let resp_headers = http.ClientHeaders.new()
+                if !content_type.is_empty() {
+                    try { resp_headers.set("content-type", content_type)? } catch {
+                        err => { let _ = err }
+                    }
+                }
+                let eff_url = if final_url.is_empty() { item.url.clone() } else { final_url }
+                .Ok(http.ClientResponse {
+                    status
+                    url: eff_url
+                    headers: resp_headers
+                    body: std.bytes.of_str(body)
+                })
+            }
+            .Error { message, .. } => .Err(http.ClientError.Request {
+                method: item.method
+                url: item.url.clone()
+                kind: .Transport { detail: message }
+            })
+            other => .Err(http.ClientError.Request {
+                method: item.method
+                url: item.url.clone()
+                kind: .Transport { detail: "unexpected vixen-net reply: ${std.text.show(other)}" }
+            })
+        }
+    }
+}
+
+priv fn run_ipc_net_bridge_worker(
+    net_bin: str,
+    rx: std.sync.Channel<IpcNetMsg>,
+) needs { std.sys.Process } {
+    let sup = ProcessSupervisor.new(net_bin, "")
+    loop {
+        let msg = try { rx.recv()? } catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match move msg {
+            .Single { item, reply } => {
+                let res = execute_ipc_work_item(mut sup, item)
+                let _ = reply.send(move res)
+                reply.close()
+                std.sync.Sink.release(move reply)
+            }
+            .Batch { items, reply } => {
+                let out: Vec<Result<http.ClientResponse, http.ClientError>> = Vec.with_capacity(items.len())
+                for it in items {
+                    out.push(execute_ipc_work_item(mut sup, it))
+                }
+                let _ = reply.send(move out)
+                reply.close()
+                std.sync.Sink.release(move reply)
+            }
+        }
+    }
+    ProcessSupervisor.shutdown(move sup)
+}
+
+/// Multi-process `http.Client` layer routing all live HTTP/HTTPS traffic to the isolated `vixen-net`
+/// worker process (lazy spawn on first network request, zero in-process TLS/sockets in `vixen`).
+priv layer IpcHttpClient(tx: std.sync.Channel<IpcNetMsg>): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let slots: std.sync.Shared<std.sync.Mutex<Vec<Option<IpcBodySlot>>>> =
+        std.sync.Shared.new_mutex<Vec<Option<IpcBodySlot>>>([])
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let reply = std.sync.Channel.unbounded<Result<http.ClientResponse, http.ClientError>>()
+        defer std.sync.Channel.release(move reply)
+        let sink = reply.sink()
+        let item = build_ipc_work_item(req)
+        match tx.send(.Single { item: move item, reply: move sink }) {
+            .Ok(_) => ()
+            .Err(send_err) => {
+                match move send_err {
+                    .Full { item } | .Closed { item } => drop_ipc_net_msg(move item)
+                }
+                fail http.ClientError.Request {
+                    method: req.method
+                    url: req.url.clone()
+                    kind: .Transport { detail: "vixen-net bridge closed" }
+                }
+            }
+        }
+        let res = try { reply.recv()? } catch {
+            std.sync.ChannelClosed {} => fail http.ClientError.Request {
+                method: req.method
+                url: req.url.clone()
+                kind: .Transport { detail: "vixen-net reply closed" }
+            }
+        }
+        let resp = match move res {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
+        let slot_idx: u32 = std.sync.Shared.with_mutex<Vec<Option<IpcBodySlot>>, u32>(
+            slots,
+            { mut list =>
+                let body_slot = IpcBodySlot { data: move resp.body, pos: 0 }
+                let idx: Option<u32> = for i in 0..list.len() {
+                    if list[i].is_none() {
+                        break .Some(i.to_u32())
+                    }
+                } else {
+                    .None
+                }
+                match idx {
+                    .Some(found) => {
+                        list[found.to_u64()] = .Some(move body_slot)
+                        found
+                    }
+                    .None => {
+                        let next_i = list.len().to_u32()
+                        list.push(.Some(move body_slot))
+                        next_i
+                    }
+                }
+            },
+        )
+        http.OpenedResponse.new(
+            resp.status,
+            move resp.headers,
+            http.BodyHandle.mint(cap, slot_idx, 0u32),
+        )
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot_u32, _)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "invalid body handle issuer" }
+            }
+        }
+        let chunk_opt: Option<http.ClientBodyChunk> = std.sync.Shared.with_mutex<Vec<Option<IpcBodySlot>>, Option<http.ClientBodyChunk>>(
+            slots,
+            { mut list =>
+                let idx = slot_u32.to_u64()
+                if idx >= list.len() { return .None }
+                let taken = std.mem.replace(mut list[idx], .None)
+                match move taken {
+                    .None => .None
+                    .Some(slot) => {
+                        let rem = if slot.pos < slot.data.len() { slot.data.len() - slot.pos } else { 0 }
+                        let take = if max_bytes == 0 || max_bytes >= rem { rem } else { max_bytes }
+                        let end = slot.pos + take
+                        let out = if take > 0 { slot.data.slice(slot.pos, end) } else { [] }
+                        let done = end >= slot.data.len()
+                        let updated = IpcBodySlot { data: move slot.data, pos: end }
+                        list[idx] = .Some(move updated)
+                        .Some(http.ClientBodyChunk { data: move out, done })
+                    }
+                }
+            },
+        )
+        match move chunk_opt {
+            .Some(c) => c
+            .None => fail http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "body slot closed" }
+            }
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot_u32, _)) = http.BodyHandle.unpack(cap, move handle) else {
+            fail http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "invalid body handle issuer" }
+            }
+        }
+        std.sync.Shared.with_mutex<Vec<Option<IpcBodySlot>>, ()>(
+            slots,
+            { mut list =>
+                let idx = slot_u32.to_u64()
+                if idx < list.len() {
+                    list[idx] = .None
+                }
+            },
+        )
+    }
+
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let items: Vec<IpcNetWorkItem> = Vec.with_capacity(reqs.len())
+        for r in reqs {
+            items.push(build_ipc_work_item(r))
+        }
+        let reply = std.sync.Channel.unbounded<Vec<Result<http.ClientResponse, http.ClientError>>>()
+        defer std.sync.Channel.release(move reply)
+        let sink = reply.sink()
+        match tx.send(.Batch { items: move items, reply: move sink }) {
+            .Ok(_) => ()
+            .Err(send_err) => {
+                match move send_err {
+                    .Full { item } | .Closed { item } => drop_ipc_net_msg(move item)
+                }
+                let errs: Vec<Result<http.ClientResponse, http.ClientError>> = Vec.with_capacity(reqs.len())
+                for r in reqs {
+                    errs.push(.Err(http.ClientError.Request {
+                        method: r.method
+                        url: r.url.clone()
+                        kind: .Transport { detail: "vixen-net bridge closed" }
+                    }))
+                }
+                return errs
+            }
+        }
+        try { reply.recv()? } catch {
+            std.sync.ChannelClosed {} => {
+                let errs: Vec<Result<http.ClientResponse, http.ClientError>> = Vec.with_capacity(reqs.len())
+                for r in reqs {
+                    errs.push(.Err(http.ClientError.Request {
+                        method: r.method
+                        url: r.url.clone()
+                        kind: .Transport { detail: "vixen-net reply closed" }
+                    }))
+                }
+                errs
+            }
+        }
+    }
+}
+
 /// Entry point: dispatches CLI modes (`--help`, `--dump`, `--conformance`, `--js`) or opens native GPU window.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if !args.is_empty() {
+        let action: LiveNetAction = if !args.is_empty() {
             let cmd = args[0]
             if cmd == "--help" || cmd == "-h" {
                 write_stdout("${usage_text()}\n")
@@ -3024,21 +3424,8 @@ pub fn main() -> u8 {
                 if run_paint_local_no_net(target, light_mode) is .Some(rc) {
                     return rc
                 }
-                return provide {
-                    std.tasks.PoolTasks,
-                    http.DnsLookup,
-                    http.Client.Reactor(
-                        http.ClientReactorConfig.default()
-                            .with_allow_http(true)
-                            .with_allow_private_ips(true),
-                    ),
-                    LiveNet,
-                    LiveAssetNet,
-                } {
-                    run_paint_cli(target, light_mode)
-                }
-            }
-            if cmd == "--dump" {
+                .Paint { target, light_mode }
+            } else if cmd == "--dump" {
                 let (fmt, target) = if args.len() == 2 {
                     ("text", args[1].clone())
                 } else if args.len() >= 3 {
@@ -3050,65 +3437,57 @@ pub fn main() -> u8 {
                 if run_dump_local_no_net(fmt, target) is .Some(rc) {
                     return rc
                 }
-                return provide {
-                    std.tasks.PoolTasks,
-                    http.DnsLookup,
-                    http.Client.Reactor(
-                        http.ClientReactorConfig.default()
-                            .with_allow_http(true)
-                            .with_allow_private_ips(true),
-                    ),
-                    LiveNet,
-                    LiveAssetNet,
-                } {
-                    run_dump(fmt, target)
-                }
-            }
-            if cmd == "--screenshot" {
+                .Dump { fmt, target }
+            } else if cmd == "--screenshot" {
                 if args.len() < 2 {
                     std.sys.Stdio.eprintln("vixen: --screenshot requires <out.png> [target]")
                     return 2u8
                 }
-                let target = if args.len() >= 3 { args[2] } else { "vixen://welcome" }
+                let target = if args.len() >= 3 { args[2].clone() } else { "vixen://welcome" }
                 if run_screenshot_local_fast(args[1], target) is .Some(rc) {
                     return rc
                 }
-                return provide {
-                    std.tasks.PoolTasks,
-                    http.DnsLookup,
-                    http.Client.Reactor(
-                        http.ClientReactorConfig.default()
-                            .with_allow_http(true)
-                            .with_allow_private_ips(true),
-                    ),
+                .Screenshot { out_path: args[1].clone(), target }
+            } else {
+                .Window { initial: .Some(args[0].clone()) }
+            }
+        } else {
+            .Window { initial: .None }
+        }
+
+        let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+        let net_ch = std.sync.Channel.unbounded<IpcNetMsg>()
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let net_worker = fork {
+                    run_ipc_net_bridge_worker(net_bin, net_ch)
+                }
+                let rc = provide {
+                    IpcHttpClient(net_ch),
                     LiveNet,
                     LiveAssetNet,
                 } {
-                    run_screenshot_cli(args[1], target)
+                    match move action {
+                        .Paint { target, light_mode } => run_paint_cli(target, light_mode)
+                        .Dump { fmt, target } => run_dump(fmt, target)
+                        .Screenshot { out_path, target } => run_screenshot_cli(out_path, target)
+                        .Window { initial } => {
+                            if std.os.linux() {
+                                provide { wayland_shm.WaylandShm } {
+                                    run_gpu_window(initial)
+                                }
+                            } else {
+                                provide { ui.WindowHost } {
+                                    run_native_ui_window(initial)
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        }
-
-        let initial: Option<str> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
-        provide {
-            std.tasks.PoolTasks,
-            http.DnsLookup,
-            http.Client.Reactor(
-                http.ClientReactorConfig.default()
-                    .with_allow_http(true)
-                    .with_allow_private_ips(true),
-            ),
-            LiveNet,
-            LiveAssetNet,
-        } {
-            if std.os.linux() {
-                provide { wayland_shm.WaylandShm } {
-                    run_gpu_window(initial)
-                }
-            } else {
-                provide { ui.WindowHost } {
-                    run_native_ui_window(initial)
-                }
+                net_ch.close()
+                net_worker.join()
+                std.sync.Channel.close_drain(move net_ch, drop_ipc_net_msg)
+                rc
             }
         }
     }
