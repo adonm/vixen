@@ -26,15 +26,17 @@ New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 if (-not $SkipBuild) {
-    Write-Host "==> Building Vixen Windows x86_64 binaries..."
+    Write-Host "==> Building Vixen Windows x86_64 binaries natively with Blood..."
     Push-Location $RootDir
     try {
-        & blood build vixen.main -o ".tmp\vixen.exe"
-        if ($LASTEXITCODE -ne 0) { throw "blood build vixen.main failed ($LASTEXITCODE)" }
+        & blood --version
+        if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
         & blood build vixen_net.main -o ".tmp\vixen-net.exe"
         if ($LASTEXITCODE -ne 0) { throw "blood build vixen_net.main failed ($LASTEXITCODE)" }
         & blood build vixen_tab.main -o ".tmp\vixen-tab.exe"
         if ($LASTEXITCODE -ne 0) { throw "blood build vixen_tab.main failed ($LASTEXITCODE)" }
+        & blood build vixen.main -o ".tmp\vixen.exe"
+        if ($LASTEXITCODE -ne 0) { throw "blood build vixen.main failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
@@ -44,6 +46,16 @@ foreach ($bin in @("vixen.exe", "vixen-net.exe", "vixen-tab.exe")) {
     $p = Join-Path $TmpDir $bin
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
         throw "Missing built executable: $p"
+    }
+    $raw = [System.IO.File]::ReadAllBytes($p)
+    if ($raw.Length -lt 64 -or $raw[0] -ne 0x4D -or $raw[1] -ne 0x5A) {
+        throw "Invalid PE header in $p"
+    }
+    $peOff = [System.BitConverter]::ToInt32($raw, 0x3C)
+    $machine = [System.BitConverter]::ToUInt16($raw, $peOff + 4)
+    $magic = [System.BitConverter]::ToUInt16($raw, $peOff + 24)
+    if ($machine -ne 0x8664 -or $magic -ne 0x020B) {
+        throw "Expected PE32+ x64 image for $p (machine=0x$($machine.ToString('X4')), magic=0x$($magic.ToString('X4')))"
     }
 }
 

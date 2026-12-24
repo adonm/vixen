@@ -11,9 +11,29 @@ pub struct IpcPipeState {
     pub base_url: Option<vixen.cap.Url> = .None
 }
 
-priv enum ScriptEntry {
-    Inline(str)
-    External(str)
+@derive(Copy, Eq)
+priv enum ScriptPhase {
+    Immediate
+    Async
+    Defer
+}
+
+priv struct PlannedScript {
+    node_id: html.NodeId
+    src: Option<str> = .None
+    inline_code: str = ""
+    is_module: bool = false
+    phase: ScriptPhase = .Immediate
+}
+
+priv struct SrcsetCand {
+    url: str
+    width: Option<u32> = .None
+    density: f32 = 1.0
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8
 }
 
 priv fn dom_preorder_ids(dom: html.Arena) -> Vec<html.NodeId> {
@@ -36,6 +56,26 @@ priv fn dom_preorder_ids(dom: html.Arena) -> Vec<html.NodeId> {
     out
 }
 
+priv fn effective_base_url(doc_url: vixen.cap.Url, dom: html.Arena) -> vixen.cap.Url {
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if vixen.cap.eq_ignore_ascii_case(el.tag, "base") {
+                if el.attr("href") is .Some(raw_href) {
+                    let trimmed = raw_href.trim()
+                    if !trimmed.is_empty() {
+                        if (try doc_url.resolve(trimmed)).ok() is .Some(resolved) {
+                            return resolved
+                        }
+                    }
+                    return doc_url.clone()
+                }
+            }
+        }
+    }
+    doc_url.clone()
+}
+
 priv fn is_executable_script_type(raw_type: str) -> bool {
     let base = match (try raw_type.find(";")).ok() {
         .Some(semi) => {
@@ -53,29 +93,367 @@ priv fn is_executable_script_type(raw_type: str) -> bool {
         || vixen.cap.eq_ignore_ascii_case(base, "module")
 }
 
-priv fn collect_script_entries(dom: html.Arena) -> Vec<ScriptEntry> {
-    let out: Vec<ScriptEntry> = []
+priv fn plan_document_scripts(dom: html.Arena) -> Vec<PlannedScript> {
+    let immediate: Vec<PlannedScript> = []
+    let async_list: Vec<PlannedScript> = []
+    let defer_list: Vec<PlannedScript> = []
     let order = dom_preorder_ids(dom)
     for id in order {
         if dom.nodes[id.index()].kind is .Element(el) {
-            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
-                let ty = el.attr("type") ?? ""
-                if !is_executable_script_type(ty) { continue }
-                if el.attr("src") is .Some(raw_src) {
-                    let trimmed = raw_src.trim()
-                    if !trimmed.is_empty() {
-                        out.push(.External(move trimmed))
-                    }
+            if !vixen.cap.eq_ignore_ascii_case(el.tag, "script") { continue }
+            if el.attr("nomodule").is_some() { continue }
+            let raw_type = el.attr("type") ?? ""
+            if !is_executable_script_type(raw_type) { continue }
+            let base_type = match (try raw_type.find(";")).ok() {
+                .Some(semi) => {
+                    let v: view str = raw_type[0..semi]
+                    v.to_owned().trim()
+                }
+                .None => raw_type.trim()
+            }
+            let is_module = vixen.cap.eq_ignore_ascii_case(base_type, "module")
+            let has_async = el.attr("async").is_some()
+            let has_defer = el.attr("defer").is_some()
+            if el.attr("src") is .Some(raw_src) {
+                let trimmed = raw_src.trim()
+                if trimmed.is_empty() { continue }
+                let phase = if is_module {
+                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+                } else if has_async {
+                    ScriptPhase.Async
+                } else if has_defer {
+                    ScriptPhase.Defer
                 } else {
-                    let body = dom.text_content(id)
-                    if !body.trim().is_empty() {
-                        out.push(.Inline(move body))
+                    ScriptPhase.Immediate
+                }
+                let item = PlannedScript {
+                    node_id: id
+                    src: .Some(move trimmed)
+                    inline_code: ""
+                    is_module
+                    phase
+                }
+                match phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            } else {
+                let body = dom.text_content(id)
+                if body.trim().is_empty() { continue }
+                let phase = if is_module {
+                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+                } else {
+                    ScriptPhase.Immediate
+                }
+                let item = PlannedScript {
+                    node_id: id
+                    src: .None
+                    inline_code: move body
+                    is_module
+                    phase
+                }
+                match phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            }
+        }
+    }
+    let out: Vec<PlannedScript> = Vec.with_capacity(
+        immediate.len() + async_list.len() + defer_list.len(),
+    )
+    for s in move immediate { out.push(move s) }
+    for s in move async_list { out.push(move s) }
+    for s in move defer_list { out.push(move s) }
+    out
+}
+
+priv fn set_current_script_in_vm(
+    mut vm: vixen.js.Vm,
+    mut dom: html.Arena,
+    node_opt: Option<html.NodeId>,
+    mut js_errors: Vec<str>,
+) needs { vixen.js.Fetch } {
+    let stmt = match node_opt {
+        .Some(nid) => {
+            let scripts = dom.get_elements_by_tag_name(html.ROOT_NODE, "script")
+            let found: Option<u64> = .None
+            for i in 0..scripts.len() {
+                if scripts[i] == nid {
+                    found = .Some(i)
+                    break
+                }
+            }
+            match found {
+                .Some(idx) => "document.currentScript = document.getElementsByTagName(\"script\")[$idx] || null;"
+                .None => "document.currentScript = null;"
+            }
+        }
+        .None => "document.currentScript = null;"
+    }
+    try {
+        let _ = vm.eval_with_fetch(stmt, mut dom)?
+    } catch {
+        e => js_errors.push(e.message())
+    }
+}
+
+priv fn is_supported_picture_mime(raw_type: str) -> bool {
+    let base = match (try raw_type.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = raw_type[0..semi]
+            v.to_owned().trim()
+        }
+        .None => raw_type.trim()
+    }
+    if base.is_empty() { return true }
+    vixen.cap.eq_ignore_ascii_case(base, "image/png")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/jpeg")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/jpg")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/gif")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/webp")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/bmp")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/svg+xml")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/x-icon")
+        || vixen.cap.eq_ignore_ascii_case(base, "image/vnd.microsoft.icon")
+}
+
+priv fn parse_srcset_tab(raw: str) -> Vec<SrcsetCand> {
+    let out: Vec<SrcsetCand> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_ws_byte(raw.byte(i)) || raw.byte(i) == ',') { i += 1 }
+        if i >= n { break }
+        let ustart = i
+        while i < n && !is_ws_byte(raw.byte(i)) { i += 1 }
+        let uend = i
+        let had_comma = false
+        while uend > ustart && raw.byte(uend - 1) == ',' {
+            uend -= 1
+            had_comma = true
+        }
+        let uv: view str = raw[ustart..uend]
+        let url = uv.to_owned()
+        let desc = ""
+        if !had_comma {
+            while i < n && is_ws_byte(raw.byte(i)) { i += 1 }
+            let dstart = i
+            let depth: u32 = 0u32
+            while i < n {
+                let b = raw.byte(i)
+                if b == '(' { depth += 1u32 }
+                else if b == ')' && depth > 0u32 { depth -= 1u32 }
+                else if b == ',' && depth == 0u32 { break }
+                i += 1
+            }
+            let dv: view str = raw[dstart..i]
+            desc = dv.to_owned().trim()
+            if i < n && raw.byte(i) == ',' { i += 1 }
+        }
+        if url.is_empty() { continue }
+        if desc.is_empty() {
+            out.push(SrcsetCand { url, width: .None, density: 1.0 })
+            continue
+        }
+        let tok = match (try desc.find(" ")).ok() {
+            .Some(sp) => {
+                let fv: view str = desc[0..sp]
+                fv.to_owned().trim()
+            }
+            .None => desc.clone()
+        }
+        if tok.len() >= 2 {
+            let last_b = tok.byte(tok.len() - 1)
+            let nv: view str = tok[0..(tok.len() - 1)]
+            let ns = nv.to_owned()
+            if last_b == 'w' || last_b == 'W' {
+                if (try std.num.parse_u64(ns)).ok() is .Some(w) {
+                    if w > 0 && w <= 65535 {
+                        out.push(SrcsetCand { url, width: .Some(w.to_u32()), density: 1.0 })
+                    }
+                }
+            } else if last_b == 'x' || last_b == 'X' {
+                if (try std.num.parse_f64(ns)).ok() is .Some(d) {
+                    if std.f64.is_finite(d) && d > 0.0 {
+                        out.push(SrcsetCand { url, width: .None, density: d.to_f32() })
                     }
                 }
             }
         }
     }
     out
+}
+
+priv fn parse_sizes_len_tab(tok: str, media: css.MediaContext) -> Option<f32> {
+    let s = vixen.cap.to_ascii_lower(tok.trim())
+    if s.ends_with("px") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some(v.to_f32()) }
+    } else if s.ends_with("vw") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some((v.to_f32() / 100.0) * media.viewport_width) }
+    } else if s.ends_with("rem") && s.len() > 3 {
+        let nv: view str = s[0..(s.len() - 3)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some(v.to_f32() * 16.0) }
+    } else if s.ends_with("em") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some(v.to_f32() * 16.0) }
+    }
+    .None
+}
+
+priv fn eval_sizes_tab(sizes: str, media: css.MediaContext) -> f32 {
+    let trimmed = sizes.trim()
+    if trimmed.is_empty() { return media.viewport_width }
+    for raw_item in trimmed.split(",") {
+        let item = raw_item.trim()
+        if item.is_empty() { continue }
+        let last_ws: Option<u64> = .None
+        for i in 0..item.len() {
+            if is_ws_byte(item.byte(i)) { last_ws = .Some(i) }
+        }
+        match last_ws {
+            .Some(sp) => {
+                let cv: view str = item[0..sp]
+                let cond = cv.to_owned().trim()
+                let lv: view str = item[(sp + 1)..]
+                if parse_sizes_len_tab(lv.to_owned().trim(), media) is .Some(px) {
+                    if cond.is_empty() || css.eval_media_query(cond, media) { return px }
+                }
+            }
+            .None => {
+                if parse_sizes_len_tab(item, media) is .Some(px) { return px }
+            }
+        }
+    }
+    media.viewport_width
+}
+
+priv fn select_srcset_tab(srcset: str, sizes: str, media: css.MediaContext) -> Option<str> {
+    let cands = parse_srcset_tab(srcset)
+    if cands.is_empty() { return .None }
+    let has_w = for c in cands {
+        if c.width.is_some() { break true }
+    } else {
+        false
+    }
+    if has_w {
+        let target = eval_sizes_tab(sizes, media)
+        let best_idx: Option<u64> = .None
+        let best_w: u32 = 4_294_967_295u32
+        let max_idx: Option<u64> = .None
+        let max_w: u32 = 0u32
+        for i in 0..cands.len() {
+            if cands[i].width is .Some(w) {
+                if w.to_f32() >= target && w < best_w {
+                    best_w = w
+                    best_idx = .Some(i)
+                }
+                if w > max_w {
+                    max_w = w
+                    max_idx = .Some(i)
+                }
+            }
+        }
+        if best_idx is .Some(i) { return .Some(cands[i].url.clone()) }
+        if max_idx is .Some(i) { return .Some(cands[i].url.clone()) }
+        return .Some(cands[0].url.clone())
+    }
+    let best_idx: Option<u64> = .None
+    let best_d: f32 = 1_000_000.0
+    let max_idx: u64 = 0
+    let max_d: f32 = -1.0
+    for i in 0..cands.len() {
+        let d = cands[i].density
+        if d >= 1.0 && d < best_d {
+            best_d = d
+            best_idx = .Some(i)
+        }
+        if d > max_d {
+            max_d = d
+            max_idx = i
+        }
+    }
+    if best_idx is .Some(i) { return .Some(cands[i].url.clone()) }
+    .Some(cands[max_idx].url.clone())
+}
+
+priv fn resolve_responsive_images_tab(mut dom: html.Arena, media: css.MediaContext) {
+    let handled: Set<u32> = Set.new()
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        let is_pic = match dom.nodes[id.index()].kind {
+            .Element(el) => vixen.cap.eq_ignore_ascii_case(el.tag, "picture")
+            _ => false
+        }
+        if !is_pic { continue }
+        let kids = dom.children_ids(id)
+        let img_opt: Option<html.NodeId> = .None
+        for k in kids {
+            if dom.nodes[k.index()].kind is .Element(el) {
+                if vixen.cap.eq_ignore_ascii_case(el.tag, "img") {
+                    img_opt = .Some(k)
+                    break
+                }
+            }
+        }
+        let .Some(img_id) = img_opt else { continue }
+        let _ = handled.insert(img_id.raw)
+        let img_sizes = (dom.get_element_attr(img_id, "sizes") ?? "").trim()
+        let picked: Option<str> = .None
+        for k in kids {
+            if k == img_id { break }
+            if dom.nodes[k.index()].kind is .Element(el) {
+                if !vixen.cap.eq_ignore_ascii_case(el.tag, "source") { continue }
+                if !is_supported_picture_mime((el.attr("type") ?? "").trim()) { continue }
+                let mq = (el.attr("media") ?? "").trim()
+                if !mq.is_empty() && !css.eval_media_query(mq, media) { continue }
+                let ss = (el.attr("srcset") ?? "").trim()
+                if ss.is_empty() { continue }
+                let src_sizes = (el.attr("sizes") ?? "").trim()
+                let cand = if !src_sizes.is_empty() {
+                    select_srcset_tab(ss, src_sizes, media)
+                } else {
+                    select_srcset_tab(ss, img_sizes, media)
+                }
+                if cand is .Some(chosen) {
+                    picked = .Some(move chosen)
+                    break
+                }
+            }
+        }
+        if picked is .Some(chosen) {
+            dom.set_element_attr(img_id, "src", chosen)
+            continue
+        }
+        let img_ss = (dom.get_element_attr(img_id, "srcset") ?? "").trim()
+        if !img_ss.is_empty() {
+            if select_srcset_tab(img_ss, img_sizes, media) is .Some(chosen) {
+                dom.set_element_attr(img_id, "src", chosen)
+            }
+        }
+    }
+    for id in order {
+        if handled.contains(id.raw) { continue }
+        let is_img = match dom.nodes[id.index()].kind {
+            .Element(el) => vixen.cap.eq_ignore_ascii_case(el.tag, "img")
+            _ => false
+        }
+        if !is_img { continue }
+        let img_ss = (dom.get_element_attr(id, "srcset") ?? "").trim()
+        if img_ss.is_empty() { continue }
+        let img_sizes = (dom.get_element_attr(id, "sizes") ?? "").trim()
+        if select_srcset_tab(img_ss, img_sizes, media) is .Some(chosen) {
+            dom.set_element_attr(id, "src", chosen)
+        }
+    }
 }
 
 priv fn convert_canvas_cmds(
@@ -387,10 +765,11 @@ priv fn build_frame_update(
         palette,
         media,
     )
+    let eff_base = effective_base_url(active_url, session.dom)
     let doc = layout.build_display_doc_with_metrics(
         session.dom,
         styles,
-        active_url.to_std_url(),
+        eff_base.to_std_url(),
         session.viewport_width,
         session.font_metrics,
     )
@@ -512,26 +891,12 @@ pub fn handle_tab_req_session(
             }
 
             let dom = html.parse_html(markup)
+            let base_url = effective_base_url(parsed_url, dom)
             let ext_script_map: Map<str, str> = Map.new()
             for kv in external_scripts {
                 ext_script_map.insert(kv.key.clone(), kv.value.clone())
             }
-            let entries = collect_script_entries(dom)
-            let scripts_to_run: Vec<str> = []
-            for entry in entries {
-                match entry {
-                    .Inline(code) => scripts_to_run.push(code.clone())
-                    .External(raw_src) => {
-                        if ext_script_map.lookup(raw_src) is .Some(code) {
-                            scripts_to_run.push(move code)
-                        } else if (try parsed_url.resolve(raw_src)).ok() is .Some(resolved) {
-                            if ext_script_map.lookup(resolved.to_string()) is .Some(code) {
-                                scripts_to_run.push(move code)
-                            }
-                        }
-                    }
-                }
-            }
+            let plan = plan_document_scripts(dom)
 
             let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 {
                 viewport_width.to_f32()
@@ -557,10 +922,66 @@ pub fn handle_tab_req_session(
                         vm.storage.insert(kv.key.clone(), kv.value.clone())
                     }
                 }
-                for src in scripts_to_run {
-                    let res = try vm.eval_with_fetch(src, mut dom)
-                    if move res is .Err(e) {
-                        js_errors.push(e.message())
+                for kv in external_scripts {
+                    vm.register_module(kv.key, kv.value)
+                    if (try base_url.resolve(kv.key)).ok() is .Some(resolved) {
+                        let abs = resolved.to_string()
+                        if abs != kv.key {
+                            vm.register_module(abs, kv.value)
+                        }
+                    }
+                }
+                let mod_idx: u64 = 0
+                for item in plan {
+                    let code_opt: Option<str> = match item.src {
+                        .Some(raw_src) => {
+                            if ext_script_map.lookup(raw_src) is .Some(code) {
+                                .Some(move code)
+                            } else if (try base_url.resolve(raw_src)).ok() is .Some(resolved) {
+                                if ext_script_map.lookup(resolved.to_string()) is .Some(code) {
+                                    .Some(move code)
+                                } else {
+                                    ext_script_map.lookup(resolved.without_fragment())
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .Some(item.inline_code.clone())
+                    }
+                    let .Some(code) = move code_opt else { continue }
+                    if code.trim().is_empty() { continue }
+                    if item.is_module {
+                        if code.contains("currentScript") {
+                            set_current_script_in_vm(mut vm, mut dom, .None, mut js_errors)
+                        }
+                        let spec = match item.src {
+                            .Some(raw_src) => match (try base_url.resolve(raw_src)).ok() {
+                                .Some(resolved) => resolved.to_string()
+                                .None => raw_src.clone()
+                            }
+                            .None => {
+                                let s = "<inline-module-$mod_idx>"
+                                mod_idx += 1
+                                s
+                            }
+                        }
+                        let res = try vm.eval_module(spec, code, mut dom)
+                        if move res is .Err(e) {
+                            js_errors.push(e.message())
+                        }
+                    } else {
+                        let needs_cs = code.contains("currentScript")
+                        if needs_cs {
+                            set_current_script_in_vm(mut vm, mut dom, .Some(item.node_id), mut js_errors)
+                        }
+                        let res = try vm.eval_with_fetch(code, mut dom)
+                        if move res is .Err(e) {
+                            js_errors.push(e.message())
+                        }
+                        if needs_cs {
+                            set_current_script_in_vm(mut vm, mut dom, .None, mut js_errors)
+                        }
                     }
                 }
                 let gc_stats = vm.collect_garbage()
@@ -581,11 +1002,13 @@ pub fn handle_tab_req_session(
             }
 
             let media = css.MediaContext { viewport_width: vp_width, dark_mode }
+            let final_base = effective_base_url(parsed_url, dom)
+            resolve_responsive_images_tab(mut dom, media)
             let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
             let doc = layout.build_display_doc_with_metrics(
                 dom,
                 styles,
-                parsed_url.to_std_url(),
+                final_base.to_std_url(),
                 vp_width,
                 metrics_spec,
             )

@@ -1,6 +1,6 @@
 namespace vixen.storage
 
-/// An RFC 6265 HTTP cookie value.
+/// An RFC 6265 / RFC 6265bis HTTP cookie value.
 @derive(Eq, Show)
 pub struct Cookie {
     pub name: str
@@ -11,6 +11,7 @@ pub struct Cookie {
     pub secure: bool = false
     pub http_only: bool = false
     pub same_site: str = "Lax"
+    pub host_only: bool = false
 }
 
 /// In-memory RFC 6265 cookie jar.
@@ -168,6 +169,52 @@ priv fn domain_matches(request_host: str, cookie_domain: str) -> bool {
     request_host.byte(request_host.len() - cookie_domain.len() - 1) == '.'
 }
 
+priv fn cookie_matches_host(request_host: str, c: Cookie) -> bool {
+    if c.host_only {
+        request_host == c.domain
+    } else {
+        domain_matches(request_host, c.domain)
+    }
+}
+
+/// Compute the registrable site (eTLD+1) for schemeful SameSite comparisons.
+pub fn registrable_site(host: str) -> str {
+    let h = vixen.cap.to_ascii_lower(host.trim())
+    if h.is_empty() || is_ip_literal(h) || h == "localhost" {
+        return h
+    }
+    let labels = h.split(".")
+    if labels.len() <= 2 {
+        return h
+    }
+    let last2 = "${labels[labels.len() - 2]}.${labels[labels.len() - 1]}"
+    if is_public_suffix(last2) {
+        if labels.len() >= 3 {
+            let last3 = "${labels[labels.len() - 3]}.$last2"
+            if is_public_suffix(last3) && labels.len() >= 4 {
+                return "${labels[labels.len() - 4]}.$last3"
+            }
+            return last3
+        }
+        return h
+    }
+    last2
+}
+
+/// Return whether two URLs are schemefully same-site per RFC 6265bis.
+pub fn is_same_site_url(a: vixen.cap.Url, b: vixen.cap.Url) -> bool {
+    if !vixen.cap.eq_ignore_ascii_case(a.scheme, b.scheme) {
+        return false
+    }
+    let ha = vixen.cap.to_ascii_lower(a.host.trim())
+    let hb = vixen.cap.to_ascii_lower(b.host.trim())
+    if ha.is_empty() || hb.is_empty() { return false }
+    if is_ip_literal(ha) || is_ip_literal(hb) || ha == "localhost" || hb == "localhost" {
+        return ha == hb
+    }
+    registrable_site(ha) == registrable_site(hb)
+}
+
 /// RFC 6265 section 5.1.4 default cookie path from a request URI path.
 priv fn default_cookie_path(request_path: str) -> str {
     if request_path.is_empty() || !request_path.starts_with("/") {
@@ -237,7 +284,7 @@ priv fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-/// Parse an IMF-fixdate / RFC 1123 or RFC 850 cookie `Expires` date into UTC epoch milliseconds.
+/// Parse an IMF-fixdate / RFC 1123, RFC 850, or ANSI C `asctime()` cookie `Expires` date into UTC epoch ms.
 priv fn parse_http_date_ms(raw: str) -> Option<u64> {
     let s = raw.trim()
     if s.is_empty() { return .None }
@@ -256,11 +303,23 @@ priv fn parse_http_date_ms(raw: str) -> Option<u64> {
     }
     if parts.len() < 4 { return .None }
 
-    let day_u = (try { std.num.parse_u64(parts[0])? } catch {
+    // Detect ANSI C asctime() format: "Sun Nov  6 08:49:37 1994" (day-name month day time year)
+    let day_str = parts[0]
+    let mon_str = parts[1]
+    let year_str = parts[2]
+    let time_str = parts[3]
+    if parts.len() >= 5 && !is_ascii_digit(parts[0].byte(0)) && month_number(parts[1]).is_some() && parts[3].contains(":") {
+        mon_str = parts[1]
+        day_str = parts[2]
+        time_str = parts[3]
+        year_str = parts[4]
+    }
+
+    let day_u = (try { std.num.parse_u64(day_str)? } catch {
         std.Malformed { .. } | std.Overflow { .. } => return .None
     })
-    let .Some(month) = month_number(parts[1]) else { return .None }
-    let year_u = (try { std.num.parse_u64(parts[2])? } catch {
+    let .Some(month) = month_number(mon_str) else { return .None }
+    let year_u = (try { std.num.parse_u64(year_str)? } catch {
         std.Malformed { .. } | std.Overflow { .. } => return .None
     })
     let year: i64 = if year_u < 70 {
@@ -275,7 +334,7 @@ priv fn parse_http_date_ms(raw: str) -> Option<u64> {
         return .None
     }
 
-    let time_parts = parts[3].split(":")
+    let time_parts = time_str.split(":")
     if time_parts.len() != 3 { return .None }
     let hour = (try { std.num.parse_u64(time_parts[0])? } catch {
         std.Malformed { .. } | std.Overflow { .. } => return .None
@@ -341,6 +400,7 @@ pub fn parse_set_cookie(header: str, request_url: vixen.cap.Url, now_ms: u64) ->
     }
 
     let domain = req_host.clone()
+    let has_domain_attr = false
     let path = default_cookie_path(request_url.path)
     let expires_ms: Option<u64> = .None
     let has_max_age = false
@@ -375,6 +435,7 @@ pub fn parse_set_cookie(header: str, request_url: vixen.cap.Url, now_ms: u64) ->
                 return .None
             }
             domain = move cand
+            has_domain_attr = true
         } else if vixen.cap.eq_ignore_ascii_case(attr_name, "path") {
             if !attr_val.is_empty() && attr_val.starts_with("/") && !has_ctl(attr_val) {
                 path = move attr_val
@@ -409,7 +470,28 @@ pub fn parse_set_cookie(header: str, request_url: vixen.cap.Url, now_ms: u64) ->
         }
     }
 
-    .Some(Cookie { name, value, domain, path, expires_ms, secure, http_only, same_site })
+    let is_https = vixen.cap.eq_ignore_ascii_case(request_url.scheme, "https")
+    // RFC 6265bis: Secure cookies require a trustworthy (HTTPS) origin; SameSite=None requires Secure.
+    if secure && !is_https {
+        return .None
+    }
+    if same_site == "None" && !secure {
+        return .None
+    }
+    // RFC 6265bis §4.1.3 cookie name prefixes (__Secure- and __Host-).
+    if name.starts_with("__Secure-") {
+        if !secure || !is_https {
+            return .None
+        }
+    }
+    if name.starts_with("__Host-") {
+        if !secure || !is_https || has_domain_attr || path != "/" {
+            return .None
+        }
+    }
+
+    let host_only = !has_domain_attr
+    .Some(Cookie { name, value, domain, path, expires_ms, secure, http_only, same_site, host_only })
 }
 
 /// Insert or replace a cookie matching `(name, domain, path)`, or delete it if already expired.
@@ -440,20 +522,42 @@ pub fn CookieJar.store_header(
     jar.set(move cookie, now_ms)
 }
 
-/// Build the RFC 6265 `Cookie` request header (`"a=1; b=2"`) for `url` at `now_ms`.
-pub fn CookieJar.cookie_header_for(jar: CookieJar, url: vixen.cap.Url, now_ms: u64) -> Option<str> {
+/// Build the RFC 6265 / 6265bis `Cookie` request header enforcing `SameSite`, `Secure`,
+/// host-only vs `Domain` suffix matching, `Path` prefix matching, and expiration.
+pub fn CookieJar.cookie_header_for_context(
+    jar: CookieJar,
+    url: vixen.cap.Url,
+    site_for_cookies: Option<vixen.cap.Url>,
+    is_top_level_safe_nav: bool,
+    now_ms: u64,
+) -> Option<str> {
     let req_host = vixen.cap.to_ascii_lower(url.host.trim())
     if req_host.is_empty() { return .None }
     let req_path = if url.path.is_empty() { "/" } else { url.path.clone() }
-    let is_https = url.scheme == "https"
+    let is_https = vixen.cap.eq_ignore_ascii_case(url.scheme, "https")
+    let is_same_site = match site_for_cookies {
+        .None => true
+        .Some(sfc) => is_same_site_url(url, sfc)
+    }
 
     let matched: Vec<u64> = []
     for i in 0..jar.cookies.len() {
         let c = jar.cookies[i]
         if is_cookie_expired(c, now_ms) { continue }
         if c.secure && !is_https { continue }
-        if !domain_matches(req_host, c.domain) { continue }
+        if !cookie_matches_host(req_host, c) { continue }
         if !path_matches(req_path, c.path) { continue }
+        if !is_same_site {
+            if vixen.cap.eq_ignore_ascii_case(c.same_site, "strict") {
+                continue
+            }
+            if vixen.cap.eq_ignore_ascii_case(c.same_site, "lax") && !is_top_level_safe_nav {
+                continue
+            }
+            if vixen.cap.eq_ignore_ascii_case(c.same_site, "none") && !c.secure {
+                continue
+            }
+        }
         matched.push(i)
     }
     if matched.is_empty() { return .None }
@@ -481,6 +585,11 @@ pub fn CookieJar.cookie_header_for(jar: CookieJar, url: vixen.cap.Url, now_ms: u
         out.push_str(c.value)
     }
     .Some(out.to_str() ?? "")
+}
+
+/// Build the RFC 6265 `Cookie` request header (`"a=1; b=2"`) for same-site requests to `url` at `now_ms`.
+pub fn CookieJar.cookie_header_for(jar: CookieJar, url: vixen.cap.Url, now_ms: u64) -> Option<str> {
+    jar.cookie_header_for_context(url, .None, true, now_ms)
 }
 
 /// Remove all cookies expired at or before `now_ms`, returning the number evicted.

@@ -18,13 +18,79 @@ pub const MAX_DECODED_BYTES: u64 = 16 * 1024 * 1024
 /// Default bounded LRU cache capacity for plain GET text responses.
 pub const DEFAULT_CACHE_ENTRIES: u64 = 128
 
-/// Cached plain-GET HTTP text response stored in `NetService`'s LRU cache.
+/// Parsed `Cache-Control` response directives (RFC 9111).
+@derive(Copy, Eq, Show)
+pub struct CacheControlDirectives {
+    pub no_store: bool = false
+    pub no_cache: bool = false
+    pub is_private: bool = false
+    pub must_revalidate: bool = false
+    pub max_age_secs: Option<u64> = .None
+}
+
+/// Parse an HTTP `Cache-Control` header value into structured directives.
+pub fn parse_cache_control(header: str) -> CacheControlDirectives {
+    let out = CacheControlDirectives {}
+    for raw_part in header.split(",") {
+        let part = raw_part.trim()
+        if part.is_empty() { continue }
+        let eq_opt = (try part.find("=")).ok()
+        match eq_opt {
+            .Some(eq) => {
+                let k_v: view str = part[0..eq]
+                let key = vixen.cap.to_ascii_lower(k_v.to_owned().trim())
+                let v_v: view str = part[eq + 1..]
+                let val_raw = v_v.to_owned().trim()
+                let val = if val_raw.len() >= 2
+                    && val_raw.starts_with("\"")
+                    && val_raw.ends_with("\"")
+                {
+                    let inner: view str = val_raw[1..(val_raw.len() - 1)]
+                    inner.to_owned().trim()
+                } else {
+                    move val_raw
+                }
+                if key == "max-age" {
+                    if (try std.num.parse_u64(val)).ok() is .Some(secs) {
+                        out.max_age_secs = .Some(secs)
+                    } else {
+                        out.max_age_secs = .Some(0)
+                    }
+                } else if key == "no-cache" {
+                    out.no_cache = true
+                } else if key == "private" {
+                    out.is_private = true
+                }
+            }
+            .None => {
+                let key = vixen.cap.to_ascii_lower(part)
+                if key == "no-store" {
+                    out.no_store = true
+                } else if key == "no-cache" {
+                    out.no_cache = true
+                } else if key == "private" {
+                    out.is_private = true
+                } else if key == "must-revalidate" {
+                    out.must_revalidate = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Cached plain-GET HTTP text response stored in `NetService`'s LRU cache with RFC 9111 validators.
 @derive(Eq, Show)
 pub struct CachedResponse {
     pub status: u16
     pub final_url: str
     pub content_type: str
     pub body: str
+    pub etag: str = ""
+    pub last_modified: str = ""
+    pub stored_at_ms: u64 = 0
+    pub max_age_secs: Option<u64> = .None
+    pub must_revalidate: bool = false
 }
 
 /// Isolated network service state owning the RFC 6265 cookie jar, optional SQLite DB path,
@@ -184,6 +250,21 @@ priv fn filter_headers_drop_sensitive(headers: Vec<vixen.ipc.KeyValue>) -> Vec<v
     let out: Vec<vixen.ipc.KeyValue> = Vec.with_capacity(headers.len())
     for kv in headers {
         if !is_sensitive_header(kv.key) {
+            out.push(kv.clone())
+        }
+    }
+    out
+}
+
+priv fn is_conditional_header(name: str) -> bool {
+    vixen.cap.eq_ignore_ascii_case(name, "if-none-match")
+        || vixen.cap.eq_ignore_ascii_case(name, "if-modified-since")
+}
+
+priv fn filter_headers_drop_conditional(headers: Vec<vixen.ipc.KeyValue>) -> Vec<vixen.ipc.KeyValue> {
+    let out: Vec<vixen.ipc.KeyValue> = Vec.with_capacity(headers.len())
+    for kv in headers {
+        if !is_conditional_header(kv.key) {
             out.push(kv.clone())
         }
     }
@@ -369,7 +450,19 @@ priv fn execute_with_cookie_redirects(
     let hop: u32 = 0u32
 
     let resp: http.ClientResponse = loop {
-        let cookie_hdr = svc.cookies.cookie_header_for(cur_url, now_ms)
+        let site_for_cookies: Option<vixen.cap.Url> = if cur_origin.trim().is_empty() {
+            .None
+        } else {
+            (try vixen.cap.Url.parse(cur_origin.trim())).ok()
+        }
+        let is_top_level_safe_nav = (cur_method == .Get || cur_method == .Head)
+            && site_for_cookies.is_none()
+        let cookie_hdr = svc.cookies.cookie_header_for_context(
+            cur_url,
+            site_for_cookies,
+            is_top_level_safe_nav,
+            now_ms,
+        )
         if cookie_hdr.is_some() {
             had_cookie = true
         }
@@ -409,6 +502,10 @@ priv fn execute_with_cookie_redirects(
                     let next_url = try { cur_url.resolve(loc)? } catch {
                         e => fail vixen.cap.Error.InvalidUrl(e.message())
                     }
+                    // RFC 9110 §15.4: preserve request fragment across redirects if Location omits one.
+                    if next_url.fragment.is_none() && cur_url.fragment.is_some() {
+                        next_url.fragment = cur_url.fragment.clone()
+                    }
                     if !is_http_scheme(next_url) {
                         fail vixen.cap.Error.UnsupportedScheme(next_url.scheme)
                     }
@@ -419,6 +516,7 @@ priv fn execute_with_cookie_redirects(
                             "blocked https->http redirect to ${next_url.to_string()}",
                         )
                     }
+                    cur_headers = filter_headers_drop_conditional(cur_headers)
                     if cur_url.origin() != next_url.origin() {
                         cur_headers = filter_headers_drop_sensitive(cur_headers)
                         cur_origin = ""
@@ -499,9 +597,25 @@ pub fn handle_offline_req(
     handle_offline_req_at(req, mut cookies, 0)
 }
 
+priv fn is_cache_entry_fresh(entry: CachedResponse, now_ms: u64) -> bool {
+    if entry.max_age_secs is .Some(secs) {
+        if secs == 0 {
+            return false
+        }
+        if now_ms < entry.stored_at_ms {
+            return true
+        }
+        let age_ms = now_ms - entry.stored_at_ms
+        let max_ms = if secs > std.u64.MAX / 1000 { std.u64.MAX } else { secs * 1000 }
+        return age_ms < max_ms
+    }
+    !entry.must_revalidate
+}
+
 priv fn is_cacheable_response(
     status: u16,
-    cache_control: str,
+    cc: CacheControlDirectives,
+    has_validator: bool,
     is_plain_get: bool,
     had_cookie: bool,
     saw_set_cookie: bool,
@@ -512,8 +626,14 @@ priv fn is_cacheable_response(
     if status < 200u16 || status >= 300u16 {
         return false
     }
-    let cc = vixen.cap.to_ascii_lower(cache_control)
-    !cc.contains("no-store") && !cc.contains("no-cache") && !cc.contains("private")
+    if cc.no_store || cc.is_private {
+        return false
+    }
+    // `no-cache` entries may still be stored for conditional revalidation when ETag/Last-Modified is present.
+    if cc.no_cache && !has_validator {
+        return false
+    }
+    true
 }
 
 priv fn invalidate_same_origin_header_url(
@@ -600,16 +720,35 @@ priv fn handle_fetch_text(
 
     let is_plain_get = parsed_method == .Get && headers.is_empty() && body.is_empty()
     let cache_key = parsed_url.without_fragment()
+    let req_headers = headers.clone()
+    let stale_entry: Option<CachedResponse> = .None
     if is_plain_get && svc.cookies.cookie_header_for(parsed_url, now_ms).is_none() {
         if svc.response_cache.get(cache_key) is .Some(cached) {
-            return vixen.ipc.NetResp.TextResult {
-                id
-                ok: true
-                status: cached.status
-                final_url: cached.final_url
-                content_type: cached.content_type
-                body: cached.body
-                error: ""
+            if is_cache_entry_fresh(cached, now_ms) {
+                return vixen.ipc.NetResp.TextResult {
+                    id
+                    ok: true
+                    status: cached.status
+                    final_url: cached.final_url
+                    content_type: cached.content_type
+                    body: cached.body
+                    error: ""
+                }
+            }
+            if !cached.etag.is_empty() || !cached.last_modified.is_empty() {
+                if !cached.etag.is_empty() {
+                    req_headers.push(vixen.ipc.KeyValue {
+                        key: "If-None-Match"
+                        value: cached.etag.clone()
+                    })
+                }
+                if !cached.last_modified.is_empty() {
+                    req_headers.push(vixen.ipc.KeyValue {
+                        key: "If-Modified-Since"
+                        value: cached.last_modified.clone()
+                    })
+                }
+                stale_entry = .Some(move cached)
             }
         }
     }
@@ -618,7 +757,7 @@ priv fn handle_fetch_text(
         execute_with_cookie_redirects(
             parsed_url,
             parsed_method,
-            headers,
+            req_headers,
             body,
             origin,
             true,
@@ -640,9 +779,54 @@ priv fn handle_fetch_text(
     }
 
     let final_url_str = outcome.final_url.to_string()
+    let cache_control = outcome.resp.headers.get("cache-control") ?? ""
+    let cc = parse_cache_control(cache_control)
+    let resp_etag = (outcome.resp.headers.get("etag") ?? "").trim()
+    let resp_last_mod = (outcome.resp.headers.get("last-modified") ?? "").trim()
+
+    // RFC 9110 §15.4.5: 304 Not Modified refreshes cached metadata and serves cached representation.
+    if outcome.resp.status == 304u16 {
+        if stale_entry is .Some(cached) {
+            let eff_etag = if !resp_etag.is_empty() { resp_etag } else { cached.etag.clone() }
+            let eff_lm = if !resp_last_mod.is_empty() { resp_last_mod } else { cached.last_modified.clone() }
+            let eff_ct = match outcome.resp.headers.get("content-type") {
+                .Some(ct) => if !ct.trim().is_empty() { ct } else { cached.content_type.clone() }
+                .None => cached.content_type.clone()
+            }
+            let eff_max_age: Option<u64> = match cc.max_age_secs {
+                .Some(s) => .Some(s)
+                .None => if cc.no_cache { .Some(0) } else { cached.max_age_secs }
+            }
+            let eff_reval = cc.no_cache || cc.must_revalidate
+            if cc.no_store || cc.is_private {
+                let _ = svc.response_cache.remove(cache_key)
+            } else {
+                let _ = svc.response_cache.put(cache_key, CachedResponse {
+                    status: cached.status
+                    final_url: cached.final_url.clone()
+                    content_type: eff_ct.clone()
+                    body: cached.body.clone()
+                    etag: eff_etag
+                    last_modified: eff_lm
+                    stored_at_ms: now_ms
+                    max_age_secs: eff_max_age
+                    must_revalidate: eff_reval
+                })
+            }
+            return vixen.ipc.NetResp.TextResult {
+                id
+                ok: true
+                status: cached.status
+                final_url: cached.final_url
+                content_type: eff_ct
+                body: cached.body
+                error: ""
+            }
+        }
+    }
+
     let content_type = outcome.resp.headers.get("content-type") ?? "text/html; charset=utf-8"
     let content_encoding = outcome.resp.headers.get("content-encoding") ?? ""
-    let cache_control = outcome.resp.headers.get("cache-control") ?? ""
 
     if is_unsafe_method(parsed_method)
         && outcome.resp.status >= 200u16
@@ -671,19 +855,27 @@ priv fn handle_fetch_text(
         }
     }
 
-    let text_body = std.text.from_utf8_lossy(decoded.view_of())
+    let text_body = vixen.cap.decode_text_with_charset(decoded.view_of(), content_type)
+    let has_validator = !resp_etag.is_empty() || !resp_last_mod.is_empty()
     if is_cacheable_response(
         outcome.resp.status,
-        cache_control,
+        cc,
+        has_validator,
         is_plain_get,
         outcome.had_cookie,
         outcome.saw_set_cookie,
     ) {
+        let store_max_age: Option<u64> = if cc.no_cache { .Some(0u64) } else { cc.max_age_secs }
         let _ = svc.response_cache.put(cache_key, CachedResponse {
             status: outcome.resp.status
             final_url: final_url_str.clone()
             content_type: content_type.clone()
             body: text_body.clone()
+            etag: resp_etag
+            last_modified: resp_last_mod
+            stored_at_ms: now_ms
+            max_age_secs: store_max_age
+            must_revalidate: cc.no_cache || cc.must_revalidate
         })
     }
 
@@ -783,11 +975,12 @@ priv fn handle_fetch_bytes(
     }
 }
 
-/// Dispatch one `NetReq` through `svc`, handling offline queries, HTTP(S) fetches, cookies, and caching.
-pub fn handle_net_req(
+/// Dispatch one `NetReq` through `svc` at an explicit timestamp `now_ms`.
+pub fn handle_net_req_at(
     req: vixen.ipc.NetReq,
+    now_ms: u64,
     mut svc: NetService,
-) -> vixen.ipc.NetResp needs { http.Client, std.sys.Clock, std.sys.Fs } {
+) -> vixen.ipc.NetResp needs { http.Client, std.sys.Fs } {
     match req {
         .Ping { .. } => {
             handle_offline_req(req, mut svc.cookies) ?? vixen.ipc.NetResp.Error {
@@ -796,27 +989,32 @@ pub fn handle_net_req(
             }
         }
         .GetCookieHeader { .. } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
             handle_offline_req_at(req, mut svc.cookies, now_ms) ?? vixen.ipc.NetResp.Error {
                 id: 0
                 message: "unexpected cookie request failure"
             }
         }
         .SetCookie { id, url, set_cookie } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
             let ok = store_single_cookie(mut svc, url, set_cookie, now_ms)
             vixen.ipc.NetResp.Ack { id, ok }
         }
         .FetchText { id, url, method, headers, body, origin } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
             handle_fetch_text(id, url, method, headers, body, origin, now_ms, mut svc)
         }
         .FetchBytes { id, url } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
             handle_fetch_bytes(id, url, now_ms, mut svc)
         }
         .Shutdown => vixen.ipc.NetResp.Ack { id: 0, ok: true }
     }
+}
+
+/// Dispatch one `NetReq` through `svc`, handling offline queries, HTTP(S) fetches, cookies, and caching.
+pub fn handle_net_req(
+    req: vixen.ipc.NetReq,
+    mut svc: NetService,
+) -> vixen.ipc.NetResp needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    handle_net_req_at(req, now_ms, mut svc)
 }
 
 priv fn write_ipc_resp(resp: vixen.ipc.NetResp) -> bool needs { std.sys.Stdio } {
