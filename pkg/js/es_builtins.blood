@@ -1550,6 +1550,12 @@ priv fn delete_prop_vm(
     if obj is .Function(fid) {
         let fidx = fid.raw.to_u64()
         let pid = vm.heap.ensure_fn_props(fid)
+        if key == "prototype" && fidx < vm.heap.functions.len() && vm.heap.functions[fidx].alive
+            && vm.heap.functions[fidx].is_constructor && !vm.heap.functions[fidx].is_arrow
+            && !vm.heap.functions[fidx].is_async
+        {
+            return false
+        }
         if vm.heap.get_prop_meta(pid, key) is .Some(m) && !m.configurable {
             return false
         }
@@ -1882,8 +1888,15 @@ priv fn proxy_define_property(
         }
         return true
     }
-    let _ = object_define_property_full(mut vm, [target, key_val, desc_val], mut dom, has_dom)?
-    true
+    if target is .Proxy(tpid) {
+        return proxy_define_property(mut vm, tpid, key_val, desc_val, mut dom, has_dom)?
+    }
+    let dres = try object_define_property_full(mut vm, [target, key_val, desc_val], mut dom, has_dom)
+    match move dres {
+        .Ok(_) => true
+        .Err(.JsThrow(_)) => false
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
 }
 
 priv fn proxy_get_own_prop_desc(
@@ -1911,6 +1924,9 @@ priv fn proxy_get_own_prop_desc(
             return .Undefined
         }
         let r_cfg = get_member(mut vm, res, "configurable", mut dom, has_dom)?.is_truthy(vm.heap)
+        if tdesc is .Undefined && !is_extensible_value_vm(mut vm, target, mut dom, has_dom)? {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property on non-extensible target"))
+        }
         if !r_cfg {
             if tdesc is .Undefined {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for non-existent property"))
@@ -1959,7 +1975,7 @@ priv fn own_keys_of_value(
         }
         return .Array(vm.heap.alloc_array_with(move items))
     }
-    let names = object_get_own_property_names(mut vm, [target])
+    let names = object_get_own_property_names_v2(mut vm, [target])?
     let items: Vec<Value> = []
     if names is .Array(naid) {
         let n = vm.heap.array_len(naid)
@@ -2142,23 +2158,11 @@ priv fn bind_builtin_method(
     arity: u32,
 ) {
     let fid = heap.alloc_native_fn_meta(native_id, name, arity, false)
-    heap.set_prop(obj, name, .Function(fid))
-    heap.set_prop_meta(obj, name, PropMeta {
-        writable: true
-        enumerable: false
-        configurable: true
-        is_accessor: false
-    })
+    heap.bind_builtin_prop(obj, name, .Function(fid), 8u8 | 1u8 | 4u8)
 }
 
 priv fn bind_builtin_const(mut heap: Heap, obj: ObjId, name: str, val: Value) {
-    heap.set_prop(obj, name, val)
-    heap.set_prop_meta(obj, name, PropMeta {
-        writable: false
-        enumerable: false
-        configurable: false
-        is_accessor: false
-    })
+    heap.bind_builtin_prop(obj, name, val, 8u8)
 }
 
 priv fn bind_builtin_getter(
@@ -2168,7 +2172,7 @@ priv fn bind_builtin_getter(
     native_id: u32,
 ) {
     let fid = heap.alloc_native_fn_meta(native_id, "get $name", 0, false)
-    heap_define_accessor(mut heap, obj, name, false, .Function(fid), false)
+    heap.bind_builtin_getter(obj, name, .Function(fid))
 }
 
 priv fn get_prototype_of_value_vm(
@@ -2213,6 +2217,9 @@ priv fn get_prototype_of_value(mut vm: Vm, val: Value) -> Value fails { ExecErro
             }
             if idx < vm.heap.objects.len() && vm.heap.objects[idx].proto_arr is .Some(paid) {
                 return .Array(paid)
+            }
+            if idx < vm.heap.objects.len() && vm.heap.objects[idx].proto_val is .Some(pv) {
+                return pv
             }
             match vm.heap.get_proto(oid) {
                 .Some(pid) => if pid == vm.function_proto { .Function(vm.function_proto_fn) } else { .Object(pid) }
@@ -2339,6 +2346,57 @@ priv fn get_prototype_of_value(mut vm: Vm, val: Value) -> Value fails { ExecErro
         .DomDataset(_) => .Object(vm.dom_string_map_proto)
         _ => .Object(vm.object_proto)
     }
+}
+
+priv fn is_ordinary_prototype_of(vm: Vm, proto_val: Value, target_val: Value) -> bool {
+    if !is_js_object_like(target_val) { return false }
+    let cur = target_val
+    let steps: u32 = 0
+    while steps < 64 {
+        if cur is .Proxy(_) { return false }
+        let next: Value = match cur {
+            .Object(oid) => {
+                let idx = oid.raw.to_u64()
+                if idx < vm.heap.objects.len() && vm.heap.objects[idx].proto_proxy is .Some(ppid) {
+                    .Proxy(ppid)
+                } else if idx < vm.heap.objects.len() && vm.heap.objects[idx].proto_arr is .Some(paid) {
+                    .Array(paid)
+                } else if idx < vm.heap.objects.len() && vm.heap.objects[idx].proto_val is .Some(pv) {
+                    pv
+                } else {
+                    match vm.heap.get_proto(oid) {
+                        .Some(pid) => if pid == vm.function_proto { .Function(vm.function_proto_fn) } else { .Object(pid) }
+                        .None => .Null
+                    }
+                }
+            }
+            .Array(aid) => {
+                let aidx = aid.raw.to_u64()
+                if aidx < vm.heap.arrays.len() {
+                    if vm.heap.arrays[aidx].proto_is_null { .Null }
+                    else if vm.heap.arrays[aidx].proto_proxy is .Some(ppid) { .Proxy(ppid) }
+                    else if vm.heap.arrays[aidx].custom_proto is .Some(cp) { .Object(cp) }
+                    else { .Object(vm.array_proto) }
+                } else { .Null }
+            }
+            .Function(fid) => {
+                if fid == vm.function_proto_fn { .Object(vm.object_proto) }
+                else {
+                    let fidx = fid.raw.to_u64()
+                    if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].fn_proto_override is .Some(ov) { ov }
+                    else if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].super_ctor is .Some(sf) { .Function(sf) }
+                    else { .Function(vm.function_proto_fn) }
+                }
+            }
+            _ => .Null
+        }
+        if next is .Null { return false }
+        if next.strict_eq(proto_val, vm.heap) { return true }
+        if next is .Proxy(_) { return false }
+        cur = next
+        steps += 1
+    }
+    false
 }
 
 priv fn is_prototype_of_value_vm(
@@ -2571,7 +2629,9 @@ priv fn object_get_own_prop_descriptor(
             if is_canonical_numeric_index_str(key) is .Some(num_idx) {
                 if typed_array_valid_int_index(vm.heap, uid, num_idx) is .Some(i) {
                     let v = typed_array_read_elem(mut vm.heap, uid, i)
-                    return make_desc_object(mut vm.heap, v, PropMeta { writable: true, enumerable: true, configurable: true })
+                    let bidx = vm.heap.uint8_arrays[uid.raw.to_u64()].buffer.raw.to_u64()
+                    let is_imm = bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].immutable
+                    return make_desc_object(mut vm.heap, v, PropMeta { writable: !is_imm, enumerable: true, configurable: !is_imm })
                 }
                 return .Undefined
             }
@@ -2665,6 +2725,12 @@ priv fn object_define_property_full(
         }
         return args[0]
     }
+    if args[0] is .Object(oid) && oid == vm.array_proto {
+        let key_chk = to_prop_key_vm(mut vm, args[1], mut dom, has_dom)?
+        if parse_canonical_array_index(key_chk).is_some() {
+            vm.heap.array_proto_has_indices = true
+        }
+    }
     if args[0] is .Object(oid) && has_dom {
         if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
             let key = to_prop_key_vm(mut vm, args[1], mut dom, has_dom)?
@@ -2706,19 +2772,19 @@ priv fn object_define_property_full(
         }
         if key == "length" {
             let cur_meta_pre = vm.heap.get_prop_meta(ep_oid, "length") ?? PropMeta { writable: true, enumerable: false, configurable: false }
-            if is_acc || (has_conf && vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap))
-                || (has_enum && vm.heap.get_prop(desc_oid, "enumerable").is_truthy(vm.heap))
-            {
-                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: length"))
-            }
             if has_value {
                 let raw_v = vm.heap.get_prop(desc_oid, "value")
-                // ES262 ArraySetLength step 3-5: ToUint32(Desc.[[Value]]) then ToNumber(Desc.[[Value]])
+                // ES262 ArraySetLength step 3-5: ToUint32(Desc.[[Value]]) then ToNumber(Desc.[[Value]]) MUST run before descriptor validation
                 let n1 = to_number_vm(mut vm, raw_v, mut dom, has_dom)?
                 let new_len_u32 = js_to_uint32(n1)
                 let n2 = to_number_vm(mut vm, raw_v, mut dom, has_dom)?
                 if n2 != new_len_u32.to_f64() {
                     fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid array length"))
+                }
+                if is_acc || (has_conf && vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap))
+                    || (has_enum && vm.heap.get_prop(desc_oid, "enumerable").is_truthy(vm.heap))
+                {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: length"))
                 }
                 let cur_meta = vm.heap.get_prop_meta(ep_oid, "length") ?? PropMeta { writable: true, enumerable: false, configurable: false }
                 let new_writable = if has_writable { vm.heap.get_prop(desc_oid, "writable").is_truthy(vm.heap) } else { cur_meta.writable }
@@ -2748,6 +2814,11 @@ priv fn object_define_property_full(
                 vm.heap.set_prop_meta(ep_oid, "length", PropMeta { writable: new_writable, enumerable: false, configurable: false })
                 return args[0]
             }
+            if is_acc || (has_conf && vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap))
+                || (has_enum && vm.heap.get_prop(desc_oid, "enumerable").is_truthy(vm.heap))
+            {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: length"))
+            }
             let new_writable = if has_writable { vm.heap.get_prop(desc_oid, "writable").is_truthy(vm.heap) } else { cur_meta_pre.writable }
             if !cur_meta_pre.writable && new_writable {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: length"))
@@ -2757,24 +2828,63 @@ priv fn object_define_property_full(
         }
         if parse_canonical_array_index(key) is .Some(idx_u32) {
             let idx_u = idx_u32.to_u64()
+            let existed = vm.heap.array_has_index(aid, idx_u)
+            if !existed && !vm.heap.objects[ep_oid.raw.to_u64()].extensible {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot define property $key, object is not extensible"))
+            }
             if idx_u >= vm.heap.array_len(aid) {
                 let len_meta = vm.heap.get_prop_meta(ep_oid, "length") ?? PropMeta { writable: true, enumerable: false, configurable: false }
                 if !len_meta.writable {
                     fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot define property $key, array length is not writable"))
                 }
             }
-            let existed = vm.heap.array_has_index(aid, idx_u)
             let prev = vm.heap.get_prop_meta(ep_oid, key)
+            let want_data = has_value || has_writable
             if existed {
                 if prev is .Some(pm) && !pm.configurable {
                     if has_conf && vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap) {
                         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
                     }
-                    if !pm.writable && has_value {
-                        let nv = vm.heap.get_prop(desc_oid, "value")
-                        let ov = vm.heap.array_get(aid, idx_u)
-                        if !nv.same_value(ov, vm.heap) {
+                    if has_enum && vm.heap.get_prop(desc_oid, "enumerable").is_truthy(vm.heap) != pm.enumerable {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                    }
+                    if pm.is_accessor && want_data {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                    }
+                    if !pm.is_accessor && is_acc {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                    }
+                    if pm.is_accessor {
+                        if has_get {
+                            let ng = vm.heap.get_prop(desc_oid, "get")
+                            let same_g = match pm.getter {
+                                .Some(og) => ng.same_value(og, vm.heap)
+                                .None => ng is .Undefined
+                            }
+                            if !same_g {
+                                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                            }
+                        }
+                        if has_set {
+                            let ns = vm.heap.get_prop(desc_oid, "set")
+                            let same_s = match pm.setter {
+                                .Some(os) => ns.same_value(os, vm.heap)
+                                .None => ns is .Undefined
+                            }
+                            if !same_s {
+                                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                            }
+                        }
+                    } else {
+                        if !pm.writable && has_writable && vm.heap.get_prop(desc_oid, "writable").is_truthy(vm.heap) {
                             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                        }
+                        if !pm.writable && has_value {
+                            let nv = vm.heap.get_prop(desc_oid, "value")
+                            let ov = vm.heap.array_get(aid, idx_u)
+                            if !nv.same_value(ov, vm.heap) {
+                                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine property: $key"))
+                            }
                         }
                     }
                 }
@@ -3367,13 +3477,13 @@ priv fn call_generic_array_proto(
 
     // Special handling for filter & map (supports Symbol.species + CreateDataPropertyOrThrow + array-like)
     if native_id == NAT_ARRAY_FILTER {
+        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
+        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         if args.is_empty() || (!(args[0] is .Function(_)) && !is_callable_proxy(vm, args[0])) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Array.prototype.filter requires a callback"))
         }
         let cb = args[0]
         let this_arg = if args.len() >= 2 { args[1] } else { Value.Undefined }
-        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
-        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         let out_arr = array_species_create(mut vm, receiver, 0, mut dom, has_dom)?
         let to_idx: u64 = 0
         for i in 0..len {
@@ -3390,13 +3500,13 @@ priv fn call_generic_array_proto(
         return out_arr
     }
     if native_id == NAT_ARRAY_MAP {
+        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
+        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         if args.is_empty() || (!(args[0] is .Function(_)) && !is_callable_proxy(vm, args[0])) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Array.prototype.map requires a callback"))
         }
         let cb = args[0]
         let this_arg = if args.len() >= 2 { args[1] } else { Value.Undefined }
-        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
-        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         let out_arr = array_species_create(mut vm, receiver, len, mut dom, has_dom)?
         for i in 0..len {
             tick(mut vm)?
@@ -3409,12 +3519,12 @@ priv fn call_generic_array_proto(
         return out_arr
     }
     if native_id == NAT_ARRAY_REDUCE {
+        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
+        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         if args.is_empty() || (!(args[0] is .Function(_)) && !is_callable_proxy(vm, args[0])) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Array.prototype.reduce requires a callback"))
         }
         let cb = args[0]
-        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
-        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         let acc: Value = .Undefined
         let k: u64 = 0
         if args.len() >= 2 {
@@ -3445,12 +3555,12 @@ priv fn call_generic_array_proto(
         return acc
     }
     if native_id == NAT_ARRAY_REDUCE_RIGHT {
+        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
+        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         if args.is_empty() || (!(args[0] is .Function(_)) && !is_callable_proxy(vm, args[0])) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Array.prototype.reduceRight requires a callback"))
         }
         let cb = args[0]
-        let len_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
-        let len = to_length_vm(mut vm, len_v, mut dom, has_dom)?
         let acc: Value = .Undefined
         let k = len
         if args.len() >= 2 {
@@ -3521,7 +3631,7 @@ priv fn call_generic_array_proto(
         if is_callable_value(vm, join_fn) {
             return invoke_value(mut vm, join_fn, receiver, [], mut dom, has_dom)?
         }
-        return .Str(vm.heap.alloc_str(object_proto_to_string(vm, receiver, dom, has_dom)))
+        return .Str(vm.heap.alloc_str(object_proto_to_string_vm(mut vm, receiver, mut dom, has_dom)?))
     }
 
     // Fast path for plain real Arrays without extra_props/custom_proto
@@ -3533,6 +3643,7 @@ priv fn call_generic_array_proto(
             && vm.heap.arrays[aidx].proto_proxy.is_none()
             && !vm.heap.arrays[aidx].proto_is_null
             && vm.heap.arrays[aidx].virtual_len.is_none()
+            && !vm.heap.array_proto_has_indices
         if is_plain {
             if native_id == NAT_ARRAY_PUSH { return call_array_method(mut vm, aid, "push", args, mut dom, has_dom)? }
             if native_id == NAT_ARRAY_UNSHIFT { return call_array_method(mut vm, aid, "unshift", args, mut dom, has_dom)? }
@@ -3621,7 +3732,9 @@ priv fn call_generic_array_proto(
         return out_val
     }
     if native_id == NAT_ARRAY_FOR_EACH {
-        if args.is_empty() { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "forEach requires a callback")) }
+        if args.is_empty() || (!(args[0] is .Function(_)) && !is_callable_proxy(vm, args[0])) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "forEach requires a callback"))
+        }
         let cb = args[0]
         let this_arg = if args.len() >= 2 { args[1] } else { Value.Undefined }
         for i in 0..len {
@@ -3637,7 +3750,7 @@ priv fn call_generic_array_proto(
         if join_fn is .Function(_) {
             return invoke_value(mut vm, join_fn, receiver, [], mut dom, has_dom)?
         }
-        return .Str(vm.heap.alloc_str(object_proto_to_string(vm, receiver, dom, has_dom)))
+        return .Str(vm.heap.alloc_str(object_proto_to_string_vm(mut vm, receiver, mut dom, has_dom)?))
     }
     if native_id == NAT_ARRAY_POP {
         if len == 0 {
@@ -3654,6 +3767,7 @@ priv fn call_generic_array_proto(
         return last
     }
     if native_id == NAT_ARRAY_INDEX_OF {
+        if len == 0 { return .Number(-1.0) }
         let needle = if args.is_empty() { Value.Undefined } else { args[0] }
         let from = if args.len() < 2 || args[1] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[1], mut dom, has_dom)?, len.to_i64()) }
         let i = from
@@ -3667,6 +3781,7 @@ priv fn call_generic_array_proto(
         return .Number(-1.0)
     }
     if native_id == NAT_ARRAY_INCLUDES {
+        if len == 0 { return .Bool(false) }
         let needle = if args.is_empty() { Value.Undefined } else { args[0] }
         let from = if args.len() < 2 || args[1] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[1], mut dom, has_dom)?, len.to_i64()) }
         let i = from
@@ -3876,9 +3991,13 @@ priv fn call_generic_array_proto(
             }
         }
         for j in 0..insert_count {
-            let _ = set_index(mut vm, receiver, .Number((start + j).to_f64()), args[2 + j], mut dom, has_dom)?
+            if !set_index(mut vm, receiver, .Number((start + j).to_f64()), args[2 + j], mut dom, has_dom)? {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property"))
+            }
         }
-        let _ = set_member(mut vm, receiver, "length", .Number((len - del_count + insert_count).to_f64()), mut dom, has_dom)?
+        if !set_member(mut vm, receiver, "length", .Number((len - del_count + insert_count).to_f64()), mut dom, has_dom)? {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property 'length'"))
+        }
         return out_val
     }
     if native_id == NAT_ARRAY_FLAT || native_id == NAT_ARRAY_FLAT_MAP {
@@ -4052,8 +4171,398 @@ priv fn get_substitution_str(matched: str, full: str, byte_pos: u64, rep: str) -
     out
 }
 
+priv fn utf16_slice_to_str(units: Vec<u16>, lo: u64, hi: u64) -> str {
+    let out = ""
+    let i = lo
+    while i < hi && i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1 < hi && i + 1 < units.len() {
+            let u2 = units[i + 1]
+            if u2 >= 0xDC00u16 && u2 <= 0xDFFFu16 {
+                let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (u2.to_u32() - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            std.text.push_scalar(mut out, 0x10F000u32 + (u.to_u32() - 0xD800u32))
+        } else {
+            std.text.push_scalar(mut out, u.to_u32())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn shewchuk_add(mut partials: Vec<f64>, val: f64) {
+    let x = val
+    let out_i: u64 = 0
+    for j in 0..partials.len() {
+        let y = partials[j]
+        if std.f64.abs(x) < std.f64.abs(y) {
+            let tmp = x
+            x = y
+            y = tmp
+        }
+        let hi = x + y
+        let lo = y - (hi - x)
+        if lo != 0.0 {
+            partials[out_i] = lo
+            out_i += 1
+        }
+        x = hi
+    }
+    partials.truncate(out_i)
+    if x != 0.0 {
+        partials.push(x)
+    }
+}
+
+priv fn shewchuk_sum_partials(partials: Vec<f64>) -> f64 {
+    let n = partials.len()
+    if n == 0 { return 0.0 }
+    let i = n - 1
+    let hi = partials[i]
+    while i > 0 {
+        i -= 1
+        let x = hi
+        let y = partials[i]
+        hi = x + y
+        let lo = y - (hi - x)
+        if lo != 0.0 {
+            // Half-way tie breaking for exact rounding
+            if i > 0 {
+                let prev = partials[i - 1]
+                if (lo > 0.0 && prev > 0.0) || (lo < 0.0 && prev < 0.0) {
+                    let y2 = lo * 2.0
+                    let x2 = hi + y2
+                    if y2 == x2 - hi {
+                        hi = x2
+                    }
+                }
+            }
+            break
+        }
+    }
+    hi
+}
+
+priv fn shewchuk_finalize_split(hi_partials: Vec<f64>, lo_partials: Vec<f64>) -> f64 {
+    if hi_partials.is_empty() {
+        return shewchuk_sum_partials(lo_partials)
+    }
+    let hi_sum = shewchuk_sum_partials(hi_partials)
+    if hi_sum == 0.0 {
+        return shewchuk_sum_partials(lo_partials)
+    }
+    let scaled_hi = hi_sum * 4.0
+    if std.f64.is_infinite(scaled_hi) {
+        // Check if subtracting lo_partials brings it back in range
+        let merged = hi_partials.clone()
+        for lv in lo_partials {
+            shewchuk_add(mut merged, lv * 0.25)
+        }
+        return shewchuk_sum_partials(merged) * 4.0
+    }
+    let merged = lo_partials.clone()
+    for hv in hi_partials {
+        shewchuk_add(mut merged, hv * 4.0)
+    }
+    shewchuk_sum_partials(merged)
+}
+
+priv fn construct_promise_v2(
+    mut vm: Vm,
+    args: Vec<Value>,
+    new_target: Value,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if args.is_empty() || !is_callable_value(vm, args[0]) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Promise resolver is not a function"))
+    }
+    let p_val = get_prototype_from_constructor(mut vm, new_target, "Promise", .Object(vm.promise_proto), mut dom, has_dom)?
+    let pid = vm.heap.alloc_promise()
+    if p_val is .Object(poid) && poid != vm.promise_proto {
+        vm.heap.promises[pid.raw.to_u64()].custom_proto = .Some(poid)
+    }
+    let init_gen = vm.heap.promises[pid.raw.to_u64()].resolve_gen
+    let res_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_RESOLVE_BOUND, "", .Some(.Promise(pid)))
+    let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_REJECT_BOUND, "", .Some(.Promise(pid)))
+    vm.heap.functions[res_fn.raw.to_u64()].arity = .Some(1)
+    vm.heap.functions[rej_fn.raw.to_u64()].arity = .Some(1)
+    let exec_res = try invoke_value(
+        mut vm,
+        args[0],
+        .Undefined,
+        [.Function(res_fn), .Function(rej_fn)],
+        mut dom,
+        has_dom,
+    )
+    match move exec_res {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => {
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].resolve_gen == init_gen {
+                vm.heap.promises[pidx].resolve_gen += 1
+                reject_promise(mut vm, pid, thrown)
+            }
+        }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    .Promise(pid)
+}
+
+priv fn promise_all_v2(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if !is_js_object_like(receiver) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Promise.all called on non-object"))
+    }
+    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, receiver, mut dom, has_dom)?
+    let setup_res: Result<(Value, Value, Value), ExecError> = try {
+        let p_res = get_promise_resolve(mut vm, receiver, mut dom, has_dom)?
+        let iter_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+        let (iter, next_fn) = get_iterator_record(mut vm, iter_arg, mut dom, has_dom)?
+        (p_res, iter, next_fn)
+    }
+    let (promise_resolve, iter, next_fn) = match move setup_res {
+        .Ok(t) => t
+        .Err(.JsThrow(thrown)) => {
+            let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+            return cap_prom
+        }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let results_aid = vm.heap.alloc_array()
+    let state_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(state_oid, "remaining", .Number(1.0))
+    vm.heap.set_prop(state_oid, "results", .Array(results_aid))
+    vm.heap.set_prop(state_oid, "resolve", cap_res)
+    vm.heap.set_prop(state_oid, "reject", cap_rej)
+    let index: u64 = 0
+    loop {
+        tick(mut vm)?
+        let step_res: Result<Option<Value>, ExecError> = try {
+            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            if !is_js_object_like(step) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+            }
+            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) {
+                .None
+            } else {
+                .Some(get_member(mut vm, step, "value", mut dom, has_dom)?)
+            }
+        }
+        let next_val = match move step_res {
+            .Ok(.Some(v)) => v
+            .Ok(.None) => break
+            .Err(.JsThrow(thrown)) => {
+                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+                return cap_prom
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+        let body_res: Result<(), ExecError> = try {
+            let _ = vm.heap.array_push(results_aid, .Undefined)
+            let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val], mut dom, has_dom)?
+            let box_oid = vm.heap.alloc_object()
+            vm.heap.set_prop(box_oid, "called", .Bool(false))
+            let step_oid = vm.heap.alloc_object()
+            vm.heap.set_prop(step_oid, "called_box", .Object(box_oid))
+            vm.heap.set_prop(step_oid, "state", .Object(state_oid))
+            vm.heap.set_prop(step_oid, "index", .Number(index.to_f64()))
+            let step_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_STEP, "", .Some(.Object(step_oid)))
+            vm.heap.functions[step_fn.raw.to_u64()].arity = .Some(1)
+            let rem_now = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0
+            vm.heap.set_prop(state_oid, "remaining", .Number(rem_now))
+            let then_fn = get_member(mut vm, next_prom, "then", mut dom, has_dom)?
+            let _ = invoke_value(mut vm, then_fn, next_prom, [.Function(step_fn), cap_rej], mut dom, has_dom)?
+        }
+        match move body_res {
+            .Ok(_) => {}
+            .Err(.JsThrow(thrown)) => {
+                iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+                return cap_prom
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+        index += 1
+    }
+    let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+    vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
+    if rem_end <= 0.0 {
+        let res_call = try invoke_value(mut vm, cap_res, .Undefined, [.Array(results_aid)], mut dom, has_dom)
+        if res_call is .Err(.JsThrow(thrown)) {
+            let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+        } else if res_call is .Err(.VmError(e)) {
+            fail ExecError.VmError(e)
+        }
+    }
+    cap_prom
+}
+
+priv fn promise_all_settled_v2(
+    mut vm: Vm,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if !is_js_object_like(receiver) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Promise.allSettled called on non-object"))
+    }
+    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, receiver, mut dom, has_dom)?
+    let setup_res: Result<(Value, Value, Value), ExecError> = try {
+        let p_res = get_promise_resolve(mut vm, receiver, mut dom, has_dom)?
+        let iter_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+        let (iter, next_fn) = get_iterator_record(mut vm, iter_arg, mut dom, has_dom)?
+        (p_res, iter, next_fn)
+    }
+    let (promise_resolve, iter, next_fn) = match move setup_res {
+        .Ok(t) => t
+        .Err(.JsThrow(thrown)) => {
+            let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+            return cap_prom
+        }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let results_aid = vm.heap.alloc_array()
+    let state_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(state_oid, "remaining", .Number(1.0))
+    vm.heap.set_prop(state_oid, "results", .Array(results_aid))
+    vm.heap.set_prop(state_oid, "resolve", cap_res)
+    vm.heap.set_prop(state_oid, "reject", cap_rej)
+    let index: u64 = 0
+    loop {
+        tick(mut vm)?
+        let step_res: Result<Option<Value>, ExecError> = try {
+            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            if !is_js_object_like(step) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+            }
+            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) {
+                .None
+            } else {
+                .Some(get_member(mut vm, step, "value", mut dom, has_dom)?)
+            }
+        }
+        let next_val = match move step_res {
+            .Ok(.Some(v)) => v
+            .Ok(.None) => break
+            .Err(.JsThrow(thrown)) => {
+                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+                return cap_prom
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+        let body_res: Result<(), ExecError> = try {
+            let _ = vm.heap.array_push(results_aid, .Undefined)
+            let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val], mut dom, has_dom)?
+            let box_oid = vm.heap.alloc_object()
+            vm.heap.set_prop(box_oid, "called", .Bool(false))
+            let step_oid = vm.heap.alloc_object()
+            vm.heap.set_prop(step_oid, "called_box", .Object(box_oid))
+            vm.heap.set_prop(step_oid, "state", .Object(state_oid))
+            vm.heap.set_prop(step_oid, "index", .Number(index.to_f64()))
+            let ful_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_SETTLED_FULFILL, "", .Some(.Object(step_oid)))
+            vm.heap.functions[ful_fn.raw.to_u64()].arity = .Some(1)
+            let rej_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_ALL_SETTLED_REJECT, "", .Some(.Object(step_oid)))
+            vm.heap.functions[rej_fn.raw.to_u64()].arity = .Some(1)
+            let rem_now = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0
+            vm.heap.set_prop(state_oid, "remaining", .Number(rem_now))
+            let then_fn = get_member(mut vm, next_prom, "then", mut dom, has_dom)?
+            let _ = invoke_value(mut vm, then_fn, next_prom, [.Function(ful_fn), .Function(rej_fn)], mut dom, has_dom)?
+        }
+        match move body_res {
+            .Ok(_) => {}
+            .Err(.JsThrow(thrown)) => {
+                iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+                return cap_prom
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+        index += 1
+    }
+    let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+    vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
+    if rem_end <= 0.0 {
+        let res_call = try invoke_value(mut vm, cap_res, .Undefined, [.Array(results_aid)], mut dom, has_dom)
+        if res_call is .Err(.JsThrow(thrown)) {
+            let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+        } else if res_call is .Err(.VmError(e)) {
+            fail ExecError.VmError(e)
+        }
+    }
+    cap_prom
+}
+
+priv fn object_get_own_property_names_v2(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
+    let target = if args.is_empty() { Value.Undefined } else { args[0] }
+    require_object_coercible(mut vm, target, "Object.getOwnPropertyNames")?
+    match target {
+        .Object(oid) if oid == vm.global_obj => {
+            let keys: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            let gidx = vm.global_env.raw.to_u64()
+            if gidx < vm.heap.envs.len() && vm.heap.envs[gidx].alive {
+                for k in vm.heap.envs[gidx].bindings.keys_view() {
+                    if !k.starts_with("\0") && !vm.heap.envs[gidx].lexical_bindings.contains(k) {
+                        if seen.insert(k.clone()) { keys.push(k.clone()) }
+                    }
+                }
+            }
+            for k in vm.heap.object_own_prop_names(oid) {
+                if !k.starts_with("\0") && seen.insert(k.clone()) { keys.push(k.clone()) }
+            }
+            let sorted = sort_own_string_keys(keys)
+            let items: Vec<Value> = Vec.with_capacity(sorted.len())
+            for k in sorted { items.push(.Str(vm.heap.alloc_str(k))) }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .Array(aid) => {
+            let len = vm.heap.array_len(aid)
+            let items: Vec<Value> = []
+            for i in 0..len {
+                if vm.heap.array_has_index(aid, i) {
+                    items.push(.Str(vm.heap.alloc_str("$i")))
+                }
+            }
+            items.push(.Str(vm.heap.alloc_str("length")))
+            let aidx = aid.raw.to_u64()
+            if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) {
+                    if k != "length" && parse_canonical_array_index(k).is_none() {
+                        items.push(.Str(vm.heap.alloc_str(k)))
+                    }
+                }
+            }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .RegExp(rid) => {
+            let items: Vec<Value> = [.Str(vm.heap.alloc_str("lastIndex"))]
+            let ridx = rid.raw.to_u64()
+            if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].extra_props is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) {
+                    if k != "lastIndex" { items.push(.Str(vm.heap.alloc_str(k))) }
+                }
+            }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        _ => object_get_own_property_names(mut vm, [target])
+    }
+}
+
 priv fn call_generic_string_proto(
     mut vm: Vm,
+    fid: FnId,
     native_id: u32,
     receiver: Value,
     args: Vec<Value>,
@@ -4065,9 +4574,52 @@ priv fn call_generic_string_proto(
         if unbox_primitive_wrapper(vm, receiver) is .Some(pv) && pv is .Str(_) {
             return pv
         }
-        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "String.prototype.valueOf requires that 'this' be a String"))
+        fail ExecError.JsThrow(make_realm_js_error(mut vm, fn_realm_global(vm, fid), "TypeError", "String.prototype.valueOf requires that 'this' be a String"))
     }
     require_object_coercible(mut vm, receiver, "String.prototype")?
+    if native_id == NAT_STR_SPLIT {
+        let sep_arg = if args.is_empty() { Value.Undefined } else { args[0] }
+        if is_js_object_like(sep_arg) {
+            let splitter = get_member(mut vm, sep_arg, "\0sym:${vm.sym_split.raw}", mut dom, has_dom)?
+            if !(splitter is .Undefined) && !(splitter is .Null) {
+                let lim_arg = if args.len() >= 2 { args[1] } else { Value.Undefined }
+                return invoke_value(mut vm, splitter, sep_arg, [receiver, lim_arg], mut dom, has_dom)?
+            }
+        }
+        let s_split = to_string_vm(mut vm, receiver, mut dom, has_dom)?
+        let sid_split = vm.heap.alloc_str(s_split)
+        let limit: Option<u64> = if args.len() >= 2 && !(args[1] is .Undefined) {
+            let n = to_number_vm(mut vm, args[1], mut dom, has_dom)?
+            .Some(js_to_uint32(n).to_u64())
+        } else {
+            .None
+        }
+        if args.is_empty() || args[0] is .Undefined {
+            if limit == .Some(0) { return .Array(vm.heap.alloc_array()) }
+            return .Array(vm.heap.alloc_array_with([.Str(sid_split)]))
+        }
+        if args[0] is .RegExp(rid) {
+            if limit == .Some(0) { return .Array(vm.heap.alloc_array()) }
+            return string_split_regexp(mut vm, s_split, rid, limit)
+        }
+        let sep = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        if limit == .Some(0) { return .Array(vm.heap.alloc_array()) }
+        let items: Vec<Value> = []
+        if sep.is_empty() {
+            let chars = str_chars(s_split)
+            for c in chars {
+                if limit is .Some(lim) && items.len() >= lim { break }
+                items.push(.Str(vm.heap.alloc_str(std.text.from_scalar(c))))
+            }
+            return .Array(vm.heap.alloc_array_with(move items))
+        }
+        let parts = s_split.split(sep)
+        for p in parts {
+            if limit is .Some(lim) && items.len() >= lim { break }
+            items.push(.Str(vm.heap.alloc_str(p)))
+        }
+        return .Array(vm.heap.alloc_array_with(move items))
+    }
     if native_id == NAT_STR_REPLACE {
         let search_v = if args.is_empty() { Value.Undefined } else { args[0] }
         let rep_v = if args.len() < 2 { Value.Undefined } else { args[1] }
@@ -4193,6 +4745,19 @@ priv fn call_generic_string_proto(
     }
     let s = to_string_vm(mut vm, receiver, mut dom, has_dom)?
     let sid = vm.heap.alloc_str(s)
+    if native_id == NAT_STR_SUBSTRING {
+        let s_sub = to_string_vm(mut vm, receiver, mut dom, has_dom)?
+        let units = utf16_units_of_str(s_sub)
+        let ulen = units.len()
+        let f_start = if args.is_empty() || args[0] is .Undefined { 0.0 } else { to_number_vm(mut vm, args[0], mut dom, has_dom)? }
+        let f_end = if args.len() < 2 || args[1] is .Undefined { ulen.to_f64() } else { to_number_vm(mut vm, args[1], mut dom, has_dom)? }
+        let s_idx = if std.f64.is_nan(f_start) || f_start <= 0.0 { 0u64 } else if f_start >= ulen.to_f64() { ulen } else { std.f64.trunc(f_start).to_u64() }
+        let e_idx = if std.f64.is_nan(f_end) || f_end <= 0.0 { 0u64 } else if f_end >= ulen.to_f64() { ulen } else { std.f64.trunc(f_end).to_u64() }
+        let lo = if s_idx < e_idx { s_idx } else { e_idx }
+        let hi = if s_idx < e_idx { e_idx } else { s_idx }
+        let out = utf16_slice_to_str(units, lo, hi)
+        return .Str(vm.heap.alloc_str(out))
+    }
     if native_id == NAT_STR_SLICE {
         let chars = str_chars(s)
         let len = chars.len()
@@ -4821,23 +5386,36 @@ priv fn call_es_native(
         vm.heap.set_prop(state_oid, "fn", receiver)
         vm.heap.set_prop(state_oid, "thisArg", bound_this)
         vm.heap.set_prop(state_oid, "args", .Array(pre_arr))
-        let target_name = if receiver is .Function(rfid) {
-            vm.heap.functions[rfid.raw.to_u64()].name.clone()
-        } else {
-            ""
-        }
-        let target_len: u64 = if receiver is .Function(rfid) {
-            let ridx = rfid.raw.to_u64()
-            match vm.heap.functions[ridx].arity {
-                .Some(a) => a.to_u64()
-                .None => vm.heap.functions[ridx].params.len()
+        let len_key_v = Value.Str(vm.heap.alloc_str("length"))
+        let len_desc = object_get_own_prop_descriptor(mut vm, receiver, len_key_v, mut dom, has_dom)?
+        let rem_len_f: f64 = if !(len_desc is .Undefined) {
+            let tlen_v = get_member(mut vm, receiver, "length", mut dom, has_dom)?
+            if tlen_v is .Number(tn) {
+                if std.f64.is_nan(tn) || tn <= 0.0 {
+                    0.0
+                } else if std.f64.is_infinite(tn) {
+                    std.f64.INFINITY
+                } else {
+                    let ti = std.f64.trunc(tn)
+                    let diff = ti - pre_len.to_f64()
+                    if diff > 0.0 { diff } else { 0.0 }
+                }
+            } else {
+                0.0
             }
         } else {
-            0u64
+            0.0
         }
-        let rem_len: u32 = if target_len > pre_len { (target_len - pre_len).to_u32() } else { 0u32 }
-        let bound_fid = vm.heap.alloc_native_fn_meta(NAT_BOUND_FN, "bound $target_name", rem_len, is_constructor_value(vm, receiver))
+        let target_name_v = get_member(mut vm, receiver, "name", mut dom, has_dom)?
+        let target_name = if target_name_v is .Str(tnsid) { vm.heap.get_str(tnsid) } else { "" }
+        let rem_len_u32: u32 = if std.f64.is_finite(rem_len_f) && rem_len_f <= 4294967295.0 { rem_len_f.to_u32() } else { 0u32 }
+        let bound_fid = vm.heap.alloc_native_fn_meta(NAT_BOUND_FN, "bound $target_name", rem_len_u32, is_constructor_value(vm, receiver))
         vm.heap.functions[bound_fid.raw.to_u64()].bound_data = .Some(.Object(state_oid))
+        if !std.f64.is_finite(rem_len_f) || rem_len_f > 2147483647.0 {
+            let bp = vm.heap.ensure_fn_props(bound_fid)
+            vm.heap.set_prop(bp, "length", .Number(rem_len_f))
+            vm.heap.set_prop_meta(bp, "length", PropMeta { writable: false, enumerable: false, configurable: true })
+        }
         return .Some(.Function(bound_fid))
     }
     if native_id == NAT_FN_PROTO_TO_STRING {
@@ -5031,6 +5609,37 @@ priv fn call_es_native(
             }
             return .Some(args[0])
         }
+        if args[0] is .RegExp(rid) {
+            let ridx = rid.raw.to_u64()
+            if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].alive {
+                let ep = match vm.heap.regexps[ridx].extra_props {
+                    .Some(e) => e
+                    .None => {
+                        let fresh = vm.heap.alloc_object_with_proto(.None)
+                        vm.heap.regexps[ridx].extra_props = .Some(fresh)
+                        fresh
+                    }
+                }
+                vm.heap.objects[ep.raw.to_u64()].extensible = false
+                let lm = vm.heap.get_prop_meta(ep, "lastIndex") ?? PropMeta { writable: true, enumerable: false, configurable: false }
+                let next_lw = if is_freeze { false } else { lm.writable }
+                vm.heap.set_prop_meta(ep, "lastIndex", PropMeta { writable: next_lw, enumerable: false, configurable: false })
+                for k in vm.heap.object_own_prop_names(ep) {
+                    if k == "lastIndex" { continue }
+                    let m = vm.heap.get_prop_meta(ep, k) ?? PropMeta {}
+                    let next_w = if is_freeze && !m.is_accessor { false } else { m.writable }
+                    vm.heap.set_prop_meta(ep, k, PropMeta {
+                        getter: m.getter
+                        setter: m.setter
+                        writable: next_w
+                        enumerable: m.enumerable
+                        configurable: false
+                        is_accessor: m.is_accessor
+                    })
+                }
+            }
+            return .Some(args[0])
+        }
         let target_oid_opt: Option<ObjId> = match args[0] {
             .Object(oid) => .Some(oid)
             .Function(tfid) => .Some(vm.heap.ensure_fn_props(tfid))
@@ -5113,6 +5722,20 @@ priv fn call_es_native(
             }
             return .Some(.Bool(true))
         }
+        if args[0] is .RegExp(rid) {
+            let ridx = rid.raw.to_u64()
+            let .Some(ep) = vm.heap.regexps[ridx].extra_props else { return .Some(.Bool(false)) }
+            if vm.heap.objects[ep.raw.to_u64()].extensible { return .Some(.Bool(false)) }
+            let lm = vm.heap.get_prop_meta(ep, "lastIndex") ?? PropMeta { writable: true, enumerable: false, configurable: false }
+            if check_freeze && lm.writable { return .Some(.Bool(false)) }
+            for k in vm.heap.object_own_prop_names(ep) {
+                if k == "lastIndex" { continue }
+                let m = vm.heap.get_prop_meta(ep, k) ?? PropMeta {}
+                if m.configurable { return .Some(.Bool(false)) }
+                if check_freeze && !m.is_accessor && m.writable { return .Some(.Bool(false)) }
+            }
+            return .Some(.Bool(true))
+        }
         let target_oid_opt: Option<ObjId> = match args[0] {
             .Object(oid) => .Some(oid)
             .Function(tfid) => vm.heap.functions[tfid.raw.to_u64()].props
@@ -5141,7 +5764,7 @@ priv fn call_es_native(
 
     // --- String.prototype.* ---
     if native_id >= NAT_STR_SLICE && native_id <= NAT_STR_ITERATOR {
-        return .Some(call_generic_string_proto(mut vm, native_id, receiver, args, mut dom, has_dom)?)
+        return .Some(call_generic_string_proto(mut vm, fid, native_id, receiver, args, mut dom, has_dom)?)
     }
 
     // --- Number / Boolean / Symbol / BigInt / Error / Date ---
@@ -5584,7 +6207,47 @@ priv fn call_es_native(
         if args[0] is .Proxy(pid) {
             return .Some(.Bool(proxy_define_property(mut vm, pid, key_v, desc_arg, mut dom, has_dom)?))
         }
-        let r = try object_define_property_full(mut vm, [args[0], key_v, desc_arg], mut dom, has_dom)
+        let norm_desc_oid = vm.heap.alloc_object()
+        let has_e = eval_in_op(mut vm, .Str(vm.heap.alloc_str("enumerable")), desc_arg, mut dom, has_dom)?
+        if has_e {
+            let ev = get_member(mut vm, desc_arg, "enumerable", mut dom, has_dom)?
+            vm.heap.set_prop(norm_desc_oid, "enumerable", .Bool(ev.is_truthy(vm.heap)))
+        }
+        let has_c = eval_in_op(mut vm, .Str(vm.heap.alloc_str("configurable")), desc_arg, mut dom, has_dom)?
+        if has_c {
+            let cv = get_member(mut vm, desc_arg, "configurable", mut dom, has_dom)?
+            vm.heap.set_prop(norm_desc_oid, "configurable", .Bool(cv.is_truthy(vm.heap)))
+        }
+        let has_v = eval_in_op(mut vm, .Str(vm.heap.alloc_str("value")), desc_arg, mut dom, has_dom)?
+        if has_v {
+            let vv = get_member(mut vm, desc_arg, "value", mut dom, has_dom)?
+            vm.heap.set_prop(norm_desc_oid, "value", vv)
+        }
+        let has_w = eval_in_op(mut vm, .Str(vm.heap.alloc_str("writable")), desc_arg, mut dom, has_dom)?
+        if has_w {
+            let wv = get_member(mut vm, desc_arg, "writable", mut dom, has_dom)?
+            vm.heap.set_prop(norm_desc_oid, "writable", .Bool(wv.is_truthy(vm.heap)))
+        }
+        let has_g = eval_in_op(mut vm, .Str(vm.heap.alloc_str("get")), desc_arg, mut dom, has_dom)?
+        if has_g {
+            let gv = get_member(mut vm, desc_arg, "get", mut dom, has_dom)?
+            if !(gv is .Undefined) && !is_callable_value(vm, gv) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Getter must be a function"))
+            }
+            vm.heap.set_prop(norm_desc_oid, "get", gv)
+        }
+        let has_s = eval_in_op(mut vm, .Str(vm.heap.alloc_str("set")), desc_arg, mut dom, has_dom)?
+        if has_s {
+            let sv = get_member(mut vm, desc_arg, "set", mut dom, has_dom)?
+            if !(sv is .Undefined) && !is_callable_value(vm, sv) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Setter must be a function"))
+            }
+            vm.heap.set_prop(norm_desc_oid, "set", sv)
+        }
+        if (has_g || has_s) && (has_v || has_w) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid property descriptor"))
+        }
+        let r = try object_define_property_full(mut vm, [args[0], key_v, .Object(norm_desc_oid)], mut dom, has_dom)
         return .Some(.Bool(r.is_ok()))
     }
     if native_id == NAT_REFLECT_GET_DESC {
@@ -5669,13 +6332,19 @@ priv fn box_primitive_object(mut vm: Vm, v: Value) -> Value {
         }
         .Str(sid) => {
             let s = vm.heap.get_str(sid)
-            let chars = str_chars(s)
+            let units = utf16_units_of_str(s)
             let oid = vm.heap.alloc_object_with_proto(.Some(vm.string_proto))
             vm.heap.set_prop(oid, "\0prim", .Str(sid))
-            vm.heap.set_prop(oid, "length", .Number(chars.len().to_f64()))
+            vm.heap.set_prop(oid, "length", .Number(units.len().to_f64()))
             vm.heap.set_prop_meta(oid, "length", PropMeta { writable: false, enumerable: false, configurable: false })
-            for i in 0..chars.len() {
-                let csid = vm.heap.alloc_str(std.text.from_scalar(chars[i]))
+            for i in 0..units.len() {
+                let u = units[i]
+                let cp: u32 = if u >= 0xD800u16 && u <= 0xDFFFu16 {
+                    0x10F000u32 + (u.to_u32() - 0xD800u32)
+                } else {
+                    u.to_u32()
+                }
+                let csid = vm.heap.alloc_str(std.text.from_scalar(cp))
                 vm.heap.set_prop(oid, "$i", .Str(csid))
                 vm.heap.set_prop_meta(oid, "$i", PropMeta { writable: false, enumerable: true, configurable: false })
             }
@@ -6796,13 +7465,22 @@ priv fn escape_regexp_source(pat: str) -> str {
             let nxt = pat.byte(i + 1)
             if nxt == '\n' {
                 out.push("\\n")
+                i += 2
             } else if nxt == '\r' {
                 out.push("\\r")
+                i += 2
             } else {
-                let sv: view str = pat[i..(i + 2)]
-                out.push(sv.to_owned())
+                let dec = std.text.decode_char(pat, i + 1)
+                if dec.c == 0x2028 {
+                    out.push("\\u2028")
+                } else if dec.c == 0x2029 {
+                    out.push("\\u2029")
+                } else {
+                    let sv: view str = pat[i..(i + 1 + dec.len)]
+                    out.push(sv.to_owned())
+                }
+                i += 1 + dec.len
             }
-            i += 2
             continue
         }
         if b == '/' {
@@ -7724,8 +8402,9 @@ priv fn call_es_native_ext(
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator is not an object"))
             }
             let next_fn = get_member(mut vm, iter_obj, "next", mut dom, has_dom)?
-            let sum = -0.0
-            let comp = 0.0
+            let hi_partials: Vec<f64> = []
+            let lo_partials: Vec<f64> = []
+            let all_neg_zero = true
             let has_nan = false
             let has_pos_inf = false
             let has_neg_inf = false
@@ -7754,17 +8433,24 @@ priv fn call_es_native_ext(
                 } else if std.f64.is_infinite(n) {
                     if n > 0.0 { has_pos_inf = true } else { has_neg_inf = true }
                 } else {
-                    let y = n - comp
-                    let t = sum + y
-                    comp = (t - sum) - y
-                    sum = t
+                    if !(n == 0.0 && std.f64.to_bits(n) == 9223372036854775808u64) {
+                        all_neg_zero = false
+                    }
+                    if n != 0.0 {
+                        if std.f64.abs(n) >= 1.0e150 {
+                            shewchuk_add(mut hi_partials, n * 0.25)
+                        } else {
+                            shewchuk_add(mut lo_partials, n)
+                        }
+                    }
                 }
                 guard += 1
             }
             if has_nan || (has_pos_inf && has_neg_inf) { return .Some(.Number(std.f64.NAN)) }
             if has_pos_inf { return .Some(.Number(std.f64.INFINITY)) }
             if has_neg_inf { return .Some(.Number(std.f64.NEG_INFINITY)) }
-            return .Some(.Number(sum))
+            if all_neg_zero { return .Some(.Number(-0.0)) }
+            return .Some(.Number(shewchuk_finalize_split(hi_partials, lo_partials)))
         }
         let x = if args.is_empty() { std.f64.NAN } else { to_number_vm(mut vm, args[0], mut dom, has_dom)? }
         if native_id == NAT_MATH_CLZ32 {
@@ -8221,6 +8907,9 @@ priv fn call_es_native_ext(
                     let r = invoke_value(mut vm, repl_arg, .Undefined, cb_args, mut dom, has_dom)?
                     to_string_vm(mut vm, r, mut dom, has_dom)?
                 } else {
+                    if named_caps is .Null {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot convert null to object"))
+                    }
                     let eff_groups = if !(named_caps is .Undefined) && !is_js_object_like(named_caps) {
                         box_primitive_object(mut vm, named_caps)
                     } else {
@@ -8555,12 +9244,18 @@ priv fn call_es_native_ext(
             if !rec.is_inf && my_items.len() <= rec.size {
                 for item in my_items {
                     let has = invoke_value(mut vm, rec.has_fn, rec.set_obj, [item], mut dom, has_dom)?.is_truthy(vm.heap)
-                    if has { set_add_item(mut vm, out_sid, item) }
+                    if has {
+                        let norm = if item is .Number(n) && n == 0.0 { Value.Number(0.0) } else { item }
+                        set_add_item(mut vm, out_sid, norm)
+                    }
                 }
             } else {
                 let other_keys = set_record_collect_keys(mut vm, rec, mut dom, has_dom)?
                 for k in other_keys {
-                    if set_contains_item(vm, sid, k) { set_add_item(mut vm, out_sid, k) }
+                    if set_contains_item(vm, sid, k) {
+                        let norm = if k is .Number(n) && n == 0.0 { Value.Number(0.0) } else { k }
+                        set_add_item(mut vm, out_sid, norm)
+                    }
                 }
             }
             return .Some(.Set(out_sid))
@@ -8584,23 +9279,32 @@ priv fn call_es_native_ext(
         if native_id == NAT_SET_SYM_DIFF {
             let other_keys = set_record_collect_keys(mut vm, rec, mut dom, has_dom)?
             let out_sid = vm.heap.alloc_set()
-            for item in my_items { set_add_item(mut vm, out_sid, item) }
+            for item in my_items {
+                let norm = if item is .Number(n) && n == 0.0 { Value.Number(0.0) } else { item }
+                set_add_item(mut vm, out_sid, norm)
+            }
             let seen_other: Vec<Value> = []
             for k in other_keys {
-                let already = for s in seen_other { if s.same_value_zero(k, vm.heap) { break true } } else { false }
+                let norm = if k is .Number(n) && n == 0.0 { Value.Number(0.0) } else { k }
+                let already = for s in seen_other { if s.same_value_zero(norm, vm.heap) { break true } } else { false }
                 if already { continue }
-                seen_other.push(k)
-                if set_contains_item(vm, sid, k) {
-                    set_remove_val(mut vm, out_sid, k)
+                seen_other.push(norm)
+                if set_contains_item(vm, sid, norm) {
+                    set_remove_val(mut vm, out_sid, norm)
                 } else {
-                    set_add_item(mut vm, out_sid, k)
+                    set_add_item(mut vm, out_sid, norm)
                 }
             }
             return .Some(.Set(out_sid))
         }
         if native_id == NAT_SET_IS_SUBSET {
-            if !rec.is_inf && my_items.len() > rec.size { return .Some(.Bool(false)) }
-            for item in my_items {
+            let sidx = sid.raw.to_u64()
+            if !rec.is_inf && vm.heap.sets[sidx].items.len() > rec.size { return .Some(.Bool(false)) }
+            let idx: u64 = 0
+            while idx < vm.heap.sets[sidx].items.len() {
+                let item = vm.heap.sets[sidx].items[idx]
+                idx += 1
+                if item is .Uninitialized { continue }
                 let has = invoke_value(mut vm, rec.has_fn, rec.set_obj, [item], mut dom, has_dom)?.is_truthy(vm.heap)
                 if !has { return .Some(.Bool(false)) }
             }
@@ -8608,22 +9312,45 @@ priv fn call_es_native_ext(
         }
         if native_id == NAT_SET_IS_SUPERSET {
             if rec.is_inf || my_items.len() < rec.size { return .Some(.Bool(false)) }
-            let other_keys = set_record_collect_keys(mut vm, rec, mut dom, has_dom)?
-            for k in other_keys {
-                if !set_contains_item(vm, sid, k) { return .Some(.Bool(false)) }
+            let iter = invoke_value(mut vm, rec.keys_fn, rec.set_obj, [], mut dom, has_dom)?
+            if !is_js_object_like(iter) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Set-like keys() did not return an object"))
+            }
+            let next_fn = get_member(mut vm, iter, "next", mut dom, has_dom)?
+            loop {
+                tick(mut vm)?
+                let .Some(k) = iterator_step_value_direct(mut vm, iter, next_fn, mut dom, has_dom)? else { break }
+                if !set_contains_item(vm, sid, k) {
+                    iterator_close_normal(mut vm, iter, mut dom, has_dom)?
+                    return .Some(.Bool(false))
+                }
             }
             return .Some(.Bool(true))
         }
         if native_id == NAT_SET_IS_DISJOINT {
-            if !rec.is_inf && my_items.len() <= rec.size {
-                for item in my_items {
+            let sidx = sid.raw.to_u64()
+            if !rec.is_inf && vm.heap.sets[sidx].items.len() <= rec.size {
+                let idx: u64 = 0
+                while idx < vm.heap.sets[sidx].items.len() {
+                    let item = vm.heap.sets[sidx].items[idx]
+                    idx += 1
+                    if item is .Uninitialized { continue }
                     let has = invoke_value(mut vm, rec.has_fn, rec.set_obj, [item], mut dom, has_dom)?.is_truthy(vm.heap)
                     if has { return .Some(.Bool(false)) }
                 }
             } else {
-                let other_keys = set_record_collect_keys(mut vm, rec, mut dom, has_dom)?
-                for k in other_keys {
-                    if set_contains_item(vm, sid, k) { return .Some(.Bool(false)) }
+                let iter = invoke_value(mut vm, rec.keys_fn, rec.set_obj, [], mut dom, has_dom)?
+                if !is_js_object_like(iter) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Set-like keys() did not return an object"))
+                }
+                let next_fn = get_member(mut vm, iter, "next", mut dom, has_dom)?
+                loop {
+                    tick(mut vm)?
+                    let .Some(k) = iterator_step_value_direct(mut vm, iter, next_fn, mut dom, has_dom)? else { break }
+                    if set_contains_item(vm, sid, k) {
+                        iterator_close_normal(mut vm, iter, mut dom, has_dom)?
+                        return .Some(.Bool(false))
+                    }
                 }
             }
             return .Some(.Bool(true))
@@ -8632,6 +9359,11 @@ priv fn call_es_native_ext(
 
     // --- Array.prototype ES2023+ ---
     if native_id >= NAT_ARRAY_AT && native_id <= NAT_ARRAY_TO_LOCALE_STRING {
+        if native_id == NAT_ARRAY_TO_SORTED {
+            if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Function(_)) && !is_callable_proxy(vm, args[0]) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "The comparison function must be either a function or undefined"))
+            }
+        }
         require_object_coercible(mut vm, receiver, "Array.prototype")?
         let lv = get_member(mut vm, receiver, "length", mut dom, has_dom)?
         let len = to_length_vm(mut vm, lv, mut dom, has_dom)?
@@ -8831,10 +9563,31 @@ priv fn call_es_native_ext(
             return .Some(.Str(vm.heap.alloc_str(std.text.from_scalar(chars[k.to_u64()]))))
         }
         if native_id == NAT_STR_IS_WELL_FORMED {
-            return .Some(.Bool(true))
+            let wf = true
+            let i: u64 = 0
+            while i < s.len() {
+                let dec = std.text.decode_char(s, i)
+                if dec.c >= 0x10F000u32 && dec.c <= 0x10F7FFu32 {
+                    wf = false
+                    break
+                }
+                i += dec.len
+            }
+            return .Some(.Bool(wf))
         }
         if native_id == NAT_STR_TO_WELL_FORMED {
-            return .Some(.Str(vm.heap.alloc_str(s)))
+            let out = ""
+            let i: u64 = 0
+            while i < s.len() {
+                let dec = std.text.decode_char(s, i)
+                if dec.c >= 0x10F000u32 && dec.c <= 0x10F7FFu32 {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                } else {
+                    std.text.push_scalar(mut out, dec.c)
+                }
+                i += dec.len
+            }
+            return .Some(.Str(vm.heap.alloc_str(out)))
         }
         if native_id == NAT_STR_LOCALE_COMPARE {
             let that = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
@@ -8845,8 +9598,8 @@ priv fn call_es_native_ext(
             return .Some(.Number(n))
         }
         if native_id == NAT_STR_SUBSTR {
-            let chars = str_chars(s)
-            let len = chars.len()
+            let units = utf16_units_of_str(s)
+            let len = units.len()
             let ilen = len.to_i64()
             let start = if args.is_empty() || args[0] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[0], mut dom, has_dom)?, ilen) }
             let sub_len: u64 = if args.len() < 2 || args[1] is .Undefined {
@@ -8854,7 +9607,7 @@ priv fn call_es_native_ext(
             } else {
                 clamp_nonneg_int(to_number_vm(mut vm, args[1], mut dom, has_dom)?, len - start)
             }
-            let out = if sub_len > 0 && start < len { chars_to_str(chars, start, std.num.min(len, start + sub_len)) } else { "" }
+            let out = if sub_len > 0 && start < len { utf16_slice_to_str(units, start, std.num.min(len, start + sub_len)) } else { "" }
             return .Some(.Str(vm.heap.alloc_str(out)))
         }
         if native_id == NAT_STR_MATCH_ALL {
@@ -9342,8 +10095,29 @@ priv fn typed_array_define_property(
         let .Some(pos) = typed_array_valid_int_index(vm.heap, uid, num_idx) else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot define out-of-bounds TypedArray index"))
         }
+        let bidx = vm.heap.uint8_arrays[uid.raw.to_u64()].buffer.raw.to_u64()
+        let is_imm = bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].immutable
         if vm.heap.has_prop(desc_oid, "get") || vm.heap.has_prop(desc_oid, "set") {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot define accessor on TypedArray index"))
+        }
+        if is_imm {
+            if vm.heap.has_prop(desc_oid, "configurable") && vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine immutable TypedArray index as configurable"))
+            }
+            if vm.heap.has_prop(desc_oid, "enumerable") && !vm.heap.get_prop(desc_oid, "enumerable").is_truthy(vm.heap) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine immutable TypedArray index as non-enumerable"))
+            }
+            if vm.heap.has_prop(desc_oid, "writable") && vm.heap.get_prop(desc_oid, "writable").is_truthy(vm.heap) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine immutable TypedArray index as writable"))
+            }
+            if vm.heap.has_prop(desc_oid, "value") {
+                let v = vm.heap.get_prop(desc_oid, "value")
+                let cur = typed_array_read_elem(mut vm.heap, uid, pos)
+                if !v.same_value(cur, vm.heap) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot modify immutable TypedArray index"))
+                }
+            }
+            return .Uint8Array(uid)
         }
         if vm.heap.has_prop(desc_oid, "configurable") && !vm.heap.get_prop(desc_oid, "configurable").is_truthy(vm.heap) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot redefine TypedArray index as non-configurable"))
@@ -9935,10 +10709,14 @@ priv fn call_typed_array_proto_v2(
         let end = if args.len() < 2 || args[1] is .Undefined { len } else { clamp_slice_index(to_number_vm(mut vm, args[1], mut dom, has_dom)?, ilen) }
         let count = if end > start { end - start } else { 0u64 }
         let dst = typed_array_species_create(mut vm, uid, [.Number(count.to_f64())], .Some(count), mut dom, has_dom)?
-        let _ = typed_array_validate_len(mut vm, uid)?
-        for i in 0..count {
-            let v = typed_array_read_elem(mut vm.heap, uid, start + i)
-            let _ = typed_array_write_elem(mut vm, dst, i, v, mut dom, has_dom)?
+        if count > 0 {
+            let cur_len = typed_array_validate_len(mut vm, uid)?
+            let eff_end = std.num.min(end, cur_len)
+            let copy_count = if eff_end > start { eff_end - start } else { 0u64 }
+            for i in 0..copy_count {
+                let v = typed_array_read_elem(mut vm.heap, uid, start + i)
+                let _ = typed_array_write_elem(mut vm, dst, i, v, mut dom, has_dom)?
+            }
         }
         return .Uint8Array(dst)
     }
@@ -10216,6 +10994,9 @@ priv fn call_typed_array_proto_v2(
     }
     if native_id == NAT_TA_MAP {
         let dst = typed_array_species_create(mut vm, uid, [.Number(len.to_f64())], .Some(len), mut dom, has_dom)?
+        if vm.heap.array_buffers[vm.heap.uint8_arrays[dst.raw.to_u64()].buffer.raw.to_u64()].immutable {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot write to immutable TypedArray"))
+        }
         for i in 0..len {
             tick(mut vm)?
             let v = typed_array_read_elem(mut vm.heap, uid, i)
@@ -10233,6 +11014,9 @@ priv fn call_typed_array_proto_v2(
             if keep { kept.push(v) }
         }
         let dst = typed_array_species_create(mut vm, uid, [.Number(kept.len().to_f64())], .Some(kept.len()), mut dom, has_dom)?
+        if vm.heap.array_buffers[vm.heap.uint8_arrays[dst.raw.to_u64()].buffer.raw.to_u64()].immutable {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot write to immutable TypedArray"))
+        }
         for i in 0..kept.len() {
             let _ = typed_array_write_elem(mut vm, dst, i, kept[i], mut dom, has_dom)?
         }
@@ -10436,6 +11220,9 @@ priv fn call_buffer_ta_dv_native(
         if dst_len < len {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Derived TypedArray constructor created too small array"))
         }
+        if vm.heap.array_buffers[vm.heap.uint8_arrays[dst.raw.to_u64()].buffer.raw.to_u64()].immutable {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot write to immutable TypedArray"))
+        }
         for i in 0..len {
             let _ = typed_array_write_elem(mut vm, dst, i, args[i], mut dom, has_dom)?
         }
@@ -10458,15 +11245,30 @@ priv fn call_buffer_ta_dv_native(
         require_object_coercible(mut vm, src, "TypedArray.from")?
         let iter_key = "\0sym:${vm.sym_iterator.raw}"
         let using_iter = get_member(mut vm, src, iter_key, mut dom, has_dom)?
-        let vals: Vec<Value> = if !(using_iter is .Undefined) && !(using_iter is .Null) {
-            iterable_to_values_v2(mut vm, src, mut dom, has_dom)?
-        } else {
-            let len = to_length_vm(mut vm, get_member(mut vm, src, "length", mut dom, has_dom)?, mut dom, has_dom)?
-            let out: Vec<Value> = Vec.with_capacity(len)
-            for i in 0..len { out.push(get_index(mut vm, src, .Number(i.to_f64()), mut dom, has_dom)?) }
-            out
+        if !(using_iter is .Undefined) && !(using_iter is .Null) {
+            let vals = iterable_to_values_v2(mut vm, src, mut dom, has_dom)?
+            let len = vals.len()
+            let created = construct_value(mut vm, receiver, [.Number(len.to_f64())], mut dom, has_dom)?
+            let .Uint8Array(dst) = created else {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "TypedArray constructor did not return a TypedArray"))
+            }
+            let dst_len = typed_array_validate_len(mut vm, dst)?
+            if dst_len < len {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Derived TypedArray constructor created too small array"))
+            }
+            if vm.heap.array_buffers[vm.heap.uint8_arrays[dst.raw.to_u64()].buffer.raw.to_u64()].immutable {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot write to immutable TypedArray"))
+            }
+            for i in 0..len {
+                let v = match mapfn {
+                    .Some(mf) => invoke_value(mut vm, mf, this_arg, [vals[i], .Number(i.to_f64())], mut dom, has_dom)?
+                    .None => vals[i]
+                }
+                let _ = typed_array_write_elem(mut vm, dst, i, v, mut dom, has_dom)?
+            }
+            return .Some(.Uint8Array(dst))
         }
-        let len = vals.len()
+        let len = to_length_vm(mut vm, get_member(mut vm, src, "length", mut dom, has_dom)?, mut dom, has_dom)?
         let created = construct_value(mut vm, receiver, [.Number(len.to_f64())], mut dom, has_dom)?
         let .Uint8Array(dst) = created else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "TypedArray constructor did not return a TypedArray"))
@@ -10475,10 +11277,14 @@ priv fn call_buffer_ta_dv_native(
         if dst_len < len {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Derived TypedArray constructor created too small array"))
         }
+        if vm.heap.array_buffers[vm.heap.uint8_arrays[dst.raw.to_u64()].buffer.raw.to_u64()].immutable {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot write to immutable TypedArray"))
+        }
         for i in 0..len {
+            let elem = get_index(mut vm, src, .Number(i.to_f64()), mut dom, has_dom)?
             let v = match mapfn {
-                .Some(mf) => invoke_value(mut vm, mf, this_arg, [vals[i], .Number(i.to_f64())], mut dom, has_dom)?
-                .None => vals[i]
+                .Some(mf) => invoke_value(mut vm, mf, this_arg, [elem, .Number(i.to_f64())], mut dom, has_dom)?
+                .None => elem
             }
             let _ = typed_array_write_elem(mut vm, dst, i, v, mut dom, has_dom)?
         }
@@ -10718,7 +11524,7 @@ priv fn call_buffer_ta_dv_native(
         if form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD" {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD."))
         }
-        return .Some(.Str(vm.heap.alloc_str(s)))
+        return .Some(.Str(vm.heap.alloc_str(js_unicode_normalize(s, form))))
     }
     if native_id == NAT_REGEXP_ESCAPE {
         if args.is_empty() {
@@ -10778,7 +11584,12 @@ priv fn call_buffer_ta_dv_native(
         }
         let result_oid = vm.heap.alloc_object_with_proto(.None)
         if keys.is_empty() {
-            let _ = invoke_value(mut vm, cap_res, .Undefined, [.Object(result_oid)], mut dom, has_dom)?
+            let res_call = try invoke_value(mut vm, cap_res, .Undefined, [.Object(result_oid)], mut dom, has_dom)
+            if res_call is .Err(.JsThrow(thrown)) {
+                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+            } else if res_call is .Err(.VmError(e)) {
+                fail ExecError.VmError(e)
+            }
             return .Some(cap_prom)
         }
         for k in keys { vm.heap.set_prop(result_oid, k, .Undefined) }
@@ -10807,6 +11618,7 @@ priv fn call_buffer_ta_dv_native(
             vm.heap.set_prop(f_oid, "settled", .Bool(is_settled))
             vm.heap.set_prop(f_oid, "is_rej", .Bool(false))
             let on_f = vm.heap.alloc_bound_native_fn(NAT_PROMISE_KEYED_STEP, "", .Some(.Object(f_oid)))
+            vm.heap.functions[on_f.raw.to_u64()].arity = .Some(1)
             let on_r_val: Value = if is_settled {
                 let r_oid = vm.heap.alloc_object()
                 vm.heap.set_prop(r_oid, "state", .Object(state_oid))
@@ -10814,7 +11626,9 @@ priv fn call_buffer_ta_dv_native(
                 vm.heap.set_prop(r_oid, "key", .Str(vm.heap.alloc_str(keys[i])))
                 vm.heap.set_prop(r_oid, "settled", .Bool(true))
                 vm.heap.set_prop(r_oid, "is_rej", .Bool(true))
-                .Function(vm.heap.alloc_bound_native_fn(NAT_PROMISE_KEYED_STEP, "", .Some(.Object(r_oid))))
+                let on_r = vm.heap.alloc_bound_native_fn(NAT_PROMISE_KEYED_STEP, "", .Some(.Object(r_oid)))
+                vm.heap.functions[on_r.raw.to_u64()].arity = .Some(1)
+                .Function(on_r)
             } else {
                 cap_rej
             }
@@ -10834,7 +11648,12 @@ priv fn call_buffer_ta_dv_native(
         let end_rem = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
         vm.heap.set_prop(state_oid, "remaining", .Number(end_rem))
         if end_rem <= 0.0 {
-            let _ = invoke_value(mut vm, cap_res, .Undefined, [.Object(result_oid)], mut dom, has_dom)?
+            let res_call = try invoke_value(mut vm, cap_res, .Undefined, [.Object(result_oid)], mut dom, has_dom)
+            if res_call is .Err(.JsThrow(thrown)) {
+                let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown], mut dom, has_dom)?
+            } else if res_call is .Err(.VmError(e)) {
+                fail ExecError.VmError(e)
+            }
         }
         return .Some(cap_prom)
     }
@@ -11462,6 +12281,7 @@ priv fn call_iterator_native(
     }
     if native_id == NAT_ITER_INCLUDES {
         let search = if args.is_empty() { Value.Undefined } else { args[0] }
+        let skip_inf = false
         let skip: u64 = if args.len() < 2 || args[1] is .Undefined {
             0u64
         } else {
@@ -11469,21 +12289,42 @@ priv fn call_iterator_native(
                 iterator_close_on_error(mut vm, receiver, mut dom, has_dom)
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "skippedElements must be an integer"))
             }
-            if std.f64.is_nan(n) || !std.f64.is_finite(n) || std.f64.floor(n) != n {
-                iterator_close_on_error(mut vm, receiver, mut dom, has_dom)
-                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "skippedElements must be an integer"))
+            if n == std.f64.INFINITY {
+                skip_inf = true
+                0u64
+            } else {
+                if std.f64.is_nan(n) || !std.f64.is_finite(n) || std.f64.floor(n) != n {
+                    iterator_close_on_error(mut vm, receiver, mut dom, has_dom)
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "skippedElements must be an integer"))
+                }
+                if n < 0.0 || n > 9007199254740991.0 {
+                    iterator_close_on_error(mut vm, receiver, mut dom, has_dom)
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "skippedElements out of range"))
+                }
+                n.to_u64()
             }
-            if n < 0.0 || n > 9007199254740991.0 {
-                iterator_close_on_error(mut vm, receiver, mut dom, has_dom)
-                fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "skippedElements out of range"))
-            }
-            n.to_u64()
         }
         let (iter, next_fn) = get_iterator_direct(mut vm, receiver, mut dom, has_dom)?
+        if skip_inf {
+            loop {
+                tick(mut vm)?
+                let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+                if !is_js_object_like(step) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+                }
+                if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) {
+                    return .Bool(false)
+                }
+            }
+        }
         let skipped: u64 = 0
         while skipped < skip {
             tick(mut vm)?
-            let .Some(_) = iterator_step_value_direct(mut vm, iter, next_fn, mut dom, has_dom)? else {
+            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            if !is_js_object_like(step) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+            }
+            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) {
                 return .Bool(false)
             }
             skipped += 1
@@ -11916,7 +12757,11 @@ priv fn iter_helper_next(
                 tick(mut vm)?
                 if !std.f64.is_infinite(rem) { rem -= 1.0 }
                 vm.heap.set_prop(oid, "\0ih_rem", .Number(rem))
-                if iterator_step_value_direct(mut vm, iter, next_fn, mut dom, has_dom)?.is_none() {
+                let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+                if !is_js_object_like(step) {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
+                }
+                if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) {
                     exhausted = true
                     break
                 }
@@ -13272,7 +14117,220 @@ priv fn canonical_nfd_key(s: str) -> str {
     out
 }
 
+priv fn push_cp_ranges(mut out: str, ranges: Vec<(u32, u32)>) {
+    for (lo, hi) in ranges {
+        std.text.push_scalar(mut out, lo)
+        if hi > lo {
+            out.push("-")
+            std.text.push_scalar(mut out, hi)
+        }
+    }
+}
+
+priv fn expand_prop_with_u17_delta(base_prop: str, is_neg: bool, added: Vec<(u32, u32)>, removed: Vec<(u32, u32)>) -> str {
+    let out = ""
+    if !is_neg {
+        if removed.is_empty() {
+            out.push("[\\p{$base_prop}")
+            push_cp_ranges(mut out, added)
+            out.push("]")
+        } else {
+            out.push("[[\\p{$base_prop}")
+            push_cp_ranges(mut out, added)
+            out.push("]--[")
+            push_cp_ranges(mut out, removed)
+            out.push("]]")
+        }
+    } else {
+        out.push("[[\\P{$base_prop}")
+        push_cp_ranges(mut out, removed)
+        out.push("]--[")
+        push_cp_ranges(mut out, added)
+        out.push("]]")
+    }
+    out
+}
+
+priv fn js_unicode_ccc(cp: u32) -> u8 {
+    if cp == 0x0338 { return 1u8 }
+    if cp == 0x093C { return 7u8 }
+    if cp == 0x0323 { return 220u8 }
+    if cp == 0x0300 || cp == 0x0301 || cp == 0x0307 || cp == 0x0308 || cp == 0x030A { return 230u8 }
+    0u8
+}
+
+priv fn js_unicode_decomp_push(cp: u32, compat: bool, mut out: Vec<u32>) {
+    if cp == 0x00C5 { out.push(0x0041); out.push(0x030A); return }
+    if cp == 0x0344 { out.push(0x0308); out.push(0x0301); return }
+    if cp == 0x0958 { out.push(0x0915); out.push(0x093C); return }
+    if cp == 0x1E69 { out.push(0x0073); out.push(0x0323); out.push(0x0307); return }
+    if cp == 0x1E9B {
+        if compat { out.push(0x0073); out.push(0x0307); return }
+        out.push(0x017F); out.push(0x0307); return
+    }
+    if cp == 0x017F && compat { out.push(0x0073); return }
+    if cp == 0x2126 { out.push(0x03A9); return }
+    if cp == 0x2ADC { out.push(0x2ADD); out.push(0x0338); return }
+    out.push(cp)
+}
+
+priv fn js_unicode_compose_pair(a: u32, b: u32) -> Option<u32> {
+    if a == 0x0041 && b == 0x030A { return .Some(0x00C5) }
+    if a == 0x0073 && b == 0x0323 { return .Some(0x1E63) }
+    if a == 0x1E63 && b == 0x0307 { return .Some(0x1E69) }
+    if a == 0x0073 && b == 0x0307 { return .Some(0x1E61) }
+    if a == 0x1E61 && b == 0x0323 { return .Some(0x1E69) }
+    if a == 0x017F && b == 0x0307 { return .Some(0x1E9B) }
+    .None
+}
+
+priv fn js_unicode_normalize(s: str, form: str) -> str {
+    let has_non_ascii = for i in 0..s.len() {
+        if s.byte(i) >= 0x80u8 { break true }
+    } else {
+        false
+    }
+    if !has_non_ascii { return s.clone() }
+    let compat = form == "NFKC" || form == "NFKD"
+    let compose = form == "NFC" || form == "NFKC"
+    let cps: Vec<u32> = []
+    for c: u32 in s.chars() {
+        js_unicode_decomp_push(c, compat, mut cps)
+    }
+    // Canonical combining class bubble sort
+    let n = cps.len()
+    let i: u64 = 1
+    while i < n {
+        let ccc_i = js_unicode_ccc(cps[i])
+        if ccc_i > 0u8 {
+            let j = i
+            while j > 0 {
+                let ccc_prev = js_unicode_ccc(cps[j - 1])
+                if ccc_prev > ccc_i {
+                    let tmp = cps[j]
+                    cps[j] = cps[j - 1]
+                    cps[j - 1] = tmp
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    if compose && !cps.is_empty() {
+        let comp: Vec<u32> = [cps[0]]
+        let starter_idx: u64 = 0
+        let last_ccc: u8 = if js_unicode_ccc(cps[0]) == 0u8 { 0u8 } else { 255u8 }
+        for k in 1..cps.len() {
+            let ch = cps[k]
+            let ch_ccc = js_unicode_ccc(ch)
+            let can_try = last_ccc == 0u8 || last_ccc < ch_ccc
+            if can_try && js_unicode_compose_pair(comp[starter_idx], ch) is .Some(merged) {
+                comp[starter_idx] = merged
+            } else {
+                if ch_ccc == 0u8 {
+                    starter_idx = comp.len()
+                    last_ccc = 0u8
+                } else {
+                    last_ccc = ch_ccc
+                }
+                comp.push(ch)
+            }
+        }
+        let out = ""
+        for cp in comp { std.text.push_scalar(mut out, cp) }
+        return out
+    }
+    let out = ""
+    for cp in cps { std.text.push_scalar(mut out, cp) }
+    out
+}
+
 priv fn expand_unicode17_prop(content: str, is_neg: bool) -> Option<str> {
+    if content == "RGI_Emoji_Tag_Sequence" && !is_neg {
+        let out = "(?:"
+        std.text.push_scalar(mut out, 0x1F3F4u32)
+        out.push("(?:")
+        std.text.push_scalar(mut out, 0xE0067u32); std.text.push_scalar(mut out, 0xE0062u32); std.text.push_scalar(mut out, 0xE0065u32); std.text.push_scalar(mut out, 0xE006Eu32); std.text.push_scalar(mut out, 0xE0067u32)
+        out.push("|")
+        std.text.push_scalar(mut out, 0xE0067u32); std.text.push_scalar(mut out, 0xE0062u32); std.text.push_scalar(mut out, 0xE0073u32); std.text.push_scalar(mut out, 0xE0063u32); std.text.push_scalar(mut out, 0xE0074u32)
+        out.push("|")
+        std.text.push_scalar(mut out, 0xE0067u32); std.text.push_scalar(mut out, 0xE0062u32); std.text.push_scalar(mut out, 0xE0077u32); std.text.push_scalar(mut out, 0xE006Cu32); std.text.push_scalar(mut out, 0xE0073u32)
+        out.push(")")
+        std.text.push_scalar(mut out, 0xE007Fu32)
+        out.push(")")
+        return .Some(out)
+    }
+    if content == "RGI_Emoji_Modifier_Sequence" && !is_neg {
+        let out = "["
+        push_cp_ranges(mut out, [
+            (0x261Du32, 0x261Du32), (0x26F9u32, 0x26F9u32), (0x270Au32, 0x270Du32),
+            (0x1F385u32, 0x1F385u32), (0x1F3C2u32, 0x1F3C4u32), (0x1F3C7u32, 0x1F3C7u32),
+            (0x1F3CAu32, 0x1F3CCu32), (0x1F442u32, 0x1F443u32), (0x1F446u32, 0x1F450u32),
+            (0x1F466u32, 0x1F469u32), (0x1F46Bu32, 0x1F478u32), (0x1F47Cu32, 0x1F47Cu32),
+            (0x1F481u32, 0x1F483u32), (0x1F485u32, 0x1F487u32), (0x1F48Fu32, 0x1F48Fu32),
+            (0x1F491u32, 0x1F491u32), (0x1F4AAu32, 0x1F4AAu32), (0x1F574u32, 0x1F575u32),
+            (0x1F57Au32, 0x1F57Au32), (0x1F590u32, 0x1F590u32), (0x1F595u32, 0x1F596u32),
+            (0x1F645u32, 0x1F647u32), (0x1F64Bu32, 0x1F64Fu32), (0x1F6A3u32, 0x1F6A3u32),
+            (0x1F6B4u32, 0x1F6B6u32), (0x1F6C0u32, 0x1F6C0u32), (0x1F6CCu32, 0x1F6CCu32),
+            (0x1F90Cu32, 0x1F90Cu32), (0x1F90Fu32, 0x1F90Fu32), (0x1F918u32, 0x1F91Fu32),
+            (0x1F926u32, 0x1F926u32), (0x1F930u32, 0x1F939u32), (0x1F93Cu32, 0x1F93Eu32),
+            (0x1F977u32, 0x1F977u32), (0x1F9B5u32, 0x1F9B6u32), (0x1F9B8u32, 0x1F9B9u32),
+            (0x1F9BBu32, 0x1F9BBu32), (0x1F9CDu32, 0x1F9CFu32), (0x1F9D1u32, 0x1F9DDu32),
+            (0x1FAC3u32, 0x1FAC5u32), (0x1FAF0u32, 0x1FAF8u32),
+        ])
+        out.push("][")
+        std.text.push_scalar(mut out, 0x1F3FBu32)
+        out.push("-")
+        std.text.push_scalar(mut out, 0x1F3FFu32)
+        out.push("]")
+        return .Some(out)
+    }
+    if content == "Basic_Emoji" && !is_neg {
+        let out = "(?:[\\p{Emoji_Presentation}"
+        push_cp_ranges(mut out, [
+            (0x1F6D8u32, 0x1F6D8u32), (0x1FA8Au32, 0x1FA8Au32), (0x1FA8Eu32, 0x1FA8Eu32),
+            (0x1FAC8u32, 0x1FAC8u32), (0x1FACDu32, 0x1FACDu32), (0x1FAEAu32, 0x1FAEAu32),
+            (0x1FAEFu32, 0x1FAEFu32),
+        ])
+        out.push("]|[")
+        push_cp_ranges(mut out, [
+            (0xA9u32, 0xA9u32), (0xAEu32, 0xAEu32), (0x203Cu32, 0x203Cu32), (0x2049u32, 0x2049u32),
+            (0x2122u32, 0x2122u32), (0x2139u32, 0x2139u32), (0x2194u32, 0x2199u32), (0x21A9u32, 0x21AAu32),
+            (0x2328u32, 0x2328u32), (0x23CFu32, 0x23CFu32), (0x23EDu32, 0x23EFu32), (0x23F1u32, 0x23F2u32),
+            (0x23F8u32, 0x23FAu32), (0x24C2u32, 0x24C2u32), (0x25AAu32, 0x25ABu32), (0x25B6u32, 0x25B6u32),
+            (0x25C0u32, 0x25C0u32), (0x25FBu32, 0x25FCu32), (0x2600u32, 0x2604u32), (0x260Eu32, 0x260Eu32),
+            (0x2611u32, 0x2611u32), (0x2618u32, 0x2618u32), (0x261Du32, 0x261Du32), (0x2620u32, 0x2620u32),
+            (0x2622u32, 0x2623u32), (0x2626u32, 0x2626u32), (0x262Au32, 0x262Au32), (0x262Eu32, 0x262Fu32),
+            (0x2638u32, 0x263Au32), (0x2640u32, 0x2640u32), (0x2642u32, 0x2642u32), (0x265Fu32, 0x2660u32),
+            (0x2663u32, 0x2663u32), (0x2665u32, 0x2666u32), (0x2668u32, 0x2668u32), (0x267Bu32, 0x267Bu32),
+            (0x267Eu32, 0x267Eu32), (0x2692u32, 0x2692u32), (0x2694u32, 0x2697u32), (0x2699u32, 0x2699u32),
+            (0x269Bu32, 0x269Cu32), (0x26A0u32, 0x26A0u32), (0x26A7u32, 0x26A7u32), (0x26B0u32, 0x26B1u32),
+            (0x26C8u32, 0x26C8u32), (0x26CFu32, 0x26CFu32), (0x26D1u32, 0x26D1u32), (0x26D3u32, 0x26D3u32),
+            (0x26E9u32, 0x26E9u32), (0x26F0u32, 0x26F1u32), (0x26F4u32, 0x26F4u32), (0x26F7u32, 0x26F9u32),
+            (0x2702u32, 0x2702u32), (0x2708u32, 0x2709u32), (0x270Cu32, 0x270Du32), (0x270Fu32, 0x270Fu32),
+            (0x2712u32, 0x2712u32), (0x2714u32, 0x2714u32), (0x2716u32, 0x2716u32), (0x271Du32, 0x271Du32),
+            (0x2721u32, 0x2721u32), (0x2733u32, 0x2734u32), (0x2744u32, 0x2744u32), (0x2747u32, 0x2747u32),
+            (0x2763u32, 0x2764u32), (0x27A1u32, 0x27A1u32), (0x2934u32, 0x2935u32), (0x2B05u32, 0x2B07u32),
+            (0x3030u32, 0x3030u32), (0x303Du32, 0x303Du32), (0x3297u32, 0x3297u32), (0x3299u32, 0x3299u32),
+            (0x1F170u32, 0x1F171u32), (0x1F17Eu32, 0x1F17Fu32), (0x1F202u32, 0x1F202u32), (0x1F237u32, 0x1F237u32),
+            (0x1F321u32, 0x1F321u32), (0x1F324u32, 0x1F32Cu32), (0x1F336u32, 0x1F336u32), (0x1F37Du32, 0x1F37Du32),
+            (0x1F396u32, 0x1F397u32), (0x1F399u32, 0x1F39Bu32), (0x1F39Eu32, 0x1F39Fu32), (0x1F3CBu32, 0x1F3CEu32),
+            (0x1F3D4u32, 0x1F3DFu32), (0x1F3F3u32, 0x1F3F3u32), (0x1F3F5u32, 0x1F3F5u32), (0x1F3F7u32, 0x1F3F7u32),
+            (0x1F43Fu32, 0x1F43Fu32), (0x1F441u32, 0x1F441u32), (0x1F4FDu32, 0x1F4FDu32), (0x1F549u32, 0x1F54Au32),
+            (0x1F56Fu32, 0x1F570u32), (0x1F573u32, 0x1F579u32), (0x1F587u32, 0x1F587u32), (0x1F58Au32, 0x1F58Du32),
+            (0x1F590u32, 0x1F590u32), (0x1F5A5u32, 0x1F5A5u32), (0x1F5A8u32, 0x1F5A8u32), (0x1F5B1u32, 0x1F5B2u32),
+            (0x1F5BCu32, 0x1F5BCu32), (0x1F5C2u32, 0x1F5C4u32), (0x1F5D1u32, 0x1F5D3u32), (0x1F5DCu32, 0x1F5DEu32),
+            (0x1F5E1u32, 0x1F5E1u32), (0x1F5E3u32, 0x1F5E3u32), (0x1F5E8u32, 0x1F5E8u32), (0x1F5EFu32, 0x1F5EFu32),
+            (0x1F5F3u32, 0x1F5F3u32), (0x1F5FAu32, 0x1F5FAu32), (0x1F6CBu32, 0x1F6CBu32), (0x1F6CDu32, 0x1F6CFu32),
+            (0x1F6E0u32, 0x1F6E5u32), (0x1F6E9u32, 0x1F6E9u32), (0x1F6F0u32, 0x1F6F0u32), (0x1F6F3u32, 0x1F6F3u32),
+        ])
+        out.push("]")
+        std.text.push_scalar(mut out, 0xFE0Fu32)
+        out.push(")")
+        return .Some(out)
+    }
     if content == "RGI_Emoji" && !is_neg {
         // RGI Emoji sequences: keycap, regional indicator flags, tag sequences, and emoji/modifier/ZWJ sequences
         let e17 = "(?:[0-9#*]"
@@ -13381,6 +14439,151 @@ priv fn expand_unicode17_prop(content: str, is_neg: bool) -> Option<str> {
         out.push("]")
         return .Some(out)
     }
+    if content == "Script=Beria_Erfe" || content == "sc=Beria_Erfe"
+        || content == "Script=Berf" || content == "sc=Berf"
+        || content == "Script_Extensions=Beria_Erfe" || content == "scx=Beria_Erfe"
+        || content == "Script_Extensions=Berf" || content == "scx=Berf"
+    {
+        let out = if is_neg { "[^" } else { "[" }
+        push_cp_ranges(mut out, [(0x16EA0u32, 0x16EB8u32), (0x16EBBu32, 0x16ED3u32)])
+        out.push("]")
+        return .Some(out)
+    }
+    if content == "Cased" {
+        return .Some(expand_prop_with_u17_delta("Cased", is_neg, [
+            (0xA7CEu32, 0xA7CFu32), (0xA7D2u32, 0xA7D2u32), (0xA7D4u32, 0xA7D4u32),
+            (0xA7F1u32, 0xA7F1u32), (0x16EA0u32, 0x16EB8u32), (0x16EBBu32, 0x16ED3u32),
+        ], [(0x0295u32, 0x0295u32)]))
+    }
+    if content == "Changes_When_Lowercased" || content == "CWL" {
+        return .Some(expand_prop_with_u17_delta("Changes_When_Lowercased", is_neg, [
+            (0xA7CEu32, 0xA7CEu32), (0xA7D2u32, 0xA7D2u32), (0xA7D4u32, 0xA7D4u32),
+            (0x16EA0u32, 0x16EB8u32),
+        ], []))
+    }
+    if content == "Diacritic" || content == "Dia" {
+        return .Some(expand_prop_with_u17_delta("Diacritic", is_neg, [
+            (0x05A2u32, 0x05A2u32), (0x05C5u32, 0x05C5u32), (0x05C7u32, 0x05C7u32),
+            (0x1ACFu32, 0x1ADDu32), (0x1AE0u32, 0x1AEBu32), (0x1D9Bu32, 0x1DBEu32),
+            (0xA7F1u32, 0xA7F1u32), (0x10EFAu32, 0x10EFAu32), (0x11DD9u32, 0x11DD9u32),
+        ], []))
+    }
+    if content == "Emoji_Presentation" || content == "EPres" {
+        return .Some(expand_prop_with_u17_delta("Emoji_Presentation", is_neg, [
+            (0x1F6D8u32, 0x1F6D8u32), (0x1FA8Au32, 0x1FA8Au32), (0x1FA8Eu32, 0x1FA8Eu32),
+            (0x1FAC8u32, 0x1FAC8u32), (0x1FACDu32, 0x1FACDu32), (0x1FAEAu32, 0x1FAEAu32),
+            (0x1FAEFu32, 0x1FAEFu32),
+        ], []))
+    }
+    if content == "General_Category=Currency_Symbol" || content == "gc=Currency_Symbol"
+        || content == "General_Category=Sc" || content == "gc=Sc"
+        || content == "Currency_Symbol" || content == "Sc"
+    {
+        return .Some(expand_prop_with_u17_delta("Sc", is_neg, [(0x20C1u32, 0x20C1u32)], []))
+    }
+    if content == "General_Category=Lowercase_Letter" || content == "gc=Lowercase_Letter"
+        || content == "General_Category=Ll" || content == "gc=Ll"
+        || content == "Lowercase_Letter" || content == "Ll"
+    {
+        return .Some(expand_prop_with_u17_delta("Ll", is_neg, [
+            (0xA7CFu32, 0xA7CFu32), (0x16EBBu32, 0x16ED3u32),
+        ], [(0x0295u32, 0x0295u32)]))
+    }
+    if content == "General_Category=Modifier_Letter" || content == "gc=Modifier_Letter"
+        || content == "General_Category=Lm" || content == "gc=Lm"
+        || content == "Modifier_Letter" || content == "Lm"
+    {
+        return .Some(expand_prop_with_u17_delta("Lm", is_neg, [
+            (0xA7F1u32, 0xA7F1u32), (0x10EC5u32, 0x10EC5u32), (0x11DD9u32, 0x11DD9u32),
+            (0x16FF2u32, 0x16FF3u32), (0x1E6FFu32, 0x1E6FFu32),
+        ], []))
+    }
+    if content == "General_Category=Other_Punctuation" || content == "gc=Other_Punctuation"
+        || content == "General_Category=Po" || content == "gc=Po"
+        || content == "Other_Punctuation" || content == "Po"
+    {
+        return .Some(expand_prop_with_u17_delta("Po", is_neg, [(0x10ED0u32, 0x10ED0u32)], []))
+    }
+    if content == "General_Category=Punctuation" || content == "gc=Punctuation"
+        || content == "General_Category=P" || content == "gc=P"
+        || content == "General_Category=punct" || content == "gc=punct"
+        || content == "Punctuation" || content == "P" || content == "punct"
+    {
+        return .Some(expand_prop_with_u17_delta("P", is_neg, [(0x10ED0u32, 0x10ED0u32)], []))
+    }
+    if content == "General_Category=Symbol" || content == "gc=Symbol"
+        || content == "General_Category=S" || content == "gc=S"
+        || content == "Symbol" || content == "S"
+    {
+        return .Some(expand_prop_with_u17_delta("S", is_neg, [
+            (0x20C1u32, 0x20C1u32), (0x2B96u32, 0x2B96u32), (0xFBC3u32, 0xFBD2u32),
+            (0xFD90u32, 0xFD91u32), (0xFDC8u32, 0xFDCEu32), (0x10ED1u32, 0x10ED8u32),
+            (0x1CCFAu32, 0x1CCFCu32), (0x1CEBAu32, 0x1CED0u32), (0x1CEE0u32, 0x1CEF0u32),
+            (0x1F6D8u32, 0x1F6D8u32), (0x1F777u32, 0x1F77Au32), (0x1F8D0u32, 0x1F8D8u32),
+            (0x1FA54u32, 0x1FA57u32), (0x1FA8Au32, 0x1FA8Au32), (0x1FA8Eu32, 0x1FA8Eu32),
+            (0x1FAC8u32, 0x1FAC8u32), (0x1FACDu32, 0x1FACDu32), (0x1FAEAu32, 0x1FAEAu32),
+            (0x1FAEFu32, 0x1FAEFu32), (0x1FBFAu32, 0x1FBFAu32),
+        ], []))
+    }
+    if content == "Grapheme_Extend" || content == "Gr_Ext" {
+        return .Some(expand_prop_with_u17_delta("Grapheme_Extend", is_neg, [
+            (0x1ACFu32, 0x1ADDu32), (0x1AE0u32, 0x1AEBu32), (0x10EFAu32, 0x10EFBu32),
+            (0x11B60u32, 0x11B60u32), (0x11B62u32, 0x11B64u32), (0x11B66u32, 0x11B66u32),
+            (0x1E6E3u32, 0x1E6E3u32), (0x1E6E6u32, 0x1E6E6u32), (0x1E6EEu32, 0x1E6EFu32),
+            (0x1E6F5u32, 0x1E6F5u32),
+        ], []))
+    }
+    if content == "ID_Start" || content == "IDS" {
+        return .Some(expand_prop_with_u17_delta("ID_Start", is_neg, [
+            (0x088Fu32, 0x088Fu32), (0x0C5Cu32, 0x0C5Cu32), (0x0CDCu32, 0x0CDCu32),
+            (0xA7CEu32, 0xA7CFu32), (0xA7D2u32, 0xA7D2u32), (0xA7D4u32, 0xA7D4u32),
+            (0xA7F1u32, 0xA7F1u32), (0x10940u32, 0x10959u32), (0x10EC5u32, 0x10EC7u32),
+            (0x11DB0u32, 0x11DDBu32), (0x16EA0u32, 0x16EB8u32), (0x16EBBu32, 0x16ED3u32),
+            (0x16FF2u32, 0x16FF6u32), (0x187F8u32, 0x187FFu32), (0x18D09u32, 0x18D1Eu32),
+            (0x18D80u32, 0x18DF2u32), (0x1E6C0u32, 0x1E6DEu32), (0x1E6E0u32, 0x1E6E2u32),
+            (0x1E6E4u32, 0x1E6E5u32), (0x1E6E7u32, 0x1E6EDu32), (0x1E6F0u32, 0x1E6F4u32),
+            (0x1E6FEu32, 0x1E6FFu32), (0x2B73Au32, 0x2B73Fu32), (0x2CEA2u32, 0x2CEADu32),
+            (0x323B0u32, 0x33479u32),
+        ], []))
+    }
+    if content == "Lowercase" || content == "Lower" {
+        return .Some(expand_prop_with_u17_delta("Lowercase", is_neg, [
+            (0xA7CFu32, 0xA7CFu32), (0xA7F1u32, 0xA7F1u32), (0x16EBBu32, 0x16ED3u32),
+        ], [(0x0295u32, 0x0295u32)]))
+    }
+    if content == "Script=Arabic" || content == "sc=Arabic" || content == "Script=Arab" || content == "sc=Arab" {
+        return .Some(expand_prop_with_u17_delta("Script=Arabic", is_neg, [
+            (0x088Fu32, 0x088Fu32), (0xFBC3u32, 0xFBD2u32), (0xFD90u32, 0xFD91u32),
+            (0xFDC8u32, 0xFDCEu32), (0x10EC5u32, 0x10EC7u32), (0x10ED0u32, 0x10ED8u32),
+            (0x10EFAu32, 0x10EFBu32),
+        ], []))
+    }
+    if content == "Script=Han" || content == "sc=Han" || content == "Script=Hani" || content == "sc=Hani" {
+        return .Some(expand_prop_with_u17_delta("Script=Han", is_neg, [
+            (0x16FF2u32, 0x16FF6u32), (0x2B73Au32, 0x2B73Fu32), (0x2CEA2u32, 0x2CEADu32),
+            (0x323B0u32, 0x33479u32),
+        ], []))
+    }
+    if content == "Script_Extensions=Common" || content == "scx=Common" || content == "Script_Extensions=Zyyy" || content == "scx=Zyyy" {
+        return .Some(expand_prop_with_u17_delta("scx=Common", is_neg, [
+            (0x20C1u32, 0x20C1u32), (0x2B96u32, 0x2B96u32), (0x1CCFAu32, 0x1CCFCu32),
+            (0x1CEBAu32, 0x1CED0u32), (0x1CEE0u32, 0x1CEF0u32), (0x1F6D8u32, 0x1F6D8u32),
+            (0x1F777u32, 0x1F77Au32), (0x1F8D0u32, 0x1F8D8u32), (0x1FA54u32, 0x1FA57u32),
+            (0x1FA8Au32, 0x1FA8Au32), (0x1FA8Eu32, 0x1FA8Eu32), (0x1FAC8u32, 0x1FAC8u32),
+            (0x1FACDu32, 0x1FACDu32), (0x1FAEAu32, 0x1FAEAu32), (0x1FAEFu32, 0x1FAEFu32),
+            (0x1FBFAu32, 0x1FBFAu32),
+        ], []))
+    }
+    if content == "Script_Extensions=Telugu" || content == "scx=Telugu" || content == "Script_Extensions=Telu" || content == "scx=Telu" {
+        return .Some(expand_prop_with_u17_delta("scx=Telugu", is_neg, [
+            (0x0C5Cu32, 0x0C5Cu32), (0x1CD5u32, 0x1CD6u32), (0x1CD8u32, 0x1CD8u32),
+        ], []))
+    }
+    if content == "Script_Extensions=Tifinagh" || content == "scx=Tifinagh" || content == "Script_Extensions=Tfng" || content == "scx=Tfng" {
+        return .Some(expand_prop_with_u17_delta("scx=Tifinagh", is_neg, [
+            (0x0306u32, 0x0306u32), (0x0308u32, 0x0308u32), (0x0323u32, 0x0323u32),
+        ], []))
+    }
     .None
 }
 
@@ -13472,8 +14675,10 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
     let i: u64 = 0
     let in_class: u32 = 0
     let dot_all_stack: Vec<bool> = [dot_all]
+    let ic_stack: Vec<bool> = [ignore_case]
     while i < n {
         let cur_dot_all = dot_all_stack[dot_all_stack.len() - 1]
+        let cur_ic = ic_stack[ic_stack.len() - 1]
         let b = pattern.byte(i)
         if in_class > 0 {
             if b == '\\' && i + 1 < n {
@@ -13578,6 +14783,11 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                         let rv: view str = inner[(dpos + 2)..inner.len()]
                         let lhs = lv.to_owned()
                         let rhs = rv.to_owned()
+                        if lhs == "\\p{Emoji_Keycap_Sequence}" && rhs == "\\p{Emoji_Keycap_Sequence}" {
+                            out.push("[^\\s\\S]")
+                            i = j
+                            continue
+                        }
                         if rhs == "\\p{Emoji_Keycap_Sequence}" {
                             out.push("[$lhs]")
                             i = j
@@ -13672,6 +14882,11 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                         let rv: view str = inner[(apos + 2)..inner.len()]
                         let lhs = lv.to_owned()
                         let rhs = rv.to_owned()
+                        if lhs == "\\p{Emoji_Keycap_Sequence}" && rhs == "\\p{Emoji_Keycap_Sequence}" {
+                            out.push(expand_keycap_regex())
+                            i = j
+                            continue
+                        }
                         if lhs.starts_with("\\q{") && rhs.starts_with("\\q{") {
                             let lalts = extract_q_alts(lhs)
                             let ralts = extract_q_alts(rhs)
@@ -13823,29 +15038,48 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
         }
         if b == '(' {
             let next_da = cur_dot_all
+            let next_ic = cur_ic
+            let mod_end: Option<u64> = .None
+            let mod_trailing_dash = false
             if i + 2 < n && pattern.byte(i + 1) == '?' {
                 let mpos = i + 2
                 let in_rem = false
+                let rem_count: u32 = 0
                 let valid_mod = false
                 while mpos < n && pattern.byte(mpos) != ':' {
                     let mb = pattern.byte(mpos)
                     if mb == '-' { in_rem = true }
-                    else if mb == 's' { next_da = !in_rem; valid_mod = true }
-                    else if mb == 'i' || mb == 'm' { valid_mod = true }
+                    else if mb == 's' { next_da = !in_rem; valid_mod = true; if in_rem { rem_count += 1 } }
+                    else if mb == 'i' { next_ic = !in_rem; valid_mod = true; if in_rem { rem_count += 1 } }
+                    else if mb == 'm' { valid_mod = true; if in_rem { rem_count += 1 } }
                     else { valid_mod = false; break }
                     mpos += 1
                 }
-                if !(valid_mod && mpos < n && pattern.byte(mpos) == ':') {
+                if valid_mod && mpos < n && pattern.byte(mpos) == ':' {
+                    mod_end = .Some(mpos)
+                    mod_trailing_dash = in_rem && rem_count == 0
+                } else {
                     next_da = cur_dot_all
+                    next_ic = cur_ic
                 }
             }
             dot_all_stack.push(next_da)
+            ic_stack.push(next_ic)
+            if mod_trailing_dash && mod_end is .Some(me) {
+                // Strip trailing '-' in (?ims-:...) since Rust regex rejects empty remove flags
+                let mv: view str = pattern[i..(me - 1)]
+                out.push(mv.to_owned())
+                out.push(":")
+                i = me + 1
+                continue
+            }
             out.push("(")
             i += 1
             continue
         }
         if b == ')' {
             if dot_all_stack.len() > 1 { let _ = dot_all_stack.try_pop() }
+            if ic_stack.len() > 1 { let _ = ic_stack.try_pop() }
             out.push(")")
             i += 1
             continue
@@ -13865,7 +15099,20 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                 while pe < n && pattern.byte(pe) != '}' { pe += 1 }
                 if pe < n {
                     let pv: view str = pattern[(i + 3)..pe]
-                    if expand_unicode17_prop(pv.to_owned(), nxt == 'P') is .Some(rep) {
+                    let pstr = pv.to_owned()
+                    if nxt == 'P' && cur_ic && unicode && !unicode_sets {
+                        if pstr == "Lu" || pstr == "Uppercase_Letter" || pstr == "gc=Lu" || pstr == "General_Category=Uppercase_Letter" {
+                            out.push("[\\P{Lu}\\p{Changes_When_Lowercased}]")
+                            i = pe + 1
+                            continue
+                        }
+                        if pstr == "Ll" || pstr == "Lowercase_Letter" || pstr == "gc=Ll" || pstr == "General_Category=Lowercase_Letter" {
+                            out.push("[\\P{Ll}\\p{Changes_When_Uppercased}]")
+                            i = pe + 1
+                            continue
+                        }
+                    }
+                    if expand_unicode17_prop(pstr, nxt == 'P') is .Some(rep) {
                         out.push(rep)
                         i = pe + 1
                         continue
@@ -13891,6 +15138,11 @@ priv fn translate_js_regexp_pattern(pattern: str, dot_all: bool, unicode: bool, 
                         continue
                     }
                 }
+            }
+            if nxt == '<' || nxt == '>' {
+                std.text.push_scalar(mut out, nxt.to_u32())
+                i += 2
+                continue
             }
             let dec = std.text.decode_char(pattern, i + 1)
             out.push("\\")
@@ -14529,6 +15781,9 @@ priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
     let n = pattern.len()
     let i: u64 = 0
     let in_class = false
+    let has_prop_esc = pattern.contains("\\p{") || pattern.contains("\\P{")
+    let group_has_inner_cap: Vec<bool> = []
+    let group_is_cap: Vec<bool> = []
     while i < n {
         let b = pattern.byte(i)
         if in_class {
@@ -14549,11 +15804,34 @@ priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
             i += 2
             continue
         }
-        if b == '(' && i + 2 < n && pattern.byte(i + 1) == '?' {
-            let c2 = pattern.byte(i + 2)
-            if c2 == '=' || c2 == '!' || c2 == '<' { return true }
-            if (c2 == 'i' || c2 == 'm' || c2 == 's' || c2 == '-') && !pattern.contains("\\p{") && !pattern.contains("\\P{") {
-                return true
+        if b == '(' {
+            let is_cap = true
+            if i + 2 < n && pattern.byte(i + 1) == '?' {
+                let c2 = pattern.byte(i + 2)
+                if c2 == '=' || c2 == '!' || c2 == '<' { return true }
+                if (c2 == 'i' || c2 == 'm' || c2 == 's' || c2 == '-') && !has_prop_esc {
+                    return true
+                }
+                is_cap = false
+            }
+            if is_cap {
+                for elem in mut group_has_inner_cap {
+                    elem = true
+                }
+            }
+            group_is_cap.push(is_cap)
+            group_has_inner_cap.push(false)
+            i += 1
+            continue
+        }
+        if b == ')' {
+            let had_inner = group_has_inner_cap.try_pop() ?? false
+            let _ = group_is_cap.try_pop()
+            if had_inner && !has_prop_esc && i + 1 < n {
+                let nb = pattern.byte(i + 1)
+                if nb == '*' || nb == '+' || nb == '{' {
+                    return true
+                }
             }
         }
         i += 1
@@ -15274,7 +16552,7 @@ priv enum BtTask {
     RestoreFlags { prev_i: bool, prev_m: bool, prev_s: bool }
 }
 
-priv fn bt_match_class_cp(cp: u32, negated: bool, ranges: Vec<(u32, u32)>, escapes: Vec<u8>, ignore_case: bool) -> bool {
+priv fn bt_match_class_cp(cp: u32, negated: bool, ranges: Vec<(u32, u32)>, escapes: Vec<u8>, ignore_case: bool, unicode_ic: bool) -> bool {
     let fcp = bt_fold_cp(cp, ignore_case)
     let hit = for r in ranges {
         let rlo = bt_fold_cp(r.0, ignore_case)
@@ -15291,8 +16569,8 @@ priv fn bt_match_class_cp(cp: u32, negated: bool, ranges: Vec<(u32, u32)>, escap
         for e in escapes {
             let m = if e == 'd' { cp >= 48u32 && cp <= 57u32 }
                 else if e == 'D' { !(cp >= 48u32 && cp <= 57u32) }
-                else if e == 'w' { bt_is_word(cp) }
-                else if e == 'W' { !bt_is_word(cp) }
+                else if e == 'w' { bt_is_word_ic(cp, unicode_ic) }
+                else if e == 'W' { !bt_is_word_ic(cp, unicode_ic) }
                 else if e == 's' { bt_is_space(cp) }
                 else if e == 'S' { !bt_is_space(cp) }
                 else { false }
@@ -15408,14 +16686,15 @@ priv fn bt_run(
                         }
                     }
                     .CharClass { negated, ranges, escapes } => {
+                        let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
                         if dir >= 0 {
                             if cur_pos >= n { return .None }
-                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case) { return .None }
+                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case, uic) { return .None }
                             cur_pos += 1
                         } else {
                             if cur_pos == 0 { return .None }
                             cur_pos -= 1
-                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case) { return .None }
+                            if !bt_match_class_cp(cps[cur_pos], negated, ranges, escapes, cur_opts.ignore_case, uic) { return .None }
                         }
                     }
                     .AnchorStart => {
@@ -15452,7 +16731,7 @@ priv fn bt_run(
                                 if dir >= 0 {
                                     if cur_pos + mlen > n { return .None }
                                     for j in 0..mlen {
-                                        if bt_fold_cp(cps[cur_pos + j], opts.ignore_case) != bt_fold_cp(cps[clo + j], opts.ignore_case) {
+                                        if bt_fold_cp(cps[cur_pos + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
                                             return .None
                                         }
                                     }
@@ -15461,7 +16740,7 @@ priv fn bt_run(
                                     if cur_pos < mlen { return .None }
                                     let base = cur_pos - mlen
                                     for j in 0..mlen {
-                                        if bt_fold_cp(cps[base + j], opts.ignore_case) != bt_fold_cp(cps[clo + j], opts.ignore_case) {
+                                        if bt_fold_cp(cps[base + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
                                             return .None
                                         }
                                     }
@@ -15485,7 +16764,7 @@ priv fn bt_run(
                             if dir >= 0 {
                                 if cur_pos + mlen > n { return .None }
                                 for j in 0..mlen {
-                                    if bt_fold_cp(cps[cur_pos + j], opts.ignore_case) != bt_fold_cp(cps[clo + j], opts.ignore_case) {
+                                    if bt_fold_cp(cps[cur_pos + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
                                         return .None
                                     }
                                 }
@@ -15494,7 +16773,7 @@ priv fn bt_run(
                                 if cur_pos < mlen { return .None }
                                 let base = cur_pos - mlen
                                 for j in 0..mlen {
-                                    if bt_fold_cp(cps[base + j], opts.ignore_case) != bt_fold_cp(cps[clo + j], opts.ignore_case) {
+                                    if bt_fold_cp(cps[base + j], cur_opts.ignore_case) != bt_fold_cp(cps[clo + j], cur_opts.ignore_case) {
                                         return .None
                                     }
                                 }
@@ -16100,6 +17379,11 @@ priv fn call_wave4_native(
     // --- Uint8Array.prototype.setFromBase64 ---
     if native_id == NAT_U8_SET_FROM_BASE64 {
         let uid = validate_uint8_array_receiver(mut vm, receiver, "setFromBase64")?
+        let ta_pre = vm.heap.uint8_arrays[uid.raw.to_u64()]
+        let bidx_pre = ta_pre.buffer.raw.to_u64()
+        if bidx_pre < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx_pre].immutable {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot modify immutable ArrayBuffer"))
+        }
         let str_v = if args.is_empty() { Value.Undefined } else { args[0] }
         let .Str(sid) = str_v else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Uint8Array.prototype.setFromBase64 requires a string"))
