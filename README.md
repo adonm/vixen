@@ -1,15 +1,15 @@
 # Vixen
 
-A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood](https://github.com/anomalyco/blood)** — built as a thin **4-package, 3-binary** (`21.8k` LOC) multi-process shell on top of a crisp **2-Tier Apache-2.0 Blood ecosystem** (Tier 1 standalone leaf crates `blood-woff`, `blood-font-raster@v0.2.0`, `blood-wayland-shm@v0.3.0`; Tier 2 unified 10-package [`adonm/blood-web@v0.8.0`](https://github.com/adonm/blood-web)), from HTML5 parsing, CSS cascade, flat-arena layout, pure-Blood OpenType rasterization, rich CSS gradients/box-shadows/styled borders, and a Nova-style handle-indexed ES2025 JS VM all the way up to live HTTPS (`pkg/http`) and a native Wayland `wl_shm` / GPU desktop UI.
+A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood](https://github.com/anomalyco/blood)** — built as a thin **4-package, 3-binary** (`21.8k` LOC) multi-process shell on top of a crisp **2-Tier Apache-2.0 Blood ecosystem** (Tier 1 standalone leaf crates `blood-woff`, `blood-font-raster@v0.2.0`, `blood-wayland-shm@v0.3.0`; Tier 2 unified 10-package [`adonm/blood-web@v0.9.0`](https://github.com/adonm/blood-web)), from HTML5 parsing, CSS cascade & `@function`, flat-arena layout, pure-Blood OpenType rasterization, rich CSS gradients/box-shadows/styled borders, Web Animations, CSS Transitions, Custom Elements v1, `FontFace`, and a Nova-style handle-indexed ES2025 JS VM all the way up to live HTTPS (`pkg/http`) and a native Wayland `wl_shm` / GPU desktop UI.
 
-> **Status (`0.8.0` on Blood `0.0.22`):** 4-package thin workspace (`app`, `bin/vixen-net`, `bin/vixen-tab`, `pkg/conformance`; `21.8k` LOC) on **2-Tier `adonm/blood-web@v0.8.0` + `blood-wayland-shm@v0.3.0`** (**68/68** workspace tests; **0** lint findings across `pkg bin app`; **430/430 = 100%** built-in 6-suite conformance; **987/987 = 100.0%** official WPT URL `urltestdata.json`; **1,792/1,792 = 100.0%** official `html5lib-tests` across all 57 `.dat` files at `125.6 MB/s`; **227/227 = 100.0%** official WPT `css/` with `679/679` subtests in `0.21s`; **165/169 = 97.6%** official WPT `dom/` with `11,168/11,172 = 99.96%` subtests in `0.48s`; **1,093/1,145 = 95.5%** official WPT Expanded files and **87,803/87,969 = 99.8%** subtests — `css-backgrounds` `37/37 = 100%`, `css-display` `5/5 = 100%`, `css-sizing` `29/29 = 100%`, `css-transforms` `30/30 = 100%`, `css-grid` `78/80 = 97.5%` / `99.9%` subtests, `css-flexbox` `357/368 = 97.0%` / `99.9%` subtests, `dom/ranges` `63/65 = 96.9%` / `99.99%` subtests; **2,415/2,415 = 100.0%** TC39 Test262-2k, **10,491/10,500 = 99.91%** Test262-10k, **24,985/25,000 = 99.94%** Test262-25k, **40,812/40,839 = 99.934%** Test262-full non-Intl/non-AnnexB ES2025). Features **rich CSS BGRA8 rendering** (`linear-gradient`, `radial-gradient`, outset/inset analytical SDF `box-shadow`, per-corner styled borders, outlines, transforms), **`6.6×` cumulative sustained JS VM speedup**, **`140 ms` warm Blood daemon checks** (`4.71 GiB` warm / `7.51 GiB` cold peak CI RSS), and **compile-time capability-enforced multi-process site isolation** via `IpcHttpClient`: `vixen` UI coordinator, isolated `vixen-net` network/cookie/cache daemon (`libc` only, zero UI/JS/DOM), and per-origin sandboxed `vixen-tab` renderers (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI) communicating over length-prefixed typed Blood JSON IPC (`browser_ipc`, `std.sys.PipeChild`). Compiles on Linux linked solely against `libc` and `libm`.
+> **Status (`0.9.0` on Blood `0.0.22`):** 4-package thin workspace (`app`, `bin/vixen-net`, `bin/vixen-tab`, `pkg/conformance`; `21.8k` LOC) on **2-Tier `adonm/blood-web@v0.9.0` + `blood-wayland-shm@v0.3.0`** (**68/68** workspace tests; **0** lint findings across `pkg bin app`; **430/430 = 100%** built-in 6-suite conformance; **987/987 = 100.0%** official WPT URL `urltestdata.json`; **1,792/1,792 = 100.0%** official `html5lib-tests` across all 57 `.dat` files at `125.6 MB/s`; **227/227 = 100.0%** official WPT `css/` with `679/679` subtests in `0.16s`; **165/169 = 97.6%** official WPT `dom/` with `11,168/11,172 = 99.96%` subtests in `0.34s`; **1,117/1,145 = 97.6%** official WPT Expanded files and **88,024/88,057 = 99.96%** subtests — `css-backgrounds` `37/37 = 100%`, `css-display` `5/5 = 100%`, `css-sizing` `29/29 = 100%`, `css-transforms` `30/30 = 100%`, `css-variables` `65/65 = 100%`, `css-values` `245/251 = 97.6%` / `99.9%` subtests, `css-grid` `78/80 = 97.5%` / `99.9%` subtests, `css-flexbox` `357/368 = 97.0%` / `99.8%` subtests, `dom/ranges` `64/65 = 98.5%` / `99.996%` subtests; **439/2,280 = 19.3%** files & **10,645/32,343 = 32.9%** subtests on official WPT Round 2 — **1,948/3,821 = 51.0%** files and **110,516/132,251 = 83.6%** subtests across all **3,821** official WPT files; **2,415/2,415 = 100.0%** TC39 Test262-2k, **10,491/10,500 = 99.91%** Test262-10k, **24,985/25,000 = 99.94%** Test262-25k, **40,812/40,839 = 99.934%** Test262-full non-Intl/non-AnnexB ES2025). Adds **Web Animations (`Element.animate`, `Animation`, `KeyframeEffect`), CSS Transitions (`CSSTransition`), Custom Elements v1 (`customElements.define`/lifecycle callbacks), CSS `@function`, and `FontFace` / `document.fonts`** alongside **rich CSS BGRA8 rendering** (`linear-gradient`, `radial-gradient`, outset/inset analytical SDF `box-shadow`, per-corner styled borders, outlines, transforms), **`6.6×` cumulative sustained JS VM speedup**, **`140 ms` warm Blood daemon checks** (`4.71 GiB` warm / `7.51 GiB` cold peak CI RSS), and **compile-time capability-enforced multi-process site isolation** via `IpcHttpClient`: `vixen` UI coordinator, isolated `vixen-net` network/cookie/cache daemon (`libc` only, zero UI/JS/DOM), and per-origin sandboxed `vixen-tab` renderers (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI) communicating over length-prefixed typed Blood JSON IPC (`browser_ipc`, `std.sys.PipeChild`). Compiles on Linux linked solely against `libc` and `libm`.
 >
-> **Versioning (`0.x` pre-1.0):** `0.x` tracks active web-conformance and performance sprints (`vixen --version` reports `0.8.0`).
+> **Versioning (`0.x` pre-1.0):** `0.x` tracks active web-conformance and performance sprints (`vixen --version` reports `0.9.0`).
 > `1.0.0` is reserved for current-day Firefox-class daily-driver capabilities.
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.22`), and Blood's `pkg/tls` / `pkg/http` stack is unaudited. Treat Vixen as an experimental reading-web browser, not a hardened daily driver for sensitive accounts.
 
-## Conformance & Performance (`v0.8.0` · Blood `0.0.22`)
+## Conformance & Performance (`v0.9.0` · Blood `0.0.22`)
 
 ### Conformance Scoreboard
 
@@ -17,15 +17,16 @@ A minimal, zero-`unsafe`, capability-gated web browser written **100% in [Blood]
 |---|---|---|
 | Built-in 6-suite Conformance (`--conformance`) | **430 / 430 (100%)** | WHATWG URL, HTML5, CSS3, Layout, ECMA-262, Web APIs + IPC |
 | Official WPT URL (`urltestdata.json`) | **987 / 987 (100.0%)** | Full WHATWG URL standard |
-| Official `html5lib-tests` (all 57 `.dat` files) | **1,792 / 1,792 (100.0%)** | Full tree construction & adoption agency at `125.6 MB/s` (`blood-web@v0.8.0`) |
-| Official WPT `css/` | **227 / 227 (100.0%)** | `679 / 679` subtests in `0.21s` |
-| Official WPT `dom/` | **165 / 169 (97.6%)** | `11,168 / 11,172` (**99.96%**) subtests in `0.48s` |
-| Official WPT Expanded (`1,145` files) | **1,093 / 1,145 (95.5%)** files · **87,803 / 87,969 (99.8%)** subtests | `css-backgrounds` `37/37` (**100%**), `css-display` `5/5` (**100%**), `css-sizing` `29/29` (**100%**), `css-transforms` `30/30` (**100%**), `css-grid` `78/80` (**97.5%** / **99.9%** subtests), `css-flexbox` `357/368` (**97.0%** / **99.9%** subtests), `dom/ranges` `63/65` (**96.9%** / **99.99%** subtests), `dom/abort` `6/6` (**100%**), `fetch/headers` `10/10` (**100%**), `url/core` `9/9` (**100%**), `url/searchparams` `12/12` (**100%**) |
-| Official TC39 Test262 (`2k` / `10k` / `25k` / `full`) | **2,415 / 2,415 (100.0%)** · **10,491 / 10,500 (99.91%)** · **24,985 / 25,000 (99.94%)** · **40,812 / 40,839 (99.934%)** | Bytecode VM with Shapes/ICs, ES2025 built-ins (`full`: non-Intl/non-AnnexB ES2025 via `blood-web@v0.8.0`) |
+| Official `html5lib-tests` (all 57 `.dat` files) | **1,792 / 1,792 (100.0%)** | Full tree construction & adoption agency at `125.6 MB/s` (`blood-web@v0.9.0`) |
+| Official WPT `css/` | **227 / 227 (100.0%)** | `679 / 679` subtests in `0.16s` |
+| Official WPT `dom/` | **165 / 169 (97.6%)** | `11,168 / 11,172` (**99.96%**) subtests in `0.34s` |
+| Official WPT Expanded (`1,145` files) | **1,117 / 1,145 (97.6%)** files · **88,024 / 88,057 (99.96%)** subtests | `css-backgrounds` `37/37` (**100%**), `css-display` `5/5` (**100%**), `css-sizing` `29/29` (**100%**), `css-transforms` `30/30` (**100%**), `css-variables` `65/65` (**100%**), `css-values` `245/251` (**97.6%** / **99.9%** subtests), `css-grid` `78/80` (**97.5%** / **99.9%** subtests), `css-flexbox` `357/368` (**97.0%** / **99.8%** subtests), `dom/ranges` `64/65` (**98.5%** / **99.996%** subtests), `encoding` `40/41` (**97.6%** / **99.99%** subtests), `dom/abort` `6/6` (**100%**), `dom/collections` `4/4` (**100%**), `dom/traversal` `6/6` (**100%**), `fetch/headers` `10/10` (**100%**), `url/core` `9/9` (**100%**), `url/searchparams` `12/12` (**100%**) |
+| Official WPT Round 2 (`2,280` files) | **439 / 2,280 (19.3%)** files · **10,645 / 32,343 (32.9%)** subtests | Modern CSS `242/1,128` (`44.9%` subtests), DOM/WebComp `178/880` (`31.0%` subtests), Web APIs `19/272` (`14.0%` subtests) — `css-position` `61.5%`, `custom-elements` `58.3%`, `cssom` `55.5%`, `dom/nodes` `52.3%`, `css-transitions` `41.7%`, `css-container-queries` `41.3%`, `css-animations` `34.8%` subtests (**1,948 / 3,821 = 51.0%** files & **110,516 / 132,251 = 83.6%** subtests across all **3,821** official WPT files) |
+| Official TC39 Test262 (`2k` / `10k` / `25k` / `full`) | **2,415 / 2,415 (100.0%)** · **10,491 / 10,500 (99.91%)** · **24,985 / 25,000 (99.94%)** · **40,812 / 40,839 (99.934%)** | Bytecode VM with Shapes/ICs, ES2025 built-ins (`full`: non-Intl/non-AnnexB ES2025 via `blood-web@v0.9.0`) |
 
 ### Performance & Build Footprint
 
-| Metric | Measured (`v0.8.0` · Blood `0.0.22`) |
+| Metric | Measured (`v0.9.0` · Blood `0.0.22`) |
 |---|---|
 | Cold CLI startup | `~2.1 ms` |
 | HTML5 parsing (`html5lib`) | `125.6 MB/s` |
@@ -47,12 +48,12 @@ Vixen sits as **Tier 3** (a thin multi-process desktop shell) on top of two clea
   ├── adonm/blood-font-raster@v0.2.0 Pure-Blood OpenType/TrueType shaping, metrics & alpha rasterizer
   └── adonm/blood-wayland-shm@v0.3.0 Native Wayland wl_shm host, SIMD compositor & rich CSS primitives
 
-  Tier 2 — Unified Web-Platform Engine Workspace (adonm/blood-web@v0.8.0, 10 packages)
+  Tier 2 — Unified Web-Platform Engine Workspace (adonm/blood-web@v0.9.0, 10 packages)
   ├── pkg/web-cap      WHATWG Url (987/987 WPT), Net/AssetNet services, decompression, PermissionPolicy
   ├── pkg/html         Flat Arena (NodeId(u32)), HTML5 tokenizer & tree builder (1,792/1,792 html5lib)
-  ├── pkg/css          Selectors L4, Color 4/5, @layer/@supports, --var, calc()/clamp(), cascade
-  ├── pkg/layout       DisplayDoc: BFC, Flexbox (99.9% subtests), 2D Grid (99.9%), positioning, tables
-  ├── pkg/js           ES2025 bytecode VM (99.934% Test262-full), Shapes/ICs, DOM/CSSOM/Web APIs
+  ├── pkg/css          Selectors L4, Color 4/5, @layer/@supports/@function, --var, calc()/clamp(), cascade
+  ├── pkg/layout       DisplayDoc: BFC, Flexbox (99.8% subtests), 2D Grid (99.9%), positioning, tables
+  ├── pkg/js           ES2025 bytecode VM (99.934% Test262-full), Web Animations, Transitions, Custom Elements v1, FontFace, DOM/CSSOM/Web APIs
   ├── pkg/paint        DisplayList (gradients, box-shadows, styled borders, outlines, transforms, SVG)
   ├── pkg/webidl       WebIDL parser, Blood binding generator, 12 embedded WHATWG core specs
   ├── pkg/web-storage  RFC 6265bis CookieJar, bsqlite BrowserDb, HTML <form> submission, TOML settings
@@ -80,7 +81,7 @@ Pin a specific release or uninstall cleanly (preserving any user data under `~/.
 
 ```sh
 # Pin a tagged release
-curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v0.8.0 sh
+curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v0.9.0 sh
 
 # Uninstall
 curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh -s -- uninstall
@@ -95,7 +96,7 @@ Per-user, zero-UAC install into `%LOCALAPPDATA%\Programs\Vixen` (versioned junct
 irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
 
 # Pin a tagged release
-$env:VIXEN_VERSION = "v0.8.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
+$env:VIXEN_VERSION = "v0.9.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
 
 # Uninstall (preserves user data)
 & ([scriptblock]::Create((irm https://github.com/adonm/vixen/releases/latest/download/install.ps1))) -Uninstall
@@ -118,7 +119,7 @@ mise run hooks            # installs hk pre-commit hooks (blood check/lint/test,
 ## Quickstart
 
 ```sh
-# Fetch locked Blood packages (2-Tier blood-web@v0.8.0 + leaf crates + Blood stdlib)
+# Fetch locked Blood packages (2-Tier blood-web@v0.9.0 + leaf crates + Blood stdlib)
 blood pkg fetch
 
 # Type-check, lint (0 findings), and run workspace tests (68/68)
@@ -166,14 +167,14 @@ mise run verify
 
 ## Workspace Layout (`21.8k` LOC)
 
-This repository is a thin **4-package, 3-binary** browser shell consuming Tier-1 leaf crates and Tier-2 `adonm/blood-web@v0.8.0`:
+This repository is a thin **4-package, 3-binary** browser shell consuming Tier-1 leaf crates and Tier-2 `adonm/blood-web@v0.9.0`:
 
 | Path | Namespace | Role | External Dependencies |
 |---|---|---|---|
-| `app/` | `vixen` | UI coordinator + `ProcessSupervisor` (`std.sys.PipeChild`) + `IpcHttpClient` true multi-process network isolation, `LiveNet` + `pkg/image`, `wayland_shm@v0.3.0` Linux host + rich CSS gradient/box-shadow/border compositor, `pkg/ui` GPU chrome, Canvas2D/SVG/form UI, CLI (`--processes`, `--isolated`, `--dump`, `--paint`, `--webidl`, `--conformance`, `--js`, `--js-file`, `--screenshot`) | All 10 `blood-web@v0.8.0` packages + `font_raster@v0.2.0` + `wayland_shm@v0.3.0` |
-| `bin/vixen-net` | `vixen_net` | Isolated network/cookie/cache service (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`, zero UI/JS/DOM/Paint/FFI) | `blood-web@v0.8.0` (`web_cap`, `browser_ipc`, `web_storage`) |
-| `bin/vixen-tab` | `vixen_tab` | **Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI)** running HTML5/DOM/JS/CSS/Layout/Paint + bidirectional `IpcTabFetch` | `blood-web@v0.8.0` (`web_cap`, `html`, `css`, `layout`, `js`, `paint`, `browser_ipc`) |
-| `pkg/conformance` | `vixen.conformance` | 430-case 6-suite scoreboard (`WHATWG URL`, `HTML5`, `CSS3`, `Layout`, `ECMA-262`, `Web APIs` incl. IPC, site isolation & real-site regressions; `--conformance`, `vixen://conformance`) | `blood-web@v0.8.0` (`web_cap`, `html`, `css`, `layout`, `js`, `browser_ipc`) |
+| `app/` | `vixen` | UI coordinator + `ProcessSupervisor` (`std.sys.PipeChild`) + `IpcHttpClient` true multi-process network isolation, `LiveNet` + `pkg/image`, `wayland_shm@v0.3.0` Linux host + rich CSS gradient/box-shadow/border compositor, `pkg/ui` GPU chrome, Canvas2D/SVG/form UI, CLI (`--processes`, `--isolated`, `--dump`, `--paint`, `--webidl`, `--conformance`, `--js`, `--js-file`, `--screenshot`) | All 10 `blood-web@v0.9.0` packages + `font_raster@v0.2.0` + `wayland_shm@v0.3.0` |
+| `bin/vixen-net` | `vixen_net` | Isolated network/cookie/cache service (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`, zero UI/JS/DOM/Paint/FFI) | `blood-web@v0.9.0` (`web_cap`, `browser_ipc`, `web_storage`) |
+| `bin/vixen-tab` | `vixen_tab` | **Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` ONLY — zero `.Net`/`.Fs`/`.Process`/`.Env`/FFI)** running HTML5/DOM/JS/CSS/Layout/Paint + bidirectional `IpcTabFetch` | `blood-web@v0.9.0` (`web_cap`, `html`, `css`, `layout`, `js`, `paint`, `browser_ipc`) |
+| `pkg/conformance` | `vixen.conformance` | 430-case 6-suite scoreboard (`WHATWG URL`, `HTML5`, `CSS3`, `Layout`, `ECMA-262`, `Web APIs` incl. IPC, site isolation & real-site regressions; `--conformance`, `vixen://conformance`) | `blood-web@v0.9.0` (`web_cap`, `html`, `css`, `layout`, `js`, `browser_ipc`) |
 
 ## Ecosystem Packages (2-Tier Architecture)
 
@@ -185,21 +186,21 @@ This repository is a thin **4-package, 3-binary** browser shell consuming Tier-1
 | [`adonm/blood-font-raster@v0.2.0`](https://github.com/adonm/blood-font-raster) | `font_raster` | Pure-Blood OpenType/TrueType font parser, shaping, metrics & alpha glyph rasterizer |
 | [`adonm/blood-wayland-shm@v0.3.0`](https://github.com/adonm/blood-wayland-shm) | `wayland_shm` | Native Linux Wayland `wl_shm` + `xkbcommon` `dlopen` window host, dirty-rect SIMD BGRA8 compositor & zero-alloc CSS linear/radial gradients, analytical SDF box-shadows, per-corner rounded rects, and styled borders (`0.90–1.34ms` hot frame, `64 µs` hover) |
 
-### Tier 2 — Unified Web Engine Workspace ([`adonm/blood-web@v0.8.0`](https://github.com/adonm/blood-web))
+### Tier 2 — Unified Web Engine Workspace ([`adonm/blood-web@v0.9.0`](https://github.com/adonm/blood-web))
 
-All 10 coupled web-platform engine packages live in one atomic single-tag workspace (`https://github.com/adonm/blood-web.git`, `tag: "v0.8.0"`):
+All 10 coupled web-platform engine packages live in one atomic single-tag workspace (`https://github.com/adonm/blood-web.git`, `tag: "v0.9.0"`):
 
 | Subpath | Package / Namespace | Role |
 |---|---|---|
 | `pkg/html` | `html` | Flat-arena DOM (`NodeId(u32)`), HTML5 tokenizer & tree builder (**1,792/1,792** `html5lib` at `125.6 MB/s`), adoption agency, 100+ entities, `query_selector_all` |
-| `pkg/css` | `css` | CSS Selectors L4 (`:has`/`:is`/`:where`/`:not`/`:nth-child`), CSS Color 4/5, `@layer`, `@supports`, `--var`, `calc()`/`clamp()`, `@media`, specificity cascade (**227/227** WPT `css/`) |
-| `pkg/layout` | `layout` | Pure `DisplayDoc` engine: BFC margin collapsing, Flexbox (**99.9%** WPT subtests), 2D CSS Grid (**99.9%** WPT subtests), intrinsic sizing, positioning, floats, tables |
+| `pkg/css` | `css` | CSS Selectors L4 (`:has`/`:is`/`:where`/`:not`/`:nth-child`), CSS Color 4/5, `@layer`, `@supports`, `@function`, `--var`, `calc()`/`clamp()`, `@media`, specificity cascade (**227/227** WPT `css/`) |
+| `pkg/layout` | `layout` | Pure `DisplayDoc` engine: BFC margin collapsing, Flexbox (**99.8%** WPT subtests), 2D CSS Grid (**99.9%** WPT subtests), intrinsic sizing, positioning, floats, tables |
 | `pkg/paint` | `paint` | Flat GPU `DisplayList` (`FillRect`, `BorderRect`, `LinearGradientRect`, `RadialGradientRect`, `BoxShadow`, `StyledBorderRect`, `OutlineRect`, `PushTransform`/`PopTransform`, `Text`, `Rule`, `Image`, `Svg`, `CanvasDraw`, `PushClip`/`PushOpacity`) + SVG RGBA8 rasterizer |
 | `pkg/webidl` | `webidl` | WebIDL parser, Blood binding generator (`--webidl`, `vixen://webidl`), 12 embedded WHATWG core interfaces |
 | `pkg/web-cap` | `web_cap` | WHATWG `Url` (**987/987** WPT), `Error`, `service Net` & `AssetNet`, gzip/deflate/zstd decompression, `PermissionPolicy` + audit log |
 | `pkg/web-storage` | `web_storage` | RFC 6265bis `CookieJar`, `bsqlite` `BrowserDb` (`localStorage`/history/cookies), HTML `<form>` extraction + `GET`/`POST` submission |
 | `pkg/browser-ipc` | `browser_ipc` | Zero-capability (`caps: []`) length-prefixed JSON IPC codec (`NetReq`/`NetResp`, `TabReq`/`TabResp`, `SubFetchReq`/`SubFetchResp`), strict `site_key_for_url` origin isolation & `ProcessTable` |
-| `pkg/js` | `js` | Pure-Blood bytecode ES2025 JS VM (**99.934%** Test262-full, **99.94%** Test262-25k, **99.96%** WPT `dom/` subtests, `6.6×` cumulative sustained speedup), Shapes/ICs, `TypedArray`/`DataView`, `BigInt`, `Proxy`/`Reflect`, WHATWG DOM/Ranges, `fetch()`, `MutationObserver`, `Canvas2D` |
+| `pkg/js` | `js` | Pure-Blood bytecode ES2025 JS VM (**99.934%** Test262-full, **99.94%** Test262-25k, **99.96%** WPT `dom/` subtests, `6.6×` cumulative sustained speedup), Shapes/ICs, `TypedArray`/`DataView`, `BigInt`, `Proxy`/`Reflect`, WHATWG DOM/Ranges, Web Animations, CSS Transitions, Custom Elements v1, `FontFace`, `fetch()`, `MutationObserver`, `Canvas2D` |
 | `pkg/browser` | `browser` | Pure multi-tab browser `State`, history, external CSS/JS subresource planner, `BrowserJsFetch`, `MediaContext`, `FontMetricsSpec`, per-origin `localStorage`, forms, `DisplayList`, `ProcessTable`, `view-source:`, PDF viewer |
 
 ## Binary Footprint
@@ -213,7 +214,8 @@ Measured on Linux `x86_64` with Blood `0.0.22`:
 | Blood `v0.5.0` (Multi-Process Site Isolation + Pure-Blood OpenType + Native Wayland `wl_shm`) | `vixen` 16 MB · `vixen-tab` 4.4 MB (`caps: [.Stdio]`) · `vixen-net` 2.2 MB · AppImage 11.2 MB | `libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps) |
 | Vixen `v0.6.0` (Blood `0.0.21`, 13 standalone `blood-*` packages, 99.74% Test262-25k, 94.1% WPT Expanded) | `vixen` 26 MB · `vixen-tab` 12 MB (`caps: [.Stdio]`) · `vixen-net` 7.4 MB · AppImage 19 MB | `libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps) |
 | Vixen `v0.7.0` (Blood `0.0.21`, 2-Tier `blood-web@v0.7.3` + `wayland-shm@v0.3.0` rich CSS rendering, 100% html5lib, 99.67% Test262-full, 90.3% / 99.2% WPT Expanded) | `vixen` 26 MB · `vixen-tab` 12 MB (`caps: [.Stdio]`) · `vixen-net` 7.2 MB · AppImage 19 MB | `libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps) |
-| **Vixen `v0.8.0` (Blood `0.0.22`, 2-Tier `blood-web@v0.8.0` + `IpcHttpClient` multi-process network isolation, 99.934% Test262-full, 95.5% / 99.8% WPT Expanded, `<7.5 GiB` CI RSS)** | **`vixen` 25 MB · `vixen-tab` 12 MB (`caps: [.Stdio]`) · `vixen-net` 7.2 MB · AppImage 19 MB** | **`libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps)** |
+| Vixen `v0.8.0` (Blood `0.0.22`, 2-Tier `blood-web@v0.8.0` + `IpcHttpClient` multi-process network isolation, 99.934% Test262-full, 95.5% / 99.8% WPT Expanded, `<7.5 GiB` CI RSS) | `vixen` 25 MB · `vixen-tab` 12 MB (`caps: [.Stdio]`) · `vixen-net` 7.2 MB · AppImage 19 MB | `libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps) |
+| **Vixen `v0.9.0` (Blood `0.0.22`, 2-Tier `blood-web@v0.9.0`, Web Animations, CSS Transitions, Custom Elements v1, CSS `@function`, `FontFace`, 97.6% / 99.96% WPT Expanded, 51.0% / 83.6% across 3,821 WPT files)** | **`vixen` 26 MB · `vixen-tab` 13 MB (`caps: [.Stdio]`) · `vixen-net` 7.2 MB · AppImage 19 MB** | **`libc.so.6`, `libm.so.6` only (zero HarfBuzz/FreeType/Wayland link deps)** |
 
 ## Documentation
 
