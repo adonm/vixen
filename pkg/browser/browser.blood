@@ -7,6 +7,8 @@ pub struct TabId {
 
 pub const MAX_EXTERNAL_STYLESHEETS: u64 = 40
 pub const MAX_EXTERNAL_SCRIPTS: u64 = 16
+pub const MAX_CSS_IMPORT_DEPTH: u32 = 5u32
+pub const MAX_META_REFRESH_HOPS: u32 = 5u32
 
 pub struct PageMetrics {
     pub dom_nodes: u64 = 0
@@ -47,6 +49,7 @@ pub struct TabState {
     pub canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
     pub forms: Vec<vixen.storage.FormInfo> = []
     pub font_faces: Vec<ResolvedFontFace> = []
+    pub meta_refresh: Option<MetaRefresh> = .None
     pub metrics: PageMetrics
     pub history: Vec<vixen.cap.Url>
     pub history_index: u64 = 0
@@ -98,6 +101,7 @@ pub struct PipelineResult {
     pub canvas_cmds: Map<u32, Vec<vixen.paint.CanvasDrawCmd>> = Map.new()
     pub forms: Vec<vixen.storage.FormInfo> = []
     pub font_faces: Vec<ResolvedFontFace> = []
+    pub meta_refresh: Option<MetaRefresh> = .None
     pub metrics: PageMetrics
 }
 
@@ -173,6 +177,7 @@ pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
         canvas_cmds: move built.canvas_cmds
         forms: move built.forms
         font_faces: move built.font_faces
+        meta_refresh: move built.meta_refresh
         metrics: move built.metrics
         history: [move welcome_url]
     }
@@ -261,6 +266,7 @@ pub fn State.new_tab(mut s: State) -> TabId {
         canvas_cmds: move built.canvas_cmds
         forms: move built.forms
         font_faces: move built.font_faces
+        meta_refresh: move built.meta_refresh
         metrics: move built.metrics
         history: [move url]
         zoom: s.settings.default_zoom
@@ -320,6 +326,8 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     if idx >= s.tabs.len() { return }
     let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
     let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    resolve_responsive_images(mut s.tabs[idx].dom, media, 1.0)
     let styles = css.resolve_styles_with_context(
         s.tabs[idx].dom,
         s.tabs[idx].external_sheets,
@@ -329,7 +337,7 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     let doc = layout.build_display_doc_with_metrics(
         s.tabs[idx].dom,
         styles,
-        s.tabs[idx].url.to_std_url(),
+        base_url.to_std_url(),
         s.viewport_width,
         s.font_metrics,
     )
@@ -343,9 +351,10 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     let font_faces = resolve_font_faces(
         s.tabs[idx].dom,
         s.tabs[idx].external_sheets,
-        s.tabs[idx].url,
+        base_url,
         media,
     )
+    let meta_refresh = parse_meta_refresh(s.tabs[idx].dom, base_url)
 
     s.tabs[idx].title = doc.title.clone()
     s.tabs[idx].metrics.dom_nodes = doc.dom_nodes
@@ -361,6 +370,7 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     s.tabs[idx].canvas_cmds = move canvas_cmds
     s.tabs[idx].forms = move forms
     s.tabs[idx].font_faces = move font_faces
+    s.tabs[idx].meta_refresh = move meta_refresh
 }
 
 priv fn State.reparse_active(mut s: State) {
@@ -401,6 +411,7 @@ priv fn State.reparse_active(mut s: State) {
     s.tabs[idx].canvas_cmds = move built.canvas_cmds
     s.tabs[idx].forms = move built.forms
     s.tabs[idx].font_faces = move built.font_faces
+    s.tabs[idx].meta_refresh = move built.meta_refresh
     s.tabs[idx].metrics = move built.metrics
 }
 
@@ -527,9 +538,9 @@ pub fn State.dispatch_dom_event_live(
 ) -> bool needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
     let idx = s.active_tab
     if idx >= s.tabs.len() { return false }
-    let url = s.tabs[idx].url.clone()
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
     let policy_snapshot = s.policy.clone()
-    provide { BrowserJsFetch(url, policy_snapshot) } {
+    provide { BrowserJsFetch(base_url, policy_snapshot) } {
         s.dispatch_dom_event_core(dom_id, event_type, key, value)
     }
 }
@@ -588,9 +599,9 @@ pub fn State.tick_active_tab_live(
 ) -> bool needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
     if !s.active_tab_has_pending_work() { return false }
     let idx = s.active_tab
-    let url = s.tabs[idx].url.clone()
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
     let policy_snapshot = s.policy.clone()
-    provide { BrowserJsFetch(url, policy_snapshot) } {
+    provide { BrowserJsFetch(base_url, policy_snapshot) } {
         s.tick_active_tab_core(now_ms)
     }
 }
@@ -648,6 +659,7 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].canvas_cmds = move built.canvas_cmds
     s.tabs[idx].forms = move built.forms
     s.tabs[idx].font_faces = move built.font_faces
+    s.tabs[idx].meta_refresh = move built.meta_refresh
     s.tabs[idx].metrics = move built.metrics
     s.tabs[idx].loading = false
     s.tabs[idx].error = .None
@@ -1151,10 +1163,10 @@ pub fn fetch_url(
                 body
             }
         }
-        let body = try { std.sys.Fs.read_text(path)? } catch {
+        let raw_bytes = try { std.sys.Fs.read(path)? } catch {
             std.sys.IoError { .. } => fail vixen.cap.Error.Filesystem("cannot read $path")
-            std.Malformed { .. } => fail vixen.cap.Error.Filesystem("invalid UTF-8 in $path")
         }
+        let body = vixen.cap.decode_text_with_charset(raw_bytes.view_of(), "text/html")
         return vixen.cap.HttpResponse {
             final_url: url.clone()
             status: 200
@@ -1221,53 +1233,138 @@ priv fn is_executable_script_type(raw_type: str) -> bool {
         || vixen.cap.eq_ignore_ascii_case(base, "module")
 }
 
-priv enum ScriptEntry {
-    Inline(str)
-    External(str)
+priv fn combine_media_queries(outer: str, inner: str) -> str {
+    if outer.is_empty() {
+        inner.clone()
+    } else if inner.is_empty() {
+        outer.clone()
+    } else {
+        "$outer and $inner"
+    }
 }
 
-priv fn collect_script_entries(dom: html.Arena) -> Vec<ScriptEntry> {
-    let out: Vec<ScriptEntry> = []
-    let order = dom_preorder_ids(dom)
-    for id in order {
-        if dom.nodes[id.index()].kind is .Element(el) {
-            if vixen.cap.eq_ignore_ascii_case(el.tag, "script") {
-                let ty = el.attr("type") ?? ""
-                if !is_executable_script_type(ty) { continue }
-                if el.attr("src") is .Some(raw_src) {
-                    let trimmed = raw_src.trim()
-                    if !trimmed.is_empty() {
-                        out.push(.External(move trimmed))
-                    }
-                } else {
-                    let body = dom.text_content(id)
-                    if !body.trim().is_empty() {
-                        out.push(.Inline(move body))
+priv fn fetch_css_with_imports(
+    sheet_url: vixen.cap.Url,
+    css_text: str,
+    media_wrap: str,
+    media: css.MediaContext,
+    depth: u32,
+    mut seen: Set<str>,
+    mut out_sheets: Vec<str>,
+    mut policy: vixen.cap.PermissionPolicy,
+) needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
+    let parsed = extract_css_imports(css_text)
+    if depth < MAX_CSS_IMPORT_DEPTH {
+        for imp in parsed.imports {
+            if out_sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+            if !imp.media.is_empty() && !css.eval_media_query(imp.media, media) {
+                continue
+            }
+            if (try sheet_url.resolve(imp.url)).ok() is .Some(imp_url) {
+                let norm = imp_url.without_fragment()
+                if seen.contains(norm) { continue }
+                let _ = seen.insert(norm)
+                let fetched = try fetch_url(imp_url, mut policy)
+                if move fetched is .Ok(imp_resp) {
+                    if imp_resp.status >= 200 && imp_resp.status < 300 && !imp_resp.body.is_empty() {
+                        let combined_media = combine_media_queries(media_wrap, imp.media)
+                        fetch_css_with_imports(
+                            imp_resp.final_url,
+                            imp_resp.body,
+                            combined_media,
+                            media,
+                            depth + 1u32,
+                            mut seen,
+                            mut out_sheets,
+                            mut policy,
+                        )
                     }
                 }
             }
         }
     }
-    out
+    if out_sheets.len() < MAX_EXTERNAL_STYLESHEETS && !parsed.stripped_css.trim().is_empty() {
+        out_sheets.push(wrap_css_with_media(parsed.stripped_css, media_wrap))
+    }
 }
 
-/// Fetch up to `MAX_EXTERNAL_STYLESHEETS` (40) external `<link rel="stylesheet">` stylesheets referenced by `html`.
-priv fn fetch_external_stylesheets(
-    base_url: vixen.cap.Url,
+/// Fetch up to `MAX_EXTERNAL_STYLESHEETS` (40) external `<link rel="stylesheet" media="...">`
+/// stylesheets and recursive CSS `@import` rules referenced by `html`, honoring `<base href>`
+/// and `media` query filtering.
+priv fn fetch_external_stylesheets_for_media(
+    doc_url: vixen.cap.Url,
     markup: str,
+    media: css.MediaContext,
     mut policy: vixen.cap.PermissionPolicy,
 ) -> Vec<str> needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
     let probe = html.parse_html(markup)
-    let hrefs = probe.stylesheet_links()
+    let base_url = effective_base_url(doc_url, probe)
     let sheets: Vec<str> = []
-    let limit = std.num.min(hrefs.len(), MAX_EXTERNAL_STYLESHEETS)
-    for i in 0..limit {
-        let raw_href = hrefs[i]
-        if (try base_url.resolve(raw_href)).ok() is .Some(css_url) {
+    let seen: Set<str> = Set.new()
+
+    // 1. Resolve @import directives inside inline <style> blocks (relative to <base href>).
+    let order = dom_preorder_ids(probe)
+    for id in order {
+        if sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+        if probe.nodes[id.index()].kind is .Element(el) {
+            if !vixen.cap.eq_ignore_ascii_case(el.tag, "style") { continue }
+            let style_media = (el.attr("media") ?? "").trim()
+            if !style_media.is_empty() && !css.eval_media_query(style_media, media) {
+                continue
+            }
+            let inline_css = probe.text_content(id)
+            let parsed_inline = extract_css_imports(inline_css)
+            for imp in parsed_inline.imports {
+                if sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+                if !imp.media.is_empty() && !css.eval_media_query(imp.media, media) {
+                    continue
+                }
+                if (try base_url.resolve(imp.url)).ok() is .Some(imp_url) {
+                    let norm = imp_url.without_fragment()
+                    if seen.contains(norm) { continue }
+                    let _ = seen.insert(norm)
+                    let fetched = try fetch_url(imp_url, mut policy)
+                    if move fetched is .Ok(imp_resp) {
+                        if imp_resp.status >= 200 && imp_resp.status < 300 && !imp_resp.body.is_empty() {
+                            let eff_media = combine_media_queries(style_media, imp.media)
+                            fetch_css_with_imports(
+                                imp_resp.final_url,
+                                imp_resp.body,
+                                eff_media,
+                                media,
+                                1u32,
+                                mut seen,
+                                mut sheets,
+                                mut policy,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fetch matching <link rel="stylesheet" media="..."> sheets and their @imports.
+    let links = collect_matching_stylesheet_links(probe, media)
+    for link in links {
+        if sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+        if (try base_url.resolve(link.href)).ok() is .Some(css_url) {
+            let norm = css_url.without_fragment()
+            if seen.contains(norm) { continue }
+            let _ = seen.insert(norm)
             let fetched = try fetch_url(css_url, mut policy)
             if move fetched is .Ok(css_resp) {
                 if css_resp.status >= 200 && css_resp.status < 300 && !css_resp.body.is_empty() {
-                    sheets.push(move css_resp.body)
+                    fetch_css_with_imports(
+                        css_resp.final_url,
+                        css_resp.body,
+                        link.media,
+                        media,
+                        0u32,
+                        mut seen,
+                        mut sheets,
+                        mut policy,
+                    )
                 }
             }
         }
@@ -1276,19 +1373,20 @@ priv fn fetch_external_stylesheets(
 }
 
 /// Fetch up to `MAX_EXTERNAL_SCRIPTS` (16) external `<script src="...">` resources referenced by `html`,
-/// respecting `PermissionPolicy.Scripting` and skipping non-JS script types (`application/ld+json`, `importmap`, etc.).
+/// honoring `<base href>`, respecting `PermissionPolicy.Scripting`, and skipping non-JS / `nomodule` scripts.
 priv fn fetch_external_scripts(
-    base_url: vixen.cap.Url,
+    doc_url: vixen.cap.Url,
     markup: str,
     mut policy: vixen.cap.PermissionPolicy,
 ) -> Map<str, str> needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
     let scripts: Map<str, str> = Map.new()
     let probe = html.parse_html(markup)
-    let entries = collect_script_entries(probe)
+    let base_url = effective_base_url(doc_url, probe)
+    let plan = plan_document_scripts(probe)
     let srcs: Vec<str> = []
     let seen: Set<str> = Set.new()
-    for entry in entries {
-        if entry is .External(raw_src) {
+    for item in plan {
+        if item.src is .Some(raw_src) {
             if !seen.contains(raw_src) {
                 let _ = seen.insert(raw_src.clone())
                 srcs.push(raw_src.clone())
@@ -1298,7 +1396,7 @@ priv fn fetch_external_scripts(
     }
     if srcs.is_empty() { return scripts }
     let now_ms = std.sys.Clock.now() / 1_000_000
-    if policy.check(base_url.origin(), .Scripting, now_ms) != .Allow {
+    if policy.check(doc_url.origin(), .Scripting, now_ms) != .Allow {
         return scripts
     }
     for raw_src in srcs {
@@ -1314,13 +1412,48 @@ priv fn fetch_external_scripts(
     scripts
 }
 
-priv fn fetch_page_url(
+priv fn can_follow_meta_refresh(from_url: vixen.cap.Url, next_url: vixen.cap.Url) -> bool {
+    let from_scheme = vixen.cap.to_ascii_lower(from_url.scheme)
+    let next_scheme = vixen.cap.to_ascii_lower(next_url.scheme)
+    if (from_scheme == "http" || from_scheme == "https") && next_scheme == "file" {
+        return false
+    }
+    if from_scheme == "https" && next_scheme == "http" {
+        return false
+    }
+    next_scheme == "http" || next_scheme == "https" || next_scheme == "vixen" || next_scheme == "file"
+}
+
+priv fn fetch_page_url_with_media(
     url: vixen.cap.Url,
+    media: css.MediaContext,
     mut policy: vixen.cap.PermissionPolicy,
 ) -> FetchedPage needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
     let start_ms = std.sys.Clock.now() / 1_000_000
-    let resp = fetch_url(url, mut policy)?
-    let external_sheets = fetch_external_stylesheets(resp.final_url, resp.body, mut policy)
+    let cur_url = url.clone()
+    let hops: u32 = 0u32
+    let resp = loop {
+        let r = fetch_url(cur_url, mut policy)?
+        if hops < MAX_META_REFRESH_HOPS {
+            let probe = html.parse_html(r.body)
+            let base = effective_base_url(r.final_url, probe)
+            if parse_meta_refresh(probe, base) is .Some(refresh) {
+                if refresh.delay_secs == 0 {
+                    if refresh.target_url is .Some(next_url) {
+                        if next_url.without_fragment() != r.final_url.without_fragment()
+                            && can_follow_meta_refresh(r.final_url, next_url)
+                        {
+                            cur_url = move next_url
+                            hops += 1u32
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        break r
+    }
+    let external_sheets = fetch_external_stylesheets_for_media(resp.final_url, resp.body, media, mut policy)
     let external_scripts = fetch_external_scripts(resp.final_url, resp.body, mut policy)
     let end_ms = std.sys.Clock.now() / 1_000_000
     let elapsed = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
@@ -1333,13 +1466,23 @@ priv fn fetch_page_url(
     }
 }
 
+/// Fetch a page together with its media-matched external CSS stylesheets (including `@import`s)
+/// and external scripts, honoring `<base href>` and immediate `<meta http-equiv="refresh">`.
+pub fn fetch_page_with_media(
+    input: str,
+    media: css.MediaContext,
+    mut policy: vixen.cap.PermissionPolicy,
+) -> FetchedPage needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
+    let url = resolve_omnibox(input)?
+    fetch_page_url_with_media(url, media, mut policy)?
+}
+
 /// Fetch a page together with its external CSS stylesheets (up to 40) and external scripts (up to 16).
 pub fn fetch_page(
     input: str,
     mut policy: vixen.cap.PermissionPolicy,
 ) -> FetchedPage needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } fails { vixen.cap.Error } {
-    let url = resolve_omnibox(input)?
-    fetch_page_url(url, mut policy)?
+    fetch_page_with_media(input, css.MediaContext {}, mut policy)?
 }
 
 /// Navigate the active tab end-to-end using explicit Blood capabilities and live JS `fetch()`.
@@ -1359,7 +1502,8 @@ pub fn State.navigate(
         s.commit_page_at_live(s.active_tab, url, move html, [], Map.new(), push_history, 0)
         return
     }
-    let page = fetch_page_url(url, mut s.policy)?
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let page = fetch_page_url_with_media(url, media, mut s.policy)?
     s.commit_fetched_page_live(move page, push_history)
 }
 
@@ -1378,7 +1522,7 @@ pub fn State.prepare_form_submission(
         fail vixen.cap.Error.InvalidUrl("form index $form_index out of range")
     }
     let form = s.tabs[idx].forms[form_index].clone()
-    let base_url = s.tabs[idx].url.clone()
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
     try {
         vixen.storage.build_submission(form, base_url, overrides)?
     } catch {
@@ -1607,22 +1751,13 @@ priv fn run_pipeline_core(
     tz_offset_minutes: i32,
 ) -> PipelineResult needs { vixen.js.Fetch } {
     let dom = html.parse_html(markup)
+    let base_url = effective_base_url(url, dom)
+    let meta_refresh = parse_meta_refresh(dom, base_url)
     let origin = url.origin()
-    let entries = collect_script_entries(dom)
-    let scripts_to_run: Vec<str> = []
-    for entry in entries {
-        match entry {
-            .Inline(code) => scripts_to_run.push(code.clone())
-            .External(raw_src) => {
-                if external_scripts.lookup(raw_src) is .Some(code) {
-                    scripts_to_run.push(move code)
-                }
-            }
-        }
-    }
+    let plan = plan_document_scripts(dom)
 
     let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
-    let has_scripts = !scripts_to_run.is_empty()
+    let has_scripts = !plan.is_empty()
     let has_inline_handlers = !has_scripts && has_inline_event_handlers(dom)
     let allow_js = if has_scripts || has_inline_handlers {
         policy.check(origin, .Scripting, load_ms) == .Allow
@@ -1652,14 +1787,14 @@ priv fn run_pipeline_core(
                 vm.storage = move saved
             }
         }
-        for src in scripts_to_run {
-            let _ = try { vm.eval_with_fetch(src, mut dom)? } catch {
-                e => {
-                    js_errors.push(e.message())
-                    vixen.js.Value.Undefined
-                }
-            }
-        }
+        execute_planned_scripts(
+            mut vm,
+            mut dom,
+            plan,
+            base_url,
+            external_scripts,
+            mut js_errors,
+        )
         if has_scripts {
             let gc_stats = vm.collect_garbage()
             js_live_objects = gc_stats.live_objects
@@ -1679,11 +1814,19 @@ priv fn run_pipeline_core(
     }
 
     let media = css.MediaContext { viewport_width, dark_mode }
+    let final_base = effective_base_url(url, dom)
+    resolve_responsive_images(mut dom, media, 1.0)
     let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
-    let doc = layout.build_display_doc_with_metrics(dom, styles, url.to_std_url(), viewport_width, font_metrics)
+    let doc = layout.build_display_doc_with_metrics(
+        dom,
+        styles,
+        final_base.to_std_url(),
+        viewport_width,
+        font_metrics,
+    )
     let display_list = vixen.paint.build_display_list_with_canvas(doc, palette, canvas_cmds)
     let forms = vixen.storage.extract_forms(dom)
-    let font_faces = resolve_font_faces(dom, external_sheets, url, media)
+    let font_faces = resolve_font_faces(dom, external_sheets, final_base, media)
 
     let metrics = PageMetrics {
         dom_nodes: doc.dom_nodes
@@ -1708,6 +1851,7 @@ priv fn run_pipeline_core(
         canvas_cmds
         forms
         font_faces
+        meta_refresh
         metrics
     }
 }
@@ -1746,7 +1890,7 @@ priv fn run_pipeline_with_resources_tz(
 
 priv fn run_pipeline_live_tz(
     url: vixen.cap.Url,
-    html: str,
+    markup: str,
     external_sheets: Vec<str>,
     external_scripts: Map<str, str>,
     viewport_width: f32,
@@ -1759,10 +1903,15 @@ priv fn run_pipeline_live_tz(
     tz_offset_minutes: i32,
 ) -> PipelineResult needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock } {
     let policy_snapshot = policy.clone()
-    provide { BrowserJsFetch(url, policy_snapshot) } {
+    let fetch_base = if markup.contains("<base") || markup.contains("<BASE") {
+        effective_base_url(url, html.parse_html(markup))
+    } else {
+        url.clone()
+    }
+    provide { BrowserJsFetch(fetch_base, policy_snapshot) } {
         run_pipeline_core(
             url,
-            html,
+            markup,
             external_sheets,
             external_scripts,
             viewport_width,

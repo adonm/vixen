@@ -1235,3 +1235,256 @@ test "persistent CookieJar round-trips across NetService and BrowserDb reopen in
         }
     }
 }
+
+test "conditional caching honors Cache-Control max-age, ETag/If-None-Match, Last-Modified/If-Modified-Since, and 304" {
+    let cc = parse_cache_control("public, max-age=60, must-revalidate")
+    assert !cc.no_store
+    assert !cc.no_cache
+    assert !cc.is_private
+    assert cc.must_revalidate
+    assert cc.max_age_secs == .Some(60)
+
+    let cc_nc = parse_cache_control("no-cache, max-age=\"0\"")
+    assert cc_nc.no_cache
+    assert cc_nc.max_age_secs == .Some(0)
+
+    provide {
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let svc = NetService.new(32)?
+
+        // 1. First fetch returns 200 with ETag + Last-Modified + max-age=10.
+        let h1 = http.ClientHeaders.new()
+        stub_set_header(mut h1, "Content-Type", "text/html; charset=utf-8")
+        stub_set_header(mut h1, "Cache-Control", "max-age=10")
+        stub_set_header(mut h1, "ETag", "\"v1-etag\"")
+        stub_set_header(mut h1, "Last-Modified", "Wed, 21 Oct 2025 07:28:00 GMT")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/article" }
+            reply: .Ok { status: 200u16, headers: h1, body: std.bytes.of_str("<h1>Cached v1</h1>") }
+        })
+
+        let r1 = handle_net_req_at(
+            vixen.ipc.NetReq.FetchText {
+                id: 1
+                url: "https://cache.test/article"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            10_000,
+            mut svc,
+        )
+        assert r1 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // 2. Within max-age (15_000 < 20_000): served directly from cache with 0 network hits.
+        let r2 = handle_net_req_at(
+            vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://cache.test/article"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            15_000,
+            mut svc,
+        )
+        assert r2 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // 3. Past max-age (25_000 >= 20_000): sends If-None-Match + If-Modified-Since, receives 304 Not Modified.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let h304 = http.ClientHeaders.new()
+        stub_set_header(mut h304, "Cache-Control", "max-age=30")
+        stub_set_header(mut h304, "ETag", "\"v1-etag\"")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/article" }
+            reply: .Ok { status: 304u16, headers: h304, body: [] }
+        })
+
+        let r3 = handle_net_req_at(
+            vixen.ipc.NetReq.FetchText {
+                id: 3
+                url: "https://cache.test/article"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            25_000,
+            mut svc,
+        )
+        assert r3 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert reqs3.len() == 1
+        assert reqs3[0].headers.get("if-none-match") == .Some("\"v1-etag\"")
+        assert reqs3[0].headers.get("if-modified-since") == .Some("Wed, 21 Oct 2025 07:28:00 GMT")
+
+        // 4. Refreshed max-age=30 keeps entry fresh at 40_000 (< 55_000) without re-hitting network.
+        let r4 = handle_net_req_at(
+            vixen.ipc.NetReq.FetchText {
+                id: 4
+                url: "https://cache.test/article"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            40_000,
+            mut svc,
+        )
+        assert r4 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // 5. Cache-Control: no-cache with ETag stores for conditional revalidation (always revalidates).
+        let h_nc = http.ClientHeaders.new()
+        stub_set_header(mut h_nc, "Cache-Control", "no-cache")
+        stub_set_header(mut h_nc, "ETag", "\"nc-1\"")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/reval" }
+            reply: .Ok { status: 200u16, headers: h_nc, body: std.bytes.of_str("reval body") }
+        })
+        let rn1 = handle_net_req_at(
+            vixen.ipc.NetReq.FetchText {
+                id: 5
+                url: "https://cache.test/reval"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            50_000,
+            mut svc,
+        )
+        assert rn1 is .TextResult { ok: true, body: "reval body", .. }
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let h_nc_304 = http.ClientHeaders.new()
+        stub_set_header(mut h_nc_304, "ETag", "\"nc-1\"")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/reval" }
+            reply: .Ok { status: 304u16, headers: h_nc_304, body: [] }
+        })
+        let rn2 = handle_net_req_at(
+            vixen.ipc.NetReq.FetchText {
+                id: 6
+                url: "https://cache.test/reval"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            50_001,
+            mut svc,
+        )
+        assert rn2 is .TextResult { ok: true, status: 200u16, body: "reval body", .. }
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert http.ClientStubCtrl.requests()[0].headers.get("if-none-match") == .Some("\"nc-1\"")
+    }
+}
+
+test "vixen-net decodes ISO-8859-1 responses, enforces SameSite on cross-site requests, and preserves redirect fragments" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let svc = NetService.new(32)?
+
+        // 1. ISO-8859-1 / Windows-1252 response body decoding
+        let lat_hdrs = http.ClientHeaders.new()
+        stub_set_header(mut lat_hdrs, "Content-Type", "text/html; charset=ISO-8859-1")
+        let lat_body: Vec<u8> = ['<', 'p', '>', 'C', 'a', 'f', 0xE9u8, ' ', 0x80u8, '9', '<', '/', 'p', '>']
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/latin1" }
+            reply: .Ok { status: 200u16, headers: lat_hdrs, body: move lat_body }
+        })
+        let lat_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 1
+                url: "https://legacy.test/latin1"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert lat_resp is .TextResult { ok: true, body: "<p>Café €9</p>", .. }
+
+        // 2. Redirect preserves fragment when Location omits fragment
+        let frag_redir = http.ClientHeaders.new()
+        stub_set_header(mut frag_redir, "Location", "/docs/new")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/docs/old" }
+            reply: .Ok { status: 301u16, headers: frag_redir, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/docs/new", 200u16, "docs-body")
+        let frag_resp = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 2
+                url: "https://docs.test/docs/old#install"
+                method: "GET"
+                headers: []
+                body: ""
+                origin: ""
+            },
+            mut svc,
+        )
+        assert frag_resp is .TextResult { ok: true, final_url: "https://docs.test/docs/new#install", .. }
+
+        // 3. SameSite=Strict and SameSite=Lax cookies are withheld on cross-site subresource POST
+        let _ = handle_net_req(
+            vixen.ipc.NetReq.SetCookie {
+                id: 3
+                url: "https://bank.test/"
+                set_cookie: "csrf_strict=1; Path=/; SameSite=Strict"
+            },
+            mut svc,
+        )
+        let _ = handle_net_req(
+            vixen.ipc.NetReq.SetCookie {
+                id: 4
+                url: "https://bank.test/"
+                set_cookie: "sess_lax=2; Path=/; SameSite=Lax"
+            },
+            mut svc,
+        )
+        let _ = handle_net_req(
+            vixen.ipc.NetReq.SetCookie {
+                id: 5
+                url: "https://bank.test/"
+                set_cookie: "third=3; Path=/; SameSite=None; Secure"
+            },
+            mut svc,
+        )
+        http.ClientStubCtrl.on_post("/transfer", 200u16, "ok")
+        http.ClientStubCtrl.clear_requests()
+        let _ = handle_net_req(
+            vixen.ipc.NetReq.FetchText {
+                id: 6
+                url: "https://bank.test/transfer"
+                method: "POST"
+                headers: []
+                body: "amt=1"
+                origin: "https://evil.test"
+            },
+            mut svc,
+        )
+        let xreqs = http.ClientStubCtrl.requests()
+        assert xreqs.len() == 1
+        assert xreqs[0].headers.get("cookie") == .Some("third=3")
+    }
+}
