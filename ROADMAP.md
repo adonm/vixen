@@ -1,20 +1,33 @@
 # Vixen Roadmap
 
-## Completed Milestones (`v0.1.0` – `v1.0.0`)
-- [x] **Phase 0 (`archive/rust-rune-prototype`)**: Blood-shaped zero-`unsafe` Rust+Rune prototype (~25 MB)
-- [x] **Phase 1 (`v0.2.0`)**: 100% Blood rewrite across all engine packages + `pkg/ui` + `pkg/http` (3.06 MB ELF)
-- [x] **Phase 2 (`v0.3.0`)**: Bytecode JS VM, HTML5 parser, CSS3 Selectors L4/`--var`/`calc()`, BFC/Flex/Table layout, `pkg/brotli` + `pkg/cache` + `pkg/image`, 105-case conformance suite
-- [x] **Phase 3 (`v0.4.0`)**: `pkg/paint` (`DisplayList` + `pkg/svg`), `pkg/storage` (RFC 6265 `CookieJar`, `bsqlite` `BrowserDb`, interactive `<form>`), `pkg/webidl` (parser + Blood codegen + 12 WHATWG interfaces), ES2024 JS (`class`/`Promise`/`async`/`await`/`RegExp`/`Map`/`Set`/`for...of`/Events/`innerHTML`), 244/244 internal conformance
-- [x] **Phase 4 (`v0.5.0`)**: WHATWG URL 20-state machine (**987/987 = 100.0%** official WPT `urltestdata.json`), WHATWG HTML5 21-mode tree builder (**0/112** true DOM mismatches on official `html5lib` `tests1.dat`), `:checked`/Wikipedia menu fix, HN nested-table fix, `ShapeId` hidden classes + bytecode ICs, direct `ui.Window` GPU loop + `Window.upload_image` live textures, off-UI-thread async `fork`/`Channel`/`ui.inbox` navigation, external `<script src>` (executes live `example.com/s.js`)
-- [x] **Phase 5 (`v0.6.0` — Parallel Track A + B)**: Direct `pkg/paint.DisplayList` GPU Compositor (`GPU`/`Reader` toggle), positioning/floats/CSS Color 4, ES2024 generators/accessors/`#private`/live WebIDL/`fetch`/`MutationObserver`/`Canvas2D`, **311/311** conformance, **112/272 (41.2%)** official `tc39/test262`
-- [x] **Phase 6 (`v0.7.0` — Test262 Burndown + Live GPU Canvas2D + Live `fetch()` + Live Font Metrics)**: Built-in `.prototype` chain, `BigInt`, `Proxy`, `Reflect`, `"use strict"`, TDZ, `eval`/`Function`, `ToPrimitive`, live GPU `ui.View.canvas_static` + `vixen://canvas-demo`, `BrowserJsFetch`, live `Window.font_metrics`, **356/356** conformance, **269/272 (98.9%)** on 283 official `tc39/test262` tests
-- [x] **Phase 7 (`v0.8.0` — Track 2: Official Spec Scale-Up)**: **2,192/2,415 (90.8%)** official `tc39/test262` (`neg-parse` 264/264 = 100%), **8,240/8,530 (96.6%)** official WPT `dom/` (`0` harness errors), **665/679 (97.9%)** official WPT `css/` (`477/482 = 99.0%` JS Selectors, `188/197 = 95.4%` visual reftests with `css-grid`, `css-flexbox`, `css-sizing`, `css-variables` at 100%), **412/412** conformance
-- [x] **Phase 8 (`v0.9.0` — Track 1: Multi-Process Site Isolation)**: Typed zero-capability IPC (`pkg/ipc`, `caps: []`), compile-time sandboxed per-origin `bin/vixen-tab` (`caps: [.Stdio]` ONLY — 4.55 MB ELF) with bidirectional `IpcTabFetch`, isolated `bin/vixen-net` (2.26 MB ELF, `libc` only), linear `ProcessSupervisor` (`app/multiprocess.blood`), `--processes` / `--isolated` CLI + `vixen://processes`, **420/420** conformance
-- [x] **Phase 9 (`v1.0.0` — Track 3: Top-20 Live Web & Real-Site Polish)**:
-  - **CSS Shorthands, Viewport Units & Off-Canvas (`pkg/style`, `pkg/layout`, `pkg/paint`)**: Exact 1/2/3/4-slot `parse_edges()` preserving `auto` (`example.com` `margin: -2.75em auto 0` fixed), viewport & font-relative units (`vh`/`vw`/`sv*`/`dv*`/`lv*`/`vmin`/`vmax`/`ch`/`ex`), `.sr-only` `clip: rect(0,0,0,0)` / `clip-path: inset(50%)` / 1×1 clipped box collapsing + `PushClip` culling (`103 → 0` 1-char runs across live sites), `transform: translateX/Y/translate3d` off-canvas shifting & culling (`go.dev` `32 → 0` drawer overlaps), `min-content` vs `max-content` grid tracks + proportional table/flex clamping (`231 → 0` `overflow_x` on MDN/GitHub, GitHub `147/315 → 0` overlaps, Lobsters `17 → 0` overlaps)
-  - **Multiplexed Networking, Exact Multi-Process Parity & Telemetry (`app/`, `pkg/ipc/`, `bin/vixen-tab/`)**: `/proc/self/exe` sibling worker discovery (`--isolated`/`--processes` work from any cwd with zero env vars), `http.Client.Reactor` + `execute_all(..., 8)` concurrent subresource loading (`go.dev` `7.75s → 1.62s`, MDN `595ms → 168ms`) + `allow_private_ips: true` (`18/18` local SPA/Form/Cookie/Fetch/Canvas2D checks passing across `--dump` & `--isolated`), exact `FontMetricsWire` (`char_width: 8.32` → `0.52`) giving 100% op-count parity on 5/5 live `--isolated` sites, and top-level `js_instructions`/`js_logs`/`js_errors` JSON telemetry
-  - **Verified Release Gates**: **430/430 (100%)** internal 6-suite conformance, **356/356** workspace tests, **0** lint findings across `pkg bin app`, **20/20** live top sites `rc=0/0/0`, **0** regressions across Test262 (90.8%), WPT `dom/` (96.6%), WPT `css/` (97.9%), and WPT URL (100.0%)
+Versioning follows `0.x` pre-1.0 for active web-conformance, architecture, and performance sprints. **`1.0.0`** is reserved for daily-driver browsing (interactive modern SPAs, audited TLS/HTTP2, hardware-accelerated compositing, and browser UX).
 
-## Post-1.0 — Upstream Blood Platform & Future Horizons
-- [ ] **Upstream Blood Platform Tracking**: Track Blood `pkg/tls` TLS 1.2 + security audit and `pkg/http` IPv6 + pooled HTTP/2
-- [ ] **Extended Web Platform**: Shadow DOM `attachShadow` / `:host`, WebSockets, IndexedDB over `bsqlite`, Service Workers, and optional native JIT backend for `pkg/js`
+---
+
+## Completed Milestones (`v0.1.0` – `v0.11.0`)
+
+- [x] **v0.1–v0.4 (100% Blood Core):** Full Rust → Blood rewrite across HTML5, CSS3, Layout, Paint, ES2024 bytecode VM, WebIDL, cookies/SQLite storage, and native GPU UI (`libc` + `libm` only).
+- [x] **v0.5–v0.6 (Multi-Process Isolation & Pure-Blood Platform):** Compile-time `caps: [.Stdio]` `vixen-tab` + isolated `vixen-net` over `browser_ipc`; standalone Tier-1 `blood-woff`, `blood-font-raster`, and `blood-wayland-shm` (`0.9ms` hot frames).
+- [x] **v0.7–v0.8 (2-Tier `blood-web` & Spec Scale-Up):** Consolidated 10 engine packages into `adonm/blood-web`; `100%` `html5lib`, `100%` WPT URL, `100%` WPT `css/`, `99.934%` Test262-full, `IpcHttpClient` true network isolation, `6.6×` cumulative JS VM speedup.
+- [x] **v0.9–v0.10 (WPT Expanded `97.6%` + WPT Round 2 Launch + Thorn):** `1,117/1,145 (97.6%)` / `99.96%` subtests on WPT Expanded; CSS Nesting/Position/Cascade/Container Queries/Tables, Shadow DOM, Observers, Streams, Fetch, `URLPattern`, WebCrypto; migrated build & CI tooling to **[Thorn](https://github.com/anomalyco/thorn)**.
+- [x] **v0.11.0 (WPT Round 2 `69.3%` / `92.7%` Subtests · `80.9%` across 3,821 WPT Files):** CSSOM/Animations/Transitions, Scoped Custom Elements v1, pure-Blood modern + post-quantum WebCrypto (`99.6%`: AES-OCB, ChaCha20-Poly1305, SHA3, cSHAKE, KMAC, Argon2, ML-KEM, Hybrid-KEM, ML-DSA), `490/490` + `68/68` tests, `0` lint findings.
+
+---
+
+## Active & Queued Engineering Sprints
+
+### Sprint 14 (In Progress → `v0.12.0`) — WPT Round 2 Push Past `80%+`
+- Close remaining high-yield WPT Round 2 clusters across CSSOM/Animations/Transitions, Custom Elements/DOM/Shadow DOM/Observers, and CSS Container Queries/Tables/Cascade/Position/Web APIs with `0` WPT Expanded regressions.
+
+### Sprint 15 — Code Organization, Fast-Iteration Testing & Swarm Speed
+- **Modularize `pkg/js`:** Decompose `web_apis.blood` (`48.8k` LOC) and sprint-named files (`s12_dom`, `s13_dom`, `s13_cssom_anim`) into clean domain modules (`dom_nodes`, `dom_events`, `dom_shadow`, `dom_custom_elements`, `dom_observers`, `dom_geometry`, `cssom`, `css_computed`, `css_animations`, `web_encoding`, `web_canvas`) with a single `native_ids.blood` registry and typed `Vm` subsystem fields.
+- **Modularize `pkg/layout` & `pkg/css`:** Split `layout.blood` (`22.2k` LOC) by formatting context and `css.blood` (`16.1k` LOC) by stage; introduce dirty-subtree invalidation and layout-box caching.
+- **Fast-swarm test harness (`tools/wpt-runner` + `scripts/dev.sh`):** First-class workspace runner with fast `--opt 1 --lto off` inner-loop builds (`~25s` vs `3m+`), `--failing-from <json>` targeted reruns (`<2s`), mandatory `<3s` 40-file cross-track canary smoke gate, `lint-changed`, and 1-command worktree bootstrap.
+
+### Sprint 16 — Real-Web SPA Readiness & Engine Performance
+- **Unified Style/Layout Perf:** Unify `pkg/js` computed styles onto `pkg/css` `RuleIndex`, incremental dirty-subtree restyle/relayout, and sparse table span tracks (`span-limits`).
+- **Interactive Web APIs:** `WebSocket`, `IndexedDB` over `bsqlite`, `Worker` / `MessageChannel`, full ES Modules + `Intl` core, `<dialog>` top-layer & `popover`.
+- **Typography, Compositor & IPC:** Live `@font-face` WOFF2 pipeline, complex script shaping & font fallback, binary/shared-memory `browser_ipc` framing, OS defense-in-depth sandboxing (`seccomp`/`Landlock`), and DevTools/tab UX.
+
+### Upstream Blood Platform Tracking
+- Blood `pkg/tls` security audit + TLS 1.2/1.3 hardening; `pkg/http` IPv6 Happy Eyeballs + pooled HTTP/2; optional native JIT backend for `pkg/js`.

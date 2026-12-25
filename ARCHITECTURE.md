@@ -1,102 +1,72 @@
 # Vixen Architecture
 
-Vixen is a **100% Blood, arena-oriented web browser** designed around two constraints:
-
-1. **Smallest practical self-contained native binary** (~4.03 MB / 3.85 MiB on Linux `x86_64`, linked only against `libc` and `libm`) with fast startup and low RAM.
-2. **Pure, value-oriented, capability-typed design** leveraging Blood's zero-`unsafe` core, lexical ownership, `service`/`layer`/`needs`/`fails` effects, and content-addressed compilation store.
+Vixen is a **100% Blood, capability-gated, multi-process web browser** built as a thin **Tier 3** desktop shell (`21.8k` LOC, 4 packages, 3 binaries) over the unified **Tier 2** [`adonm/blood-web`](https://github.com/adonm/blood-web) engine and **Tier 1** standalone leaf platform crates.
 
 ---
 
-## 1. End-to-End Pipeline
+## 1. Core Design Principles
 
-```text
-  Omnibox / Link Click / CLI target
-          │
-          ▼
-  ┌──────────────────┐   needs { vixen.cap.Net, std.sys.Fs, std.sys.Clock }
-  │    pkg/cap       │   fails { vixen.cap.Error }
-  └────────┬─────────┘   gated by PermissionPolicy (origin x SiteCapability)
-           │ HttpResponse { final_url, status, content_type, body }
-           ▼
-  ┌──────────────────┐
-  │    pkg/dom       │   parse_html(body) -> Arena (flat Vec<Node>, NodeId(u32))
-  └────────┬─────────┘
-           │ mut Arena
-           ▼
-  ┌──────────────────┐   if PermissionPolicy allows SiteCapability.Scripting:
-  │    pkg/js        │   Vm runs inline scripts on flat u32 handle tables,
-  └────────┬─────────┘   mutates Arena via NodeId, runs zero-unsafe mark-sweep GC
-           │ Arena + Palette
-           ▼
-  ┌──────────────────┐
-  │   pkg/style      │   resolve_styles() -> Tree (Vec<ComputedStyle> indexed by NodeId)
-  └────────┬─────────┘
-           │ (Arena, Tree, Url, viewport_width)
-           ▼
-  ┌──────────────────┐
-  │   pkg/layout     │   build_display_doc() -> DisplayDoc (Vec<BlockNode>, BlockId(u32))
-  └────────┬─────────┘
-           │ DisplayDoc + PageMetrics
-           ▼
-  ┌──────────────────┐
-  │      app/        │   pkg/ui GPU chrome + viewport + Inspector + LiveNet + CLI
-  └──────────────────┘
-```
-
-Every engine stage takes borrowed values (or mutates one owned arena) and produces an explicit value. There are no background engine daemons, no global singletons, and no ambient OS I/O inside `pkg/*`.
+1. **Zero `unsafe` in the web engine:** Every engine package in `blood-web` (`html`, `css`, `layout`, `paint`, `js`, `webidl`, `web-cap`, `web-storage`, `browser-ipc`, `browser`) and the renderer binary (`bin/vixen-tab`) contain zero `unsafe` and zero FFI. Native windowing FFI is quarantined in `app/` and `blood-wayland-shm`.
+2. **Compile-time capability enforcement:** Blood's `service` / `layer` / `needs` / `fails` system and per-package `caps` manifests turn trust boundaries into type-checked invariants. A renderer that declares `caps: [.Stdio]` cannot link or invoke `.Net`, `.Fs`, `.Process`, `.Env`, or FFI.
+3. **Flat arenas over pointer graphs:** DOM trees, computed styles, layout boxes, display lists, JS ASTs, and JS heap values live in contiguous `Vec` arenas indexed by `@derive(Copy)` `u32` handles (`NodeId`, `BlockId`, `ObjId`, `StrId`, `FnId`). No `Rc`, no reference cycles, predictable cache locality.
+4. **Explicit effect injection for deterministic testing:** Engine stages declare empty `needs` (or explicit `needs { Net, Fs, Clock }`). Production installs live layers; tests swap in `Net.Offline`, `http.Client.Stub`, `MemFs`, and `Clock.Fixed` via `provide {}`.
+5. **Minimal link surface:** On Linux `x86_64`, all three binaries link solely against `libc.so.6` and `libm.so.6` — typography (`blood-woff`, `blood-font-raster`), 2D compositing (`blood-wayland-shm`), and crypto (`web_crypto*`) are pure Blood.
 
 ---
 
-## 2. Four Core Invariants
+## 2. Three-Tier Ecosystem
 
-### Invariant A — Zero `unsafe` in Engine Packages
-All six engine packages (`pkg/cap`, `pkg/dom`, `pkg/style`, `pkg/layout`, `pkg/js`, `pkg/browser`) are 100% pure Blood with zero FFI and zero `unsafe`. Only `app/package.blood` explicitly opts into `allow_ffi: true` for Blood's `pkg/ui` / `pkg/ui/app` window host and explicit capability grants (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`) for `pkg/http`.
+<p align="center">
+  <img src="assets/diagrams/ecosystem-tiers.svg" alt="3-Tier Zero-Unsafe Blood Browser Stack" />
+</p>
 
-### Invariant B — Flat Arenas + `u32` Handles (No Pointer Cycles)
-- **DOM (`vixen.dom`):** `Arena { nodes: Vec<Node> }`. Parent/child/sibling edges are `Option<NodeId>` where `NodeId { raw: u32 }` is `@derive(Copy)`.
-- **Style (`vixen.style`):** `Tree { styles: Vec<ComputedStyle> }` stored parallel to `Arena.nodes`.
-- **Layout (`vixen.layout`):** `DisplayDoc { blocks: Vec<BlockNode> }` indexed by `BlockId { raw: u32 }`.
-- **JS Heap (`vixen.js`):** `Heap` stores strings, objects, and functions in separate typed `Vec`s addressed by `StrId`, `ObjId`, and `FnId` (`u32`). `Value` is a `@derive(Copy)` enum with zero raw pointers; `AstArena` stores expressions and statements in flat `Vec`s addressed by `ExprId`/`StmtId`.
-
-### Invariant C — Explicit Blood Effects & Layers (No Ambient Authority)
-`pkg/cap` defines `pub service Net` and `pub layer Net.Offline`.
-- **Live execution (`app/main.blood` + `app/host.blood`):** installs `provide { std.sys.Host, http.DnsLookup, http.ClientFetch(...), LiveNet }`.
-- **Offline tests (`pkg/browser/browser_tests.blood`, `app/ui_tests.blood`):** install `provide { vixen.cap.Net.Offline, std.sys.MemFs, std.sys.Clock.Fixed }` or `provide { http.Client.Stub(...), LiveNet, std.sys.MemFs, std.sys.Clock.Fixed }` — 100% deterministic with zero real sockets or disk touches.
-- `PermissionPolicy` gates every origin capability request (`Net`, `Fs`, `Script`, `Storage`, `Clipboard`) and logs the last 64 decisions to the live **Inspect** sidebar.
-
-### Invariant D — Zero External Dependencies in `pkg/*`
-All seven packages under `pkg/` (`cap`, `dom`, `style`, `layout`, `js`, `conformance`, `browser`) depend solely on Blood's `std` and each other. External Blood packages (`ui`, `ui.app`, `http`, `brotli`, `image`, `cache`) are isolated in `app/` and declared with explicit capability grants in `workspace.blood` and `app/package.blood`.
+| Tier | Repository | Role | Trust / Capability Profile |
+|---|---|---|---|
+| **Tier 1** | `blood-woff`, `blood-font-raster@v0.2.0`, `blood-wayland-shm@v0.3.0` | Standalone font decoding, OpenType shaping/rasterization, Wayland `wl_shm` + SIMD BGRA8 compositor | Zero web-engine coupling; `dlopen` isolated to `wayland_shm` |
+| **Tier 2** | [`adonm/blood-web@v0.11.0`](https://github.com/adonm/blood-web) | 10 coupled web-platform engine packages in one atomic workspace | 8 packages `caps: []` (pure); `web-storage` & `browser` use `[.Clock, .Fs, .Stdio]` |
+| **Tier 3** | [`adonm/vixen`](https://github.com/adonm/vixen) | Thin 3-binary multi-process browser shell + `vixen://` UI + 430-case conformance gate | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]` `vixen-tab` |
 
 ---
 
-## 3. Package Breakdown
+## 3. Multi-Process Site Isolation
 
-### `pkg/cap` (`vixen.cap`)
-- Pure `Url` parser and relative/fragment resolver (`http`, `https`, `file`, `vixen`, `about`).
-- `Error`, `HttpResponse`, `service Net`, `layer Net.Offline`.
-- `PermissionPolicy`, `SiteCapability`, `Decision`, and bounded `CapabilityEvent` audit log.
+<p align="center">
+  <img src="assets/diagrams/multiprocess-isolation.svg" alt="Vixen Multi-Process Capability-Enforced Site Isolation" />
+</p>
 
-### `pkg/dom` (`vixen.dom`)
-- HTML5-aware tokenizer and tree builder: void tags, raw-text tags (`script`, `style`, `title`, `textarea`, `noscript`), implicit closing (`<p>`, `<li>`, `<td>`, `<th>`, `<tr>`, `<head>`), comments, and named/numeric UTF-8 entity decoding.
-- Query helpers (`title`, `base_href`, `inline_stylesheets`, `inline_scripts`, `get_element_by_id`, `query_selector`, `text_content`, `set_text_content`).
+Vixen splits browsing into three OS processes communicating over length-prefixed JSON IPC (`pkg/browser-ipc`, `caps: []`) on standard pipes (`std.sys.PipeChild`):
 
-### `pkg/style` (`vixen.style`)
-- CSS parser handling comments, rulesets, comma-separated selectors, descendant and child (`>`) combinators, tag/id/class/attribute specificity, `@media` unwrapping, and inline `style=""`.
-- Reading-focused dark and light `Palette` presets integrated into the UA stylesheet cascade.
+| Binary | Size (Linux `x86_64`) | Granted Capabilities | Responsibilities |
+|---|---:|---|---|
+| **`vixen`** (`app/`) | `29.5 MB` | UI/Window FFI + Process Supervisor | Native Wayland SHM / GPU chrome, `ProcessSupervisor`, `PermissionPolicy` audit log, strict origin routing (`site_key_for_url`), `IpcHttpClient` brokering |
+| **`vixen-net`** (`bin/vixen-net`) | `7.2 MB` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Only process allowed to open network sockets; TLS, HTTP/1.1, Brotli/Gzip/Zstd decompression, RFC 6265bis `CookieJar`, HTTP cache. Zero UI, JS, DOM, CSS, or Paint. |
+| **`vixen-tab`** (`bin/vixen-tab`) | `15.8 MB` | **`[.Stdio]` ONLY** | One process per origin. Runs HTML5 parser, DOM, CSS, Layout, ES2025 JS VM, and Paint; emits flat `DisplayList` JSON. Subresource `fetch()` calls are brokered via `IpcTabFetch` → `vixen` → `vixen-net`. |
 
-### `pkg/layout` (`vixen.layout`)
-- Converts `(Arena, Tree, Url, viewport_width)` into a flat `DisplayDoc` with `Paragraph`, `CodeBlock`, `Rule`, `Container`, and `FlexRow` blocks, resolved links, `#fragment` anchor map, find-in-page matcher, and deterministic `--dump text` / `--dump json` outputs.
+---
 
-### `pkg/js` (`vixen.js`)
-- Nova-inspired handle-indexed JS runtime with strict instruction fuel (`max_instructions = 100_000`).
-- Supports `let`/`const`/`var`, functions, `if`/`else`, `while`, `return`, object literals, binary/unary operators, member read/write, and safe DOM bindings (`document.title`, `document.getElementById`, `document.querySelector`, `el.textContent`, `el.getAttribute`/`setAttribute`, `console.log`).
-- Runs a zero-`unsafe` mark-and-sweep collector (`Heap.collect_garbage`) over `ObjId` indices and reports live/reclaimed handles to the Inspector.
+## 4. Flat-Arena Rendering & Script Pipeline
 
-### `pkg/browser` (`vixen.browser`)
-- Pure `State`: multi-tab management (`TabId`), per-tab navigation history, omnibox resolution (URL / local file / bare domain / DuckDuckGo HTML search), bookmarks, zoom, theme toggle, scripting capability toggle, and built-in `vixen://` pages rendered through Vixen's own pipeline.
+<p align="center">
+  <img src="assets/diagrams/engine-pipeline.svg" alt="Flat-Arena Rendering and Script Pipeline" />
+</p>
 
-### `app/` (`vixen`)
-- `host.blood`: `LiveNet` layer bridging `vixen.cap.Net` to Blood's native `pkg/http` client with redirect following and UTF-8 lossy decoding.
-- `render.blood`: Translates `vixen.layout.DisplayDoc` into Blood `pkg/ui` views (`ui.View<Msg>`) with interactive links, find highlights, code blocks, containers, and flex rows.
-- `main.blood`: Full native GPU desktop window (`ui.app.run`) with tab strip, nav toolbar, omnibox (`Enter` to submit), bookmarks + zoom bar, find bar, Inspector sidebar, keyboard shortcuts (`Ctrl+T/F/R/I/Q`), plus CLI `--dump text|json`, `--js`, and `--help`.
-- `ui_tests.blood`: Displayless headless `pkg/ui` (`ui.Window.headless(.Dark)` + `ui.OutlineText`) and offline `http.Client.Stub` integration tests.
+Every stage consumes borrowed slices or mutates one owned arena and produces an explicit value:
+
+1. **Fetch & Policy (`web_cap`):** WHATWG `Url` parsing (100% WPT), charset decoding, decompression, and `PermissionPolicy` (`origin × SiteCapability`) gating.
+2. **HTML5 Parse (`html`):** 21-mode WHATWG tree builder (`125.6 MB/s`, 100% `html5lib`) writing into a flat `Arena { nodes: Vec<Node> }` addressed by `NodeId(u32)`.
+3. **Script Execution (`js`):** Register bytecode compiler + VM with Shapes/ICs (`99.934%` Test262-full), zero-`unsafe` handle GC (`ObjId`/`StrId`/`FnId`), DOM/Shadow DOM/Observers/Custom Elements v1/CSSOM/Web Animations/Streams/Fetch/WebCrypto, and live event loop.
+4. **Style Cascade (`css`):** Selectors L4, CSS Color 4/5, `@layer`/`@scope`/`@container`/`@supports`/`@function`/Nesting, and Bloom-filtered `RuleIndex` producing `Tree { styles: Vec<ComputedStyle> }` parallel to `Arena.nodes`.
+5. **Layout (`layout`):** Pure `DisplayDoc` builder (BFC margin collapsing, Flexbox, 2D Grid, Tables, Floats, Positioned `sticky`/`fixed`/abspos, CSSOM geometry metrics) indexed by `BlockId(u32)`.
+6. **Paint & Composite (`paint` + Tier 1):** Flat GPU `DisplayList` (gradients, analytical SDF box-shadows, styled borders, outlines, transforms, SVG RGBA8, Canvas2D) rasterized via `blood-font-raster` and `blood-wayland-shm` (`0.90–1.34 ms` hot frame, `64 µs` dirty-rect hover).
+
+---
+
+## 5. Workspace Layout (`vixen`)
+
+| Path | Namespace | Role |
+|---|---|---|
+| `app/` | `vixen` | UI coordinator, `ProcessSupervisor`, `IpcHttpClient`, Wayland SHM / GPU host, `vixen://` built-in pages, CLI (`--isolated`, `--processes`, `--dump`, `--paint`, `--screenshot`, `--conformance`, `--js`) |
+| `bin/vixen-net` | `vixen_net` | Isolated network, cookie, and cache daemon |
+| `bin/vixen-tab` | `vixen_tab` | Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` only) |
+| `pkg/conformance` | `vixen.conformance` | 430-case 6-suite built-in scoreboard (`--conformance`, `vixen://conformance`) |
+| `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.22` toolchain and unified local/CI verification scripts |
