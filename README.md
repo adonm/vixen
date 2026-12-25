@@ -6,10 +6,10 @@
 
 <p align="center">
   A minimal, zero-<code>unsafe</code>, capability-gated web browser written <strong>100% in <a href="https://github.com/anomalyco/blood">Blood</a></strong>.<br/>
-  Thin 3-binary multi-process shell (<code>21.8k</code> LOC) on top of <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.11.0</code></a> · Links solely against <code>libc</code> and <code>libm</code> on Linux.
+  Thin 3-binary multi-process shell (<code>21.8k</code> LOC) on top of <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.12.0</code></a> · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
-> **Pre-alpha (`v0.11.0` on Blood `0.0.22` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for daily-driver capabilities). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
+> **Pre-alpha (`v0.12.0` on Blood `0.0.22` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for daily-driver capabilities). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
 
 ---
 
@@ -37,10 +37,10 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 
 ---
 
-## Conformance & Performance (`v0.11.0`)
+## Conformance & Performance (`v0.12.0`)
 
 <p align="center">
-  <img src="assets/diagrams/conformance-overview.svg" alt="Vixen v0.11.0 Official Spec Conformance Scoreboard" />
+  <img src="assets/diagrams/conformance-overview.svg" alt="Vixen v0.12.0 Official Spec Conformance Scoreboard" />
 </p>
 
 | Suite | Result | Highlights |
@@ -49,18 +49,18 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 | Official `html5lib-tests` (57 `.dat`) | **1,792 / 1,792 (100.0%)** | Full tree builder & adoption agency at `125.6 MB/s` |
 | Official WPT URL (`urltestdata.json`) | **987 / 987 (100.0%)** | Full WHATWG URL standard |
 | Official WPT `css/` + `dom/` | **227/227 (100%)** · **165/169 (97.6%)** | `679/679` CSS (`0.16s`) · `11,168/11,172` (`99.96%`) DOM (`0.34s`) |
-| Official WPT Expanded (`1,145` files) | **1,117 / 1,145 (97.6%)** · **99.96%** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url`, `fetch/headers`; `99.8–99.9%` on `flexbox`, `grid`, `values`, `ranges` |
-| Official WPT Round 2 (`2,280` files) | **1,581 / 2,280 (69.3%)** · **92.7%** subtests | Modern CSS `69.9%` (`81.8%` sub) · DOM/WebComp `61.6%` (`89.0%` sub) · Web APIs `92.3%` (`99.2%` sub, incl. pure-Blood modern + PQC WebCrypto `99.6%`) |
-| **All 3,821 Official WPT Files** | **3,090 / 3,821 (80.9%)** | **153,844 / 158,118 (97.3%)** subtests |
+| Official WPT Expanded (`1,145` files) | **1,118 / 1,145 (97.6%)** · **99.96%** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url`, `fetch/headers`; `99.8–99.9%` on `flexbox`, `grid`, `values`, `ranges` |
+| Official WPT Round 2 (`2,280` files) | **1,914 / 2,280 (83.9%)** · **95.8%** subtests | Modern CSS `86.4%` (`94.1%` sub) · DOM/WebComp `77.4%` (`91.8%` sub) · Web APIs `94.9%` (`99.3%` sub, incl. pure-Blood modern + PQC WebCrypto `99.6%`) |
+| **All 3,821 Official WPT Files** | **3,424 / 3,821 (89.6%)** | **155,772 / 158,232 (98.4%)** subtests |
 | Official TC39 Test262 (`2k` / `full`) | **2,415/2,415 (100%)** · **40,812/40,839 (99.934%)** | Bytecode VM + Shapes/ICs, ES2025 (non-Intl/non-AnnexB) |
 
-| Performance Metric (`v0.11.0` · Linux `x86_64`) | Measured |
+| Performance Metric (`v0.12.0` · Linux `x86_64`) | Measured |
 |---|---|
 | Cold CLI startup | `~2.1 ms` |
 | HTML5 parse (`html5lib`) / CSS parse (1,000 rules) | `125.6 MB/s` · `0.77 ms` |
 | Paint `DisplayList` (1,500 blocks) | `75.1 µs` |
 | `1220×820` Wayland SHM hot frame / dirty-rect hover | `0.90–1.34 ms` (`748–1,112 FPS`) · `64 µs` |
-| Stripped binaries (`libc.so.6` + `libm.so.6` only) | `vixen` `29.5 MB` · `vixen-tab` `15.8 MB` · `vixen-net` `7.2 MB` |
+| Stripped binaries (`libc.so.6` + `libm.so.6` only) | `vixen` `30.6 MB` · `vixen-tab` `16.7 MB` · `vixen-net` `7.2 MB` |
 | Workspace verification (`blood-web` + `vixen`) | `490/490` + `68/68` tests · `0` lint findings |
 
 ---
@@ -74,7 +74,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh
 
 # Pin a specific release
-curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v0.11.0 sh
+curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v0.12.0 sh
 
 # Uninstall (preserves user data)
 curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh -s -- uninstall
@@ -84,7 +84,7 @@ curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | 
 
 ```powershell
 irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
-$env:VIXEN_VERSION = "v0.11.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
+$env:VIXEN_VERSION = "v0.12.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
 ```
 
 Every `v*` tag ships binaries for `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64`, Linux AppImages, `SHA256SUMS.txt`, and Sigstore build provenance attestations (`gh attestation verify <asset> --repo adonm/vixen`).

@@ -23,7 +23,7 @@ Vixen is a **100% Blood, capability-gated, multi-process web browser** built as 
 | Tier | Repository | Role | Trust / Capability Profile |
 |---|---|---|---|
 | **Tier 1** | `blood-woff`, `blood-font-raster@v0.2.0`, `blood-wayland-shm@v0.3.0` | Standalone font decoding, OpenType shaping/rasterization, Wayland `wl_shm` + SIMD BGRA8 compositor | Zero web-engine coupling; `dlopen` isolated to `wayland_shm` |
-| **Tier 2** | [`adonm/blood-web@v0.11.0`](https://github.com/adonm/blood-web) | 10 coupled web-platform engine packages in one atomic workspace | 8 packages `caps: []` (pure); `web-storage` & `browser` use `[.Clock, .Fs, .Stdio]` |
+| **Tier 2** | [`adonm/blood-web@v0.12.0`](https://github.com/adonm/blood-web) | 10 coupled web-platform engine packages in one atomic workspace | 8 packages `caps: []` (pure); `web-storage` & `browser` use `[.Clock, .Fs, .Stdio]` |
 | **Tier 3** | [`adonm/vixen`](https://github.com/adonm/vixen) | Thin 3-binary multi-process browser shell + `vixen://` UI + 430-case conformance gate | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]` `vixen-tab` |
 
 ---
