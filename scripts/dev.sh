@@ -195,6 +195,16 @@ case "$cmd" in
     .tmp/vixen --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
     grep -q 'sum(1..10) = 55' < <(.tmp/vixen --isolated text corpus/script.html)
     grep -q '"canvas_draw"' < <(.tmp/vixen --isolated paint vixen://canvas-demo)
+    grep -q '# Content-Addressed Browser Architecture' < <(.tmp/vixen --extract markdown corpus/article.html)
+    .tmp/vixen --extract a11y vixen://welcome | jq -e '.nodes | length > 0' >/dev/null
+    .tmp/vixen --extract json corpus/article.html | jq -e '.title != null' >/dev/null
+    .tmp/vixen --extract audit vixen://welcome | jq -e '.issues != null' >/dev/null
+    grep -q 'browser_extract_markdown' < <(
+      printf '%s\n%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+        | .tmp/vixen --mcp
+    )
     ;;
   appimage)
     bash scripts/build-appimage.sh "$@"

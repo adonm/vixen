@@ -6,7 +6,7 @@ Vixen is a **100% Blood, capability-gated, multi-process web browser** built as 
 
 ## 1. Core Design Principles
 
-1. **Zero `unsafe` in the web engine:** Every engine package in `blood-web` (`html`, `css`, `layout`, `paint`, `js`, `webidl`, `web-cap`, `web-storage`, `browser-ipc`, `browser`) and the renderer binary (`bin/vixen-tab`) contain zero `unsafe` and zero FFI. Native windowing FFI is quarantined in `app/` and `blood-wayland-shm`.
+1. **Zero `unsafe` in the web engine:** Every engine package in `blood-web` (`web_html`, `css`, `layout`, `paint`, `js`, `webidl`, `web-cap`, `web-storage`, `browser-ipc`, `browser`, `automation`) and the renderer binary (`bin/vixen-tab`) contain zero `unsafe` and zero FFI. Native windowing FFI is quarantined in `app/` and `blood-wayland-shm`.
 2. **Compile-time capability enforcement:** Blood's `service` / `layer` / `needs` / `fails` system and per-package `caps` manifests turn trust boundaries into type-checked invariants. A renderer that declares `caps: [.Stdio]` cannot link or invoke `.Net`, `.Fs`, `.Process`, `.Env`, or FFI.
 3. **Flat arenas over pointer graphs:** DOM trees, computed styles, layout boxes, display lists, JS ASTs, and JS heap values live in contiguous `Vec` arenas indexed by `@derive(Copy)` `u32` handles (`NodeId`, `BlockId`, `ObjId`, `StrId`, `FnId`). No `Rc`, no reference cycles, predictable cache locality.
 4. **Explicit effect injection for deterministic testing:** Engine stages declare empty `needs` (or explicit `needs { Net, Fs, Clock }`). Production installs live layers; tests swap in `Net.Offline`, `http.Client.Stub`, `MemFs`, and `Clock.Fixed` via `provide {}`.
@@ -23,8 +23,8 @@ Vixen is a **100% Blood, capability-gated, multi-process web browser** built as 
 | Tier | Repository | Role | Trust / Capability Profile |
 |---|---|---|---|
 | **Tier 1** | `blood-woff`, `blood-font-raster@v0.2.0`, `blood-wayland-shm@v0.3.0` | Standalone font decoding, OpenType shaping/rasterization, Wayland `wl_shm` + SIMD BGRA8 compositor | Zero web-engine coupling; `dlopen` isolated to `wayland_shm` |
-| **Tier 2** | [`adonm/blood-web@v0.12.0`](https://github.com/adonm/blood-web) | 10 coupled web-platform engine packages in one atomic workspace | 8 packages `caps: []` (pure); `web-storage` & `browser` use `[.Clock, .Fs, .Stdio]` |
-| **Tier 3** | [`adonm/vixen`](https://github.com/adonm/vixen) | Thin 3-binary multi-process browser shell + `vixen://` UI + 430-case conformance gate | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]` `vixen-tab` |
+| **Tier 2** | [`adonm/blood-web@v0.13.0`](https://github.com/adonm/blood-web) | 11 coupled web-platform & automation packages in one atomic workspace | 8 packages `caps: []` (pure); `web-storage`, `browser`, & `automation` use `[.Clock, .Fs, .Stdio, .Scheduler]` |
+| **Tier 3** | [`adonm/vixen`](https://github.com/adonm/vixen) | Thin 3-binary multi-process browser shell + `vixen://` UI + 433-case conformance gate | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]` `vixen-tab` |
 
 ---
 
@@ -65,8 +65,8 @@ Every stage consumes borrowed slices or mutates one owned arena and produces an 
 
 | Path | Namespace | Role |
 |---|---|---|
-| `app/` | `vixen` | UI coordinator, `ProcessSupervisor`, `IpcHttpClient`, Wayland SHM / GPU host, `vixen://` built-in pages, CLI (`--isolated`, `--processes`, `--dump`, `--paint`, `--screenshot`, `--conformance`, `--js`) |
+| `app/` | `vixen` | UI coordinator, `ProcessSupervisor`, `IpcHttpClient`, Wayland SHM / GPU host, DevTools Console REPL, `vixen://` built-in pages, CLI (`--extract`, `--mcp`, `--isolated`, `--processes`, `--dump`, `--paint`, `--screenshot`, `--conformance`, `--js`) |
 | `bin/vixen-net` | `vixen_net` | Isolated network, cookie, and cache daemon |
 | `bin/vixen-tab` | `vixen_tab` | Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` only) |
-| `pkg/conformance` | `vixen.conformance` | 430-case 6-suite built-in scoreboard (`--conformance`, `vixen://conformance`) |
-| `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.22` toolchain and unified local/CI verification scripts |
+| `pkg/conformance` | `vixen.conformance` | 433-case 6-suite built-in scoreboard (`--conformance`, `vixen://conformance`) |
+| `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.25` toolchain and unified local/CI verification scripts |

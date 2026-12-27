@@ -876,7 +876,7 @@ pub fn fetch_and_render_isolated(
         fail browser_ipc.Error.InvalidJson("unsupported scheme `${url.scheme}` for --isolated")
     }
 
-    let probe = html.parse_html(markup)
+    let probe = web_html.parse_html(markup)
     let page_origin = final_url.origin()
 
     let external_sheets: Vec<str> = []
@@ -947,6 +947,51 @@ priv fn write_mp_stdout(s: str) needs { std.sys.Stdio } {
             std.sys.Stdio.eprintln("vixen: stdout write failed")
             false
         }
+    }
+}
+
+priv fn verify_sandbox_and_shm_ipc(site_key: str) fails { browser_ipc.Error } {
+    let sb_plan = browser_ipc.SandboxPlan.for_tab(site_key, 1u64, .X86_64)
+    if sb_plan.validate() is .Some(sb_err) {
+        fail browser_ipc.Error.InvalidJson("SandboxPlan validation failed: ${sb_err.message()}")
+    }
+    let sb_bpf = try { sb_plan.seccomp_filter(browser_ipc.AUDIT_ARCH_X86_64)? } catch {
+        e => fail browser_ipc.Error.InvalidJson("seccomp_filter failed: ${e.message()}")
+    }
+    let sb_eval = try {
+        browser_ipc.validate_seccomp_bpf(sb_bpf.view_of())?
+        let read_act = browser_ipc.eval_seccomp_bpf(sb_bpf.view_of(), browser_ipc.SeccompEvalInput {
+            nr: 0u32
+            arch: browser_ipc.AUDIT_ARCH_X86_64
+            args: [0u64; 6]
+        })?
+        let exec_act = browser_ipc.eval_seccomp_bpf(sb_bpf.view_of(), browser_ipc.SeccompEvalInput {
+            nr: 59u32
+            arch: browser_ipc.AUDIT_ARCH_X86_64
+            args: [0u64; 6]
+        })?
+        read_act == browser_ipc.SECCOMP_RET_ALLOW && exec_act == browser_ipc.SECCOMP_RET_KILL_PROCESS
+    } catch {
+        e => fail browser_ipc.Error.InvalidJson("seccomp eval failed: ${e.message()}")
+    }
+    if !sb_eval {
+        fail browser_ipc.Error.InvalidJson("seccomp-BPF allow/deny enforcement check failed")
+    }
+    let shm_ok = try {
+        let ring = browser_ipc.ShmRing.create_loopback(256u64, 1u32)?
+        defer ring.close()
+        let probe_bytes = std.bytes.of_str("vixen-shm-ok")
+        ring.try_push_frame(1u16, 0u16, 0u64, 42u64, probe_bytes.view_of())?
+        let out_payload = std.bytes.Bytes.new()
+        match ring.try_pop_frame_into(mut out_payload)? {
+            .Some(hdr) => hdr.seq == 0u64 && hdr.nonce == 42u64 && (out_payload.to_str() ?? "") == "vixen-shm-ok"
+            .None => false
+        }
+    } catch {
+        e => fail browser_ipc.Error.InvalidJson("ShmRing loopback failed: ${e.message()}")
+    }
+    if !shm_ok {
+        fail browser_ipc.Error.InvalidJson("ShmRing loopback payload mismatch")
     }
 }
 
@@ -1045,7 +1090,7 @@ pub fn run_processes_cli(
             }
             other => fail browser_ipc.Error.InvalidJson("origin A2 failed: ${std.text.show(other)}")
         }
-        let probe_a2 = html.parse_html(html_a2)
+        let probe_a2 = web_html.parse_html(html_a2)
         let .Some(go_node) = probe_a2.get_element_by_id("go") else {
             fail browser_ipc.Error.InvalidJson("origin A2 missing #go element")
         }
@@ -1109,6 +1154,9 @@ pub fn run_processes_cli(
         if pid_a1 == pid_b || pid_a1 == net_pid || pid_b == net_pid {
             fail browser_ipc.Error.InvalidJson("cross-origin isolation violated: pids net=$net_pid a=$pid_a1 b=$pid_b")
         }
+
+        // 5. Verify kernel SandboxPlan (Landlock ABI + seccomp-BPF) and authenticated ShmRing framing
+        verify_sandbox_and_shm_ipc(site_a)?
         ""
     } catch {
         e => e.message()

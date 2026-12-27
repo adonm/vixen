@@ -206,8 +206,75 @@ priv fn sync_active_tab_local(mut s: AppModel, reset_forms: bool) {
     s.omnibox_text = tab.url.to_string()
 }
 
+/// Evaluate `s.repl_input` inside the active tab's live JS VM & DOM, incrementally restyling
+/// and re-laying out on DOM mutations, and appending result/errors to DevTools console output.
+pub fn eval_active_tab_repl(mut s: AppModel) -> bool {
+    let expr = s.repl_input.trim()
+    if expr.is_empty() {
+        return false
+    }
+    if !s.browser.policy.default_scripting {
+        s.status_notice = "Scripting blocked (enable JS to use REPL)"
+        return false
+    }
+    let idx = s.browser.active_tab
+    if idx >= s.browser.tabs.len() {
+        return false
+    }
+    s.browser.ensure_dom_snapshot()
+    let vm = match std.mem.replace(mut s.browser.tabs[idx].vm, .None) {
+        .Some(v) => move v
+        .None => js.Vm.new()
+    }
+    let dom = std.mem.replace(mut s.browser.tabs[idx].dom, web_html.Arena.new())
+    vm.console_logs.push("> $expr")
+    let eval_res: Result<js.Value, js.Error> = try {
+        let v = vm.eval(expr, mut dom)?
+        let _ = (try vm.drain_microtasks(mut dom, true)).ok()
+        v
+    }
+    match move eval_res {
+        .Ok(val) => {
+            let rendered = val.to_display(vm.heap)
+            vm.console_logs.push("= $rendered")
+            s.status_notice = ""
+        }
+        .Err(err) => {
+            let msg = err.message()
+            s.browser.tabs[idx].metrics.js_errors.push(msg.clone())
+            s.status_notice = move msg
+        }
+    }
+    s.browser.tabs[idx].metrics.js_instructions = vm.instructions
+    s.browser.tabs[idx].metrics.js_logs = vm.console_logs.clone()
+    s.browser.tabs[idx].dom = move dom
+    s.browser.tabs[idx].vm = .Some(move vm)
+    s.repl_input = ""
+    let _ = s.browser.sync_dom_mutations_incremental(false)
+    sync_active_tab_local(mut s, false)
+    true
+}
+
 /// Pure chrome & tab-state transitions shared between synchronous `handle_msg` and async `handle_msg_live`.
 /// Returns `.None` when handled, or `.Some(msg)` for navigation messages requiring sync/async dispatch.
+priv fn cycle_active_tab(mut s: AppModel, forward: bool, sync_assets: bool) {
+    let n = s.browser.tabs.len()
+    if n <= 1 { return }
+    s.omnibox_suggestions.clear()
+    let next_idx = if forward {
+        (s.browser.active_tab + 1) % n
+    } else if s.browser.active_tab == 0 {
+        n - 1
+    } else {
+        s.browser.active_tab - 1
+    }
+    s.browser.select_tab(next_idx)
+    if !sync_assets {
+        sync_active_tab_local(mut s, true)
+    }
+    s.status_notice = ""
+}
+
 priv fn handle_chrome_msg(
     mut s: AppModel,
     move msg: Msg,
@@ -263,6 +330,14 @@ priv fn handle_chrome_msg(
             }
             .None
         }
+        .NextTab => {
+            cycle_active_tab(mut s, true, sync_assets)
+            .None
+        }
+        .PrevTab => {
+            cycle_active_tab(mut s, false, sync_assets)
+            .None
+        }
         .ToggleFind => {
             s.browser.find_open = !s.browser.find_open
             if !s.browser.find_open {
@@ -272,6 +347,14 @@ priv fn handle_chrome_msg(
         }
         .FindChanged(q) => {
             s.browser.find_query = move q
+            .None
+        }
+        .ReplChanged(expr) => {
+            s.repl_input = move expr
+            .None
+        }
+        .ReplEval => {
+            let _ = eval_active_tab_repl(mut s)
             .None
         }
         .ToggleRenderMode => {
@@ -660,7 +743,7 @@ pub fn handle_msg(
     mut cmds: ui.Cmds<Msg>,
 ) needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Fs, std.sys.Clock } {
     let needs_sync_reset = match msg {
-        .NewTab | .SelectTab(_) | .CloseTab(_) => true
+        .NewTab | .SelectTab(_) | .CloseTab(_) | .NextTab | .PrevTab => true
         _ => false
     }
     let needs_sync_keep = match msg {
@@ -742,6 +825,13 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
     // Window-wide keyboard shortcuts.
     v.key(.Char { ch: 't' }, ui.Mods { ctrl: true }, .NewTab)
     v.key(.Char { ch: 'w' }, ui.Mods { ctrl: true }, .CloseTab(s.browser.active_tab))
+    v.key(.Tab, ui.Mods { ctrl: true }, .NextTab)
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .PrevTab)
+    v.key(.Left, ui.Mods { opt: true }, .GoBack)
+    v.key(.Right, ui.Mods { opt: true }, .GoForward)
+    v.key(.Char { ch: '=' }, ui.Mods { ctrl: true }, .ZoomIn)
+    v.key(.Char { ch: '-' }, ui.Mods { ctrl: true }, .ZoomOut)
+    v.key(.Char { ch: '0' }, ui.Mods { ctrl: true }, .ZoomReset)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .ToggleFind)
     v.key(.Char { ch: 'r' }, ui.Mods { ctrl: true }, .Reload)
     v.key(.Char { ch: 'i' }, ui.Mods { ctrl: true }, .ToggleInspector)
@@ -889,16 +979,7 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
         text_align: .Some(.Center)
         font: ui.Font.sized(13.0, ui.FACE_REGULAR)
     })
-    let field_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 5.0)
-        radius: 6.0
-        border_w: 1.0
-        bg: .Some(to_ui_color(palette.bg))
-        border: .Some(to_ui_color(palette.input_border))
-        hover_border: .Some(to_ui_color(palette.ring))
-        color: .Some(to_ui_color(palette.text))
-        font: ui.Font.sized(13.0, ui.FACE_MONO)
-    })
+    let field_st = v.style(make_input_field_style(palette, 10.0, 5.0, 6.0, 13.0))
     let muted_st = v.style(ui.Style {
         color: .Some(to_ui_color(palette.muted))
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
@@ -1126,6 +1207,101 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
     })
 }
 
+priv fn make_input_field_style(
+    palette: css.Palette,
+    pad_x: f32,
+    pad_y: f32,
+    radius: f32,
+    font_size: f32,
+) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(pad_x, pad_y)
+        radius
+        border_w: 1.0
+        bg: .Some(to_ui_color(palette.bg))
+        border: .Some(to_ui_color(palette.input_border))
+        hover_border: .Some(to_ui_color(palette.ring))
+        color: .Some(to_ui_color(palette.text))
+        font: ui.Font.sized(font_size, ui.FACE_MONO)
+    }
+}
+
+priv fn format_render_stats_line(rs: browser.RenderStats) -> str {
+    let inc_mode = if rs.incremental_style && rs.incremental_layout {
+        "Incremental"
+    } else if rs.incremental_style {
+        "Inc Style"
+    } else {
+        "Full"
+    }
+    "Engine: $inc_mode • Reused: ${rs.reused_subtrees} • Dirty: ${rs.dirty_nodes} • PaintSkip: ${rs.paint_only_skips} • Full: ${rs.full_rebuilds}"
+}
+
+priv fn draw_inspector_js_card(
+    s: AppModel,
+    m: browser.PageMetrics,
+    palette: css.Palette,
+    card_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    line_st: ui.StyleId,
+    active_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    err_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let repl_field_st = v.style(make_input_field_style(palette, 8.0, 4.0, 5.0, 11.5))
+    let repl_btn_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        radius: 5.0
+        border_w: 1.0
+        bg: .Some(to_ui_color(palette.secondary))
+        hover_bg: .Some(to_ui_color(palette.border))
+        border: .Some(to_ui_color(palette.border))
+        color: .Some(to_ui_color(palette.text))
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+    })
+    v.col("card-js", ui.Box { w: .Fill, gap: 4.0, style: card_st }, { mut v =>
+        v.text("h-js", "JS VM & Event Loop", heading_st)
+        let js_policy = if s.browser.policy.default_scripting { "Allow" } else { "Deny" }
+        let has_work = s.browser.active_tab_has_pending_work()
+        let loop_label = if has_work { "Event Loop: Active (timers/rAF)" } else { "Event Loop: Idle" }
+        v.text_box("j-policy", "Policy: $js_policy  Ops: ${m.js_instructions}", .Fill, .Hug, line_st)
+        v.text_box("j-loop", loop_label, .Fill, .Hug, if has_work { active_st } else { muted_st })
+        v.text_box("j-gc", "Live objs: ${m.js_live_objects}  Reclaimed: ${m.js_reclaimed_objects}", .Fill, .Hug, muted_st)
+
+        v.text("h-repl", "Console REPL", heading_st)
+        v.row("repl-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            v.field(
+                "repl-input",
+                "Eval JS in active tab...",
+                s.repl_input,
+                ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: repl_field_st },
+                { move next => Msg.ReplChanged(move next) },
+            )
+            v.on_key(.Enter, ui.Mods {}, .ReplEval)
+            v.button_styled("repl-run", "Eval", repl_btn_st, .ReplEval)
+        })
+
+        if !m.js_logs.is_empty() {
+            v.text("h-log", "Console Output", heading_st)
+            for i in 0..m.js_logs.len() {
+                v.col_ix(i, ui.Box { w: .Fill }, { mut v =>
+                    v.text_box("log", "> ${m.js_logs[i]}", .Fill, .Hug, muted_st)
+                })
+            }
+        }
+
+        if !m.js_errors.is_empty() {
+            v.text("h-err", "Script Errors", heading_st)
+            for i in 0..m.js_errors.len() {
+                v.col_ix(i, ui.Box { w: .Fill }, { mut v =>
+                    v.text_box("err", "! ${m.js_errors[i]}", .Fill, .Hug, err_st)
+                })
+            }
+        }
+    })
+}
+
 priv fn draw_inspector(s: AppModel, palette: css.Palette, mut v: ui.View<Msg>) {
     let tab = s.browser.tabs[s.browser.active_tab]
     let m = tab.metrics
@@ -1173,6 +1349,7 @@ priv fn draw_inspector(s: AppModel, palette: css.Palette, mut v: ui.View<Msg>) {
             v.text_box("p-url", "URL: ${tab.url.to_string()}", .Fill, .Hug, line_st)
             v.text_box("p-vp", "Viewport: ${s.browser.viewport_width.to_u64()}px  DOM: ${m.dom_nodes}  Blocks: ${m.layout_blocks}", .Fill, .Hug, muted_st)
             v.text_box("p-res", "Links: ${m.links}  CSS: ${m.stylesheets_loaded}  Scripts: ${m.scripts_loaded}  Imgs: ${m.images_found}", .Fill, .Hug, muted_st)
+            v.text_box("p-inc", format_render_stats_line(tab.last_render_stats), .Fill, .Hug, muted_st)
             v.text_box("p-tz", "Timezone: ${s.browser.tz_name}", .Fill, .Hug, muted_st)
         })
 
@@ -1206,33 +1383,7 @@ priv fn draw_inspector(s: AppModel, palette: css.Palette, mut v: ui.View<Msg>) {
         })
 
         // Card 3: JS VM & Event Loop
-        v.col("card-js", ui.Box { w: .Fill, gap: 4.0, style: card_st }, { mut v =>
-            v.text("h-js", "JS VM & Event Loop", heading_st)
-            let js_policy = if s.browser.policy.default_scripting { "Allow" } else { "Deny" }
-            let has_work = s.browser.active_tab_has_pending_work()
-            let loop_label = if has_work { "Event Loop: Active (timers/rAF)" } else { "Event Loop: Idle" }
-            v.text_box("j-policy", "Policy: $js_policy  Ops: ${m.js_instructions}", .Fill, .Hug, line_st)
-            v.text_box("j-loop", loop_label, .Fill, .Hug, if has_work { active_st } else { muted_st })
-            v.text_box("j-gc", "Live objs: ${m.js_live_objects}  Reclaimed: ${m.js_reclaimed_objects}", .Fill, .Hug, muted_st)
-
-            if !m.js_logs.is_empty() {
-                v.text("h-log", "Console Output", heading_st)
-                for i in 0..m.js_logs.len() {
-                    v.col_ix(i, ui.Box { w: .Fill }, { mut v =>
-                        v.text_box("log", "> ${m.js_logs[i]}", .Fill, .Hug, muted_st)
-                    })
-                }
-            }
-
-            if !m.js_errors.is_empty() {
-                v.text("h-err", "Script Errors", heading_st)
-                for i in 0..m.js_errors.len() {
-                    v.col_ix(i, ui.Box { w: .Fill }, { mut v =>
-                        v.text_box("err", "! ${m.js_errors[i]}", .Fill, .Hug, err_st)
-                    })
-                }
-            }
-        })
+        draw_inspector_js_card(s, m, palette, card_st, heading_st, line_st, active_st, muted_st, err_st, mut v)
 
         // Card 4: Capability Audit Log
         v.col("card-cap", ui.Box { w: .Fill, gap: 4.0, style: card_st }, { mut v =>
@@ -1261,7 +1412,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv const VERSION: str = "0.12.0"
+priv const VERSION: str = "0.13.0"
 
 priv fn version_line() -> str {
     "vixen $VERSION"
@@ -1274,6 +1425,9 @@ priv fn usage_text() -> str {
     Usage:
       vixen [TARGET]                 Launch native GPU browser window (default: vixen://welcome)
       vixen --dump [text|json] URL   Fetch, execute scripts, lay out, and dump text or JSON
+      vixen --extract [markdown|a11y|json|audit] <TARGET>
+                                     Extract AI-ready Markdown, @eN A11y tree, structured JSON, or audit
+      vixen --mcp [TARGET]           Run stdio JSON-RPC 2.0 MCP automation server (13 browser tools)
       vixen --paint [--light] <TARGET>    Build flat GPU DisplayList and print deterministic JSON
       vixen --screenshot <OUT.png> [TARGET]
                                      Render full browser window with pure-Blood fonts to PNG
@@ -1363,7 +1517,7 @@ priv fn target_needs_network(target: str) -> bool {
     }
 }
 
-priv fn dom_has_script_element(dom: html.Arena) -> bool {
+priv fn dom_has_script_element(dom: web_html.Arena) -> bool {
     for node in dom.nodes {
         if node.kind is .Element(el) {
             if web_cap.eq_ignore_ascii_case(el.tag, "script") {
@@ -1376,7 +1530,7 @@ priv fn dom_has_script_element(dom: html.Arena) -> bool {
 
 priv fn fetch_local_stylesheets(
     base_url: web_cap.Url,
-    dom: html.Arena,
+    dom: web_html.Arena,
     mut policy: web_cap.PermissionPolicy,
 ) -> Vec<str> needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
     let hrefs = dom.stylesheet_links()
@@ -1422,7 +1576,7 @@ pub fn run_paint_cli(
     let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
     let policy = web_cap.PermissionPolicy.reading_default()
 
-    // Single-pass local fast path: avoids State.new (vixen://welcome), triple html.parse_html,
+    // Single-pass local fast path: avoids State.new (vixen://welcome), triple web_html.parse_html,
     // redundant Vm.new on script-free pages, and double layout on --light!
     if !is_network_url(url) {
         let resp_res = try vixen_fetch_url(url, mut policy)
@@ -1433,7 +1587,7 @@ pub fn run_paint_cli(
                 return 1u8
             }
         }
-        let dom = html.parse_html(resp.body)
+        let dom = web_html.parse_html(resp.body)
         if !dom_has_script_element(dom) {
             let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
             let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
@@ -1495,36 +1649,53 @@ pub fn run_paint_cli(
     0u8
 }
 
-priv fn run_paint_local_no_net(
-    target: str,
-    light_mode: bool,
-) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let url_res = try vixen_resolve_omnibox(target)
-    let url = match move url_res {
-        .Ok(u) => u
+priv enum LocalUrlProbe {
+    Local(web_cap.Url)
+    Network
+    Failed(u8)
+}
+
+priv fn probe_local_url(target: str) -> LocalUrlProbe needs { std.sys.Stdio } {
+    match try vixen_resolve_omnibox(target) {
+        .Ok(url) => if is_network_url(url) { .Network } else { .Local(url) }
         .Err(e) => {
             std.sys.Stdio.eprintln("vixen: ${e.message()}")
-            return .Some(1u8)
+            .Failed(1u8)
         }
     }
-    if is_network_url(url) { return .None }
+}
+
+priv enum LocalDocProbe {
+    Ready(layout.DisplayDoc)
+    NeedsRuntime
+    Failed(u8)
+}
+
+priv fn build_script_free_local_doc(
+    target: str,
+    palette: css.Palette,
+    dark_mode: bool,
+) -> LocalDocProbe needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let url = match probe_local_url(target) {
+        .Local(u) => u
+        .Network => return .NeedsRuntime
+        .Failed(rc) => return .Failed(rc)
+    }
     provide { web_cap.Net.Offline } {
         let policy = web_cap.PermissionPolicy.reading_default()
-        let resp_res = try vixen_fetch_url(url, mut policy)
-        let resp = match move resp_res {
+        let resp = match try vixen_fetch_url(url, mut policy) {
             .Ok(r) => r
             .Err(e) => {
                 std.sys.Stdio.eprintln("vixen: ${e.message()}")
-                return .Some(1u8)
+                return .Failed(1u8)
             }
         }
-        let dom = html.parse_html(resp.body)
+        let dom = web_html.parse_html(resp.body)
         if dom_has_script_element(dom) {
-            return .None
+            return .NeedsRuntime
         }
         let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
-        let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
-        let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
+        let media = css.MediaContext { viewport_width: 900.0, dark_mode }
         let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
         let doc = layout.build_display_doc_with_metrics(
             dom,
@@ -1533,9 +1704,23 @@ priv fn run_paint_local_no_net(
             900.0,
             layout.FontMetricsSpec {},
         )
-        let dl = paint.build_display_list(doc, palette)
-        write_stdout("${dl.to_json()}\n")
-        .Some(0u8)
+        .Ready(doc)
+    }
+}
+
+priv fn run_paint_local_no_net(
+    target: str,
+    light_mode: bool,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
+    match build_script_free_local_doc(target, palette, !light_mode) {
+        .Ready(doc) => {
+            let dl = paint.build_display_list(doc, palette)
+            write_stdout("${dl.to_json()}\n")
+            .Some(0u8)
+        }
+        .NeedsRuntime => .None
+        .Failed(rc) => .Some(rc)
     }
 }
 
@@ -1547,47 +1732,18 @@ priv fn run_dump_local_no_net(
         std.sys.Stdio.eprintln("vixen: unknown dump format `$format` (expected `text` or `json`)")
         return .Some(2u8)
     }
-    let url_res = try vixen_resolve_omnibox(target)
-    let url = match move url_res {
-        .Ok(u) => u
-        .Err(e) => {
-            std.sys.Stdio.eprintln("vixen: ${e.message()}")
-            return .Some(1u8)
-        }
-    }
-    if is_network_url(url) { return .None }
-    provide { web_cap.Net.Offline } {
-        let policy = web_cap.PermissionPolicy.reading_default()
-        let resp_res = try vixen_fetch_url(url, mut policy)
-        let resp = match move resp_res {
-            .Ok(r) => r
-            .Err(e) => {
-                std.sys.Stdio.eprintln("vixen: ${e.message()}")
-                return .Some(1u8)
+    match build_script_free_local_doc(target, css.Palette.dark(), true) {
+        .Ready(doc) => {
+            if format == "json" {
+                let json = inject_js_telemetry_json(doc.dump_json(), 0, [], [])
+                write_stdout("$json\n")
+            } else {
+                write_stdout(doc.dump_text())
             }
+            .Some(0u8)
         }
-        let dom = html.parse_html(resp.body)
-        if dom_has_script_element(dom) {
-            return .None
-        }
-        let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
-        let palette = css.Palette.dark()
-        let media = css.MediaContext { viewport_width: 900.0, dark_mode: true }
-        let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
-        let doc = layout.build_display_doc_with_metrics(
-            dom,
-            styles,
-            resp.final_url.to_std_url(),
-            900.0,
-            layout.FontMetricsSpec {},
-        )
-        if format == "json" {
-            let json = inject_js_telemetry_json(doc.dump_json(), 0, [], [])
-            write_stdout("$json\n")
-        } else {
-            write_stdout(doc.dump_text())
-        }
-        .Some(0u8)
+        .NeedsRuntime => .None
+        .Failed(rc) => .Some(rc)
     }
 }
 
@@ -1664,6 +1820,133 @@ priv fn run_dump(
         write_stdout(built.doc.dump_text())
     }
     0u8
+}
+
+/// Parse `--extract [markdown|a11y|json|audit] <TARGET>` CLI arguments (defaults to `markdown`).
+pub fn parse_extract_args(args: Vec<str>) -> Result<(str, str), str> {
+    if args.len() == 2 {
+        return .Ok(("markdown", args[1].clone()))
+    }
+    if args.len() >= 3 {
+        let mode = args[1]
+        if mode == "markdown" || mode == "a11y" || mode == "json" || mode == "audit" {
+            return .Ok((mode.clone(), args[2].clone()))
+        }
+        return .Err("vixen: unknown --extract format `$mode` (expected `markdown`, `a11y`, `json`, or `audit`)")
+    }
+    .Err("vixen: --extract requires [markdown|a11y|json|audit] <target>")
+}
+
+priv fn format_extracted_tab(mode: str, tab: browser.TabState) -> str {
+    if mode == "markdown" {
+        return automation.extract_markdown(tab.dom, tab.styles)
+    }
+    if mode == "a11y" {
+        return automation.extract_a11y_snapshot(tab.dom, tab.styles, tab)
+    }
+    if mode == "json" {
+        return automation.extract_structured_json(tab.dom, tab.styles, tab)
+    }
+    let snap = automation.build_a11y_snapshot(tab.dom, tab.styles, tab)
+    automation.audit_page(tab.dom, tab.styles, tab, 900.0, 640.0, snap.ref_to_node).to_json()
+}
+
+/// Offline fast path for `--extract` on local files and `vixen://` URLs (zero network processes).
+pub fn run_extract_local_no_net(
+    mode: str,
+    target: str,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match probe_local_url(target) {
+        .Local(_) => {}
+        .Network => return .None
+        .Failed(rc) => return .Some(rc)
+    }
+    provide { web_cap.Net.Offline } {
+        let b = new_vixen_browser(900.0, true)
+        let nav_res = try vixen_navigate(mut b, target, true)
+        if nav_res is .Err(e) {
+            std.sys.Stdio.eprintln("vixen: ${e.message()}")
+            return .Some(1u8)
+        }
+        let out = format_extracted_tab(mode, b.tabs[b.active_tab])
+        if out.ends_with("\n") {
+            write_stdout(out)
+        } else {
+            write_stdout("$out\n")
+        }
+        .Some(0u8)
+    }
+}
+
+priv fn run_extract_cli(
+    mode: str,
+    target: str,
+) -> u8 needs { http.Client, web_cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let b = new_vixen_browser(900.0, true)
+    let nav_res = try navigate_cli_target(mut b, target)
+    if nav_res is .Err(e) {
+        std.sys.Stdio.eprintln("vixen: ${e.message()}")
+        return 1u8
+    }
+    let out = format_extracted_tab(mode, b.tabs[b.active_tab])
+    if out.ends_with("\n") {
+        write_stdout(out)
+    } else {
+        write_stdout("$out\n")
+    }
+    0u8
+}
+
+priv fn run_mcp_cli(
+    initial_target: Option<str>,
+) -> u8 needs { http.Client, web_cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let pool = automation.SessionPool.new()
+    if initial_target is .Some(target) {
+        let url_res = try vixen_resolve_omnibox(target)
+        let url = match move url_res {
+            .Ok(u) => u
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen --mcp: ${e.message()}")
+                return 1u8
+            }
+        }
+        let policy = web_cap.PermissionPolicy.reading_default()
+        let page_res = try {
+            if is_network_url(url) {
+                fetch_page_concurrent(target, mut policy)?
+            } else {
+                vixen_fetch_page(target, mut policy)?
+            }
+        }
+        match move page_res {
+            .Ok(page) => {
+                let sid = pool.create_page(page.final_url.to_string())
+                let _ = pool.load_html(sid, page.final_url.to_string(), page.html)
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen --mcp: ${e.message()}")
+                return 1u8
+            }
+        }
+    }
+    match try automation.serve_mcp_stdio(mut pool) {
+        .Ok(_) => 0u8
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen --mcp: ${e.kind.message()}")
+            1u8
+        }
+    }
+}
+
+priv fn run_mcp_offline_cli() -> u8 needs { std.sys.Stdio } {
+    let pool = automation.SessionPool.new()
+    match try automation.serve_mcp_stdio(mut pool) {
+        .Ok(_) => 0u8
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vixen --mcp: ${e.kind.message()}")
+            1u8
+        }
+    }
 }
 
 priv fn run_js_cli(source: str) -> u8 needs { std.sys.Stdio } {
@@ -2299,7 +2582,7 @@ priv fn build_script_free_screenshot_model(
     provide { web_cap.Net.Offline, web_cap.AssetNet.Offline } {
         let policy = web_cap.PermissionPolicy.reading_default()
         let resp = (try vixen_fetch_url(url, mut policy)).ok() ?? return .None
-        let dom = html.parse_html(resp.body)
+        let dom = web_html.parse_html(resp.body)
         if dom_has_script_element(dom) {
             return .None
         }
@@ -2362,34 +2645,30 @@ priv fn build_script_free_screenshot_model(
         rasterize_display_list_rich_ops(display_list, mut pending_textures)
 
         let omnibox_text = resp.final_url.to_string()
-        let tab = browser.TabState {
-            id: browser.TabId { raw: 1 }
-            url: resp.final_url.clone()
-            title: doc.title.clone()
-            raw_html: move resp.body
-            external_sheets
-            dom: move dom
-            doc
-            display_list
-            font_faces
-            metrics
-            history: [resp.final_url]
-        }
         let settings = vixen_default_settings()
         settings.dark_mode = true
         settings.default_scripting = policy.default_scripting
-        let browser = browser.State {
-            tabs: [move tab]
-            viewport_width
-            dark_mode: true
-            font_metrics
-            user_agent: VIXEN_USER_AGENT
-            internal_scheme: "vixen"
-            bookmarks: vixen_default_bookmarks()
-            builtin_suggestions: vixen_builtin_suggestions()
-            policy
-            settings
-        }
+        let browser = browser.State.new_headless(viewport_width, true)
+        browser.font_metrics = font_metrics
+        browser.user_agent = VIXEN_USER_AGENT
+        browser.internal_scheme = "vixen"
+        browser.bookmarks = vixen_default_bookmarks()
+        browser.builtin_suggestions = vixen_builtin_suggestions()
+        browser.policy = policy
+        browser.settings = settings
+        browser.tabs[0].id = browser.TabId { raw: 1 }
+        browser.tabs[0].url = resp.final_url.clone()
+        browser.tabs[0].title = doc.title.clone()
+        browser.tabs[0].raw_html = move resp.body
+        browser.tabs[0].external_sheets = external_sheets
+        browser.tabs[0].dom = move dom
+        browser.tabs[0].doc = doc
+        browser.tabs[0].display_list = display_list
+        browser.tabs[0].paint_mode = .Full
+        browser.tabs[0].headless_no_paint = false
+        browser.tabs[0].font_faces = font_faces
+        browser.tabs[0].metrics = metrics
+        browser.tabs[0].history = [resp.final_url]
         seed_coordinator_process(mut browser)
         .Some(AppModel {
             browser
@@ -2965,6 +3244,8 @@ priv fn run_native_ui_window(
 priv enum LiveNetAction {
     Paint { target: str, light_mode: bool }
     Dump { fmt: str, target: str }
+    Extract { mode: str, target: str }
+    Mcp { initial: Option<str> }
     Screenshot { out_path: str, target: str }
     Window { initial: Option<str> }
 }
@@ -3362,6 +3643,64 @@ priv layer IpcHttpClient(tx: std.sync.Channel<IpcNetMsg>): http.Client {
     }
 }
 
+priv enum AutomationCliOutcome {
+    Done(u8)
+    RunLive(LiveNetAction)
+}
+
+priv fn dispatch_automation_cli(
+    args: Vec<str>,
+) -> Option<AutomationCliOutcome> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cmd = args[0]
+    if cmd == "--extract" {
+        let (mode, target) = match parse_extract_args(args) {
+            .Ok(pair) => pair
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return .Some(.Done(2u8))
+            }
+        }
+        if run_extract_local_no_net(mode, target) is .Some(rc) {
+            return .Some(.Done(rc))
+        }
+        return .Some(.RunLive(.Extract { mode, target }))
+    }
+    if cmd == "--mcp" {
+        if args.len() < 2 {
+            return .Some(.Done(run_mcp_offline_cli()))
+        }
+        return .Some(.RunLive(.Mcp { initial: .Some(args[1].clone()) }))
+    }
+    if cmd == "--paint" {
+        let (target, light_mode) = match parse_paint_args(args) {
+            .Ok(pair) => pair
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return .Some(.Done(2u8))
+            }
+        }
+        if run_paint_local_no_net(target, light_mode) is .Some(rc) {
+            return .Some(.Done(rc))
+        }
+        return .Some(.RunLive(.Paint { target, light_mode }))
+    }
+    if cmd == "--dump" {
+        let (fmt, target) = if args.len() == 2 {
+            ("text", args[1].clone())
+        } else if args.len() >= 3 {
+            (args[1].clone(), args[2].clone())
+        } else {
+            std.sys.Stdio.eprintln("vixen: --dump requires [text|json] <target>")
+            return .Some(.Done(2u8))
+        }
+        if run_dump_local_no_net(fmt, target) is .Some(rc) {
+            return .Some(.Done(rc))
+        }
+        return .Some(.RunLive(.Dump { fmt, target }))
+    }
+    .None
+}
+
 /// Entry point: dispatches CLI modes (`--help`, `--dump`, `--conformance`, `--js`) or opens native GPU window.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -3413,31 +3752,11 @@ pub fn main() -> u8 {
                     }
                 }
             }
-            if cmd == "--paint" {
-                let (target, light_mode) = match parse_paint_args(args) {
-                    .Ok(pair) => pair
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln(msg)
-                        return 2u8
-                    }
+            if dispatch_automation_cli(args) is .Some(outcome) {
+                match move outcome {
+                    .Done(rc) => return rc
+                    .RunLive(act) => act
                 }
-                if run_paint_local_no_net(target, light_mode) is .Some(rc) {
-                    return rc
-                }
-                .Paint { target, light_mode }
-            } else if cmd == "--dump" {
-                let (fmt, target) = if args.len() == 2 {
-                    ("text", args[1].clone())
-                } else if args.len() >= 3 {
-                    (args[1].clone(), args[2].clone())
-                } else {
-                    std.sys.Stdio.eprintln("vixen: --dump requires [text|json] <target>")
-                    return 2u8
-                }
-                if run_dump_local_no_net(fmt, target) is .Some(rc) {
-                    return rc
-                }
-                .Dump { fmt, target }
             } else if cmd == "--screenshot" {
                 if args.len() < 2 {
                     std.sys.Stdio.eprintln("vixen: --screenshot requires <out.png> [target]")
@@ -3470,6 +3789,8 @@ pub fn main() -> u8 {
                     match move action {
                         .Paint { target, light_mode } => run_paint_cli(target, light_mode)
                         .Dump { fmt, target } => run_dump(fmt, target)
+                        .Extract { mode, target } => run_extract_cli(mode, target)
+                        .Mcp { initial } => run_mcp_cli(initial)
                         .Screenshot { out_path, target } => run_screenshot_cli(out_path, target)
                         .Window { initial } => {
                             if std.os.linux() {
