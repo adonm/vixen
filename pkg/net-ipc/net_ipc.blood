@@ -1,0 +1,202 @@
+namespace vixen.net_ipc
+
+/// Synthetic cached-response header carrying the final URL across redirects.
+pub const CACHE_FINAL_URL_HEADER: str = "x-vixen-cache-final-url"
+
+/// RFC 9111 heuristic freshness lifetime (seconds) for cacheable responses without explicit freshness.
+pub const DEFAULT_HEURISTIC_TTL_SECS: u64 = 300
+
+/// One HTTP header pair transferred over the Vixen network IPC bridge.
+@derive(Eq, Show, std.Json)
+pub struct Header {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// Request frame sent from the UI coordinator to the isolated `vixen-net` worker.
+@derive(Eq, Show, std.Json)
+pub enum Request {
+    Ping { id: u64 }
+    Fetch {
+        id: u64
+        url: str
+        method: str
+        headers: Vec<Header>
+        body: str
+        body_b64: str
+        body_binary: bool
+        origin: str
+        binary_response: bool
+    }
+    GetCookieHeader { id: u64, url: str }
+    SetCookie { id: u64, url: str, set_cookie: str }
+    Shutdown
+}
+
+/// Response frame emitted by `vixen-net` back to the coordinator.
+@derive(Eq, Show, std.Json)
+pub enum Response {
+    Pong { id: u64, role: str, caps: str }
+    TextResult {
+        id: u64
+        ok: bool
+        status: u16
+        final_url: str
+        content_type: str
+        headers: Vec<Header>
+        body: str
+        error: str
+    }
+    BytesResult {
+        id: u64
+        ok: bool
+        status: u16
+        content_type: str
+        headers: Vec<Header>
+        body_b64: str
+        error: str
+    }
+    CookieHeader { id: u64, header: str }
+    Ack { id: u64, ok: bool }
+    Error { id: u64, message: str }
+}
+
+/// Format an `http.ClientError` for user-visible diagnostics.
+pub fn format_http_error(err: http.ClientError) -> str {
+    match err {
+        .Request { url, kind, .. } => "request to $url failed: ${std.text.show(kind)}"
+        .Response { url, status, kind, .. } => "HTTP $status from $url: ${std.text.show(kind)}"
+    }
+}
+
+/// Decompress HTTP response bytes supporting `br`, `gzip`, `x-gzip`, `deflate`, `zstd`, and `identity`.
+pub fn decode_body(
+    raw: [u8],
+    encoding: str,
+    max_out: u64,
+) -> Vec<u8> fails { web_cap.Error } {
+    let enc = web_cap.to_ascii_lower(encoding.trim())
+    if enc == "br" {
+        return try { brotli.decompress(raw, max_out)? } catch {
+            e => fail web_cap.Error.Network("brotli decode failed: ${std.text.show(e)}")
+        }
+    }
+    web_cap.decompress_body(raw, enc, max_out)?
+}
+
+/// Convert an `http.ClientHeaders` map to ordered `(name, value)` pairs.
+pub fn client_headers_to_pairs(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let entries: [http.ClientHeader] = headers.entries()
+    let out: Vec<(str, str)> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        out.push((entry.name.clone(), std.text.from_utf8_lossy(entry.value.view_of())))
+    }
+    out
+}
+
+/// Convert IPC header frames to ordered `(name, value)` pairs.
+pub fn ipc_headers_to_pairs(headers: Vec<Header>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for h in headers {
+        out.push((h.key.clone(), h.value.clone()))
+    }
+    out
+}
+
+/// Convert IPC header frames to an `http.ClientHeaders` map, preserving duplicate values.
+pub fn ipc_headers_to_client(headers: Vec<Header>) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for h in headers {
+        let key = h.key.trim()
+        if key.is_empty() { continue }
+        let _ = try { out.append(key, h.value)?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => false
+        }
+    }
+    out
+}
+
+/// Return the first value for `name` from ordered header pairs, trimmed, ASCII case-insensitive.
+pub fn header_get(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in pairs {
+        if web_cap.eq_ignore_ascii_case(pair.0, name) {
+            return .Some(pair.1.trim())
+        }
+    }
+    .None
+}
+
+/// Return true when `pairs` contains header `name` (ASCII case-insensitive).
+pub fn has_header(pairs: Vec<(str, str)>, name: str) -> bool {
+    for pair in pairs {
+        if web_cap.eq_ignore_ascii_case(pair.0, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true for response headers that must be stripped because the bridge body is already decoded.
+pub fn is_bridge_stripped_response_header(name: str) -> bool {
+    web_cap.eq_ignore_ascii_case(name, "content-encoding")
+        || web_cap.eq_ignore_ascii_case(name, "content-length")
+        || web_cap.eq_ignore_ascii_case(name, "transfer-encoding")
+        || web_cap.eq_ignore_ascii_case(name, "connection")
+        || web_cap.eq_ignore_ascii_case(name, CACHE_FINAL_URL_HEADER)
+}
+
+/// Filter response headers down to those safe to forward with a decoded bridge body.
+pub fn response_headers_for_bridge(pairs: Vec<(str, str)>) -> Vec<Header> {
+    let out: Vec<Header> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        if !is_bridge_stripped_response_header(pair.0) {
+            out.push(Header { key: pair.0.clone(), value: pair.1.clone() })
+        }
+    }
+    out
+}
+
+/// Convert a rich IPC response into the legacy `browser_ipc.NetResp` shape.
+pub fn to_legacy_response(resp: Response) -> browser_ipc.NetResp {
+    match resp {
+        .Pong { id, role, caps } => browser_ipc.NetResp.Pong {
+            id
+            role: role.clone()
+            caps: caps.clone()
+        }
+        .TextResult { id, ok, status, final_url, content_type, body, error, .. } => {
+            browser_ipc.NetResp.TextResult {
+                id
+                ok
+                status
+                final_url: final_url.clone()
+                content_type: content_type.clone()
+                body: body.clone()
+                error: error.clone()
+            }
+        }
+        .BytesResult { id, ok, status, content_type, body_b64, error, .. } => {
+            browser_ipc.NetResp.BytesResult {
+                id
+                ok
+                status
+                content_type: content_type.clone()
+                body_b64: body_b64.clone()
+                error: error.clone()
+            }
+        }
+        .CookieHeader { id, header } => browser_ipc.NetResp.CookieHeader {
+            id
+            header: header.clone()
+        }
+        .Ack { id, ok } => browser_ipc.NetResp.Ack { id, ok }
+        .Error { id, message } => browser_ipc.NetResp.Error {
+            id
+            message: message.clone()
+        }
+    }
+}

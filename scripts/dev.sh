@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# Keep Thorn-managed tools first in PATH while exposing host C toolchain & OS utilities
+# Expose host C toolchain and OS utilities on PATH
 export PATH="${PATH}:${HOME}/.local/bin:/home/linuxbrew/.linuxbrew/opt/llvm/bin:/home/linuxbrew/.linuxbrew/opt/lld/bin:/home/linuxbrew/.linuxbrew/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 export BLOOD_DAEMON="${BLOOD_DAEMON:-1}"
@@ -13,7 +13,7 @@ export BLOOD_THREADS="${BLOOD_THREADS:-2}"
 
 usage() {
   cat <<'EOF'
-Usage: thorn run -- ./scripts/dev.sh <command> [args...]
+Usage: ./scripts/dev.sh <command> [args...]
 
 Commands:
   setup-os-deps      Install OS-level build/packaging packages (Debian/Ubuntu apt or macOS brew)
@@ -22,9 +22,9 @@ Commands:
   lint               Run Blood lint across pkg/, bin/, app/ (and shellcheck if installed)
   test               Run all Blood workspace tests natively (blood test)
   test-vm            Run fast Blood VM test lane on pure packages
-  build              Build all 3 binaries (.tmp/vixen, vixen-net, vixen-tab) with --opt 2 --lto off
+  build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
   build-dev          Fast local dev build (--dev) of all 3 binaries
-  build-release-lto  Build all 3 binaries with --release --lto thin
+  build-release-lto  Alias for release build (--release --lto thin, with --pgo support)
   run                Launch native Blood GPU browser window
   dump               Headless JSON layout dump against corpus/article.html
   js                 Evaluate smoke expression in Vixen's Blood JS VM
@@ -44,11 +44,108 @@ run_shellcheck() {
   fi
 }
 
+RELEASE_BUILD_FLAGS=()
+
+configure_release_build_flags() {
+  RELEASE_BUILD_FLAGS=(--release --lto thin)
+  if command -v ld.lld >/dev/null 2>&1; then
+    export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-1}"
+  else
+    echo "==> ld.lld not found on PATH; falling back to --release --lto off" >&2
+    RELEASE_BUILD_FLAGS=(--release --lto off)
+    export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-0}"
+  fi
+}
+
+build_one_binary() {
+  local entry="$1" out="$2"
+  shift 2
+  blood build "${RELEASE_BUILD_FLAGS[@]}" "$@" "$entry" -o "$out"
+}
+
+train_pgo_profile() {
+  local profdata="$1"
+  local raw_dir="$ROOT/.tmp/pgo-raw"
+  rm -rf "$raw_dir"
+  mkdir -p "$raw_dir"
+  echo "==> PGO stage 1: building instrumented vixen..."
+  blood build "${RELEASE_BUILD_FLAGS[@]}" --pgo "generate=$raw_dir" vixen.main -o .tmp/vixen-pgo-gen
+  echo "==> PGO stage 2: collecting training profile..."
+  .tmp/vixen-pgo-gen --version >/dev/null 2>&1 || true
+  .tmp/vixen-pgo-gen --conformance >/dev/null 2>&1 || true
+  .tmp/vixen-pgo-gen --js 'function f(n) { return n * 2; } f(21)' >/dev/null 2>&1 || true
+  .tmp/vixen-pgo-gen --dump text corpus/article.html >/dev/null 2>&1 || true
+  rm -f .tmp/vixen-pgo-gen
+  local profraws=()
+  local f
+  for f in "$raw_dir"/*.profraw; do
+    if [[ -e "$f" ]]; then
+      profraws+=("$f")
+    fi
+  done
+  if (( ${#profraws[@]} == 0 )); then
+    echo "==> PGO training produced no .profraw files; continuing without PGO" >&2
+    return 1
+  fi
+  llvm-profdata merge -o "$profdata" "${profraws[@]}"
+  echo "==> Merged PGO profile: $profdata"
+  return 0
+}
+
 cmd_build() {
   mkdir -p .tmp
-  blood build --opt 2 --lto off vixen_net.main -o .tmp/vixen-net
-  blood build --opt 2 --lto off vixen_tab.main -o .tmp/vixen-tab
-  blood build --opt 2 --lto off vixen.main -o .tmp/vixen
+  configure_release_build_flags
+  local pgo_requested=0
+  local pgo_spec=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --pgo)
+        pgo_requested=1
+        if [[ $# -ge 2 && "$2" != --* ]]; then
+          pgo_spec="$2"
+          shift 2
+        else
+          shift
+        fi
+        ;;
+      --pgo=*)
+        pgo_requested=1
+        pgo_spec="${1#--pgo=}"
+        shift
+        ;;
+      *)
+        echo "error: unknown build option '$1'" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  local global_pgo_args=()
+  local vixen_pgo_args=()
+  if [[ "$pgo_requested" -eq 1 ]]; then
+    local spec="${pgo_spec:-${VIXEN_PROFDATA:-$ROOT/.tmp/vixen.profdata}}"
+    if [[ "$spec" == use=* || "$spec" == generate=* || "$spec" == off ]]; then
+      global_pgo_args=(--pgo "$spec")
+    else
+      if [[ -s "$spec" ]]; then
+        global_pgo_args=(--pgo "use=$spec")
+      elif command -v llvm-profdata >/dev/null 2>&1; then
+        if train_pgo_profile "$spec"; then
+          vixen_pgo_args=(--pgo "use=$spec")
+        fi
+      else
+        echo "warning: llvm-profdata not found; building without PGO" >&2
+      fi
+    fi
+  fi
+
+  build_one_binary vixen_net.main .tmp/vixen-net "${global_pgo_args[@]}"
+  build_one_binary vixen_tab.main .tmp/vixen-tab "${global_pgo_args[@]}"
+  if [[ ${#vixen_pgo_args[@]} -gt 0 ]]; then
+    build_one_binary vixen.main .tmp/vixen "${vixen_pgo_args[@]}"
+  else
+    build_one_binary vixen.main .tmp/vixen "${global_pgo_args[@]}"
+  fi
   ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
 }
 
@@ -139,7 +236,7 @@ case "$cmd" in
     BLOOD_TEST_VM=1 blood test pkg/conformance bin/vixen-net bin/vixen-tab
     ;;
   build)
-    cmd_build
+    cmd_build "$@"
     ;;
   build-dev)
     mkdir -p .tmp
@@ -149,11 +246,7 @@ case "$cmd" in
     ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
     ;;
   build-release-lto)
-    mkdir -p .tmp
-    blood build --release --lto thin vixen_net.main -o .tmp/vixen-net
-    blood build --release --lto thin vixen_tab.main -o .tmp/vixen-tab
-    blood build --release --lto thin vixen.main -o .tmp/vixen
-    ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
+    cmd_build "$@"
     ;;
   run)
     blood run vixen.main "$@"

@@ -65,11 +65,19 @@ mkdir -p "$ROOT_DIR/.tmp/appimage"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building vixen (pure-Blood fonts + Wayland wl_shm), vixen-net, and vixen-tab..."
+  RELEASE_BUILD_FLAGS=(--release --lto thin)
+  if command -v ld.lld >/dev/null 2>&1; then
+    export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-1}"
+  else
+    echo "==> ld.lld not found on PATH; falling back to --release --lto off" >&2
+    RELEASE_BUILD_FLAGS=(--release --lto off)
+    export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-0}"
+  fi
   (
     cd "$ROOT_DIR"
-    blood build --opt 2 --lto off vixen_net.main -o .tmp/vixen-net
-    blood build --opt 2 --lto off vixen_tab.main -o .tmp/vixen-tab
-    blood build --opt 2 --lto off vixen.main -o .tmp/vixen
+    blood build "${RELEASE_BUILD_FLAGS[@]}" vixen_net.main -o .tmp/vixen-net
+    blood build "${RELEASE_BUILD_FLAGS[@]}" vixen_tab.main -o .tmp/vixen-tab
+    blood build "${RELEASE_BUILD_FLAGS[@]}" vixen.main -o .tmp/vixen
   )
 fi
 

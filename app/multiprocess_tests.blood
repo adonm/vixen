@@ -426,3 +426,124 @@ test "ProcessSupervisor drives live click, input, and tick/rAF canvas on one san
         assert found_rec
     }
 }
+
+test "IpcHttpClient preserves binary request/response bytes, full headers, and fans out batches concurrently" {
+    // 1. Binary request body is base64-encoded without lossy UTF-8 conversion.
+    let payload: Vec<u8> = [0xffu8, 0x00u8, 0x80u8, 0xfeu8, 0x41u8]
+    let req = http.ClientRequest.post("https://upload.test/binary")
+        .with_header("Content-Type", "application/octet-stream")?
+        .with_bytes_body(payload.clone())
+    let item = build_ipc_work_item(req)
+    assert item.body_binary
+    assert item.body.is_empty()
+    let roundtrip = (try browser_ipc.decode_base64(item.body_b64)).ok() ?? []
+    assert roundtrip.len() == payload.len()
+    assert roundtrip[0u64] == 0xffu8 && roundtrip[2u64] == 0x80u8 && roundtrip[4u64] == 0x41u8
+
+    // 2. Response conversion preserves binary body and all headers beyond Content-Type.
+    let hdrs: Vec<vixen.net_ipc.Header> = [
+        vixen.net_ipc.Header { key: "Content-Type", value: "image/png" }
+        vixen.net_ipc.Header { key: "Cache-Control", value: "max-age=42" }
+        vixen.net_ipc.Header { key: "ETag", value: "\"bin-1\"" }
+        vixen.net_ipc.Header { key: "Set-Cookie", value: "a=1; Path=/" }
+        vixen.net_ipc.Header { key: "Set-Cookie", value: "b=2; Path=/" }
+    ]
+    let binary_resp = vixen.net_ipc.Response.BytesResult {
+        id: 0u64
+        ok: true
+        status: 200u16
+        content_type: "image/png"
+        headers: hdrs
+        body_b64: browser_ipc.encode_base64(payload.view_of())
+        error: ""
+    }
+    let converted = match ipc_response_to_client_response(item, binary_resp) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert converted.status == 200u16
+    assert converted.body.len() == payload.len()
+    for bi in 0..payload.len() {
+        assert converted.body[bi] == payload[bi]
+    }
+    assert converted.headers.get("content-type") == .Some("image/png")
+    assert converted.headers.get("cache-control") == .Some("max-age=42")
+    assert converted.headers.get("etag") == .Some("\"bin-1\"")
+    assert converted.headers.get_all("set-cookie").len() == 2u64
+
+    // 3. execute_all dispatches every batch item before awaiting replies (fake worker waits for
+    //    all two messages before answering; serial send-then-wait would time out).
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let net_ch = std.sync.Channel.unbounded<IpcNetMsg>()
+            let worker = fork {
+                let msg1_opt: Option<IpcNetMsg> = try {
+                    .Some(net_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed {} => .None
+                }
+                if move msg1_opt is .Some(msg1) {
+                    let msg2_opt = net_ch.recv_timeout(2_000_000_000u64)
+                    match move msg1 {
+                        .Single { index: i1, item: it1, reply: r1 } => {
+                            let res1: Result<http.ClientResponse, http.ClientError> = .Ok(http.ClientResponse {
+                                status: 200u16
+                                url: it1.url.clone()
+                                headers: http.ClientHeaders.new()
+                                body: std.bytes.of_str("first")
+                            })
+                            match move msg2_opt {
+                                .Ok(.Single { index: i2, item: it2, reply: r2 }) => {
+                                    let _ = r1.send((i1, res1))
+                                    std.sync.Sink.release(move r1)
+                                    let res2: Result<http.ClientResponse, http.ClientError> = .Ok(http.ClientResponse {
+                                        status: 200u16
+                                        url: it2.url.clone()
+                                        headers: http.ClientHeaders.new()
+                                        body: std.bytes.of_str("second")
+                                    })
+                                    let _ = r2.send((i2, res2))
+                                    std.sync.Sink.release(move r2)
+                                }
+                                .Err(_) => {
+                                    let _ = r1.send((i1, .Err(http.ClientError.Request {
+                                        method: it1.method
+                                        url: it1.url.clone()
+                                        kind: .Transport { detail: "batch was serialized" }
+                                    })))
+                                    std.sync.Sink.release(move r1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let rc = provide { IpcHttpClient(net_ch) } {
+                let batch: Vec<http.ClientRequest> = [
+                    http.ClientRequest.get("https://batch.test/one"),
+                    http.ClientRequest.get("https://batch.test/two"),
+                ]
+                let results = http.Client.execute_all(batch.view_of(), 2u64)
+                assert results.len() == 2u64
+                let r0 = results[0].clone()
+                let ok0 = match r0 {
+                    .Ok(r) => std.text.from_utf8_lossy(r.body.view_of()) == "first"
+                    .Err(_) => false
+                }
+                let r1 = results[1].clone()
+                let ok1 = match r1 {
+                    .Ok(r) => std.text.from_utf8_lossy(r.body.view_of()) == "second"
+                    .Err(_) => false
+                }
+                ok0 && ok1
+            }
+            net_ch.close()
+            let _ = std.tasks.Task.join_ok(move worker)
+            std.sync.Channel.close_drain(move net_ch, drop_ipc_net_msg)
+            assert rc
+        }
+    }
+}
