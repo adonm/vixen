@@ -6,16 +6,16 @@
 
 <p align="center">
   A minimal, zero-<code>unsafe</code>, capability-gated web browser written <strong>100% in <a href="https://github.com/anomalyco/blood">Blood</a></strong>.<br/>
-  Thin 3-binary multi-process shell (<code>22.5k</code> LOC) on top of <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.13.0</code></a> · Links solely against <code>libc</code> and <code>libm</code> on Linux.
+  Thin 3-binary multi-process shell (<code>23.5k</code> LOC) on top of <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.14.0</code></a> · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
-> **Pre-alpha (`v0.13.0` on Blood `0.0.25` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for daily-driver capabilities). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
+> **Pre-alpha (`v0.14.0` on Blood `0.0.25` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for daily-driver capabilities). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
 
 ---
 
 ## Design Principles
 
-1. **Zero `unsafe` in the web engine:** All 11 `blood-web` packages and `vixen-tab` are 100% pure Blood with zero `unsafe` and zero FFI. Platform FFI is isolated to the outer desktop window host.
+1. **Zero `unsafe` in the web engine:** All 14 `blood-web` packages (10 pure `caps: []`; `js-blood-aot` opt-in FFI, not linked into Vixen binaries) and `vixen-tab` contain zero `unsafe`; native platform FFI is isolated to the outer desktop window host and opt-in Tier-2 AOT tooling.
 2. **Compile-time capability isolation:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system. `vixen-tab` declares `caps: [.Stdio]` **only** — the compiler proves untrusted web content cannot open sockets, read files, spawn processes, or inspect environment variables.
 3. **Flat arenas, zero pointer cycles:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `@derive(Copy)` `u32` handles.
 4. **Minimal native footprint:** Pure-Blood HTML5, CSS, Layout, ES2025 VM, OpenType rasterizer, WOFF1/2 decoder, and Wayland `wl_shm` compositor — zero HarfBuzz, FreeType, Skia, or libwayland link dependencies.
@@ -37,10 +37,10 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 
 ---
 
-## Conformance & Performance (`v0.13.0`)
+## Conformance & Performance (`v0.14.0`)
 
 <p align="center">
-  <img src="assets/diagrams/conformance-overview.svg" alt="Vixen v0.13.0 Official Spec Conformance Scoreboard" />
+  <img src="assets/diagrams/conformance-overview.svg" alt="Vixen v0.14.0 Official Spec Conformance Scoreboard" />
 </p>
 
 | Suite | Result | Highlights |
@@ -48,20 +48,19 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 | Built-in Conformance (`--conformance`) | **433 / 433 (100%)** | WHATWG URL, HTML5, CSS3, Layout, ECMA-262, Web APIs, Kernel Sandbox & SHM IPC |
 | Official `html5lib-tests` (57 `.dat`) | **1,792 / 1,792 (100.0%)** | Full tree builder & adoption agency at `125.6 MB/s` |
 | Official WPT URL (`urltestdata.json`) | **987 / 987 (100.0%)** | Full WHATWG URL standard |
-| Official WPT `css/` + `dom/` | **227/227 (100%)** · **165/169 (97.6%)** | `679/679` CSS (`0.16s`) · `11,168/11,172` (`99.96%`) DOM (`0.34s`) |
-| Official WPT Expanded (`1,145` files) | **1,118 / 1,145 (97.6%)** · **99.96%** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url`, `fetch/headers`; `99.8–99.9%` on `flexbox`, `grid`, `values`, `ranges` |
-| Official WPT Round 2 (`2,280` files) | **1,914 / 2,280 (83.9%)** · **95.8%** subtests | Modern CSS `86.4%` (`94.1%` sub) · DOM/WebComp `77.4%` (`91.8%` sub) · Web APIs `94.9%` (`99.3%` sub, incl. pure-Blood modern + PQC WebCrypto `99.6%`) |
-| **All 3,821 Official WPT Files** | **3,424 / 3,821 (89.6%)** | **155,772 / 158,232 (98.4%)** subtests |
-| Official TC39 Test262 (`2k` / `full`) | **2,415/2,415 (100%)** · **40,812/40,839 (99.934%)** | Bytecode VM + Shapes/ICs, ES2025 (non-Intl/non-AnnexB) |
+| Official WPT Expanded (`1,145` files) | **1,136 / 1,145 (99.2%)** · **79,543 / 79,552 (100.0%)** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url/core`, `url/searchparams`, `fetch/headers`, `dom/ranges`, `html/atob`, `html/tabular-data` |
+| Official WPT Round 2 (`2,280` files) | **2,245 / 2,280 (98.5%)** · **59,648 / 59,756 (99.8%)** subtests | `100%` on `css-position`, `css-tables`, `dom/events`, `html/innertext`, `html/structured-clone`, `html/timers`, `shadow-dom`, `urlpattern`, and `webcrypto` (133/133) |
+| **All 3,425 Official WPT Files** | **3,381 / 3,425 (98.7%)** | **139,191 / 139,308 (99.9%)** subtests |
+| Official TC39 Test262 (`ES2025 core`, 40,839 tests) | **40,839 / 40,839 (100.0%)** | Bytecode VM + Shapes/ICs, ES2025 core (non-Intl/non-AnnexB/non-proposal); raw full corpus incl. Intl/Temporal/Atomics/staging: `43,445/53,234 (81.6%)` |
 
-| Performance Metric (`v0.12.0` · Linux `x86_64`) | Measured |
+| Performance Metric (Linux `x86_64`) | Measured |
 |---|---|
 | Cold CLI startup | `~2.1 ms` |
 | HTML5 parse (`html5lib`) / CSS parse (1,000 rules) | `125.6 MB/s` · `0.77 ms` |
 | Paint `DisplayList` (1,500 blocks) | `75.1 µs` |
 | `1220×820` Wayland SHM hot frame / dirty-rect hover | `0.90–1.34 ms` (`748–1,112 FPS`) · `64 µs` |
 | Stripped binaries (`libc.so.6` + `libm.so.6` only) | `vixen` `30.6 MB` · `vixen-tab` `16.7 MB` · `vixen-net` `7.2 MB` |
-| Workspace verification (`blood-web` + `vixen`) | `575+` + `75/75` tests · `0` lint findings |
+| Workspace verification (`blood-web` + `vixen`) | `799/799` + `81/81` tests · `0` lint findings · `0` bandage errors |
 
 ---
 
@@ -74,7 +73,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh
 
 # Pin a specific release
-curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v0.13.0 sh
+curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | VIXEN_VERSION=v0.14.0 sh
 
 # Uninstall (preserves user data)
 curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | sh -s -- uninstall
@@ -84,7 +83,7 @@ curl -fsSL https://github.com/adonm/vixen/releases/latest/download/install.sh | 
 
 ```powershell
 irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
-$env:VIXEN_VERSION = "v0.13.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
+$env:VIXEN_VERSION = "v0.14.0"; irm https://github.com/adonm/vixen/releases/latest/download/install.ps1 | iex
 ```
 
 Every `v*` tag ships binaries for `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64`, Linux AppImages, `SHA256SUMS.txt`, and Sigstore build provenance attestations (`gh attestation verify <asset> --repo adonm/vixen`).
@@ -98,7 +97,7 @@ Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`proj
 ```sh
 thorn install                        # install locked Blood 0.0.25
 thorn run -- ./scripts/dev.sh fetch  # fetch locked Blood packages
-thorn run -- ./scripts/dev.sh verify # check, lint (0 findings), 75/75 tests, build 3 binaries, 433/433 conformance
+thorn run -- ./scripts/dev.sh verify # check, lint (0 findings), 81/81 tests, build 3 binaries, 433/433 conformance
 ```
 
 Common CLI modes once built (`.tmp/vixen`, `.tmp/vixen-net`, `.tmp/vixen-tab`):

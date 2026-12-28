@@ -4,7 +4,7 @@ Versioning follows `0.x` pre-1.0 for active web-conformance, architecture, and p
 
 ---
 
-## Completed Milestones (`v0.1.0` – `v0.13.0`)
+## Completed Milestones (`v0.1.0` – `v0.14.0`)
 
 - [x] **v0.1–v0.4 (100% Blood Core):** Full Rust → Blood rewrite across HTML5, CSS3, Layout, Paint, ES2024 bytecode VM, WebIDL, cookies/SQLite storage, and native GPU UI (`libc` + `libm` only).
 - [x] **v0.5–v0.6 (Multi-Process Isolation & Pure-Blood Platform):** Compile-time `caps: [.Stdio]` `vixen-tab` + isolated `vixen-net` over `browser_ipc`; standalone Tier-1 `blood-woff`, `blood-font-raster`, and `blood-wayland-shm` (`0.9ms` hot frames).
@@ -13,6 +13,7 @@ Versioning follows `0.x` pre-1.0 for active web-conformance, architecture, and p
 - [x] **v0.11.0 (WPT Round 2 `69.3%` / `92.7%` Subtests · `80.9%` across 3,821 WPT Files):** CSSOM/Animations/Transitions, Scoped Custom Elements v1, pure-Blood modern + post-quantum WebCrypto (`99.6%`: AES-OCB, ChaCha20-Poly1305, SHA3, cSHAKE, KMAC, Argon2, ML-KEM, Hybrid-KEM, ML-DSA), `490/490` + `68/68` tests, `0` lint findings.
 - [x] **v0.12.0 (WPT Round 2 `83.9%` / `95.8%` Subtests · `89.6%` across 3,821 WPT Files):** +333 WPT Round 2 files (`1,914/2,280`) across CSSOM/Animations/Transitions (`86.4%` Modern CSS), Custom Elements/DOM/Shadow/Observers (`77.4%` DOM/WebComp), Container Queries/Tables/Position/Cascade/Streams/Fetch (`94.9%` / `99.3%` Web APIs), and `1,118/1,145 (97.6%)` WPT Expanded (`+1` gain, `0` regressions).
 - [x] **v0.13.0 (Blood `0.0.25`, Incremental Engine, AI Automation `--extract`/`--mcp`, DevTools REPL & Kernel Sandbox/SHM IPC):** Upgraded to `blood 0.0.25` + `blood-web@v0.13.0` (`web_html`, incremental style/layout/paint engine with live `RenderStats` telemetry, `pkg/automation` Markdown/a11y/JSON/audit extraction & stdio JSON-RPC 2.0 MCP server, DevTools Console REPL + `Ctrl+Tab`/`Ctrl+Shift+Tab`, pure-Blood `SandboxPlan` Landlock/seccomp-BPF + CRC32C `ShmRing` + sealed `BlobRef` IPC); `433/433` conformance, `75/75` tests, `0` lint findings, `0` bandage findings.
+- [x] **v0.14.0 (Unified Wave-2 Engine, Pure `pkg/js` + `pkg/web-runtime`, Binary DisplayList, Bloodwright Tier-A CDP, 100% Test262 ES2025 Core):** `blood-web@v0.14.0` (14 packages, 10 pure `caps: []`, 799/799 tests); incremental live paint + custom `FontMetricsSpec` + binary `DisplayList` IPC; Wasm interpreter/SIMD/AOT; Tier-2 CFG-SSA AOT; Fetch/Encoding/WebCrypto/Transitions/TablesNG/CQ fixes; Bloodwright Tier-A Direct CDP (launch flags, `DevToolsActivePort`, `Browser.getVersion`, contexts, `sessionId`, CDP events); WPT Round 2 `2,245/2,280 (98.5%)` / `59,648/59,756 (99.8%)` subtests; WPT Expanded `1,136/1,145 (99.2%)` / `79,543/79,552 (100.0%)`; Test262 ES2025 core `40,839/40,839 (100.0%)`; `433/433` conformance, `81/81` tests, `0` lint, `0` bandage errors.
 
 ---
 

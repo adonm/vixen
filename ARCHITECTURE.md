@@ -1,12 +1,12 @@
 # Vixen Architecture
 
-Vixen is a **100% Blood, capability-gated, multi-process web browser** built as a thin **Tier 3** desktop shell (`21.8k` LOC, 4 packages, 3 binaries) over the unified **Tier 2** [`adonm/blood-web`](https://github.com/adonm/blood-web) engine and **Tier 1** standalone leaf platform crates.
+Vixen is a **100% Blood, capability-gated, multi-process web browser** built as a thin **Tier 3** desktop shell (`23.5k` LOC, 5 packages, 3 binaries) over the unified **Tier 2** [`adonm/blood-web@v0.14.0`](https://github.com/adonm/blood-web) engine and **Tier 1** standalone leaf platform crates.
 
 ---
 
 ## 1. Core Design Principles
 
-1. **Zero `unsafe` in the web engine:** Every engine package in `blood-web` (`web_html`, `css`, `layout`, `paint`, `js`, `webidl`, `web-cap`, `web-storage`, `browser-ipc`, `browser`, `automation`) and the renderer binary (`bin/vixen-tab`) contain zero `unsafe` and zero FFI. Native windowing FFI is quarantined in `app/` and `blood-wayland-shm`.
+1. **Zero `unsafe` in the web engine:** Every engine package in `blood-web` (`web_html`, `css`, `layout`, `paint`, `js`, `web-runtime`, `js-blood-aot`, `webidl`, `web-cap`, `web-storage`, `browser-ipc`, `browser`, `automation`, `wasm`) and the renderer binary (`bin/vixen-tab`) contain zero `unsafe`. Native windowing FFI is quarantined in `app/` and `blood-wayland-shm`; `js-blood-aot`'s single audited `dl_loader` FFI is opt-in tooling and is never linked into Vixen binaries.
 2. **Compile-time capability enforcement:** Blood's `service` / `layer` / `needs` / `fails` system and per-package `caps` manifests turn trust boundaries into type-checked invariants. A renderer that declares `caps: [.Stdio]` cannot link or invoke `.Net`, `.Fs`, `.Process`, `.Env`, or FFI.
 3. **Flat arenas over pointer graphs:** DOM trees, computed styles, layout boxes, display lists, JS ASTs, and JS heap values live in contiguous `Vec` arenas indexed by `@derive(Copy)` `u32` handles (`NodeId`, `BlockId`, `ObjId`, `StrId`, `FnId`). No `Rc`, no reference cycles, predictable cache locality.
 4. **Explicit effect injection for deterministic testing:** Engine stages declare empty `needs` (or explicit `needs { Net, Fs, Clock }`). Production installs live layers; tests swap in `Net.Offline`, `http.Client.Stub`, `MemFs`, and `Clock.Fixed` via `provide {}`.
@@ -22,8 +22,8 @@ Vixen is a **100% Blood, capability-gated, multi-process web browser** built as 
 
 | Tier | Repository | Role | Trust / Capability Profile |
 |---|---|---|---|
-| **Tier 1** | `blood-woff`, `blood-font-raster@v0.2.0`, `blood-wayland-shm@v0.3.0` | Standalone font decoding, OpenType shaping/rasterization, Wayland `wl_shm` + SIMD BGRA8 compositor | Zero web-engine coupling; `dlopen` isolated to `wayland_shm` |
-| **Tier 2** | [`adonm/blood-web@v0.13.0`](https://github.com/adonm/blood-web) | 11 coupled web-platform & automation packages in one atomic workspace | 8 packages `caps: []` (pure); `web-storage`, `browser`, & `automation` use `[.Clock, .Fs, .Stdio, .Scheduler]` |
+| **Tier 1** | `blood-woff`, `blood-font-raster@v0.2.2`, `blood-wayland-shm@v0.3.2` | Standalone font decoding, OpenType shaping/rasterization, Wayland `wl_shm` + SIMD BGRA8 compositor | Zero web-engine coupling; `dlopen` isolated to `wayland_shm` |
+| **Tier 2** | [`adonm/blood-web@v0.14.0`](https://github.com/adonm/blood-web) | 14 coupled web-platform & automation packages in one atomic workspace | 10 packages `caps: []` (pure); `web-storage`, `browser`, & `automation` use `[.Clock, .Fs, .Stdio, .Scheduler]`; `js-blood-aot` uses opt-in FFI `[.Env, .Fs, .Process]` |
 | **Tier 3** | [`adonm/vixen`](https://github.com/adonm/vixen) | Thin 3-binary multi-process browser shell + `vixen://` UI + 433-case conformance gate | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]` `vixen-tab` |
 
 ---
@@ -40,7 +40,7 @@ Vixen splits browsing into three OS processes communicating over length-prefixed
 |---|---:|---|---|
 | **`vixen`** (`app/`) | `29.5 MB` | UI/Window FFI + Process Supervisor | Native Wayland SHM / GPU chrome, `ProcessSupervisor`, `PermissionPolicy` audit log, strict origin routing (`site_key_for_url`), `IpcHttpClient` brokering |
 | **`vixen-net`** (`bin/vixen-net`) | `7.2 MB` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Only process allowed to open network sockets; TLS, HTTP/1.1, Brotli/Gzip/Zstd decompression, RFC 6265bis `CookieJar`, HTTP cache. Zero UI, JS, DOM, CSS, or Paint. |
-| **`vixen-tab`** (`bin/vixen-tab`) | `15.8 MB` | **`[.Stdio]` ONLY** | One process per origin. Runs HTML5 parser, DOM, CSS, Layout, ES2025 JS VM, and Paint; emits flat `DisplayList` JSON. Subresource `fetch()` calls are brokered via `IpcTabFetch` → `vixen` → `vixen-net`. |
+| **`vixen-tab`** (`bin/vixen-tab`) | `15.8 MB` | **`[.Stdio]` ONLY** | One process per origin. Runs HTML5 parser, DOM, CSS, Layout, ES2025 JS VM, and Paint; emits compact binary `DisplayList` (`display_list_bin`) over stdio with opt-in debug dumps. Subresource `fetch()` calls are brokered via `IpcTabFetch` → `vixen` → `vixen-net`. |
 
 ---
 
@@ -69,4 +69,5 @@ Every stage consumes borrowed slices or mutates one owned arena and produces an 
 | `bin/vixen-net` | `vixen_net` | Isolated network, cookie, and cache daemon |
 | `bin/vixen-tab` | `vixen_tab` | Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` only) |
 | `pkg/conformance` | `vixen.conformance` | 433-case 6-suite built-in scoreboard (`--conformance`, `vixen://conformance`) |
+| `pkg/net-ipc` | `vixen.net_ipc` | Shared `vixen-net` ↔ `vixen` HTTP/bridge request/response wire codec and body decompression helpers |
 | `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.25` toolchain and unified local/CI verification scripts |
