@@ -83,7 +83,7 @@ train_pgo_profile() {
       profraws+=("$f")
     fi
   done
-  if (( ${#profraws[@]} == 0 )); then
+  if [[ -z "${profraws[*]:-}" ]]; then
     echo "==> PGO training produced no .profraw files; continuing without PGO" >&2
     return 1
   fi
@@ -122,16 +122,21 @@ cmd_build() {
 
   local global_pgo_args=()
   local vixen_pgo_args=()
+  local global_pgo_count=0
+  local vixen_pgo_count=0
   if [[ "$pgo_requested" -eq 1 ]]; then
     local spec="${pgo_spec:-${VIXEN_PROFDATA:-$ROOT/.tmp/vixen.profdata}}"
     if [[ "$spec" == use=* || "$spec" == generate=* || "$spec" == off ]]; then
       global_pgo_args=(--pgo "$spec")
+      global_pgo_count=1
     else
       if [[ -s "$spec" ]]; then
         global_pgo_args=(--pgo "use=$spec")
+        global_pgo_count=1
       elif command -v llvm-profdata >/dev/null 2>&1; then
         if train_pgo_profile "$spec"; then
           vixen_pgo_args=(--pgo "use=$spec")
+          vixen_pgo_count=1
         fi
       else
         echo "warning: llvm-profdata not found; building without PGO" >&2
@@ -139,12 +144,19 @@ cmd_build() {
     fi
   fi
 
-  build_one_binary vixen_net.main .tmp/vixen-net "${global_pgo_args[@]}"
-  build_one_binary vixen_tab.main .tmp/vixen-tab "${global_pgo_args[@]}"
-  if [[ ${#vixen_pgo_args[@]} -gt 0 ]]; then
-    build_one_binary vixen.main .tmp/vixen "${vixen_pgo_args[@]}"
+  if [[ "$global_pgo_count" -eq 1 ]]; then
+    build_one_binary vixen_net.main .tmp/vixen-net "${global_pgo_args[@]}"
+    build_one_binary vixen_tab.main .tmp/vixen-tab "${global_pgo_args[@]}"
   else
+    build_one_binary vixen_net.main .tmp/vixen-net
+    build_one_binary vixen_tab.main .tmp/vixen-tab
+  fi
+  if [[ "$vixen_pgo_count" -eq 1 ]]; then
+    build_one_binary vixen.main .tmp/vixen "${vixen_pgo_args[@]}"
+  elif [[ "$global_pgo_count" -eq 1 ]]; then
     build_one_binary vixen.main .tmp/vixen "${global_pgo_args[@]}"
+  else
+    build_one_binary vixen.main .tmp/vixen
   fi
   ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
 }
