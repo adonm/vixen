@@ -224,10 +224,10 @@ pub fn eval_active_tab_repl(mut s: AppModel) -> bool {
     s.browser.ensure_dom_snapshot()
     let vm = match std.mem.replace(mut s.browser.tabs[idx].vm, .None) {
         .Some(v) => move v
-        .None => js.Vm.new()
+        .None => web_runtime.WebRuntime.new()
     }
     let dom = std.mem.replace(mut s.browser.tabs[idx].dom, web_html.Arena.new())
-    vm.console_logs.push("> $expr")
+    vm.vm.console_logs.push("> $expr")
     let eval_res: Result<js.Value, js.Error> = try {
         let v = vm.eval(expr, mut dom)?
         let _ = (try vm.drain_microtasks(mut dom, true)).ok()
@@ -235,8 +235,8 @@ pub fn eval_active_tab_repl(mut s: AppModel) -> bool {
     }
     match move eval_res {
         .Ok(val) => {
-            let rendered = val.to_display(vm.heap)
-            vm.console_logs.push("= $rendered")
+            let rendered = vm.display(val)
+            vm.vm.console_logs.push("= $rendered")
             s.status_notice = ""
         }
         .Err(err) => {
@@ -245,8 +245,8 @@ pub fn eval_active_tab_repl(mut s: AppModel) -> bool {
             s.status_notice = move msg
         }
     }
-    s.browser.tabs[idx].metrics.js_instructions = vm.instructions
-    s.browser.tabs[idx].metrics.js_logs = vm.console_logs.clone()
+    s.browser.tabs[idx].metrics.js_instructions = vm.vm.instructions
+    s.browser.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
     s.browser.tabs[idx].dom = move dom
     s.browser.tabs[idx].vm = .Some(move vm)
     s.repl_input = ""
@@ -1949,16 +1949,35 @@ priv fn run_mcp_offline_cli() -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_js_cli(source: str) -> u8 needs { std.sys.Stdio } {
-    let vm = js.Vm.new()
-    vm.set_user_agent("Vixen/0.9 (Blood)")
-    let res = try vm.eval_standalone(source)
+priv fn seed_web_runtime_csprng(mut rt: web_runtime.WebRuntime) needs { std.sys.Random } {
+    if !rt.csprng_is_seeded() {
+        if (try std.sys.Random.bytes(32)).ok() is .Some(seed) {
+            rt.seed_csprng(seed.view_of())
+        }
+    }
+}
+
+priv fn seed_active_tab_csprng(mut s: AppModel) needs { std.sys.Random } {
+    let idx = s.browser.active_tab
+    if idx >= s.browser.tabs.len() { return }
+    let maybe_rt = std.mem.replace(mut s.browser.tabs[idx].vm, .None)
+    if move maybe_rt is .Some(rt) {
+        seed_web_runtime_csprng(mut rt)
+        s.browser.tabs[idx].vm = .Some(move rt)
+    }
+}
+
+priv fn run_js_cli(source: str) -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let rt = web_runtime.WebRuntime.new()
+    seed_web_runtime_csprng(mut rt)
+    rt.set_user_agent("Vixen/0.14 (Blood)")
+    let res = try rt.eval_standalone(source)
     match move res {
         .Ok(val) => {
-            for log in vm.console_logs {
+            for log in rt.vm.console_logs {
                 write_stdout("[console] $log\n")
             }
-            let out = val.to_display(vm.heap)
+            let out = rt.display(val)
             write_stdout("$out\n")
             0u8
         }
@@ -2007,14 +2026,20 @@ pub fn parse_js_file_args(args: Vec<str>) -> Result<Vec<str>, str> {
     .Ok(move ordered)
 }
 
-/// Read and evaluate one or more JS script files sequentially inside a single `js.Vm` instance.
-pub fn run_js_files_cli(paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// Read and evaluate one or more JS script files sequentially inside a single `web_runtime.WebRuntime` instance.
+pub fn run_js_files_cli(
+    paths: Vec<str>,
+    seed: Option<Vec<u8>>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if paths.is_empty() {
         std.sys.Stdio.eprintln("vixen: --js-file requires <file...>")
         return 2u8
     }
-    let vm = js.Vm.new()
-    vm.set_user_agent("Vixen/0.9 (Blood)")
+    let rt = web_runtime.WebRuntime.new()
+    if seed is .Some(seed_bytes) {
+        rt.seed_csprng(seed_bytes.view_of())
+    }
+    rt.set_user_agent("Vixen/0.14 (Blood)")
     let last_val: js.Value = .Undefined
     for path in paths {
         let src_res: Result<str, str> = try {
@@ -2030,7 +2055,7 @@ pub fn run_js_files_cli(paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
                 return 1u8
             }
         }
-        let eval_res = try vm.eval_standalone(src)
+        let eval_res = try rt.eval_standalone(src)
         match move eval_res {
             .Ok(val) => {
                 last_val = val
@@ -2041,10 +2066,10 @@ pub fn run_js_files_cli(paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
             }
         }
     }
-    for log in vm.console_logs {
+    for log in rt.vm.console_logs {
         write_stdout("[console] $log\n")
     }
-    let out = last_val.to_display(vm.heap)
+    let out = rt.display(last_val)
     write_stdout("$out\n")
     0u8
 }
@@ -2780,7 +2805,7 @@ priv fn native_logical_size(
 /// with live texture uploads, CSD controls, dynamic viewport reflow, live JS event loop, SQLite persistence, and async navigation.
 priv fn run_gpu_window(
     initial: Option<str>,
-) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, wayland_shm.WaylandShm } {
+) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, wayland_shm.WaylandShm } {
     let cfg = load_settings_from(resolve_settings_path())
     let (tz_name, tz_offset) = detect_system_timezone()
     let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
@@ -2819,6 +2844,7 @@ priv fn run_gpu_window(
             navigate_model(mut model, sync_target, true)
         }
     }
+    seed_active_tab_csprng(mut model)
 
     let initial_title = format_window_title(model)
     let sh = wayland_shm.WaylandWindow.open(
@@ -3022,7 +3048,7 @@ priv fn run_gpu_window(
 /// Run the native `pkg/ui` GPU window loop (AppKit/Metal on macOS, Win32/D3D12 on Windows).
 priv fn run_native_ui_window(
     initial: Option<str>,
-) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
     let cfg = load_settings_from(resolve_settings_path())
     let (tz_name, tz_offset) = detect_system_timezone()
     let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
@@ -3061,6 +3087,7 @@ priv fn run_native_ui_window(
             navigate_model(mut model, sync_target, true)
         }
     }
+    seed_active_tab_csprng(mut model)
 
     let initial_title = format_window_title(model)
     let sh = ui.Window.open(
@@ -3747,7 +3774,7 @@ pub fn main() -> u8 {
             }
             if cmd == "--js-file" || cmd == "--js-prelude" {
                 return match parse_js_file_args(args) {
-                    .Ok(paths) => run_js_files_cli(paths)
+                    .Ok(paths) => run_js_files_cli(paths, (try std.sys.Random.bytes(32)).ok())
                     .Err(msg) => {
                         std.sys.Stdio.eprintln(msg)
                         2u8
