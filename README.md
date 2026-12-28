@@ -107,7 +107,7 @@ Common CLI modes once built (`.tmp/vixen`, `.tmp/vixen-net`, `.tmp/vixen-tab`):
 .tmp/vixen --isolated text corpus/script.html  # render inside caps:[.Stdio] vixen-tab
 .tmp/vixen --processes                      # multi-process isolation + sandbox/SHM diagnostics
 .tmp/vixen --extract markdown corpus/article.html # AI-ready Markdown / a11y / json / audit
-.tmp/vixen --mcp                            # stdio JSON-RPC 2.0 MCP browser automation server
+.tmp/vixen --mcp                            # stdio MCP 2025-11-25 browser automation server
 .tmp/vixen --dump text corpus/article.html  # headless deterministic layout dump
 .tmp/vixen --paint vixen://canvas-demo      # flat GPU DisplayList JSON
 .tmp/vixen --conformance                    # 433-case 6-suite scoreboard
