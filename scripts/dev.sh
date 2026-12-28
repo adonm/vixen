@@ -254,7 +254,10 @@ case "$cmd" in
       brew install librsvg jq shellcheck
     fi
     ;;
-  fetch|check|test-fast|test-io|test-changed|pbt|test-native|wpt-build|wpt|bench-build|bench|bench-all|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
+  fetch)
+    blood pkg fetch
+    ;;
+  check|test-fast|test-io|test-changed|pbt|test-native|wpt-build|wpt|bench-build|bench|bench-all|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
     ensure_vixen_dev
     exec .tmp/vixen-dev "$cmd" "$@"
     ;;

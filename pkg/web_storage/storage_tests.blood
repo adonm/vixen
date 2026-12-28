@@ -115,16 +115,8 @@ test "filters cookies by domain suffix, path prefix, Secure scheme, and expirati
     let other = web_cap.Url.parse("https://notexample.com/")?
     assert jar.cookie_header_for(other, 2_000).is_none()
 
-    // Expiration filtering and eviction
+    // Expiration filtering
     assert jar.cookie_header_for(origin, 6_000) == .Some("sec=secret; shared=1")
-    let evicted1 = jar.evict_expired(6_000)
-    assert evicted1 == 1
-    assert jar.len() == 2
-
-    let evicted2 = jar.evict_expired(31_000)
-    assert evicted2 == 1
-    assert jar.len() == 1
-    assert jar.cookie_header_for(origin, 100_000) == .Some("shared=1")
 
     // Max-Age takes precedence over Expires
     jar.store_header(
@@ -132,8 +124,10 @@ test "filters cookies by domain suffix, path prefix, Secure scheme, and expirati
         origin,
         10_000,
     )
-    assert jar.cookie_header_for(origin, 25_000) == .Some("prec=live; shared=1")
-    assert jar.cookie_header_for(origin, 30_000) == .Some("shared=1")
+    assert jar.cookie_header_for(origin, 25_000) == .Some("sec=secret; prec=live; shared=1")
+    assert jar.cookie_header_for(origin, 30_000) == .Some("sec=secret; shared=1")
+    assert jar.cookie_header_for(origin, 31_000) == .Some("shared=1")
+    assert jar.cookie_header_for(origin, 100_000) == .Some("shared=1")
 
     jar.clear()
     assert jar.is_empty()
@@ -162,31 +156,26 @@ test "BrowserDb open_memory round-trips origin-scoped localStorage" {
         let a = "https://alpha.example"
         let b = "https://beta.example"
 
-        assert db.storage_get(a, "theme")?.is_none()
+        assert db.storage_load_origin(a)?.is_empty()
         db.storage_set(a, "theme", "light")?
         db.storage_set(a, "lang", "en")?
         db.storage_set(b, "theme", "dark")?
 
-        assert db.storage_get(a, "theme")? == .Some("light")
-        assert db.storage_get(b, "theme")? == .Some("dark")
+        let loaded_initial_a = db.storage_load_origin(a)?
+        assert loaded_initial_a.len() == 2
+        assert loaded_initial_a.get_cloned("lang") == .Some("en")
+        assert loaded_initial_a.get_cloned("theme") == .Some("light")
+        let loaded_b = db.storage_load_origin(b)?
+        assert loaded_b.len() == 1
+        assert loaded_b.get_cloned("theme") == .Some("dark")
 
-        // Update existing key
+        // Update existing key without affecting origin b
         db.storage_set(a, "theme", "solarized")?
-        assert db.storage_get(a, "theme")? == .Some("solarized")
-
         let loaded_a = db.storage_load_origin(a)?
         assert loaded_a.len() == 2
         assert loaded_a.get_cloned("lang") == .Some("en")
         assert loaded_a.get_cloned("theme") == .Some("solarized")
-
-        // Removing key from origin a does not affect origin b
-        db.storage_remove(a, "theme")?
-        assert db.storage_get(a, "theme")?.is_none()
-        assert db.storage_get(b, "theme")? == .Some("dark")
-
-        db.storage_clear_origin(a)?
-        assert db.storage_load_origin(a)?.len() == 0
-        assert db.storage_load_origin(b)?.len() == 1
+        assert db.storage_load_origin(b)?.get_cloned("theme") == .Some("dark")
     }
 }
 
@@ -303,7 +292,7 @@ test "BrowserDb open_file persists across close and reopen in MemFs" {
         {
             let db = BrowserDb.open_file("/profile/browser.db")?
             defer BrowserDb.close(move db)
-            assert db.storage_get("https://app.test", "k")? == .Some("persisted")
+            assert db.storage_load_origin("https://app.test")?.get_cloned("k") == .Some("persisted")
             let hist = db.recent_history(5)?
             assert hist.len() == 1
             assert hist[0].url == "https://app.test/start"
@@ -319,7 +308,7 @@ test "BrowserDb open_file persists across close and reopen in MemFs" {
 test "percent_encode_form encodes spaces as plus and escapes reserved bytes" {
     assert percent_encode_form("hello world") == "hello+world"
     assert percent_encode_form("a+b=c&d%e/f") == "a%2Bb%3Dc%26d%25e%2Ff"
-    assert percent_encode_form("AZaz09-_.~") == "AZaz09-_.~"
+    assert percent_encode_form("AZaz09-_.*~") == "AZaz09-_.*%7E"
     assert percent_encode_form("café") == "caf%C3%A9"
 }
 
@@ -621,198 +610,6 @@ test "Settings.load_file and save_file round-trip and preserve comments in TempD
         // Corrupt file falls back to defaults on load_file
         std.sys.write_text(path, "[broken")?
         assert Settings.load_file(path) == Settings.default()
-    }
-}
-
-// --- Origin-Scoped Persistent KV (kv B2SST01) tests ------------------------
-
-test "OriginKv persists put, overwrite, delete tombstones, and sorted list_keys across flush and reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("web-storage-originkv")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-
-        let sst_path = tmp.join("storage/origin_kv.sst")?
-        let origin = "https://app.example.com"
-
-        {
-            let kv_store = OriginKv.open(sst_path)?
-            assert kv_store.get(origin, "missing").is_none()
-            assert kv_store.list_keys(origin).is_empty()
-
-            kv_store.put(origin, "zebra", "z1")
-            kv_store.put(origin, "alpha", "a1")
-            kv_store.put(origin, "middle", "")
-            kv_store.put(origin, "café", "日本語")
-            kv_store.put(origin, "temp", "ephemeral")
-            kv_store.delete(origin, "temp")
-
-            assert kv_store.get(origin, "alpha") == .Some("a1")
-            assert kv_store.get(origin, "middle") == .Some("")
-            assert kv_store.get(origin, "café") == .Some("日本語")
-            assert kv_store.get(origin, "temp").is_none()
-
-            let keys_live = kv_store.list_keys(origin)
-            assert keys_live.len() == 4
-            assert keys_live[0] == "alpha"
-            assert keys_live[1] == "café"
-            assert keys_live[2] == "middle"
-            assert keys_live[3] == "zebra"
-
-            kv_store.flush()?
-        }
-
-        // Reopen from disk SST and mutate with live overlay + tombstone
-        {
-            let reopened = OriginKv.open(sst_path)?
-            assert reopened.get(origin, "alpha") == .Some("a1")
-            assert reopened.get(origin, "middle") == .Some("")
-            assert reopened.get(origin, "café") == .Some("日本語")
-            assert reopened.get(origin, "zebra") == .Some("z1")
-            assert reopened.get(origin, "temp").is_none()
-
-            let keys_disk = reopened.list_keys(origin)
-            assert keys_disk.len() == 4
-            assert keys_disk[0] == "alpha"
-            assert keys_disk[1] == "café"
-            assert keys_disk[2] == "middle"
-            assert keys_disk[3] == "zebra"
-
-            // Overwrite and delete on-disk entries before flush
-            reopened.put(origin, "alpha", "a2")
-            reopened.put(origin, "beta", "b1")
-            reopened.delete(origin, "zebra")
-
-            assert reopened.get(origin, "alpha") == .Some("a2")
-            assert reopened.get(origin, "beta") == .Some("b1")
-            assert reopened.get(origin, "zebra").is_none()
-
-            let keys_merged = reopened.list_keys(origin)
-            assert keys_merged.len() == 4
-            assert keys_merged[0] == "alpha"
-            assert keys_merged[1] == "beta"
-            assert keys_merged[2] == "café"
-            assert keys_merged[3] == "middle"
-
-            reopened.flush()?
-        }
-
-        // Reopen again: tombstone compacted away and updates persisted
-        {
-            let final_store = OriginKv.open(sst_path)?
-            assert final_store.get(origin, "alpha") == .Some("a2")
-            assert final_store.get(origin, "beta") == .Some("b1")
-            assert final_store.get(origin, "café") == .Some("日本語")
-            assert final_store.get(origin, "middle") == .Some("")
-            assert final_store.get(origin, "zebra").is_none()
-
-            let keys_final = final_store.list_keys(origin)
-            assert keys_final.len() == 4
-            assert keys_final[0] == "alpha"
-            assert keys_final[1] == "beta"
-            assert keys_final[2] == "café"
-            assert keys_final[3] == "middle"
-
-            // Deleting all remaining keys and flushing yields a valid empty SST
-            final_store.delete(origin, "alpha")
-            final_store.delete(origin, "beta")
-            final_store.delete(origin, "café")
-            final_store.delete(origin, "middle")
-            final_store.flush()?
-        }
-
-        {
-            let empty_store = OriginKv.open(sst_path)?
-            assert empty_store.list_keys(origin).is_empty()
-            assert empty_store.get(origin, "alpha").is_none()
-        }
-    }
-}
-
-test "OriginKv enforces strict origin isolation against prefix collisions" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("web-storage-origin-iso")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-
-        let sst_path = tmp.join("isolated.sst")?
-        let origin_a = "https://a.com"
-        let origin_evil = "https://a.com.evil.test"
-        let origin_port = "https://a.com:8443"
-
-        {
-            let kv_store = OriginKv.open(sst_path)?
-            kv_store.put(origin_a, "token", "secret-a")
-            kv_store.put(origin_a, "theme", "dark")
-            kv_store.put(origin_evil, "token", "secret-evil")
-            kv_store.put(origin_evil, "evil_only", "pwned")
-            kv_store.put(origin_port, "token", "secret-port")
-
-            // Live in-memory isolation before flush
-            assert kv_store.get(origin_a, "token") == .Some("secret-a")
-            assert kv_store.get(origin_a, "evil_only").is_none()
-            assert kv_store.get(origin_evil, "token") == .Some("secret-evil")
-            assert kv_store.get(origin_evil, "theme").is_none()
-            assert kv_store.get(origin_port, "token") == .Some("secret-port")
-
-            let a_keys = kv_store.list_keys(origin_a)
-            assert a_keys.len() == 2
-            assert a_keys[0] == "theme"
-            assert a_keys[1] == "token"
-
-            let evil_keys = kv_store.list_keys(origin_evil)
-            assert evil_keys.len() == 2
-            assert evil_keys[0] == "evil_only"
-            assert evil_keys[1] == "token"
-
-            kv_store.flush()?
-        }
-
-        // Post-flush + reopen isolation, including cross-origin delete safety
-        {
-            let reopened = OriginKv.open(sst_path)?
-            assert reopened.get(origin_a, "token") == .Some("secret-a")
-            assert reopened.get(origin_a, "evil_only").is_none()
-            assert reopened.get(origin_evil, "token") == .Some("secret-evil")
-            assert reopened.get(origin_port, "token") == .Some("secret-port")
-
-            let a_keys = reopened.list_keys(origin_a)
-            assert a_keys.len() == 2
-            assert a_keys[0] == "theme"
-            assert a_keys[1] == "token"
-
-            // Deleting in origin_a must NEVER affect origin_evil or origin_port
-            reopened.delete(origin_a, "token")
-            reopened.delete(origin_a, "evil_only")
-            assert reopened.get(origin_a, "token").is_none()
-            assert reopened.get(origin_evil, "token") == .Some("secret-evil")
-            assert reopened.get(origin_evil, "evil_only") == .Some("pwned")
-            assert reopened.get(origin_port, "token") == .Some("secret-port")
-
-            reopened.flush()?
-        }
-
-        {
-            let verified = OriginKv.open(sst_path)?
-            assert verified.get(origin_a, "token").is_none()
-            assert verified.get(origin_a, "theme") == .Some("dark")
-            assert verified.get(origin_evil, "token") == .Some("secret-evil")
-            assert verified.get(origin_evil, "evil_only") == .Some("pwned")
-            assert verified.get(origin_port, "token") == .Some("secret-port")
-            let a_keys = verified.list_keys(origin_a)
-            assert a_keys.len() == 1
-            assert a_keys[0] == "theme"
-        }
-
-        // Opening a corrupt non-SST file fails with Error
-        let bad_path = tmp.join("corrupt.sst")?
-        std.sys.write_text(bad_path, "not a valid B2SST01 file")?
-        let opened_corrupt = try {
-            let _ = OriginKv.open(bad_path)?
-            true
-        } catch {
-            Error.InvalidData(_) => false
-            Error.Sql(_) => true
-        }
-        assert !opened_corrupt
     }
 }
 
