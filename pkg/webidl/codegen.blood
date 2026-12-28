@@ -417,6 +417,15 @@ pub struct CodegenOptions {
     pub target_namespace: str
     pub js_namespace: str = "js"
     pub native_id_base: u32 = 5000
+    /// Prefix for generated native-id constants (default `NAT_` preserves legacy output).
+    pub constant_prefix: str = "NAT_"
+    /// Explicit `(key, id)` overrides using keys such as `Interface#ctor`,
+    /// `Interface#attr:<name>#get`, `Interface#attr:<name>#set`, and
+    /// `Interface#method:<name>`.
+    pub native_id_overrides: Vec<(str, u32)> = []
+    /// Emit metadata descriptors/tables only, omitting coercion, reflection,
+    /// and dispatch helpers.
+    pub metadata_only: bool = false
 }
 
 /// Summary statistics for a generated WebIDL binding module.
@@ -872,14 +881,30 @@ priv struct AllocatedAllIds {
     priv namespaces: Map<str, AllocatedNativeIds> = Map.new()
 }
 
-priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> AllocatedAllIds {
+priv fn build_override_map(overrides: Vec<(str, u32)>) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    for pair in overrides {
+        out.insert(pair.0.clone(), pair.1)
+    }
+    out
+}
+
+priv fn resolve_native_id(overrides: Map<str, u32>, key: str, slot: u32) -> u32 {
+    match overrides.get_cloned(key) {
+        .Some(v) => v
+        .None => slot
+    }
+}
+
+priv fn allocate_all_native_ids(file: IdlFile, base: u32, overrides: Map<str, u32>) -> AllocatedAllIds {
     let table: Map<str, AllocatedNativeIds> = Map.new()
     let ns_table: Map<str, AllocatedNativeIds> = Map.new()
     let next_id: u32 = base
     for iface in file.interfaces {
         let alloc = AllocatedNativeIds {}
         if iface.has_constructor() {
-            alloc.ctor_id = .Some(next_id)
+            let key = "${iface.name}#ctor"
+            alloc.ctor_id = .Some(resolve_native_id(overrides, key, next_id))
             next_id += 1
         }
         let eff_attrs = file.effective_attributes(iface.name)
@@ -887,17 +912,20 @@ priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> AllocatedAllIds {
         for a in eff_attrs {
             if seen_a.contains(a.name) { continue }
             seen_a.push(a.name.clone())
-            alloc.attr_get_ids.insert(a.name.clone(), next_id)
+            let get_key = "${iface.name}#attr:${a.name}#get"
+            alloc.attr_get_ids.insert(a.name.clone(), resolve_native_id(overrides, get_key, next_id))
             next_id += 1
             if !a.readonly || a.has_ext_attr("PutForwards") {
-                alloc.attr_set_ids.insert(a.name.clone(), next_id)
+                let set_key = "${iface.name}#attr:${a.name}#set"
+                alloc.attr_set_ids.insert(a.name.clone(), resolve_native_id(overrides, set_key, next_id))
                 next_id += 1
             }
         }
         if (file.effective_maplike(iface.name).is_some() || file.effective_setlike(iface.name).is_some())
             && !seen_a.contains("size")
         {
-            alloc.attr_get_ids.insert("size", next_id)
+            let key = "${iface.name}#attr:size#get"
+            alloc.attr_get_ids.insert("size", resolve_native_id(overrides, key, next_id))
             next_id += 1
         }
         let eff_methods = file.effective_methods(iface.name)
@@ -905,13 +933,15 @@ priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> AllocatedAllIds {
         for m in eff_methods {
             if seen_m.contains(m.name) { continue }
             seen_m.push(m.name.clone())
-            alloc.method_ids.insert(m.name.clone(), next_id)
+            let key = "${iface.name}#method:${m.name}"
+            alloc.method_ids.insert(m.name.clone(), resolve_native_id(overrides, key, next_id))
             next_id += 1
         }
         for pair in synthesized_collection_methods(file, iface.name) {
             if !seen_m.contains(pair.0) {
                 seen_m.push(pair.0.clone())
-                alloc.method_ids.insert(pair.0.clone(), next_id)
+                let key = "${iface.name}#method:${pair.0}"
+                alloc.method_ids.insert(pair.0.clone(), resolve_native_id(overrides, key, next_id))
                 next_id += 1
             }
         }
@@ -923,14 +953,16 @@ priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> AllocatedAllIds {
         for a in ns.attributes {
             if seen_na.contains(a.name) { continue }
             seen_na.push(a.name.clone())
-            alloc.attr_get_ids.insert(a.name.clone(), next_id)
+            let key = "${ns.name}#attr:${a.name}#get"
+            alloc.attr_get_ids.insert(a.name.clone(), resolve_native_id(overrides, key, next_id))
             next_id += 1
         }
         let seen_nm: Vec<str> = []
         for m in ns.methods {
             if seen_nm.contains(m.name) { continue }
             seen_nm.push(m.name.clone())
-            alloc.method_ids.insert(m.name.clone(), next_id)
+            let key = "${ns.name}#method:${m.name}"
+            alloc.method_ids.insert(m.name.clone(), resolve_native_id(overrides, key, next_id))
             next_id += 1
         }
         ns_table.insert(ns.name.clone(), alloc)
@@ -2468,6 +2500,8 @@ priv fn emit_interface_binding(
     ranges: Map<str, ClassRangeInfo>
     nat_ids: AllocatedNativeIds
     js_namespace: str
+    constant_prefix: str
+    metadata_only: bool
 ) {
     let snake = to_snake_case(iface.name)
     let upper = to_screaming_snake(iface.name)
@@ -2544,19 +2578,22 @@ priv fn emit_interface_binding(
     out.push_str(if cr.is_node_subclass { "true" } else { "false" })
     out.push_str(" }\n\n")
 
-    out.push_str("pub fn ")
-    out.push_str(snake)
-    out.push_str("_check_receiver(receiver: $js_namespace.Value, receiver_class_id: u32) fails { BindingError } {\n")
-    out.push_str("    check_host_brand(\"")
-    out.push_str(iface.name)
-    out.push_str("\", receiver, receiver_class_id, ")
-    out.push_str(upper)
-    out.push_str("_BRAND_RANGE)?\n")
-    out.push_str("}\n\n")
+    if !metadata_only {
+        out.push_str("pub fn ")
+        out.push_str(snake)
+        out.push_str("_check_receiver(receiver: $js_namespace.Value, receiver_class_id: u32) fails { BindingError } {\n")
+        out.push_str("    check_host_brand(\"")
+        out.push_str(iface.name)
+        out.push_str("\", receiver, receiver_class_id, ")
+        out.push_str(upper)
+        out.push_str("_BRAND_RANGE)?\n")
+        out.push_str("}\n\n")
+    }
 
     // Deterministic NativeId constants
     if nat_ids.ctor_id is .Some(cid) {
-        out.push_str("pub const NAT_")
+        out.push_str("pub const ")
+        out.push_str(constant_prefix)
         out.push_str(upper)
         out.push_str("_CTOR: u32 = ")
         out.push_u64(cid.to_u64())
@@ -2568,7 +2605,8 @@ priv fn emit_interface_binding(
         seen_nat_a.push(a.name.clone())
         let a_up = to_screaming_snake(a.name)
         if nat_ids.attr_get_ids.contains(a.name) {
-            out.push_str("pub const NAT_")
+            out.push_str("pub const ")
+            out.push_str(constant_prefix)
             out.push_str(upper)
             out.push_str("_GET_")
             out.push_str(a_up)
@@ -2577,7 +2615,8 @@ priv fn emit_interface_binding(
             out.push_byte('\n')
         }
         if nat_ids.attr_set_ids.contains(a.name) {
-            out.push_str("pub const NAT_")
+            out.push_str("pub const ")
+            out.push_str(constant_prefix)
             out.push_str(upper)
             out.push_str("_SET_")
             out.push_str(a_up)
@@ -2588,7 +2627,8 @@ priv fn emit_interface_binding(
     }
     if (eff_maplike.is_some() || eff_setlike.is_some()) && !seen_nat_a.contains("size") {
         if nat_ids.attr_get_ids.contains("size") {
-            out.push_str("pub const NAT_")
+            out.push_str("pub const ")
+            out.push_str(constant_prefix)
             out.push_str(upper)
             out.push_str("_GET_SIZE: u32 = ")
             out.push_u64(map_u32(nat_ids.attr_get_ids, "size"))
@@ -2600,7 +2640,8 @@ priv fn emit_interface_binding(
         if seen_nat_m.contains(m.name) { continue }
         seen_nat_m.push(m.name.clone())
         if nat_ids.method_ids.contains(m.name) {
-            out.push_str("pub const NAT_")
+            out.push_str("pub const ")
+            out.push_str(constant_prefix)
             out.push_str(upper)
             out.push_str("_")
             out.push_str(to_screaming_snake(m.name))
@@ -2612,7 +2653,8 @@ priv fn emit_interface_binding(
     for pair in synthesized_collection_methods(file, iface.name) {
         if !seen_nat_m.contains(pair.0) && nat_ids.method_ids.contains(pair.0) {
             seen_nat_m.push(pair.0.clone())
-            out.push_str("pub const NAT_")
+            out.push_str("pub const ")
+            out.push_str(constant_prefix)
             out.push_str(upper)
             out.push_str("_")
             out.push_str(to_screaming_snake(pair.0))
@@ -3268,6 +3310,7 @@ priv fn emit_interface_binding(
         }
         out.push_str("    ]\n}\n\n")
 
+        if !metadata_only {
         out.push_str("/// Auto-generated `[Reflect]` getter mapping HTML content attribute -> JS value.\n")
         out.push_str("pub fn ")
         out.push_str(snake)
@@ -3397,8 +3440,10 @@ priv fn emit_interface_binding(
         out.push_str(iface.name)
         out.push_str(".$$idl_attr\")\n")
         out.push_str("    }\n}\n\n")
+        }
     }
 
+    if !metadata_only {
     // Collection adapters (maplike / setlike)
     emit_collection_adapters(mut out, file, iface, js_namespace)
 
@@ -3660,6 +3705,7 @@ priv fn emit_interface_binding(
     out.push_str(snake)
     out.push_str("_call_method_ce(heap, mut ce_stack, method, args)?\n")
     out.push_str("}\n\n")
+    }
 }
 
 // ============================================================================
@@ -3671,6 +3717,7 @@ priv fn emit_namespace_binding(
     file: IdlFile
     ns: IdlNamespace
     nat_ids: AllocatedNativeIds
+    constant_prefix: str
 ) {
     let snake = to_snake_case(ns.name)
     let upper = to_screaming_snake(ns.name)
@@ -3688,7 +3735,8 @@ priv fn emit_namespace_binding(
         seen_a.push(a.name.clone())
         attr_names.push(a.name.clone())
         if nat_ids.attr_get_ids.contains(a.name) {
-            out.push_str("pub const NAT_")
+            out.push_str("pub const ")
+            out.push_str(constant_prefix)
             out.push_str(upper)
             out.push_str("_GET_")
             out.push_str(to_screaming_snake(a.name))
@@ -3707,7 +3755,8 @@ priv fn emit_namespace_binding(
         method_names.push(m.name.clone())
         let mid = nat_ids.method_ids.get_cloned(m.name) ?? 0
         method_pairs.push((m.name.clone(), mid))
-        out.push_str("pub const NAT_")
+        out.push_str("pub const ")
+        out.push_str(constant_prefix)
         out.push_str(upper)
         out.push_str("_")
         out.push_str(to_screaming_snake(m.name))
@@ -4282,21 +4331,27 @@ priv fn emit_global_tables(
 pub fn generate_blood_with_options(file: IdlFile, options: CodegenOptions) -> str {
     let out = std.bytes.Bytes.with_capacity(131072)
     let ranges = compute_class_ranges(file)
-    let all_ids = allocate_all_native_ids(file, options.native_id_base)
+    let overrides = build_override_map(options.native_id_overrides)
+    let all_ids = allocate_all_native_ids(file, options.native_id_base, overrides)
+    let js_namespace = options.js_namespace.clone()
+    let constant_prefix = options.constant_prefix.clone()
+    let metadata_only = options.metadata_only
 
     emit_header(mut out, file, options)
-    emit_coercion_helpers(mut out, options.js_namespace)
-    emit_enum_validators(mut out, file.enums, options.js_namespace)
-    emit_dictionaries(mut out, file, options.js_namespace)
+    if !metadata_only {
+        emit_coercion_helpers(mut out, js_namespace)
+        emit_enum_validators(mut out, file.enums, js_namespace)
+        emit_dictionaries(mut out, file, js_namespace)
+    }
 
     for iface in file.interfaces {
         let nat_ids = all_ids.interfaces.get_cloned(iface.name) ?? AllocatedNativeIds {}
-        emit_interface_binding(mut out, file, iface, ranges, nat_ids, options.js_namespace)
+        emit_interface_binding(mut out, file, iface, ranges, nat_ids, js_namespace, constant_prefix, metadata_only)
     }
 
     for ns in file.namespaces {
         let nat_ids = all_ids.namespaces.get_cloned(ns.name) ?? AllocatedNativeIds {}
-        emit_namespace_binding(mut out, file, ns, nat_ids)
+        emit_namespace_binding(mut out, file, ns, nat_ids, constant_prefix)
     }
 
     emit_global_tables(mut out, file, ranges, all_ids)
