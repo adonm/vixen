@@ -1,0 +1,724 @@
+namespace vixen_driver
+
+priv fn parse_json_assert(raw: str) -> std.json.Value {
+    match (try std.json.Value.parse(raw)).ok() {
+        .Some(v) => move v
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+test "rfc6455 Sec-WebSocket-Accept matches official section 1.3 test vector" {
+    let accept = compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let hs = encode_ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==")
+    let hs_str = hs.to_str() ?? ""
+    assert hs_str.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert hs_str.contains("Upgrade: websocket\r\n")
+    assert hs_str.contains("Connection: Upgrade\r\n")
+    assert hs_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+}
+
+test "rfc6455 frame encode/decode roundtrips small, 126-extended, and 127-extended masked and unmasked" {
+    // Small unmasked text frame
+    let small_wire = encode_ws_text("hello blood-headless")
+    match decode_ws_frame(small_wire.view_of()) {
+        .Frame { frame, consumed } => {
+            assert consumed == small_wire.len()
+            assert frame.fin
+            assert frame.opcode == WS_OP_TEXT
+            assert !frame.masked
+            assert (std.text.from_utf8_slice(frame.payload.view_of()) ?? "") == "hello blood-headless"
+        }
+        _ => assert false
+    }
+
+    // Small masked client->server frame
+    let mask_key: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let masked_frame = WsFrame {
+        fin: true
+        opcode: WS_OP_TEXT
+        masked: true
+        mask_key
+        payload: std.bytes.of_str("{\"id\":1,\"method\":\"session.status\"}")
+    }
+    let masked_wire = encode_ws_frame(masked_frame)
+    match decode_ws_frame(masked_wire.view_of()) {
+        .Frame { frame, consumed } => {
+            assert consumed == masked_wire.len()
+            assert frame.fin
+            assert frame.masked
+            assert frame.opcode == WS_OP_TEXT
+            assert (std.text.from_utf8_slice(frame.payload.view_of()) ?? "") == "{\"id\":1,\"method\":\"session.status\"}"
+        }
+        _ => assert false
+    }
+
+    // 126-extended payload (300 bytes), masked
+    let med_payload: Vec<u8> = Vec.with_capacity(300u64)
+    for i in 0..300u64 {
+        med_payload.push(((i % 26u64) + 65u64).to_u8())
+    }
+    let med_wire = encode_ws_frame(WsFrame {
+        fin: true
+        opcode: WS_OP_TEXT
+        masked: true
+        mask_key: [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+        payload: med_payload.clone()
+    })
+    assert (med_wire.view_of()[1] & 0x7Fu8) == 126u8
+    match decode_ws_frame(med_wire.view_of()) {
+        .Frame { frame, consumed } => {
+            assert consumed == med_wire.len()
+            assert frame.payload == med_payload
+        }
+        _ => assert false
+    }
+
+    // 127-extended payload (70,000 bytes), masked
+    let big_payload: Vec<u8> = Vec.with_capacity(70000u64)
+    for i in 0..70000u64 {
+        big_payload.push(((i * 7u64) & 0x7Fu64).to_u8())
+    }
+    let big_wire = encode_ws_frame(WsFrame {
+        fin: true
+        opcode: WS_OP_BINARY
+        masked: true
+        mask_key: [0xABu8, 0xCDu8, 0xEFu8, 0x01u8]
+        payload: big_payload.clone()
+    })
+    assert (big_wire.view_of()[1] & 0x7Fu8) == 127u8
+    match decode_ws_frame(big_wire.view_of()) {
+        .Frame { frame, consumed } => {
+            assert consumed == big_wire.len()
+            assert frame.opcode == WS_OP_BINARY
+            assert frame.payload.len() == 70000u64
+            assert frame.payload[0] == big_payload[0]
+            assert frame.payload[69999] == big_payload[69999]
+        }
+        _ => assert false
+    }
+
+    // Control frames: pong and close
+    let pong_wire = encode_ws_pong(std.bytes.of_str("ping-data").view_of())
+    match decode_ws_frame(pong_wire.view_of()) {
+        .Frame { frame, .. } => {
+            assert frame.opcode == WS_OP_PONG
+            assert (std.text.from_utf8_slice(frame.payload.view_of()) ?? "") == "ping-data"
+        }
+        _ => assert false
+    }
+    let close_wire = encode_ws_close(1000u16, "bye")
+    match decode_ws_frame(close_wire.view_of()) {
+        .Frame { frame, .. } => {
+            assert frame.opcode == WS_OP_CLOSE
+            assert frame.payload.len() == 5u64
+            assert frame.payload[0] == 0x03u8 && frame.payload[1] == 0xE8u8
+        }
+        _ => assert false
+    }
+
+    // Truncated input reports Incomplete; RSV bits & fragmented control frame report Invalid
+    assert decode_ws_frame(small_wire.view_of()[0..1]) == .Incomplete
+    assert decode_ws_frame(small_wire.view_of()[0..5]) == .Incomplete
+    let bad_rsv: [u8; 2] = [0xC1u8, 0x00u8]
+    assert decode_ws_frame(bad_rsv) is .Invalid(_)
+    let bad_frag_ctrl: [u8; 2] = [0x09u8, 0x00u8]
+    assert decode_ws_frame(bad_frag_ctrl) is .Invalid(_)
+}
+
+test "http/1.1 parser handles GET, POST with body, incomplete buffers, and WS upgrade detection" {
+    let raw_post = "POST /session?mode=bidi HTTP/1.1\r\nHost: 127.0.0.1:4444\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"capabilities\":{}}"
+    let raw_bytes = std.bytes.of_str(raw_post)
+
+    // Partial header and partial body both report Incomplete
+    assert parse_http_request(raw_bytes.view_of()[0..20]) == .Incomplete
+    assert parse_http_request(raw_bytes.view_of()[0..(raw_bytes.len() - 3u64)]) == .Incomplete
+
+    match parse_http_request(raw_bytes.view_of()) {
+        .Complete { req, consumed } => {
+            assert consumed == raw_bytes.len()
+            assert req.method == "POST"
+            assert req.path == "/session"
+            assert req.query == "mode=bidi"
+            assert req.header("host") == .Some("127.0.0.1:4444")
+            assert req.body_str() == "{\"capabilities\":{}}"
+            assert !is_ws_upgrade_request(req)
+        }
+        _ => assert false
+    }
+
+    let raw_ws = "GET /session HTTP/1.1\r\nHost: localhost:4444\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    match parse_http_request(std.bytes.of_str(raw_ws).view_of()) {
+        .Complete { req, .. } => {
+            assert is_ws_upgrade_request(req)
+        }
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. HTTP Router, WebDriver / CDP Discovery & Loopback Security Tests
+// ---------------------------------------------------------------------------
+
+test "loopback Host and Origin security guards reject non-loopback requests" {
+    assert is_loopback_host_header("127.0.0.1")
+    assert is_loopback_host_header("127.0.0.1:4444")
+    assert is_loopback_host_header("localhost")
+    assert is_loopback_host_header("LOCALHOST:9222")
+    assert is_loopback_host_header("[::1]")
+    assert is_loopback_host_header("[::1]:4444")
+
+    assert !is_loopback_host_header("")
+    assert !is_loopback_host_header("0.0.0.0:4444")
+    assert !is_loopback_host_header("evil.example.com")
+    assert !is_loopback_host_header("evil.example.com:4444")
+    assert !is_loopback_host_header("127.0.0.1.evil.com")
+    assert !is_loopback_host_header("192.168.1.5:4444")
+    assert !is_loopback_host_header("127.0.0.1:99999")
+
+    assert is_loopback_origin_header("http://127.0.0.1:4444")
+    assert is_loopback_origin_header("https://localhost:3000")
+    assert is_loopback_origin_header("ws://[::1]:4444")
+    assert !is_loopback_origin_header("https://attacker.example")
+    assert !is_loopback_origin_header("http://127.0.0.1@attacker.example")
+    assert !is_loopback_origin_header("null")
+
+    assert resolve_loopback_bind_addr("127.0.0.1", 4444u16).is_ok()
+    assert resolve_loopback_bind_addr("localhost", 4444u16).is_ok()
+    assert resolve_loopback_bind_addr("::1", 4444u16).is_ok()
+    assert resolve_loopback_bind_addr("0.0.0.0", 4444u16).is_err()
+    assert resolve_loopback_bind_addr("192.168.1.10", 4444u16).is_err()
+
+    let state = DriverState.new("127.0.0.1", 4444u16)
+    let bad_host_req = HttpRequest {
+        method: "GET"
+        target: "/status"
+        path: "/status"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "evil.example.com:4444" }]
+    }
+    match route_http_request(mut state, bad_host_req) {
+        .Http(resp) => assert resp.status == 403u16
+        _ => assert false
+    }
+
+    let bad_origin_req = HttpRequest {
+        method: "GET"
+        target: "/status"
+        path: "/status"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [
+            HttpHeader { name: "Host", value: "127.0.0.1:4444" },
+            HttpHeader { name: "Origin", value: "https://evil.example.com" },
+        ]
+    }
+    match route_http_request(mut state, bad_origin_req) {
+        .Http(resp) => assert resp.status == 403u16
+        _ => assert false
+    }
+}
+
+test "http router serves /status, POST/DELETE /session, /json/version, /json/list, and WS upgrades" {
+    let state = DriverState.new("127.0.0.1", 4444u16)
+
+    // GET /status
+    let status_req = HttpRequest {
+        method: "GET"
+        target: "/status"
+        path: "/status"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }
+    match route_http_request(mut state, status_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            let v = parse_json_assert(resp.body)
+            let val = v.get_view("value")
+            assert val.is_some()
+            assert resp.body.contains("\"ready\":true")
+            assert resp.body.contains("blood-headless ready")
+        }
+        _ => assert false
+    }
+
+    // POST /session
+    let create_req = HttpRequest {
+        method: "POST"
+        target: "/session"
+        path: "/session"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+        body: std.bytes.of_str("{\"capabilities\":{}}")
+    }
+    let session_id = ""
+    match route_http_request(mut state, create_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            let v = parse_json_assert(resp.body)
+            if v.get_view("value") is .Some(val) {
+                if val.get_view("sessionId") is .Some(sv) {
+                    session_id = sv.as_str() ?? ""
+                }
+            }
+            assert !session_id.is_empty()
+            assert resp.body.contains("ws://127.0.0.1:4444/session/$session_id")
+        }
+        _ => assert false
+    }
+
+    // GET /json/version
+    let ver_req = HttpRequest {
+        method: "GET"
+        target: "/json/version"
+        path: "/json/version"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }
+    match route_http_request(mut state, ver_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            assert resp.body.contains("\"Browser\":\"blood-headless/0.1.0\"")
+            assert resp.body.contains("\"Protocol-Version\":\"1.3\"")
+            assert resp.body.contains("\"User-Agent\":\"BloodHeadless/0.1.0\"")
+            assert resp.body.contains("\"webSocketDebuggerUrl\":\"ws://127.0.0.1:4444/devtools/browser/${state.browser_id}\"")
+        }
+        _ => assert false
+    }
+
+    // GET /json/list
+    let list_req = HttpRequest {
+        method: "GET"
+        target: "/json/list"
+        path: "/json/list"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }
+    match route_http_request(mut state, list_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            assert resp.body.contains("\"$session_id\"")
+            assert resp.body.contains("ws://127.0.0.1:4444/devtools/page/$session_id")
+        }
+        _ => assert false
+    }
+
+    // WebSocket upgrade routes (/session/<id>, /devtools/page/<id>, /mcp)
+    let ws_headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Host", value: "127.0.0.1:4444" },
+        HttpHeader { name: "Upgrade", value: "websocket" },
+        HttpHeader { name: "Connection", value: "Upgrade" },
+        HttpHeader { name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==" },
+        HttpHeader { name: "Sec-WebSocket-Version", value: "13" },
+    ]
+    match route_http_request(mut state, HttpRequest {
+        method: "GET"
+        target: "/session/$session_id"
+        path: "/session/$session_id"
+        query: ""
+        version: "HTTP/1.1"
+        headers: ws_headers.clone()
+    }) {
+        .Upgrade { proto, sec_key } => {
+            assert proto == .Bidi(.Some(session_id.clone()))
+            assert sec_key == "dGhlIHNhbXBsZSBub25jZQ=="
+        }
+        _ => assert false
+    }
+
+    match route_http_request(mut state, HttpRequest {
+        method: "GET"
+        target: "/devtools/page/$session_id"
+        path: "/devtools/page/$session_id"
+        query: ""
+        version: "HTTP/1.1"
+        headers: ws_headers.clone()
+    }) {
+        .Upgrade { proto, .. } => assert proto == .Cdp(.Some(session_id.clone()))
+        _ => assert false
+    }
+
+    match route_http_request(mut state, HttpRequest {
+        method: "GET"
+        target: "/mcp"
+        path: "/mcp"
+        query: ""
+        version: "HTTP/1.1"
+        headers: ws_headers.clone()
+    }) {
+        .Upgrade { proto, .. } => assert proto == .Mcp
+        _ => assert false
+    }
+
+    // Dispatch BiDi, CDP, and MCP messages over WS protocol helper
+    let bidi_resp = dispatch_ws_text_with_events(mut state, .Bidi(.Some(session_id.clone())), "{\"id\":1,\"method\":\"session.status\"}").0
+    assert bidi_resp.contains("\"type\":\"success\"")
+    assert bidi_resp.contains("\"ready\":true")
+
+    let cdp_resp = dispatch_ws_text_with_events(mut state, .Cdp(.Some(session_id.clone())), "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"6 * 7\"}}").0
+    assert cdp_resp.contains("42")
+
+    let mcp_resp = dispatch_ws_text_with_events(mut state, .Mcp, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}").0
+    assert mcp_resp.contains("protocolVersion")
+
+    // DELETE /session/<id>
+    let del_req = HttpRequest {
+        method: "DELETE"
+        target: "/session/$session_id"
+        path: "/session/$session_id"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }
+    match route_http_request(mut state, del_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            assert resp.body == "{\"value\":null}"
+        }
+        _ => assert false
+    }
+    // Second delete returns 404
+    match route_http_request(mut state, del_req) {
+        .Http(resp) => assert resp.status == 404u16
+        _ => assert false
+    }
+
+    // CDP discovery: PUT /json/new?about:blank, GET /json/protocol, GET /json/close/<id>
+    let new_target_id = match route_http_request(mut state, HttpRequest {
+        method: "PUT"
+        target: "/json/new?about:blank"
+        path: "/json/new"
+        query: "about:blank"
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            let v = parse_json_assert(resp.body)
+            let tid = if v.get_view("id") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+            assert !tid.is_empty()
+            assert resp.body.contains("ws://127.0.0.1:4444/devtools/page/$tid")
+            tid
+        }
+        _ => {
+            assert false
+            ""
+        }
+    }
+    match route_http_request(mut state, HttpRequest {
+        method: "GET"
+        target: "/json/protocol"
+        path: "/json/protocol"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            assert resp.body.contains("\"domains\"")
+        }
+        _ => assert false
+    }
+    match route_http_request(mut state, HttpRequest {
+        method: "GET"
+        target: "/json/close/$new_target_id"
+        path: "/json/close/$new_target_id"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "127.0.0.1:4444" }]
+    }) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            assert resp.body == "Target is closing"
+        }
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Chained `run` Execution Tests
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_browser_ws_path(path: str) -> bool {
+    let prefix = "/devtools/browser/"
+    if !path.starts_with(prefix) { return false }
+    let id_v: view str = path[prefix.len()..path.len()]
+    let id = id_v.to_owned()
+    if id.is_empty() { return false }
+    let bs: [u8] = id
+    for i in 0..bs.len {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+test "DevToolsActivePort file, stderr readiness line, /json/version regex, and /devtools/browser/<id> WS upgrade" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let state = DriverState.new("127.0.0.1", 43210u16)
+
+        // Verify /json/version matches Bloodwright strict ^/devtools/browser/[\w-]+$ regex
+        let ver_req = HttpRequest {
+            method: "GET"
+            target: "/json/version"
+            path: "/json/version"
+            query: ""
+            version: "HTTP/1.1"
+            headers: [HttpHeader { name: "Host", value: "127.0.0.1:43210" }]
+        }
+        match route_http_request(mut state, ver_req) {
+            .Http(resp) => {
+                assert resp.status == 200u16
+                let v = parse_json_assert(resp.body)
+                let browser = if v.get_view("Browser") is .Some(bv) { bv.as_str() ?? "" } else { "" }
+                let proto = if v.get_view("Protocol-Version") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+                let ua = if v.get_view("User-Agent") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+                let ws_url = if v.get_view("webSocketDebuggerUrl") is .Some(wv) { wv.as_str() ?? "" } else { "" }
+                assert browser == "blood-headless/0.1.0"
+                assert proto == "1.3"
+                assert ua == "BloodHeadless/0.1.0"
+                assert ws_url.starts_with("ws://127.0.0.1:43210")
+                let ws_path_v: view str = ws_url[20..ws_url.len()]
+                assert is_valid_browser_ws_path(ws_path_v.to_owned())
+            }
+            _ => assert false
+        }
+
+        // Verify WS upgrades for /devtools/browser/<id> and /devtools/browser
+        let ws_headers: Vec<HttpHeader> = [
+            HttpHeader { name: "Host", value: "127.0.0.1:43210" },
+            HttpHeader { name: "Upgrade", value: "websocket" },
+            HttpHeader { name: "Connection", value: "Upgrade" },
+            HttpHeader { name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==" },
+            HttpHeader { name: "Sec-WebSocket-Version", value: "13" },
+        ]
+        match route_http_request(mut state, HttpRequest {
+            method: "GET"
+            target: "/devtools/browser/${state.browser_id}"
+            path: "/devtools/browser/${state.browser_id}"
+            query: ""
+            version: "HTTP/1.1"
+            headers: ws_headers.clone()
+        }) {
+            .Upgrade { proto, .. } => assert proto == .Cdp(.None)
+            _ => assert false
+        }
+        match route_http_request(mut state, HttpRequest {
+            method: "GET"
+            target: "/devtools/browser"
+            path: "/devtools/browser"
+            query: ""
+            version: "HTTP/1.1"
+            headers: ws_headers
+        }) {
+            .Upgrade { proto, .. } => assert proto == .Cdp(.None)
+            _ => assert false
+        }
+
+        // Verify DevToolsActivePort creation + stderr readiness line
+        let dir = "/bw-profile/nested"
+        assert announce_driver_ready(state, .Some(dir)).is_ok()
+        let active_port_text = (try std.sys.Fs.read_text("/bw-profile/nested/DevToolsActivePort")).ok() ?? ""
+        assert active_port_text == "43210\n/devtools/browser/${state.browser_id}"
+
+        let err_out = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err_out.contains("DevTools listening on ws://127.0.0.1:43210/devtools/browser/${state.browser_id}\n")
+        let std_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert std_out.contains("blood-headless driver listening on http://127.0.0.1:43210\n")
+    }
+}
+
+test "WS CDP dispatch emits multi-frame response + event frames on attachToTarget, setDocumentContent, and reload" {
+    let state = DriverState.new("127.0.0.1", 9222u16)
+    let sid = state.pool.create_page("about:blank")
+
+    // Target.attachToTarget emits primary response + Target.attachedToTarget
+    let attach_pair = dispatch_ws_text_with_events(
+        mut state,
+        .Cdp(.None),
+        "{\"id\":1,\"method\":\"Target.attachToTarget\",\"params\":{\"targetId\":\"$sid\",\"flatten\":true}}",
+    )
+    assert attach_pair.0.contains("\"sessionId\":\"$sid\"")
+    assert attach_pair.1.len() == 1u64
+    assert attach_pair.1[0].contains("\"method\":\"Target.attachedToTarget\"")
+    assert attach_pair.1[0].contains("\"targetId\":\"$sid\"")
+
+    // Page.setDocumentContent with sessionId echoes sessionId and emits frameNavigated + loadEventFired
+    let set_pair = dispatch_ws_text_with_events(
+        mut state,
+        .Cdp(.None),
+        "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"Page.setDocumentContent\",\"params\":{\"frameId\":\"$sid\",\"url\":\"https://bw.test/\",\"html\":\"<h1>Hi</h1>\"}}",
+    )
+    assert set_pair.0.contains("\"sessionId\":\"$sid\"")
+    assert set_pair.1.len() == 2u64
+    assert set_pair.1[0].contains("\"method\":\"Page.frameNavigated\"")
+    assert set_pair.1[0].contains("\"sessionId\":\"$sid\"")
+    assert set_pair.1[1].contains("\"method\":\"Page.loadEventFired\"")
+    assert set_pair.1[1].contains("\"sessionId\":\"$sid\"")
+
+    // Page.reload emits frameNavigated + loadEventFired
+    let reload_pair = dispatch_ws_text_with_events(
+        mut state,
+        .Cdp(.None),
+        "{\"id\":3,\"sessionId\":\"$sid\",\"method\":\"Page.reload\"}",
+    )
+    assert reload_pair.0.contains("\"sessionId\":\"$sid\"")
+    assert reload_pair.1.len() == 2u64
+    assert reload_pair.1[0].contains("\"method\":\"Page.frameNavigated\"")
+    assert reload_pair.1[1].contains("\"method\":\"Page.loadEventFired\"")
+
+    // Verify wire framing of response + event frames back-to-back
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(encode_ws_text(set_pair.0).view_of())
+    for ev in set_pair.1 {
+        wire.push_bytes(encode_ws_text(ev).view_of())
+    }
+    let decoded: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < wire.len() {
+        match decode_ws_frame(wire.view_of()[pos..wire.len()]) {
+            .Frame { frame, consumed } => {
+                decoded.push(std.text.from_utf8_slice(frame.payload.view_of()) ?? "")
+                pos += consumed
+            }
+            _ => {
+                assert false
+                break
+            }
+        }
+    }
+    assert decoded.len() == 3u64
+    assert decoded[0].contains("\"id\":2")
+    assert decoded[1].contains("\"Page.frameNavigated\"")
+    assert decoded[2].contains("\"Page.loadEventFired\"")
+}
+
+test "parse_serve_args parses --cdp defaults, ephemeral port, target, and rejects non-loopback" {
+    let .Ok(def) = parse_serve_args(["serve", "--cdp"]) else {
+        assert false
+        return
+    }
+    assert def.host == "127.0.0.1"
+    assert def.port == 9222u16
+    assert def.user_data_dir.is_none()
+    assert def.initial_url.is_none()
+    assert !def.no_startup_window
+
+    let .Ok(ephem) = parse_serve_args([
+        "serve", "--cdp", "--host", "localhost", "--port", "0",
+        "--user-data-dir", "/tmp/vixen-cdp", "about:blank",
+    ]) else {
+        assert false
+        return
+    }
+    assert ephem.host == "localhost"
+    assert ephem.port == 0u16
+    assert ephem.user_data_dir == .Some("/tmp/vixen-cdp")
+    assert ephem.initial_url == .Some("about:blank")
+
+    let .Ok(short) = parse_serve_args(["--cdp", "--port=0", "--host=[::1]"]) else {
+        assert false
+        return
+    }
+    assert short.host == "[::1]"
+    assert short.port == 0u16
+
+    assert parse_serve_args(["serve"]).is_err()
+    assert parse_serve_args(["serve", "--port", "9222"]).is_err()
+    assert parse_serve_args(["serve", "--cdp", "--host", "0.0.0.0"]).is_err()
+    assert parse_serve_args(["serve", "--cdp", "--port", "99999"]).is_err()
+    assert parse_serve_args(["serve", "--cdp", "--bogus"]).is_err()
+}
+
+test "parse_launch_args captures Chromium/Bloodwright flags and positional URL" {
+    let .Ok(cfg) = parse_launch_args([
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--user-data-dir=/tmp/vixen-probe",
+        "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-startup-window",
+        "--disable-dev-shm-usage",
+        "--enable-features=NetworkService",
+        "--remote-allow-origins=*",
+        "about:blank",
+    ]) else {
+        assert false
+        return
+    }
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 0u16
+    assert cfg.user_data_dir == .Some("/tmp/vixen-probe")
+    assert cfg.initial_url == .Some("about:blank")
+    assert cfg.no_startup_window
+    assert cfg.headless == .Some("new")
+    assert !cfg.pipe
+
+    let .Ok(pipe_cfg) = parse_launch_args(["--remote-debugging-pipe", "--headless=old"]) else {
+        assert false
+        return
+    }
+    assert pipe_cfg.pipe
+    assert pipe_cfg.headless == .Some("old")
+
+    assert parse_launch_args(["--headless=weird"]).is_err()
+    assert parse_launch_args(["--remote-debugging-port"]).is_err()
+    assert parse_launch_args(["--remote-debugging-port="]).is_err()
+    assert parse_launch_args(["--remote-debugging-port=99999"]).is_err()
+    assert parse_launch_args(["--user-data-dir="]).is_err()
+    assert parse_launch_args(["--unknown-chromium-flag"]).is_err()
+    assert parse_launch_args(["--remote-debugging-address=0.0.0.0"]).is_err()
+    assert parse_launch_args(["about:blank", "https://two.test/"]).is_err()
+}
+
+test "DriverState identity flows into /json/version Host authority and exact Content-Length" {
+    let ident = automation.BrowserIdentity {
+        product: "vixen/0.14.0"
+        revision: "0.14.0"
+        user_agent: "Vixen/0.14"
+        js_version: "blood-js/0.14.0"
+        browser_name: "vixen"
+        browser_version: "0.14.0"
+        browser_id: "vixen-1"
+    }
+    let state = DriverState.new_with_identity("127.0.0.1", 9222u16, ident)
+    let req = HttpRequest {
+        method: "GET"
+        target: "/json/version"
+        path: "/json/version"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [HttpHeader { name: "Host", value: "localhost:9222" }]
+    }
+    match route_http_request(mut state, req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            let wire = resp.encode().to_str() ?? ""
+            assert wire.contains("Content-Type: application/json; charset=utf-8\r\n")
+            assert wire.contains("Content-Length: ${resp.body.len()}\r\n")
+            let body_start = wire.find("\r\n\r\n") ?? 0u64
+            assert wire.len() - body_start - 4u64 == resp.body.len()
+            assert resp.body.contains("\"Browser\":\"vixen/0.14.0\"")
+            assert resp.body.contains("\"User-Agent\":\"Vixen/0.14\"")
+            assert resp.body.contains("\"V8-Version\":\"blood-js/0.14.0\"")
+            assert resp.body.contains("\"webSocketDebuggerUrl\":\"ws://localhost:9222/devtools/browser/vixen-1\"")
+        }
+        _ => assert false
+    }
+}

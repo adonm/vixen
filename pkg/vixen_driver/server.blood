@@ -1,4 +1,4 @@
-namespace blood_headless
+namespace vixen_driver
 
 /// WebSocket protocol route bound after an HTTP/1.1 101 upgrade.
 @derive(Eq, Show)
@@ -21,15 +21,34 @@ pub struct DriverState {
     pub host: str = "127.0.0.1"
     pub port: u16 = 4444u16
     pub browser_id: str = "blood-1"
+    pub identity: automation.BrowserIdentity = automation.BrowserIdentity {}
 }
 
-/// Create a fresh `DriverState` bound to `host` and `port`.
+/// Create a fresh legacy `DriverState` bound to `host` and `port` (blood-headless defaults).
 pub fn DriverState.new(host: str, port: u16) -> DriverState {
     DriverState {
         pool: automation.SessionPool.new()
         host: host.clone()
         port
         browser_id: "blood-1"
+        identity: automation.BrowserIdentity {}
+    }
+}
+
+/// Create a `DriverState` with a custom browser identity applied to both the pool and discovery.
+pub fn DriverState.new_with_identity(
+    host: str,
+    port: u16,
+    identity: automation.BrowserIdentity,
+) -> DriverState {
+    let pool = automation.SessionPool.new()
+    pool.identity = identity.clone()
+    DriverState {
+        pool
+        host: host.clone()
+        port
+        browser_id: identity.browser_id.clone()
+        identity: identity.clone()
     }
 }
 
@@ -168,6 +187,26 @@ priv fn format_authority(host: str, port: u16) -> str {
     }
 }
 
+priv fn request_authority(state: DriverState, req: HttpRequest) -> str {
+    let .Some(raw_host) = req.header("Host") else {
+        return format_authority(state.host, state.port)
+    }
+    let host = raw_host.trim()
+    if host.is_empty() {
+        return format_authority(state.host, state.port)
+    }
+    let has_port = if host.starts_with("[") {
+        host.contains("]:")
+    } else {
+        host.contains(":")
+    }
+    if has_port {
+        host.clone()
+    } else {
+        format_authority(host, state.port)
+    }
+}
+
 priv fn webdriver_error_json(code: str, message: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -218,8 +257,38 @@ priv fn page_url_from_pool(pool: automation.SessionPool, sid: str) -> str {
     "about:blank"
 }
 
-/// Route an HTTP/1.1 request (either producing an HTTP response or an RFC 6455 WS upgrade).
+priv fn create_initial_page(
+    mut state: DriverState,
+    initial_url: str,
+) -> str needs { automation.PageNavigator } {
+    let target = initial_url.trim()
+    if target.is_empty() || target == "about:blank" {
+        return state.pool.create_page("about:blank")
+    }
+    let sid = state.pool.create_page("about:blank")
+    if automation.local_navigation(mut state.pool, sid, target) is .Some(_) {
+        return sid
+    }
+    let .Some(idx) = state.pool.find_page_index(sid) else {
+        return sid
+    }
+    let policy = state.pool.pages[idx].state.policy.clone()
+    let _ = automation.PageNavigator.navigate(mut state.pool, sid, target, mut policy)
+    sid
+}
+
+/// Route an HTTP/1.1 request using the offline/default navigation layer.
 pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteAction {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        route_http_request_hosted(mut state, req)
+    }
+}
+
+/// Hosted HTTP router backed by a live `PageNavigator` service layer.
+pub fn route_http_request_hosted(
+    mut state: DriverState,
+    req: HttpRequest,
+) -> RouteAction needs { automation.PageNavigator } {
     if validate_loopback_request(req) is .Err(msg) {
         return .Http(HttpResponse.json(
             403u16,
@@ -258,16 +327,18 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
         ))
     }
 
-    let authority = format_authority(state.host, state.port)
+    let authority = request_authority(state, req)
+    let ident = state.identity
 
     // W3C WebDriver: GET /status
     if req.method == "GET" && req.path == "/status" {
+        let ready_msg = "${ident.browser_name} ready"
         let w = std.json.Writer.new()
         w.begin_object()
         w.key("value")
         w.begin_object()
         w.field_bool("ready", true)
-        w.field_str("message", "blood-headless ready")
+        w.field_str("message", ready_msg)
         w.end_object()
         w.end_object()
         return .Http(HttpResponse.json(200u16, "OK", w.finish()))
@@ -288,7 +359,7 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
                 }
             }
         }
-        let sid = state.pool.create_page(initial_url)
+        let sid = create_initial_page(mut state, initial_url)
         let ws_url = "ws://$authority/session/$sid"
         let w = std.json.Writer.new()
         w.begin_object()
@@ -297,8 +368,8 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
         w.field_str("sessionId", sid)
         w.key("capabilities")
         w.begin_object()
-        w.field_str("browserName", "blood-headless")
-        w.field_str("browserVersion", "0.1.0")
+        w.field_str("browserName", ident.browser_name)
+        w.field_str("browserVersion", ident.browser_version)
         w.field_str("platformName", "linux")
         w.field_str("webSocketUrl", ws_url)
         w.end_object()
@@ -329,12 +400,17 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
     // Chrome DevTools Protocol Discovery: GET /json/version
     if req.method == "GET" && req.path == "/json/version" {
         let ws_url = "ws://$authority/devtools/browser/${state.browser_id}"
+        let browser_field = if ident.product.trim().is_empty() {
+            "blood-headless/0.1.0"
+        } else {
+            ident.product.clone()
+        }
         let w = std.json.Writer.new()
         w.begin_object()
-        w.field_str("Browser", "blood-headless/0.1.0")
+        w.field_str("Browser", browser_field)
         w.field_str("Protocol-Version", "1.3")
-        w.field_str("User-Agent", "BloodHeadless/0.1.0")
-        w.field_str("V8-Version", "blood-js/0.1.0")
+        w.field_str("User-Agent", ident.user_agent)
+        w.field_str("V8-Version", ident.js_version)
         w.field_str("webSocketDebuggerUrl", ws_url)
         w.end_object()
         return .Http(HttpResponse.json(200u16, "OK", w.finish()))
@@ -368,7 +444,7 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
         } else {
             "about:blank"
         }
-        let sid = state.pool.create_page(initial_url)
+        let sid = create_initial_page(mut state, initial_url)
         let title = page_title_from_pool(state.pool, sid)
         let url = page_url_from_pool(state.pool, sid)
         let ws_url = "ws://$authority/devtools/page/$sid"
@@ -415,13 +491,24 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
     ))
 }
 
-/// Dispatch a decoded UTF-8 WebSocket text message according to `proto`,
-/// returning `(primary_response, emitted_events)`.
+/// Dispatch a decoded UTF-8 WebSocket text message using the offline/default service layers.
 pub fn dispatch_ws_text_with_events(
     mut state: DriverState,
     proto: WsProtocol,
     text: str,
 ) -> (str, Vec<str>) {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        dispatch_ws_text_with_events_hosted(mut state, proto, text)
+    }
+}
+
+/// Dispatch a decoded UTF-8 WebSocket text message according to `proto`,
+/// returning `(primary_response, emitted_events)`.
+pub fn dispatch_ws_text_with_events_hosted(
+    mut state: DriverState,
+    proto: WsProtocol,
+    text: str,
+) -> (str, Vec<str>) needs { automation.PageNavigator, automation.PageCapture } {
     match proto {
         .Bidi(opt_sid) => {
             if opt_sid is .Some(sid) {
@@ -437,7 +524,7 @@ pub fn dispatch_ws_text_with_events(
                     state.pool.active_session_id = .Some(sid.clone())
                 }
             }
-            automation.handle_cdp_json_with_events(mut state.pool, text)
+            automation.handle_cdp_json_with_events_hosted(mut state.pool, text)
         }
         .Mcp => (automation.handle_mcp_json(mut state.pool, text), [])
     }
@@ -492,8 +579,8 @@ priv fn enqueue_ws_dispatch(
     mut conn: ClientConn,
     proto: WsProtocol,
     text: str,
-) {
-    let pair = dispatch_ws_text_with_events(mut state, proto, text)
+) needs { automation.PageNavigator, automation.PageCapture } {
+    let pair = dispatch_ws_text_with_events_hosted(mut state, proto, text)
     if !pair.0.is_empty() {
         let out = encode_ws_text(pair.0)
         enqueue_tx(mut conn, out.view_of())
@@ -506,7 +593,11 @@ priv fn enqueue_ws_dispatch(
     }
 }
 
-priv fn process_ws_buffer(mut state: DriverState, mut conn: ClientConn, proto: WsProtocol) {
+priv fn process_ws_buffer(
+    mut state: DriverState,
+    mut conn: ClientConn,
+    proto: WsProtocol,
+) needs { automation.PageNavigator, automation.PageCapture } {
     while !conn.close_after_flush {
         match decode_ws_frame(conn.rx.view_of()) {
             .Incomplete => break
@@ -592,7 +683,10 @@ priv fn process_ws_buffer(mut state: DriverState, mut conn: ClientConn, proto: W
     }
 }
 
-priv fn process_conn_rx(mut state: DriverState, mut conn: ClientConn) {
+priv fn process_conn_rx(
+    mut state: DriverState,
+    mut conn: ClientConn,
+) needs { automation.PageNavigator, automation.PageCapture } {
     if conn.close_after_flush { return }
     match conn.mode {
         .Http => {
@@ -610,7 +704,7 @@ priv fn process_conn_rx(mut state: DriverState, mut conn: ClientConn) {
                 }
                 .Complete { req, consumed } => {
                     consume_prefix(mut conn.rx, consumed)
-                    match route_http_request(mut state, req) {
+                    match route_http_request_hosted(mut state, req) {
                         .Http(resp) => {
                             let wire = resp.encode()
                             enqueue_tx(mut conn, wire.view_of())
@@ -733,7 +827,8 @@ priv fn update_conn_interest(
     true
 }
 
-priv fn announce_driver_ready(
+/// Write `DevToolsActivePort` (when configured) and announce readiness on stderr/stdout.
+pub fn announce_driver_ready(
     state: DriverState,
     user_data_dir: Option<str>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -745,7 +840,8 @@ priv fn announce_driver_ready(
     let auth = format_authority(state.host, state.port)
     let ws_url = "ws://$auth/devtools/browser/${state.browser_id}"
     std.sys.Stdio.eprintln("DevTools listening on $ws_url")
-    let _ = (try std.sys.Stdio.write_out("blood-headless driver listening on http://$auth\n")).ok()
+    let ready_line = "${state.identity.browser_name} driver listening on http://$auth\n"
+    let _ = (try std.sys.Stdio.write_out(ready_line)).ok()
     .Ok(())
 }
 
@@ -793,37 +889,153 @@ priv fn accept_pending_conns(
     }
 }
 
-/// Start the loopback-only HTTP/1.1 + WebSocket WebDriver BiDi / CDP / MCP server.
+/// Start the loopback-only HTTP/1.1 + WebSocket WebDriver BiDi / CDP / MCP server
+/// using the offline/default navigation and pure screenshot layers.
 /// Multiplexes concurrent HTTP and WebSocket connections via `std.sys.Poll`.
 pub fn run_driver_server(
     host: str,
     port: u16,
     user_data_dir: Option<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let state = DriverState.new(host, port)
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        run_driver_server_with(mut state, user_data_dir, .None)
+    }
+}
+
+/// Start the loopback-only driver from a parsed `ServeConfig` using offline layers (used by
+/// `blood-headless` launch-flag compatibility mode).
+pub fn run_driver_server_config(config: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let state = DriverState.new(config.host, config.port)
+    let initial: Option<str> = if config.no_startup_window {
+        .None
+    } else {
+        match config.initial_url {
+            .Some(u) => .Some(u.clone())
+            .None => .Some("about:blank")
+        }
+    }
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        if config.pipe {
+            run_driver_pipe(mut state, initial)
+        } else {
+            run_driver_server_with(mut state, config.user_data_dir, initial)
+        }
+    }
+}
+
+priv fn write_pipe_frame(out_fd: std.os.Fd, text: str) -> bool needs { std.sys.Fs } {
+    let frame = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    frame.push_str(text)
+    frame.push_byte(0u8)
+    match (try std.sys.Fs.write_all(out_fd, frame.view_of())).ok() {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn process_pipe_buffer(
+    mut state: DriverState,
+    out_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+) -> bool needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs } {
+    while true {
+        let len = rx.len()
+        if len == 0u64 { break }
+        let nul_pos: Option<u64> = for i in 0..len {
+            if rx.view_of()[i] == 0u8 {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(n) = nul_pos else { break }
+        let msg_opt = (try std.text.from_utf8_slice(rx.view_of()[0..n])).ok()
+        consume_prefix(mut rx, n + 1u64)
+        let .Some(msg) = msg_opt else { continue }
+        let trimmed = msg.trim()
+        if trimmed.is_empty() { continue }
+        let pair = automation.handle_cdp_json_with_events_hosted(mut state.pool, trimmed)
+        if !pair.0.is_empty() {
+            if !write_pipe_frame(out_fd, pair.0) { return false }
+        }
+        for ev in pair.1 {
+            if !ev.is_empty() {
+                if !write_pipe_frame(out_fd, ev) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Run CDP over null-delimited JSON on fd 3 (requests) and fd 4 (responses/events).
+/// Uses only `std.os` descriptor handles and `std.sys.Fs.read_some`/`write_all` (zero unsafe).
+pub fn run_driver_pipe(
+    mut state: DriverState,
+    initial_url: Option<str>,
+) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs } {
+    if initial_url is .Some(url) {
+        let _ = create_initial_page(mut state, url)
+    }
+    let in_fd = std.os.from_raw(3i32)
+    let out_fd = std.os.from_raw(4i32)
+    let rx = std.bytes.Bytes.with_capacity(65536u64)
+    let ok = true
+    while true {
+        let n = match (try std.sys.Fs.read_some(in_fd, mut rx)).ok() {
+            .Some(read_n) => read_n
+            .None => {
+                ok = false
+                break
+            }
+        }
+        if n == 0u64 {
+            ok = process_pipe_buffer(mut state, out_fd, mut rx)
+            break
+        }
+        if !process_pipe_buffer(mut state, out_fd, mut rx) {
+            ok = false
+            break
+        }
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    std.sys.Fs.close_quiet(move out_fd)
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Start the loopback-only HTTP/1.1 + WebSocket driver with explicit `DriverState`,
+/// optional initial page (`initial_url`), and live service layers.
+pub fn run_driver_server_with(
+    mut state: DriverState,
+    user_data_dir: Option<str>,
+    initial_url: Option<str>,
+) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let host = state.host.clone()
+    let port = state.port
     let addr = match resolve_loopback_bind_addr(host, port) {
         .Ok(a) => a
         .Err(msg) => {
-            std.sys.Stdio.eprintln("blood-headless driver: $msg")
+            std.sys.Stdio.eprintln("driver: $msg")
             return 2u8
         }
     }
     let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})).ok() {
         .Some(fd) => move fd
         .None => {
-            std.sys.Stdio.eprintln("blood-headless driver: failed to listen on $host:$port")
+            std.sys.Stdio.eprintln("driver: failed to listen on $host:$port")
             return 1u8
         }
     }
     if (try std.sys.Net.set_nonblocking(listener, true)).ok().is_none() {
         std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("blood-headless driver: failed to set listener non-blocking")
+        std.sys.Stdio.eprintln("driver: failed to set listener non-blocking")
         return 1u8
     }
     let poller = match (try std.sys.Poll.open()).ok() {
         .Some(p) => move p
         .None => {
             std.sys.Net.close_quiet(move listener)
-            std.sys.Stdio.eprintln("blood-headless driver: failed to open poller")
+            std.sys.Stdio.eprintln("driver: failed to open poller")
             return 1u8
         }
     }
@@ -835,17 +1047,20 @@ pub fn run_driver_server(
     )).ok().is_none() {
         let _ = (try std.sys.Poll.close(mut poller)).ok()
         std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("blood-headless driver: failed to register listener")
+        std.sys.Stdio.eprintln("driver: failed to register listener")
         return 1u8
     }
 
     let actual_port = (try std.sys.Net.local_port(listener)).ok() ?? port
-    let state = DriverState.new(host, actual_port)
+    state.port = actual_port
+    if initial_url is .Some(url) {
+        let _ = create_initial_page(mut state, url)
+    }
     if announce_driver_ready(state, user_data_dir) is .Err(msg) {
         let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
         let _ = (try std.sys.Poll.close(mut poller)).ok()
         std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("blood-headless driver: $msg")
+        std.sys.Stdio.eprintln("driver: $msg")
         return 1u8
     }
 

@@ -1,0 +1,180 @@
+namespace vixen
+
+priv fn parse_json_ok(raw: str) -> std.json.Value {
+    match (try std.json.Value.parse(raw)).ok() {
+        .Some(v) => move v
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+test "vixen_driver_identity reports vixen product, revision, UA, and browser id" {
+    let ident = vixen_driver_identity()
+    assert ident.product == "vixen/0.14.0"
+    assert ident.revision == VERSION
+    assert ident.user_agent == "Vixen/0.14"
+    assert ident.js_version == "blood-js/0.14.0"
+    assert ident.browser_name == "vixen"
+    assert ident.browser_version == VERSION
+    assert ident.browser_id == "vixen-1"
+}
+
+test "vixen serve/launch parsing defaults port 9222 and rejects non-loopback hosts" {
+    let .Ok(serve_cfg) = vixen_driver.parse_serve_args([
+        "serve", "--cdp", "--host", "127.0.0.1", "--port", "0",
+        "--user-data-dir", "/tmp/vixen-cdp", "about:blank",
+    ]) else {
+        assert false
+        return
+    }
+    assert serve_cfg.host == "127.0.0.1"
+    assert serve_cfg.port == 0u16
+    assert serve_cfg.user_data_dir == .Some("/tmp/vixen-cdp")
+    assert serve_cfg.initial_url == .Some("about:blank")
+
+    let .Ok(default_serve) = vixen_driver.parse_serve_args(["serve", "--cdp"]) else {
+        assert false
+        return
+    }
+    assert default_serve.port == 9222u16
+
+    let .Ok(launch_cfg) = vixen_driver.parse_launch_args([
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--user-data-dir=/tmp/vixen-probe",
+        "--no-startup-window",
+        "about:blank",
+    ]) else {
+        assert false
+        return
+    }
+    assert launch_cfg.port == 0u16
+    assert launch_cfg.no_startup_window
+    assert launch_cfg.headless == .Some("new")
+    assert launch_cfg.initial_url == .Some("about:blank")
+
+    assert vixen_driver.parse_serve_args(["serve", "--cdp", "--host", "0.0.0.0"]).is_err()
+    assert vixen_driver.parse_serve_args(["serve"]).is_err()
+    assert vixen_driver.parse_launch_args(["--headless=bad"]).is_err()
+}
+
+test "driver HTTP discovery exposes vixen identity and exact Content-Length" {
+    let ident = vixen_driver_identity()
+    let state = vixen_driver.DriverState.new_with_identity("127.0.0.1", 9222u16, ident)
+    let ver_req = vixen_driver.HttpRequest {
+        method: "GET"
+        target: "/json/version"
+        path: "/json/version"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [vixen_driver.HttpHeader { name: "Host", value: "127.0.0.1:9222" }]
+    }
+    match vixen_driver.route_http_request(mut state, ver_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            let v = parse_json_ok(resp.body)
+            assert (v.get_view("Browser") is .Some(bv) && (bv.as_str() ?? "").is_empty() == false)
+            assert (v.get_view("Browser") is .Some(bv) && (bv.as_str() ?? "") == "vixen/0.14.0")
+            assert (v.get_view("User-Agent") is .Some(uv) && (uv.as_str() ?? "") == "Vixen/0.14")
+            let wire = resp.encode().to_str() ?? ""
+            assert wire.contains("Content-Length: ${resp.body.len()}\r\n")
+            assert resp.body.contains("ws://127.0.0.1:9222/devtools/browser/vixen-1")
+        }
+        _ => assert false
+    }
+
+    let status_req = vixen_driver.HttpRequest {
+        method: "GET"
+        target: "/status"
+        path: "/status"
+        query: ""
+        version: "HTTP/1.1"
+        headers: [vixen_driver.HttpHeader { name: "Host", value: "127.0.0.1:9222" }]
+    }
+    match vixen_driver.route_http_request(mut state, status_req) {
+        .Http(resp) => {
+            assert resp.status == 200u16
+            assert resp.body.contains("vixen ready")
+        }
+        _ => assert false
+    }
+}
+
+test "page capture rasterizes RGBA framebuffers, converts BGRA, and encodes a valid PNG" {
+    let ident = vixen_driver_identity()
+    let state = vixen_driver.DriverState.new_with_identity("127.0.0.1", 9222u16, ident)
+    let sid = state.pool.create_page("about:blank")
+    let loaded = state.pool.load_html(
+        sid,
+        "https://capture.test/",
+        "<html><body><div style=\"width:64px;height:64px;background:#ff0000\">hi</div></body></html>",
+    )
+    assert loaded
+    let .Some(fb) = state.pool.capture_framebuffer(sid, 64u32, 64u32, false) else {
+        assert false
+        return
+    }
+    assert fb.width == 64u32
+    assert fb.height == 64u32
+    assert fb.rgba.len() == 64u64 * 64u64 * 4u64
+    let bgra = fb.to_bgra()
+    assert bgra.len() == fb.rgba.len()
+    assert bgra[0] == fb.rgba[2]
+    assert bgra[1] == fb.rgba[1]
+    assert bgra[2] == fb.rgba[0]
+    assert bgra[3] == fb.rgba[3]
+
+    let .Some(png) = state.pool.capture_screenshot_png(sid, 64u32, 64u32, false) else {
+        assert false
+        return
+    }
+    assert png.len() > 24u64
+    assert png[0] == 137u8
+    assert png[1] == 80u8
+    assert png[2] == 78u8
+    assert png[3] == 71u8
+    assert png[4] == 13u8
+    assert png[5] == 10u8
+    assert png[6] == 26u8
+    assert png[7] == 10u8
+
+    let via_layer = provide { automation.PageCapture.Basic } {
+        automation.PageCapture.capture_png(state.pool, sid, 32u32, 32u32, false)
+    }
+    assert via_layer.is_some()
+    let via_live = provide { LiveCdpPageCapture } {
+        automation.PageCapture.capture_png(state.pool, sid, 32u32, 32u32, false)
+    }
+    assert via_live.is_some()
+    if via_live is .Some(live_png) {
+        assert live_png.len() > 24u64
+        assert live_png[0] == 137u8 && live_png[1] == 80u8
+    }
+}
+
+test "PageNavigator.Offline navigates data URLs locally and fails network URLs" {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        let pool = automation.SessionPool.new()
+        let sid = pool.create_page("about:blank")
+        let policy = web_cap.PermissionPolicy.reading_default()
+        let ok = automation.PageNavigator.navigate(
+            mut pool,
+            sid,
+            "data:text/html,<html><head><title>DataNav</title></head><body>Hello</body></html>",
+            mut policy,
+        )
+        assert ok.is_ok()
+        let json = pool.extract_json(sid) ?? ""
+        assert json.contains("DataNav")
+        let policy2 = web_cap.PermissionPolicy.reading_default()
+        let net = automation.PageNavigator.navigate(mut pool, sid, "https://example.test/", mut policy2)
+        assert net.is_err()
+        match net {
+            .Err(.Network(_)) => assert true
+            _ => assert false
+        }
+    }
+}

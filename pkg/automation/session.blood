@@ -1,5 +1,17 @@
 namespace automation
 
+/// Browser identity reported by `Browser.getVersion` and driver HTTP discovery endpoints.
+@derive(Eq, Show)
+pub struct BrowserIdentity {
+    pub product: str = "blood-headless/0.1.0"
+    pub revision: str = "0.1.0"
+    pub user_agent: str = "BloodHeadless/0.1.0"
+    pub js_version: str = "blood-js/0.1.0"
+    pub browser_name: str = "blood-headless"
+    pub browser_version: str = "0.1.0"
+    pub browser_id: str = "blood-1"
+}
+
 /// Result of evaluating JavaScript in a `PageSession`.
 @derive(Eq, Show)
 pub struct EvalOutcome {
@@ -67,6 +79,8 @@ pub struct PageSession {
     priv dom_hash_dirty: bool = false
     priv ref_map_dirty: bool = false
     priv last_mouse_down: Option<(f32, f32)> = .None
+    pub remote_objects: Map<str, web_html.NodeId> = Map.new()
+    pub next_object_id: u64 = 1
 }
 
 /// Multi-page headless session pool managing isolated `PageSession` handles.
@@ -74,6 +88,7 @@ pub struct SessionPool {
     pub pages: Vec<PageSession> = []
     pub active_session_id: Option<str> = .None
     pub browser_contexts: Vec<str> = []
+    pub identity: BrowserIdentity = BrowserIdentity {}
     priv next_id: u64 = 1
     priv next_context_id: u64 = 1
 }
@@ -313,6 +328,40 @@ pub fn SessionPool.close_page(mut pool: SessionPool, session_id: str) -> bool {
     true
 }
 
+priv fn reset_page_after_navigation(mut page: PageSession, clear_sig: bool) {
+    let vw = page.viewport_width.to_f64()
+    let vh = page.viewport_height.to_f64()
+    if std.mem.replace(mut page.state.tabs[0].vm, .None) is .Some(vm) {
+        vm.web.viewport_width = vw
+        vm.web.viewport_height = vh
+        page.state.tabs[0].vm = .Some(move vm)
+    }
+    page.focused_node = .None
+    page.last_focused_node = .None
+    page.last_mouse_down = .None
+    page.scroll_x = 0.0
+    page.scroll_y = 0.0
+    page.last_dom_hash = hash_dom_quick(page.state.tabs[0].dom)
+    page.dom_hash_dirty = false
+    page.has_snapshot = false
+    page.last_snapshot = []
+    page.last_console_cursor = 0
+    page.last_error_cursor = 0
+    // New document arena may invalidate raw NodeIds; keep next_ref_id strictly monotonic.
+    page.ref_registry.dom_to_ref = Map.new()
+    page.ref_registry.dom_to_role = Map.new()
+    if clear_sig {
+        page.ref_registry.sig_to_ref = Map.new()
+    }
+    let _ = rebuild_session_a11y(mut page)
+}
+
+priv fn append_tab_console_logs(mut page: PageSession) {
+    for l in page.state.tabs[0].metrics.js_logs {
+        page.console_logs.push(l.clone())
+    }
+}
+
 /// Load HTML content into a page session (parses HTML, resolves CSS, executes inline JS,
 /// builds `FragmentTree` with zero paint, syncs console logs, and rebuilds `@eN` refs).
 pub fn SessionPool.load_html(
@@ -330,37 +379,12 @@ pub fn SessionPool.load_html(
     } else {
         parse_or_blank_url(url)
     }
-    let same_url = prev_url == target_url.href()
+    let next_href = target_url.href()
+    let same_url = prev_url == next_href
     pool.pages[idx].state.commit_page(target_url, html_src.clone(), true, 0)
-    let vw = pool.pages[idx].viewport_width.to_f64()
-    let vh = pool.pages[idx].viewport_height.to_f64()
-    if std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None) is .Some(vm) {
-        vm.web.viewport_width = vw
-        vm.web.viewport_height = vh
-        pool.pages[idx].state.tabs[0].vm = .Some(move vm)
-    }
-    pool.pages[idx].nav_history.push(target_url.href())
-    for l in pool.pages[idx].state.tabs[0].metrics.js_logs {
-        pool.pages[idx].console_logs.push(l.clone())
-    }
-    pool.pages[idx].focused_node = .None
-    pool.pages[idx].last_focused_node = .None
-    pool.pages[idx].last_mouse_down = .None
-    pool.pages[idx].scroll_x = 0.0
-    pool.pages[idx].scroll_y = 0.0
-    pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
-    pool.pages[idx].dom_hash_dirty = false
-    pool.pages[idx].has_snapshot = false
-    pool.pages[idx].last_snapshot = []
-    pool.pages[idx].last_console_cursor = 0
-    pool.pages[idx].last_error_cursor = 0
-    // New HTML arena invalidates raw NodeIds; keep next_ref_id strictly monotonic
-    pool.pages[idx].ref_registry.dom_to_ref = Map.new()
-    pool.pages[idx].ref_registry.dom_to_role = Map.new()
-    if !same_url {
-        pool.pages[idx].ref_registry.sig_to_ref = Map.new()
-    }
-    let _ = rebuild_session_a11y(mut pool.pages[idx])
+    pool.pages[idx].nav_history.push(next_href)
+    append_tab_console_logs(mut pool.pages[idx])
+    reset_page_after_navigation(mut pool.pages[idx], !same_url)
     true
 }
 
@@ -370,26 +394,26 @@ pub fn SessionPool.reload_page(mut pool: SessionPool, session_id: str) -> bool {
         return false
     }
     pool.pages[idx].state.reparse_active()
-    let vw = pool.pages[idx].viewport_width.to_f64()
-    let vh = pool.pages[idx].viewport_height.to_f64()
-    if std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None) is .Some(vm) {
-        vm.web.viewport_width = vw
-        vm.web.viewport_height = vh
-        pool.pages[idx].state.tabs[0].vm = .Some(move vm)
+    reset_page_after_navigation(mut pool.pages[idx], false)
+    true
+}
+
+/// Commit a live-fetched page into a session, preserving viewport, console logs, navigation
+/// history, and resetting focus/scroll/refs/snapshot state like `load_html`.
+pub fn SessionPool.load_fetched_page_live(
+    mut pool: SessionPool,
+    session_id: str,
+    move page: browser.FetchedPage,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return false
     }
-    pool.pages[idx].focused_node = .None
-    pool.pages[idx].last_focused_node = .None
-    pool.pages[idx].scroll_x = 0.0
-    pool.pages[idx].scroll_y = 0.0
-    pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
-    pool.pages[idx].dom_hash_dirty = false
-    pool.pages[idx].has_snapshot = false
-    pool.pages[idx].last_snapshot = []
-    pool.pages[idx].last_console_cursor = 0
-    pool.pages[idx].last_error_cursor = 0
-    pool.pages[idx].ref_registry.dom_to_ref = Map.new()
-    pool.pages[idx].ref_registry.dom_to_role = Map.new()
-    let _ = rebuild_session_a11y(mut pool.pages[idx])
+    let prev_url = pool.pages[idx].state.tabs[0].url.href()
+    let next_href = page.final_url.href()
+    pool.pages[idx].state.commit_fetched_page_live(move page, true)
+    pool.pages[idx].nav_history.push(next_href.clone())
+    append_tab_console_logs(mut pool.pages[idx])
+    reset_page_after_navigation(mut pool.pages[idx], prev_url != next_href)
     true
 }
 
@@ -502,16 +526,12 @@ priv fn serialize_js_value(vm: web_runtime.WebRuntime, val: js.Value, depth: u32
     }
 }
 
-/// Evaluate JavaScript in the context of `session_id`, capturing new console logs and
-/// incrementally re-rendering layout only when the DOM actually changed.
-pub fn SessionPool.eval_js(
+priv fn eval_js_inner(
     mut pool: SessionPool,
-    session_id: str,
+    idx: u64,
     source: str,
+    bindings: Vec<(str, web_html.NodeId)>,
 ) -> Option<EvalOutcome> {
-    let .Some(idx) = pool.find_page_index(session_id) else {
-        return .None
-    }
     if pool.pages[idx].dom_hash_dirty {
         pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
         pool.pages[idx].dom_hash_dirty = false
@@ -523,12 +543,20 @@ pub fn SessionPool.eval_js(
         .None => web_runtime.WebRuntime.new()
     }
     let dom = std.mem.replace(mut pool.pages[idx].state.tabs[0].dom, web_html.Arena.new())
+    let bind_names: Vec<str> = Vec.with_capacity(bindings.len())
+    for b in bindings {
+        vm.bind_global_node(b.0, b.1)
+        bind_names.push(b.0.clone())
+    }
     let prev_log_len = vm.vm.console_logs.len()
 
     let eval_res: Result<js.Value, js.Error> = try {
         let v = vm.eval(source, mut dom)?
         let _ = (try vm.drain_microtasks(mut dom, true)).ok()
         v
+    }
+    for nm in bind_names {
+        vm.unbind_global_node(nm)
     }
 
     let new_logs: Vec<str> = []
@@ -579,6 +607,188 @@ pub fn SessionPool.eval_js(
         pool.pages[idx].ref_map_dirty = true
     }
     .Some(move outcome)
+}
+
+/// Evaluate JavaScript in the context of `session_id`, capturing new console logs and
+/// incrementally re-rendering layout only when the DOM actually changed.
+pub fn SessionPool.eval_js(
+    mut pool: SessionPool,
+    session_id: str,
+    source: str,
+) -> Option<EvalOutcome> {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .None
+    }
+    eval_js_inner(mut pool, idx, source, [])
+}
+
+/// Allocate a remote object ID bound to DOM node `nid` in `session_id`.
+pub fn SessionPool.resolve_remote_node(
+    mut pool: SessionPool,
+    session_id: str,
+    nid: web_html.NodeId,
+) -> str {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return ""
+    }
+    let oid = "obj-${pool.pages[idx].next_object_id}"
+    pool.pages[idx].next_object_id += 1
+    pool.pages[idx].remote_objects.insert(oid.clone(), nid)
+    oid
+}
+
+/// Release a previously allocated remote object ID. Returns `true` if it existed.
+pub fn SessionPool.release_remote_object(
+    mut pool: SessionPool,
+    session_id: str,
+    object_id: str,
+) -> bool {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return false
+    }
+    pool.pages[idx].remote_objects.remove(object_id).is_some()
+}
+
+/// Dispatch a CDP-style key event (`keyDown`/`rawKeyDown`/`keyUp`/`char`) to the focused node,
+/// falling back to the first `input`/`textarea` and then `<body>`.
+pub fn SessionPool.dispatch_key_event(
+    mut pool: SessionPool,
+    session_id: str,
+    event_type: str,
+    key: str,
+    code: str,
+    text: str,
+    modifiers: i64,
+) -> bool {
+    let _ = code
+    let _ = modifiers
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return false
+    }
+    let target_opt: Option<web_html.NodeId> = match pool.pages[idx].focused_node {
+        .Some(nid) if is_node_connected(pool.pages[idx].state.tabs[0].dom, nid) => .Some(nid),
+        _ => match pool.query_selector(session_id, "input, textarea") {
+            .Some(nid) => .Some(nid),
+            .None => .Some(pool.pages[idx].state.tabs[0].dom.body_or_root()),
+        },
+    }
+    let .Some(nid) = target_opt else {
+        return false
+    }
+    if pool.pages[idx].focused_node.is_none() {
+        pool.pages[idx].focused_node = .Some(nid)
+    }
+    let is_char = event_type == "char"
+    let ev_name = if is_char {
+        "keypress"
+    } else if event_type == "keyDown" || event_type == "rawKeyDown" {
+        "keydown"
+    } else if event_type == "keyUp" {
+        "keyup"
+    } else {
+        event_type
+    }
+    let ev_key = if key.is_empty() && !text.is_empty() { text.clone() } else { key.clone() }
+    let prev_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
+    let _ = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, ev_name, ev_key, text)
+    if is_char && !text.is_empty() {
+        let is_text_input = match pool.pages[idx].state.tabs[0].dom.tag_of(nid) {
+            .Some(tag) => tag == "input" || tag == "textarea",
+            .None => false,
+        }
+        if is_text_input {
+            let _ = pool.type_node_index(idx, nid, text)
+        }
+    }
+    let cur_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
+    if cur_logs > prev_logs {
+        for li in prev_logs..cur_logs {
+            pool.pages[idx].console_logs.push(pool.pages[idx].state.tabs[0].metrics.js_logs[li].clone())
+        }
+    }
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    true
+}
+
+priv fn cdp_call_arg_to_js(
+    arg: std.json.Value,
+    arg_index: u64,
+    remote_objects: Map<str, web_html.NodeId>,
+) -> (str, Option<web_html.NodeId>) {
+    if arg.is_object() {
+        if val_opt_str(arg, "objectId") is .Some(oid) {
+            if !oid.is_empty() {
+                if remote_objects.get_cloned(oid) is .Some(nid) {
+                    return ("__vixen_cdp_arg_$arg_index", .Some(nid))
+                }
+                return ("undefined", .None)
+            }
+        }
+        if val_opt_str(arg, "unserializableValue") is .Some(u) {
+            if u == "NaN" || u == "Infinity" || u == "-Infinity" || u == "-0" {
+                return (u, .None)
+            }
+            return ("undefined", .None)
+        }
+        if arg.get_view("value") is .Some(v) {
+            return (v.encode(), .None)
+        }
+        if val_opt_str(arg, "type") is .Some(_) {
+            return (bidi_local_value_to_js(arg), .None)
+        }
+        return ("undefined", .None)
+    }
+    (arg.encode(), .None)
+}
+
+/// Call a CDP `functionDeclaration` with `this` bound to a registered remote DOM object
+/// (or `undefined`), converting CDP/BiDi call arguments to JS expressions.
+pub fn SessionPool.call_function_on(
+    mut pool: SessionPool,
+    session_id: str,
+    function_declaration: str,
+    object_id: Option<str>,
+    args_json: str,
+    return_by_value: bool,
+) -> Option<EvalOutcome> {
+    let _ = return_by_value
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .None
+    }
+    let bindings: Vec<(str, web_html.NodeId)> = []
+    let this_expr = match object_id {
+        .Some(oid) if !oid.is_empty() => {
+            match pool.pages[idx].remote_objects.get_cloned(oid) {
+                .Some(nid) => {
+                    bindings.push(("__vixen_cdp_this", nid))
+                    "__vixen_cdp_this"
+                }
+                .None => return .None,
+            }
+        }
+        _ => "undefined",
+    }
+    let arg_exprs: Vec<str> = []
+    if (try std.json.Value.parse(args_json)).ok() is .Some(args_val) {
+        if args_val.kind() == .Array {
+            for i in 0..args_val.len() {
+                if args_val.at_view(i) is .Some(av) {
+                    let (expr, bind_opt) = cdp_call_arg_to_js(av, i, pool.pages[idx].remote_objects)
+                    if bind_opt is .Some(nid) {
+                        bindings.push(("__vixen_cdp_arg_$i", nid))
+                    }
+                    arg_exprs.push(move expr)
+                }
+            }
+        }
+    }
+    let call_src = if arg_exprs.is_empty() {
+        "($function_declaration).call($this_expr)"
+    } else {
+        "($function_declaration).call($this_expr, ${std.text.join(arg_exprs, ", ")})"
+    }
+    eval_js_inner(mut pool, idx, call_src, bindings)
 }
 
 priv fn parse_text_locator(selector: str) -> Option<str> {
