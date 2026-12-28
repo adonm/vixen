@@ -114,6 +114,15 @@ Common CLI modes once built (`.tmp/vixen`, `.tmp/vixen-net`, `.tmp/vixen-tab`):
 .tmp/vixen --js '[1,2,3,4].map(x => x*x)'   # run Blood ES2025 JS VM directly
 ```
 
+### Bloodwright over CDP
+
+When [Bloodwright](https://github.com/raihankhan-rk/bloodwright) launches Vixen, pass
+`engine: 'blood'` and `executablePath` pointing to the Vixen binary. For the CLI,
+set `BLOODWRIGHT_BROWSER_PATH` to the binary and pass `--engine blood` to `open`.
+Bloodwright's `auto` mode treats a binary named `vixen` as Chromium and passes
+unsupported flags. To attach to `vixen serve --cdp`, set
+`cdpUrl: 'http://127.0.0.1:9222'` (CLI: `--cdp-url http://127.0.0.1:9222`).
+
 ---
 
 ## Documentation
