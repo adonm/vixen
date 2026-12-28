@@ -11,6 +11,13 @@ export BLOOD_DAEMON="${BLOOD_DAEMON:-1}"
 export BLOOD_JOBS="${BLOOD_JOBS:-2}"
 export BLOOD_THREADS="${BLOOD_THREADS:-2}"
 
+# Use the store seeded by `dev worktree` for direct Blood calls as well.
+if [[ -z "${BLOOD_DB:-}" && -f .tmp/blood-db.path ]] &&
+   IFS= read -r seeded_db < .tmp/blood-db.path &&
+   [[ -d "$seeded_db" ]]; then
+  export BLOOD_DB="$seeded_db"
+fi
+
 usage() {
   cat <<'EOF'
 Usage: ./scripts/dev.sh <command> [args...]
@@ -20,7 +27,8 @@ Commands:
   fetch              Fetch locked Blood workspace packages (delegated to tools/dev)
   check              Type-check all Blood workspace packages (delegated to tools/dev)
   lint               Run Blood lint across pkg/, tools/, bin/, app/ + shellcheck
-  test               Run all Blood workspace tests natively (blood test)
+  test [TARGET...]   Run native Blood tests; forward targets and options
+  test-focused TARGET [args...]  Run a focused Blood test selection, preferring the VM
   test-fast          Run pure caps:[] packages on the VM lane (tools/dev)
   test-io            Run I/O packages natively (tools/dev)
   test-changed       Run tests only for changed packages (tools/dev)
@@ -32,12 +40,13 @@ Commands:
   bench-build|bench|bench-all  JS engine/DOM benchmarks (tools/dev)
   worktree|worktree-clean      Isolated swarm worktrees at ../.vixen-wt (tools/dev)
   build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
-  build-dev          Fast local dev build (--dev) of all 3 binaries
+  build-dev [TARGET...]  Fast local dev build (--dev); defaults to all three binaries
   build-release-lto  Alias for release build (--release --lto thin, with --pgo support)
   run                Launch native Blood GPU browser window
   dump               Headless JSON layout dump against corpus/article.html
   js                 Evaluate smoke expression in Vixen's Blood JS VM
   conformance        Run built-in 6-suite conformance scoreboard
+  smoke              Run the CLI verification checks on the already-built .tmp binaries
   verify             Full verification gate: check, lint, test, build, conformance, screenshot, multi-process
   appimage           Build Linux AppImage (scripts/build-appimage.sh)
   install-appimage   Build and install Vixen.AppImage locally
@@ -84,6 +93,31 @@ build_one_binary() {
   local entry="$1" out="$2"
   shift 2
   blood build "${RELEASE_BUILD_FLAGS[@]}" "$@" "$entry" -o "$out"
+}
+
+build_main_binary() {
+  mkdir -p .tmp
+  configure_release_build_flags
+  build_one_binary vixen.main .tmp/vixen
+}
+
+cmd_build_dev() {
+  local targets=("$@")
+  if [[ $# -eq 0 ]]; then
+    targets=(vixen-net vixen-tab vixen)
+  fi
+  local target
+  for target in "${targets[@]}"; do
+    case "$target" in
+      vixen|vixen-net|vixen-tab) ;;
+      *) echo "error: unknown dev build target '$target'" >&2; return 2 ;;
+    esac
+  done
+  mkdir -p .tmp
+  for target in "${targets[@]}"; do
+    blood build --dev "${target//-/_}.main" -o ".tmp/$target"
+    ls -lh ".tmp/$target"
+  done
 }
 
 train_pgo_profile() {
@@ -184,6 +218,48 @@ cmd_build() {
   ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
 }
 
+cmd_cli_smoke() {
+  local bin
+  for bin in .tmp/vixen .tmp/vixen-net .tmp/vixen-tab; do
+    if [[ ! -x "$bin" ]]; then
+      echo "error: missing executable $bin (run build or build-dev)" >&2
+      return 1
+    fi
+  done
+  if [[ "$(uname -s)" == "Linux" ]]; then ldd .tmp/vixen; else otool -L .tmp/vixen; fi
+  .tmp/vixen --version
+  .tmp/vixen --conformance
+  .tmp/vixen --conformance json | jq -e '.pass_percent == 100 and .total_passed == .total_tests' >/dev/null
+  .tmp/vixen --paint corpus/article.html >/dev/null
+  local png
+  png="$(mktemp "${TMPDIR:-/tmp}/vixen-verify.XXXXXX")"
+  (
+    trap 'rm -f "$png"' EXIT
+    .tmp/vixen --screenshot "$png" vixen://welcome >/dev/null
+    test -s "$png"
+  )
+  .tmp/vixen --webidl | grep -F '12 interfaces' >/dev/null
+  .tmp/vixen --dump json corpus/article.html >/dev/null
+  .tmp/vixen --dump text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
+  test "$(.tmp/vixen --js 'const a = [1,2,3,4]; a.map(x => x * x).reduce((s, v) => s + v, 0)')" = '30'
+  .tmp/vixen --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
+  .tmp/vixen --isolated text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
+  .tmp/vixen --isolated paint vixen://canvas-demo | grep -F '"canvas_draw"' >/dev/null
+  .tmp/vixen --extract markdown corpus/article.html | grep -F '# Content-Addressed Browser Architecture' >/dev/null
+  .tmp/vixen --extract a11y vixen://welcome | jq -e '.nodes | length > 0' >/dev/null
+  .tmp/vixen --extract json corpus/article.html | jq -e '.title != null' >/dev/null
+  .tmp/vixen --extract audit vixen://welcome | jq -e '.issues != null' >/dev/null
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"vixen-verify","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    | .tmp/vixen --mcp \
+    | jq -es 'length == 2 and
+        .[0].id == 1 and .[0].result.protocolVersion == "2025-11-25" and
+        .[1].id == 2 and any(.[1].result.tools[]; .name == "browser_extract_markdown")' >/dev/null
+  echo "ok: CLI smoke checks"
+}
+
 cmd_test_install() {
   local tag="${VIXEN_TEST_TAG:-v0.0.0-dev}"
   local out_dir="${VIXEN_RELEASE_DIR:-.tmp/release}"
@@ -267,7 +343,14 @@ case "$cmd" in
     run_shellcheck
     ;;
   test)
-    blood test
+    exec blood test "$@"
+    ;;
+  test-focused)
+    if [[ $# -eq 0 || "$1" == -* ]]; then
+      echo "usage: ./scripts/dev.sh test-focused TARGET [blood test options]" >&2
+      exit 2
+    fi
+    BLOOD_TEST_VM=1 exec blood test "$@"
     ;;
   test-vm)
     ensure_vixen_dev
@@ -277,11 +360,7 @@ case "$cmd" in
     cmd_build "$@"
     ;;
   build-dev)
-    mkdir -p .tmp
-    blood build --dev vixen_net.main -o .tmp/vixen-net
-    blood build --dev vixen_tab.main -o .tmp/vixen-tab
-    blood build --dev vixen.main -o .tmp/vixen
-    ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
+    cmd_build_dev "$@"
     ;;
   build-release-lto)
     cmd_build "$@"
@@ -290,16 +369,19 @@ case "$cmd" in
     blood run vixen.main "$@"
     ;;
   dump)
-    cmd_build
+    build_main_binary
     .tmp/vixen --dump json corpus/article.html
     ;;
   js)
-    cmd_build
+    build_main_binary
     .tmp/vixen --js 'function f(n) { return n * 2; } f(21)'
     ;;
   conformance)
-    cmd_build
+    build_main_binary
     .tmp/vixen --conformance
+    ;;
+  smoke)
+    cmd_cli_smoke
     ;;
   verify)
     blood --version
@@ -307,36 +389,7 @@ case "$cmd" in
     .tmp/vixen-dev verify
     run_shellcheck
     cmd_build
-    if [[ "$(uname -s)" == "Linux" ]]; then ldd .tmp/vixen; else otool -L .tmp/vixen; fi
-    .tmp/vixen --version
-    .tmp/vixen --conformance
-    .tmp/vixen --conformance json | jq -e '.pass_percent == 100 and .total_passed == .total_tests' >/dev/null
-    .tmp/vixen --paint corpus/article.html >/dev/null
-    shot="$(mktemp "${TMPDIR:-/tmp}/vixen-verify.XXXXXX")"
-    png="${shot}.png"
-    rm -f "$shot"
-    .tmp/vixen --screenshot "$png" vixen://welcome >/dev/null
-    test -s "$png"
-    rm -f "$png"
-    .tmp/vixen --webidl | grep -F '12 interfaces' >/dev/null
-    .tmp/vixen --dump json corpus/article.html >/dev/null
-    .tmp/vixen --dump text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
-    test "$(.tmp/vixen --js 'const a = [1,2,3,4]; a.map(x => x * x).reduce((s, v) => s + v, 0)')" = '30'
-    .tmp/vixen --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
-    .tmp/vixen --isolated text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
-    .tmp/vixen --isolated paint vixen://canvas-demo | grep -F '"canvas_draw"' >/dev/null
-    .tmp/vixen --extract markdown corpus/article.html | grep -F '# Content-Addressed Browser Architecture' >/dev/null
-    .tmp/vixen --extract a11y vixen://welcome | jq -e '.nodes | length > 0' >/dev/null
-    .tmp/vixen --extract json corpus/article.html | jq -e '.title != null' >/dev/null
-    .tmp/vixen --extract audit vixen://welcome | jq -e '.issues != null' >/dev/null
-    printf '%s\n' \
-      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"vixen-verify","version":"0"}}}' \
-      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-      '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-      | .tmp/vixen --mcp \
-      | jq -es 'length == 2 and
-          .[0].id == 1 and .[0].result.protocolVersion == "2025-11-25" and
-          .[1].id == 2 and any(.[1].result.tools[]; .name == "browser_extract_markdown")' >/dev/null
+    cmd_cli_smoke
     ;;
   appimage)
     bash scripts/build-appimage.sh "$@"
