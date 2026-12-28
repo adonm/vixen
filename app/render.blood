@@ -68,6 +68,7 @@ pub struct AppModel {
     pub image_info: Map<str, str> = Map.new()
     pub svg_info: Map<u64, str> = Map.new()
     pub gpu_images: Map<str, UploadedImage> = Map.new()
+    pub texture_hashes: Map<str, u64> = Map.new()
     pub pending_textures: Vec<PendingTexture> = []
     pub pending_fonts: Vec<PendingFontFace> = []
     pub release_gpu_images: Vec<ui.ImageId> = []
@@ -80,14 +81,27 @@ pub struct AppModel {
     pub pending_window_action: WindowAction = .None
 }
 
-/// Rasterize all inline `<svg>` blocks in `doc`, caching pixel summaries in `svg_info`
-/// and queuing straight RGBA8 `PendingTexture` buffers for GPU upload via `ui.Window.upload_image`.
-pub fn rasterize_tab_svgs(
+@overflow(wrap)
+priv fn fnv1a_str(seed: u64, s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let h = seed
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Incrementally rasterize inline `<svg>` blocks in `doc`, reusing already-uploaded GPU textures
+/// whose `(width, height, markup)` FNV-1a hash matches `texture_hashes`.
+pub fn rasterize_tab_svgs_cached(
     doc: layout.DisplayDoc,
     mut svg_info: Map<u64, str>,
+    gpu_images: Map<str, UploadedImage>,
+    mut texture_hashes: Map<str, u64>,
     mut pending_textures: Vec<PendingTexture>,
+    mut live_keys: Map<str, bool>,
 ) {
-    svg_info.clear()
+    let prev_info = std.mem.replace(mut svg_info, Map.new())
     if doc.svg_count == 0 { return }
     for i in 0..doc.blocks.len() {
         let node = doc.blocks[i]
@@ -96,6 +110,14 @@ pub fn rasterize_tab_svgs(
             let rh = node.style.height ?? node.rect.height
             let w_u64 = if rw >= 1.0 { std.num.clamp(rw.to_u64(), 1, 512) } else { 120 }
             let h_u64 = if rh >= 1.0 { std.num.clamp(rh.to_u64(), 1, 512) } else { 60 }
+            let key = "svg:$i"
+            let h = fnv1a_str(fnv1a_str(14695981039346656037u64, "${w_u64}x${h_u64}"), svg)
+            if texture_hashes.lookup(key) == .Some(h) && gpu_images.lookup(key).is_some() {
+                live_keys.insert(key, true)
+                let summary = prev_info.lookup(i) ?? "${w_u64}x${h_u64} • cached"
+                svg_info.insert(i, move summary)
+                continue
+            }
             let summary = match paint.rasterize_svg(svg, w_u64.to_u32(), h_u64.to_u32()) {
                 .Some(buf) => {
                     let opaque: u64 = 0
@@ -107,11 +129,13 @@ pub fn rasterize_tab_svgs(
                     }
                     let info = "${buf.width}x${buf.height} • $opaque px"
                     pending_textures.push(PendingTexture {
-                        key: "svg:$i"
+                        key: key.clone()
                         width: buf.width
                         height: buf.height
                         rgba: move buf.rgba
                     })
+                    texture_hashes.insert(key.clone(), h)
+                    live_keys.insert(key, true)
                     info
                 }
                 .None => "${w_u64}x${h_u64} • vector"
@@ -119,6 +143,19 @@ pub fn rasterize_tab_svgs(
             svg_info.insert(i, move summary)
         }
     }
+}
+
+/// Rasterize all inline `<svg>` blocks in `doc`, caching pixel summaries in `svg_info`
+/// and queuing straight RGBA8 `PendingTexture` buffers for GPU upload via `ui.Window.upload_image`.
+pub fn rasterize_tab_svgs(
+    doc: layout.DisplayDoc,
+    mut svg_info: Map<u64, str>,
+    mut pending_textures: Vec<PendingTexture>,
+) {
+    let empty_gpu: Map<str, UploadedImage> = Map.new()
+    let hashes: Map<str, u64> = Map.new()
+    let live: Map<str, bool> = Map.new()
+    rasterize_tab_svgs_cached(doc, mut svg_info, empty_gpu, mut hashes, mut pending_textures, mut live)
 }
 
 priv fn clamp_texture_size(raw_w: f32, raw_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
@@ -950,12 +987,14 @@ pub fn rasterize_rich_paint_op_bgra(
     }
 }
 
-/// Pre-rasterize all rich CSS `paint.Op` entries (`LinearGradientRect`, `RadialGradientRect`,
-/// `BoxShadow`, `StyledBorderRect`, `OutlineRect`) in `dl` into straight RGBA8 `PendingTexture`
-/// buffers via `wayland_shm@v0.3.0` + `bgra_to_rgba` for GPU / Wayland-SHM upload.
-pub fn rasterize_display_list_rich_ops(
+/// Incrementally pre-rasterize rich CSS `paint.Op` entries, skipping any op whose `(transform, op)`
+/// content hash matches an already-uploaded GPU texture in `gpu_images`.
+pub fn rasterize_display_list_rich_ops_cached(
     dl: paint.DisplayList,
+    gpu_images: Map<str, UploadedImage>,
+    mut texture_hashes: Map<str, u64>,
     mut pending_textures: Vec<PendingTexture>,
+    mut live_keys: Map<str, bool>,
 ) {
     let tf_stack: Vec<RenderTransform> = [RenderTransform {}]
     for op_idx in 0..dl.ops.len() {
@@ -977,6 +1016,15 @@ pub fn rasterize_display_list_rich_ops(
             | .OutlineRect { .. } => {
                 let cur = tf_stack[tf_stack.len() - 1]
                 if rich_op_surface_bounds(op, cur) is .Some(bounds) {
+                    let key = "rich:$op_idx"
+                    let h = fnv1a_str(
+                        fnv1a_str(14695981039346656037u64, "${cur.tx},${cur.ty},${cur.sx},${cur.sy}"),
+                        std.text.show(op),
+                    )
+                    if texture_hashes.lookup(key) == .Some(h) && gpu_images.lookup(key).is_some() {
+                        live_keys.insert(key, true)
+                        continue
+                    }
                     let (clamped_w, clamped_h) = clamp_texture_size(bounds.width, bounds.height, 1024.0, 1024.0)
                     let tex_w = std.num.clamp(std.f32.ceil(clamped_w).to_u64(), 1, 1024).to_u32()
                     let tex_h = std.num.clamp(std.f32.ceil(clamped_h).to_u64(), 1, 1024).to_u32()
@@ -1002,17 +1050,32 @@ pub fn rasterize_display_list_rich_ops(
                     ) {
                         let rgba = wayland_shm.bgra_to_rgba(bgra.view_of())
                         pending_textures.push(PendingTexture {
-                            key: "rich:$op_idx"
+                            key: key.clone()
                             width: tex_w
                             height: tex_h
                             rgba: move rgba
                         })
+                        texture_hashes.insert(key.clone(), h)
+                        live_keys.insert(key, true)
                     }
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Pre-rasterize all rich CSS `paint.Op` entries (`LinearGradientRect`, `RadialGradientRect`,
+/// `BoxShadow`, `StyledBorderRect`, `OutlineRect`) in `dl` into straight RGBA8 `PendingTexture`
+/// buffers via `wayland_shm` + `bgra_to_rgba` for GPU / Wayland-SHM upload.
+pub fn rasterize_display_list_rich_ops(
+    dl: paint.DisplayList,
+    mut pending_textures: Vec<PendingTexture>,
+) {
+    let empty_gpu: Map<str, UploadedImage> = Map.new()
+    let hashes: Map<str, u64> = Map.new()
+    let live: Map<str, bool> = Map.new()
+    rasterize_display_list_rich_ops_cached(dl, empty_gpu, mut hashes, mut pending_textures, mut live)
 }
 
 priv fn draw_rich_uploaded_or_fallback(

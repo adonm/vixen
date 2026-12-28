@@ -11,6 +11,7 @@ pub fn AppModel.queue_release_gpu_images(mut s: AppModel) {
         }
     }
     s.gpu_images.clear()
+    s.texture_hashes.clear()
 }
 
 /// Release stale GPU textures and upload any decoded `PendingTexture` buffers to `sh` via `Window.upload_image`.
@@ -164,8 +165,24 @@ pub fn AppModel.new(
     fetch_and_decode_images(browser.tabs[browser.active_tab].doc.image_urls(), mut image_info, mut pending_textures)
     fetch_and_parse_webfonts(browser.tabs[browser.active_tab].font_face_urls(), mut pending_fonts)
     let svg_info: Map<u64, str> = Map.new()
-    rasterize_tab_svgs(browser.tabs[browser.active_tab].doc, mut svg_info, mut pending_textures)
-    rasterize_display_list_rich_ops(browser.tabs[browser.active_tab].display_list, mut pending_textures)
+    let texture_hashes: Map<str, u64> = Map.new()
+    let live_keys: Map<str, bool> = Map.new()
+    let empty_gpu: Map<str, UploadedImage> = Map.new()
+    rasterize_tab_svgs_cached(
+        browser.tabs[browser.active_tab].doc,
+        mut svg_info,
+        empty_gpu,
+        mut texture_hashes,
+        mut pending_textures,
+        mut live_keys,
+    )
+    rasterize_display_list_rich_ops_cached(
+        browser.tabs[browser.active_tab].display_list,
+        empty_gpu,
+        mut texture_hashes,
+        mut pending_textures,
+        mut live_keys,
+    )
     let omnibox_text = browser.tabs[browser.active_tab].url.to_string()
     AppModel {
         browser
@@ -173,9 +190,45 @@ pub fn AppModel.new(
         status_notice: move notice
         image_info
         svg_info
+        texture_hashes
         pending_textures
         pending_fonts
         form_inputs: Map.new()
+    }
+}
+
+priv fn sync_cached_local_textures(mut s: AppModel) {
+    let tab = s.browser.tabs[s.browser.active_tab]
+    let live_keys: Map<str, bool> = Map.new()
+    rasterize_tab_svgs_cached(
+        tab.doc,
+        mut s.svg_info,
+        s.gpu_images,
+        mut s.texture_hashes,
+        mut s.pending_textures,
+        mut live_keys,
+    )
+    rasterize_display_list_rich_ops_cached(
+        tab.display_list,
+        s.gpu_images,
+        mut s.texture_hashes,
+        mut s.pending_textures,
+        mut live_keys,
+    )
+    let stale: Vec<str> = []
+    let keys = s.gpu_images.keys_view()
+    for k in keys {
+        if (k.starts_with("svg:") || k.starts_with("rich:")) && live_keys.lookup(k).is_none() {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        if s.gpu_images.remove(k) is .Some(up) {
+            if !up.id.is_none() {
+                s.release_gpu_images.push(up.id)
+            }
+        }
+        let _ = s.texture_hashes.remove(k)
     }
 }
 
@@ -186,24 +239,21 @@ priv fn sync_active_tab_ui(mut s: AppModel, reset_forms: bool) needs { web_cap.A
     let tab = s.browser.tabs[s.browser.active_tab]
     fetch_and_decode_images(tab.doc.image_urls(), mut s.image_info, mut s.pending_textures)
     fetch_and_parse_webfonts(tab.font_face_urls(), mut s.pending_fonts)
-    rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
-    rasterize_display_list_rich_ops(tab.display_list, mut s.pending_textures)
+    sync_cached_local_textures(mut s)
     if reset_forms {
         s.form_inputs.clear()
     }
     s.omnibox_text = tab.url.to_string()
 }
 
-priv fn sync_active_tab_local(mut s: AppModel, reset_forms: bool) {
-    s.queue_release_gpu_images()
-    s.pending_textures.clear()
-    let tab = s.browser.tabs[s.browser.active_tab]
-    rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
-    rasterize_display_list_rich_ops(tab.display_list, mut s.pending_textures)
+pub fn sync_active_tab_local(mut s: AppModel, reset_forms: bool) {
     if reset_forms {
+        s.queue_release_gpu_images()
+        s.pending_textures.clear()
         s.form_inputs.clear()
     }
-    s.omnibox_text = tab.url.to_string()
+    sync_cached_local_textures(mut s)
+    s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
 }
 
 /// Evaluate `s.repl_input` inside the active tab's live JS VM & DOM, incrementally restyling
@@ -426,7 +476,7 @@ priv fn handle_chrome_msg(
             if sync_assets {
                 return .Some(.DomClick(dom_id))
             }
-            if s.browser.dispatch_dom_event(dom_id, "click", "", "") {
+            if s.browser.dispatch_dom_event_incremental(dom_id, "click", "", "") {
                 sync_active_tab_local(mut s, false)
             }
             .None
@@ -436,7 +486,7 @@ priv fn handle_chrome_msg(
                 return .Some(.DomInput { dom_id, key: move key, value: move value })
             }
             s.form_inputs.insert(move key, value.clone())
-            if dom_id > 0u32 && s.browser.dispatch_dom_event(dom_id, "input", "", value) {
+            if dom_id > 0u32 && s.browser.dispatch_dom_event_incremental(dom_id, "input", "", value) {
                 sync_active_tab_local(mut s, false)
             }
             .None
@@ -523,7 +573,7 @@ pub fn dispatch_async_post(
 pub fn apply_async_nav_result(
     mut s: AppModel,
     move res: NavResult,
-) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let ok = match res.outcome {
         .Loaded(_) => true
         .Failed { .. } => false
@@ -541,7 +591,7 @@ pub fn apply_async_nav_result(
             ) is .Some(fresh_html) {
                 page.html = move fresh_html
             }
-            if !s.browser.commit_fetched_page_for_tab_live(res.tab_id, move page, res.push_history) {
+            if !s.browser.commit_fetched_page_for_tab_live_parallel(res.tab_id, move page, res.push_history) {
                 return false
             }
             ""
@@ -571,10 +621,8 @@ pub fn apply_async_nav_result(
         for pf in move res.decoded_fonts {
             s.pending_fonts.push(move pf)
         }
-        let tab = s.browser.tabs[s.browser.active_tab]
-        rasterize_tab_svgs(tab.doc, mut s.svg_info, mut s.pending_textures)
-    rasterize_display_list_rich_ops(tab.display_list, mut s.pending_textures)
-        s.omnibox_text = tab.url.to_string()
+        sync_cached_local_textures(mut s)
+        s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
         s.status_notice = move err_msg
     } else {
         for pf in move res.decoded_fonts {
@@ -588,7 +636,7 @@ pub fn apply_async_nav_result(
 pub fn poll_async_nav_results(
     mut s: AppModel,
     res_ch: std.sync.Channel<NavResult>,
-) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let changed = false
     loop {
         match res_ch.try_recv() {
@@ -796,14 +844,14 @@ pub fn handle_msg(
             navigate_model(mut s, cur, false)
         }
         .DomClick(dom_id) => {
-            if s.browser.dispatch_dom_event_live(dom_id, "click", "", "") {
-                sync_active_tab_ui(mut s, false)
+            if s.browser.dispatch_dom_event_incremental_live(dom_id, "click", "", "") {
+                sync_active_tab_local(mut s, false)
             }
         }
         .DomInput { dom_id, key, value } => {
             s.form_inputs.insert(move key, value.clone())
-            if dom_id > 0u32 && s.browser.dispatch_dom_event_live(dom_id, "input", "", value) {
-                sync_active_tab_ui(mut s, false)
+            if dom_id > 0u32 && s.browser.dispatch_dom_event_incremental_live(dom_id, "input", "", value) {
+                sync_active_tab_local(mut s, false)
             }
         }
         _ => {}
@@ -2533,6 +2581,7 @@ pub fn open_fast_headless_window(
         width: w
         height: h
         ui_scale: 1.0
+        buffer_scale: 1
         fb: []
         damage: wayland_shm.FrameDamageTracker.new()
         fonts: move fonts
@@ -2859,6 +2908,10 @@ priv fn run_gpu_window(
         return 2u8
     }
     let _ = sh.set_min_size(640.0, 420.0)
+    let init_scale = std.num.clamp(sh.output_scale().to_i32(), 1, 8)
+    if init_scale != sh.buffer_scale() {
+        let _ = sh.apply_buffer_scale(init_scale)
+    }
     model.show_csd = !sh.has_ssd()
     model.is_maximized = sh.is_maximized()
     let init_ps = sh.pixel_size()
@@ -2936,11 +2989,16 @@ priv fn run_gpu_window(
                 }
                 scene.invalidate()
             }
+            let now_scale = std.num.clamp(sh.output_scale().to_i32(), 1, 8)
+            if now_scale != sh.buffer_scale() {
+                let _ = sh.apply_buffer_scale(now_scale)
+                scene.invalidate()
+            }
             if model.browser.active_tab_has_pending_work() {
                 let now_ms = std.sys.Clock.now() / 1_000_000
                 if now_ms >= last_js_tick_ms + 16 {
                     last_js_tick_ms = now_ms
-                    if model.browser.tick_active_tab_live(now_ms) {
+                    if model.browser.tick_incremental_live(now_ms) {
                         sync_active_tab_local(mut model, false)
                         scene.invalidate()
                     }
@@ -2965,10 +3023,10 @@ priv fn run_gpu_window(
             let active = scene.wants_frame()
                 || model.nav_tracker.has_in_flight()
                 || model.browser.active_tab_has_pending_work()
-            if !(kind is ui.engine.FrameKind.Idle)
+            let should_present = !(kind is ui.engine.FrameKind.Idle)
                 || sh.has_pending_submit()
                 || (last_presented_active && !active)
-            {
+            if should_present && (!active || sh.frame_ready()) {
                 let _ = sh.present(scene)
                 last_presented_active = active
             }
@@ -3174,7 +3232,7 @@ priv fn run_native_ui_window(
                 let now_ms = std.sys.Clock.now() / 1_000_000
                 if now_ms >= last_js_tick_ms + 16 {
                     last_js_tick_ms = now_ms
-                    if model.browser.tick_active_tab_live(now_ms) {
+                    if model.browser.tick_incremental_live(now_ms) {
                         sync_active_tab_local(mut model, false)
                         scene.invalidate()
                     }
