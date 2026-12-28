@@ -1,6 +1,6 @@
 # Vixen Roadmap
 
-Versioning follows `0.x` pre-1.0 for active web-conformance, architecture, and performance sprints. **`1.0.0`** is reserved for daily-driver browsing (interactive modern SPAs, audited TLS/HTTP2, hardware-accelerated compositing, and browser UX).
+Versioning follows `0.x` for active web-conformance, architecture, and performance sprints. **`1.0.0`** is reserved for Firefox parity in daily-driver browsing, including modern web applications, audited TLS/HTTP2, hardware-accelerated compositing, and browser UX.
 
 ---
 

@@ -9,7 +9,7 @@
   Unified zero-<code>unsafe</code> Blood web engine + thin 3-binary multi-process shell (<code>300.8k</code> LOC in-repo; external <code>js</code>/<code>js-blood-aot</code>/<code>wasm</code> pinned from <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.14.0</code></a> pending standalone extraction) · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
-> **Pre-alpha (`v0.14.0` on Blood `0.0.25` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for daily-driver capabilities). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
+> **Pre-alpha (`v0.14.0` on Blood `0.0.25` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for Firefox parity in daily-driver browsing). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
 
 ---
 
@@ -107,7 +107,7 @@ Common CLI modes once built (`.tmp/vixen`, `.tmp/vixen-net`, `.tmp/vixen-tab`):
 .tmp/vixen --isolated text corpus/script.html  # render inside caps:[.Stdio] vixen-tab
 .tmp/vixen --processes                      # multi-process isolation + sandbox/SHM diagnostics
 .tmp/vixen --extract markdown corpus/article.html # AI-ready Markdown / a11y / json / audit
-.tmp/vixen --mcp                            # stdio JSON-RPC 2.0 MCP browser automation server
+.tmp/vixen --mcp                            # stdio MCP 2025-11-25 browser automation server
 .tmp/vixen --dump text corpus/article.html  # headless deterministic layout dump
 .tmp/vixen --paint vixen://canvas-demo      # flat GPU DisplayList JSON
 .tmp/vixen --conformance                    # 433-case 6-suite scoreboard
