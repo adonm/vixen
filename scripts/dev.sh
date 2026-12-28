@@ -59,7 +59,7 @@ ensure_vixen_dev() {
   local stale=0
   if [[ ! -x .tmp/vixen-dev ]]; then
     stale=1
-  elif find tools/dev -type f -newer .tmp/vixen-dev -print -quit | grep -q .; then
+  elif [[ -n "$(find tools/dev -type f -newer .tmp/vixen-dev -print -quit)" ]]; then
     stale=1
   fi
   if [[ "$stale" -eq 1 ]]; then
