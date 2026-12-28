@@ -155,8 +155,8 @@ echo "==> Running release binary smoke checks..."
 "$ROOT_DIR/.tmp/vixen" --version
 "$ROOT_DIR/.tmp/vixen" --conformance json | jq -e '.pass_percent == 100 and .total_passed == .total_tests' >/dev/null
 "$ROOT_DIR/.tmp/vixen" --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
-grep -q 'sum(1..10) = 55' < <("$ROOT_DIR/.tmp/vixen" --isolated text "$ROOT_DIR/corpus/script.html")
-grep -q '"canvas_draw"' < <("$ROOT_DIR/.tmp/vixen" --isolated paint vixen://canvas-demo)
+"$ROOT_DIR/.tmp/vixen" --isolated text "$ROOT_DIR/corpus/script.html" | grep -F 'sum(1..10) = 55' >/dev/null
+"$ROOT_DIR/.tmp/vixen" --isolated paint vixen://canvas-demo | grep -F '"canvas_draw"' >/dev/null
 
 SHOT_TMP="$(mktemp "${TMPDIR:-/tmp}/vixen-shot.XXXXXX")"
 SHOT_PNG="${SHOT_TMP}.png"
