@@ -227,7 +227,7 @@ cmd_test_install() {
   "$test_home/.local/bin/vixen" --version
   "$test_home/.local/bin/vixen" --conformance json | jq -e '.pass_percent == 100 and .total_passed == .total_tests' >/dev/null
   "$test_home/.local/bin/vixen" --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
-  grep -q 'sum(1..10) = 55' < <("$test_home/.local/bin/vixen" --isolated text corpus/script.html)
+  "$test_home/.local/bin/vixen" --isolated text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
 
   HOME="$test_home" XDG_DATA_HOME="$test_home/.local/share" sh scripts/install.sh uninstall
   test ! -e "$test_home/.local/bin/vixen"
@@ -318,23 +318,25 @@ case "$cmd" in
     .tmp/vixen --screenshot "$png" vixen://welcome >/dev/null
     test -s "$png"
     rm -f "$png"
-    grep -q '12 interfaces' < <(.tmp/vixen --webidl)
+    .tmp/vixen --webidl | grep -F '12 interfaces' >/dev/null
     .tmp/vixen --dump json corpus/article.html >/dev/null
-    grep -q 'sum(1..10) = 55' < <(.tmp/vixen --dump text corpus/script.html)
+    .tmp/vixen --dump text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
     test "$(.tmp/vixen --js 'const a = [1,2,3,4]; a.map(x => x * x).reduce((s, v) => s + v, 0)')" = '30'
     .tmp/vixen --processes json | jq -e '([.records[] | select(.role == "vixen-tab") | .pid] | unique | length) >= 2 and ([.records[] | select(.role == "vixen-net")] | length) == 1' >/dev/null
-    grep -q 'sum(1..10) = 55' < <(.tmp/vixen --isolated text corpus/script.html)
-    grep -q '"canvas_draw"' < <(.tmp/vixen --isolated paint vixen://canvas-demo)
-    grep -q '# Content-Addressed Browser Architecture' < <(.tmp/vixen --extract markdown corpus/article.html)
+    .tmp/vixen --isolated text corpus/script.html | grep -F 'sum(1..10) = 55' >/dev/null
+    .tmp/vixen --isolated paint vixen://canvas-demo | grep -F '"canvas_draw"' >/dev/null
+    .tmp/vixen --extract markdown corpus/article.html | grep -F '# Content-Addressed Browser Architecture' >/dev/null
     .tmp/vixen --extract a11y vixen://welcome | jq -e '.nodes | length > 0' >/dev/null
     .tmp/vixen --extract json corpus/article.html | jq -e '.title != null' >/dev/null
     .tmp/vixen --extract audit vixen://welcome | jq -e '.issues != null' >/dev/null
-    grep -q 'browser_extract_markdown' < <(
-      printf '%s\n%s\n' \
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-        | .tmp/vixen --mcp
-    )
+    printf '%s\n' \
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"vixen-verify","version":"0"}}}' \
+      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+      '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+      | .tmp/vixen --mcp \
+      | jq -es 'length == 2 and
+          .[0].id == 1 and .[0].result.protocolVersion == "2025-11-25" and
+          .[1].id == 2 and any(.[1].result.tools[]; .name == "browser_extract_markdown")' >/dev/null
     ;;
   appimage)
     bash scripts/build-appimage.sh "$@"
