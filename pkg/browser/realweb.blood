@@ -1,0 +1,569 @@
+namespace browser
+
+/// Parsed `<meta http-equiv="refresh" content="...">` directive.
+@derive(Eq, Show)
+pub struct MetaRefresh {
+    pub delay_secs: u64
+    pub target_url: Option<web_cap.Url> = .None
+}
+
+/// Filtered `<link rel="stylesheet">` entry preserving its optional `media` query.
+@derive(Eq, Show)
+pub struct StylesheetLink {
+    pub href: str
+    pub media: str = ""
+}
+
+/// Parsed top-level CSS `@import` rule.
+@derive(Eq, Show)
+pub struct CssImportRule {
+    pub url: str
+    pub media: str = ""
+}
+
+/// Result of extracting top-level `@import` rules from a CSS stylesheet.
+@derive(Eq, Show)
+pub struct ParsedCssImports {
+    pub imports: Vec<CssImportRule> = []
+    pub stripped_css: str = ""
+}
+
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8
+}
+
+priv fn has_ws_token_ci(raw: str, wanted: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws_byte(raw.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws_byte(raw.byte(i)) { i += 1 }
+        if i > start {
+            let tok_v: view str = raw[start..i]
+            if web_cap.eq_ignore_ascii_case(tok_v.to_owned(), wanted) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the effective document base URL by honoring the first `<base href="...">` element
+/// in tree order (falling back to `doc_url` if missing or invalid).
+pub fn effective_base_url(doc_url: web_cap.Url, dom: web_html.Arena) -> web_cap.Url {
+    web_runtime.effective_base_url(doc_url, dom)
+}
+
+/// Parse the first `<meta http-equiv="refresh" content="...">` directive in `dom`,
+/// resolving any target URL against `base_url`.
+pub fn parse_meta_refresh(dom: web_html.Arena, base_url: web_cap.Url) -> Option<MetaRefresh> {
+    let order = web_runtime.dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if web_cap.eq_ignore_ascii_case(el.tag, "meta") {
+                let equiv = (el.attr("http-equiv") ?? "").trim()
+                if !web_cap.eq_ignore_ascii_case(equiv, "refresh") { continue }
+                let raw = (el.attr("content") ?? "").trim()
+                if raw.is_empty() { continue }
+                if parse_meta_refresh_content(raw, base_url) is .Some(parsed) {
+                    return .Some(move parsed)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parse a `<meta http-equiv="refresh">` `content` attribute value per WHATWG HTML §4.2.5.3.
+pub fn parse_meta_refresh_content(raw: str, base_url: web_cap.Url) -> Option<MetaRefresh> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 { return .None }
+
+    let i: u64 = 0
+    let num_start = i
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        i += 1
+    }
+    if i == num_start { return .None }
+    let num_v: view str = s[num_start..i]
+    let delay_secs = (try std.num.parse_u64(num_v.to_owned())).ok() ?? 0
+
+    // Optional fractional seconds (e.g. "0.5; url=...") are allowed and truncated to integer seconds.
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && ((s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) == '.') {
+            i += 1
+        }
+    }
+
+    while i < n && is_ascii_ws_byte(s.byte(i)) { i += 1 }
+    if i >= n {
+        return .Some(MetaRefresh { delay_secs, target_url: .None })
+    }
+    // Must be followed by `;`, `,`, or whitespace-separated URL.
+    if s.byte(i) == ';' || s.byte(i) == ',' {
+        i += 1
+    }
+    while i < n && is_ascii_ws_byte(s.byte(i)) { i += 1 }
+    if i >= n {
+        return .Some(MetaRefresh { delay_secs, target_url: .None })
+    }
+
+    // Optional `url=` prefix (case-insensitive, optional spaces before `=`).
+    if i + 3 <= n {
+        let u_v: view str = s[i..(i + 3)]
+        if web_cap.eq_ignore_ascii_case(u_v.to_owned(), "url") {
+            let j = i + 3
+            while j < n && is_ascii_ws_byte(s.byte(j)) { j += 1 }
+            if j < n && s.byte(j) == '=' {
+                i = j + 1
+                while i < n && is_ascii_ws_byte(s.byte(i)) { i += 1 }
+            }
+        }
+    }
+    if i >= n {
+        return .Some(MetaRefresh { delay_secs, target_url: .None })
+    }
+
+    let url_str = ""
+    let first = s.byte(i)
+    if first == '"' || first == '\'' {
+        i += 1
+        let start = i
+        while i < n && s.byte(i) != first { i += 1 }
+        let uv: view str = s[start..i]
+        url_str = uv.to_owned().trim()
+    } else {
+        let uv: view str = s[i..n]
+        url_str = uv.to_owned().trim()
+    }
+    if url_str.is_empty() {
+        return .Some(MetaRefresh { delay_secs, target_url: .None })
+    }
+    let resolved = (try base_url.resolve(url_str)).ok()
+    .Some(MetaRefresh { delay_secs, target_url: move resolved })
+}
+
+// =========================================================================
+// Script Execution Order (Immediate -> Async -> Defer/Module) + currentScript
+// =========================================================================
+
+/// Collect executable `<script>` elements ordered by HTML execution phase (delegates to
+/// the pure `web_runtime.plan_document_scripts` single source of truth shared with vixen-tab).
+pub fn plan_document_scripts(dom: web_html.Arena) -> Vec<web_runtime.PlannedScript> {
+    web_runtime.plan_document_scripts(dom)
+}
+
+priv fn lookup_external_script(
+    external_scripts: Map<str, str>,
+    raw_src: str,
+    base_url: web_cap.Url,
+) -> Option<str> {
+    if external_scripts.lookup(raw_src) is .Some(code) {
+        return .Some(move code)
+    }
+    if (try base_url.resolve(raw_src)).ok() is .Some(resolved) {
+        if external_scripts.lookup(resolved.to_string()) is .Some(code) {
+            return .Some(move code)
+        }
+        if external_scripts.lookup(resolved.without_fragment()) is .Some(code) {
+            return .Some(move code)
+        }
+    }
+    .None
+}
+
+/// Execute planned scripts in spec order with `document.currentScript` tracking and `type="module"` support.
+pub fn execute_planned_scripts(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    plan: Vec<web_runtime.PlannedScript>,
+    base_url: web_cap.Url,
+    external_scripts: Map<str, str>,
+    mut js_errors: Vec<str>,
+) needs { web_runtime.Fetch } {
+    // Register fetched external scripts as ES module specifiers so static `import` works.
+    let ext_keys = external_scripts.keys_view()
+    for k in ext_keys {
+        if external_scripts.lookup(k) is .Some(code) {
+            vm.register_module(k, code)
+            if (try base_url.resolve(k)).ok() is .Some(resolved) {
+                let abs = resolved.to_string()
+                if abs != k {
+                    vm.register_module(abs, code)
+                }
+            }
+        }
+    }
+
+    let mod_idx: u64 = 0
+    for item in plan {
+        let code_opt: Option<str> = match item.src {
+            .Some(raw_src) => lookup_external_script(external_scripts, raw_src, base_url)
+            .None => .Some(item.inline_code.clone())
+        }
+        let .Some(code) = move code_opt else { continue }
+        if code.trim().is_empty() { continue }
+
+        if item.is_module {
+            // HTML spec: document.currentScript is always null inside module scripts.
+            vm.set_current_script(.None)
+            let spec = match item.src {
+                .Some(raw_src) => match (try base_url.resolve(raw_src)).ok() {
+                    .Some(resolved) => resolved.to_string()
+                    .None => raw_src.clone()
+                }
+                .None => {
+                    let s = "<inline-module-$mod_idx>"
+                    mod_idx += 1
+                    s
+                }
+            }
+            let _ = try {
+                let _ = vm.eval_module(spec, code, mut dom)?
+                ()
+            } catch {
+                e => {
+                    js_errors.push(e.message())
+                    ()
+                }
+            }
+        } else {
+            vm.set_current_script(.Some(item.node_id))
+            let _ = try { vm.eval_with_fetch(code, mut dom)? } catch {
+                e => {
+                    js_errors.push(e.message())
+                    js.Value.Undefined
+                }
+            }
+            vm.set_current_script(.None)
+            // After window `load` has been dispatched, flush bounded post-load animation frames & timers
+            // so async frame/observer/timer tests settle before later scripts.
+            if vm.web.load_dispatched && (vm.has_pending_post_load_frame() || vm.has_pending_work()) {
+                let ticks: u32 = 0
+                while ticks < 96 && (vm.has_pending_post_load_frame() || (ticks < 32 && vm.has_pending_work())) {
+                    let next_t: u64 = if vm.has_pending_post_load_frame() {
+                        vm.next_post_load_tick_ms()
+                    } else {
+                        let nd = vm.next_timer_delay_ms()
+                        vm.vm.now_ms + (if nd == 0 { 1 } else { nd })
+                    }
+                    let rep = vm.tick_with_fetch(mut dom, next_t)
+                    for te in rep.errors {
+                        js_errors.push(te.clone())
+                    }
+                    ticks += 1
+                    if !vm.has_pending_post_load_frame() && !vm.has_pending_raf() && rep.fired_timers == 0 { break }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Stylesheet <link media="..."> Filtering & CSS @import Extraction
+// =========================================================================
+
+/// Collect `<link rel="stylesheet">` links whose `media` query matches `media`
+/// (skipping `disabled`, `rel="alternate stylesheet"`, and non-matching `media` such as `print`).
+pub fn collect_matching_stylesheet_links(
+    dom: web_html.Arena,
+    media: css.MediaContext,
+) -> Vec<StylesheetLink> {
+    let out: Vec<StylesheetLink> = []
+    let order = web_runtime.dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if !web_cap.eq_ignore_ascii_case(el.tag, "link") { continue }
+            if el.attr("disabled").is_some() { continue }
+            let .Some(rel) = el.attr("rel") else { continue }
+            if !has_ws_token_ci(rel, "stylesheet") { continue }
+            if has_ws_token_ci(rel, "alternate") { continue }
+            let .Some(raw_href) = el.attr("href") else { continue }
+            let href = raw_href.trim()
+            if href.is_empty() { continue }
+            let media_attr = (el.attr("media") ?? "").trim()
+            if !media_attr.is_empty() && !css.eval_media_query(media_attr, media) {
+                continue
+            }
+            out.push(StylesheetLink { href, media: media_attr })
+        }
+    }
+    out
+}
+
+/// Wrap CSS rules in `@media <query> { ... }` when `media_query` is a non-trivial media condition.
+pub fn wrap_css_with_media(css_text: str, media_query: str) -> str {
+    let mq = media_query.trim()
+    if mq.is_empty()
+        || web_cap.eq_ignore_ascii_case(mq, "all")
+        || web_cap.eq_ignore_ascii_case(mq, "screen")
+    {
+        return css_text.clone()
+    }
+    "@media $mq {\n$css_text\n}"
+}
+
+priv fn skip_css_ws_and_comments(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if is_ascii_ws_byte(s.byte(i)) {
+            i += 1
+        } else if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(s.byte(i) == '*' && s.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { i = n }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn starts_with_ci_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() { return false }
+    let v: view str = s[pos..(pos + lit.len())]
+    web_cap.eq_ignore_ascii_case(v.to_owned(), lit)
+}
+
+priv fn find_css_statement_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    let quote: u8 = 0u8
+    let paren_depth: u32 = 0u32
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+            continue
+        }
+        if i + 1 < n && b == '/' && s.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(s.byte(i) == '*' && s.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        if b == '(' {
+            paren_depth += 1u32
+        } else if b == ')' && paren_depth > 0u32 {
+            paren_depth -= 1u32
+        } else if b == ';' && paren_depth == 0u32 {
+            return i
+        } else if b == '{' && paren_depth == 0u32 {
+            return n
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn strip_leading_clause_fn(rest: str, prefix: str) -> str {
+    let trimmed = rest.trim()
+    if !starts_with_ci_at(trimmed, 0, prefix) {
+        return trimmed
+    }
+    let after = prefix.len()
+    if after >= trimmed.len() { return trimmed }
+    if trimmed.byte(after) == '(' {
+        let depth: u32 = 0u32
+        let i = after
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == '(' {
+                depth += 1u32
+            } else if b == ')' {
+                if depth > 0u32 { depth -= 1u32 }
+                if depth == 0u32 {
+                    let tail_v: view str = trimmed[(i + 1)..]
+                    return tail_v.to_owned().trim()
+                }
+            }
+            i += 1
+        }
+        return ""
+    }
+    if is_ascii_ws_byte(trimmed.byte(after)) {
+        let tail_v: view str = trimmed[after..]
+        return tail_v.to_owned().trim()
+    }
+    trimmed
+}
+
+priv fn parse_single_css_import(body: str) -> Option<CssImportRule> {
+    let s = body.trim()
+    let n = s.len()
+    if n == 0 { return .None }
+
+    let url = ""
+    let rest_pos: u64 = 0
+    let first = s.byte(0)
+    if first == '"' || first == '\'' {
+        let i: u64 = 1
+        while i < n {
+            if s.byte(i) == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if s.byte(i) == first { break }
+            i += 1
+        }
+        if i >= n { return .None }
+        let uv: view str = s[1..i]
+        url = uv.to_owned().trim()
+        rest_pos = i + 1
+    } else if starts_with_ci_at(s, 0, "url(") {
+        let i: u64 = 4
+        while i < n && is_ascii_ws_byte(s.byte(i)) { i += 1 }
+        if i >= n { return .None }
+        let q = s.byte(i)
+        if q == '"' || q == '\'' {
+            i += 1
+            let start = i
+            while i < n {
+                if s.byte(i) == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if s.byte(i) == q { break }
+                i += 1
+            }
+            if i >= n { return .None }
+            let uv: view str = s[start..i]
+            url = uv.to_owned().trim()
+            i += 1
+            while i < n && s.byte(i) != ')' { i += 1 }
+            if i >= n { return .None }
+            rest_pos = i + 1
+        } else {
+            let start = i
+            while i < n && s.byte(i) != ')' { i += 1 }
+            if i >= n { return .None }
+            let uv: view str = s[start..i]
+            url = uv.to_owned().trim()
+            rest_pos = i + 1
+        }
+    } else {
+        return .None
+    }
+
+    if url.is_empty() { return .None }
+    let tail_v: view str = s[rest_pos..n]
+    let media = tail_v.to_owned().trim()
+    media = strip_leading_clause_fn(media, "layer")
+    media = strip_leading_clause_fn(media, "supports")
+    .Some(CssImportRule { url, media })
+}
+
+/// Extract top-level CSS `@import` rules from the preamble of `css_text` and return them
+/// along with the remaining CSS text with consumed `@import` statements removed.
+pub fn extract_css_imports(css_text: str) -> ParsedCssImports {
+    let imports: Vec<CssImportRule> = []
+    let out = std.bytes.Bytes.with_capacity(css_text.len())
+    let n = css_text.len()
+    let i: u64 = 0
+    let last_kept: u64 = 0
+
+    while i < n {
+        let pos = skip_css_ws_and_comments(css_text, i)
+        if pos >= n { break }
+
+        if starts_with_ci_at(css_text, pos, "@charset") {
+            let semi = find_css_statement_end(css_text, pos + 8)
+            if semi < n {
+                i = semi + 1
+                continue
+            }
+            break
+        }
+
+        if starts_with_ci_at(css_text, pos, "@layer") {
+            let semi = find_css_statement_end(css_text, pos + 6)
+            if semi < n {
+                i = semi + 1
+                continue
+            }
+            break
+        }
+
+        if starts_with_ci_at(css_text, pos, "@import") {
+            let after = pos + 7
+            if after < n && (is_ascii_ws_byte(css_text.byte(after)) || css_text.byte(after) == '"' || css_text.byte(after) == '\'') {
+                let semi = find_css_statement_end(css_text, after)
+                if semi < n {
+                    let body_v: view str = css_text[after..semi]
+                    if parse_single_css_import(body_v.to_owned()) is .Some(rule) {
+                        imports.push(move rule)
+                    }
+                    if pos > last_kept {
+                        let pre_v: view str = css_text[last_kept..pos]
+                        out.push_str(pre_v.to_owned())
+                    }
+                    i = semi + 1
+                    last_kept = i
+                    continue
+                }
+            }
+        }
+        break
+    }
+
+    if imports.is_empty() {
+        return ParsedCssImports { imports, stripped_css: css_text.clone() }
+    }
+    if last_kept < n {
+        let rem_v: view str = css_text[last_kept..n]
+        out.push_str(rem_v.to_owned())
+    }
+    ParsedCssImports {
+        imports
+        stripped_css: out.to_str() ?? ""
+    }
+}
+
+// =========================================================================
+// <picture> / <source srcset> / <img srcset> Best-Candidate Selection
+// =========================================================================
+
+/// Parse an HTML `srcset` attribute per WHATWG HTML §4.8.4.3.6 (delegates to `browser_ipc`).
+pub fn parse_srcset(raw: str) -> Vec<web_runtime.SrcsetCandidate> {
+    web_runtime.parse_srcset(raw)
+}
+
+/// Evaluate an HTML `sizes` attribute against `media` (delegates to `browser_ipc`).
+pub fn eval_sizes_width(sizes: str, media: css.MediaContext) -> f32 {
+    web_runtime.eval_sizes_width(sizes, media)
+}
+
+/// Select the best image URL from `srcset` (delegates to `browser_ipc`).
+pub fn select_srcset_candidate(
+    srcset: str,
+    sizes: str,
+    media: css.MediaContext,
+    dpr: f32,
+) -> Option<str> {
+    web_runtime.select_srcset_candidate(srcset, sizes, media, dpr)
+}
+
+/// Resolve `<picture>` / `<source srcset>` and `<img srcset>` elements (delegates to `browser_ipc`).
+pub fn resolve_responsive_images(mut dom: web_html.Arena, media: css.MediaContext, dpr: f32) {
+    web_runtime.resolve_responsive_images(mut dom, media, dpr)
+}

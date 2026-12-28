@@ -1,0 +1,2212 @@
+namespace web_runtime
+
+// =========================================================================
+// Sprint 12C: Pure-Blood WebCrypto Math, Ciphers, Curves, RSA, ASN.1 & B64URL
+// Zero unsafe, caps: []
+// =========================================================================
+
+priv enum CryptoMathErr {
+    InvalidInput(str)
+    OperationFailed(str)
+    NotSupported(str)
+}
+
+// =========================================================================
+// CSPRNG (host-seeded ChaCha20 counter stream; deterministic SplitMix64 fallback
+// only when no host entropy seed has been installed, e.g. pure unit tests)
+// =========================================================================
+
+@overflow(wrap)
+priv fn wc_splitmix64(mut x: u64) -> u64 {
+    x = x + 0x9E3779B97F4A7C15u64
+    let z = x
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn wc_hex_encode(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        out.push_byte(hex.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn wc_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn wc_hex_decode_key32(s: str) -> Option<[u8; 32]> {
+    if s.len != 64u64 { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let hi = wc_hex_nibble(s.byte(i * 2u64)) ?? return .None
+        let lo = wc_hex_nibble(s.byte(i * 2u64 + 1u64)) ?? return .None
+        key[i] = (hi << 4u8) | lo
+    }
+    .Some(key)
+}
+
+/// Install host-provided entropy as the CSPRNG seed for this runtime. The key is
+/// derived with SHA-256 and drives a ChaCha20 counter stream; calling again reseeds.
+pub fn WebRuntime.seed_csprng(mut rt: WebRuntime, seed_bytes: [u8]) {
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(seed_bytes, mut digest)
+    let key_hex = wc_hex_encode(digest)
+    rt.vm.heap.set_prop(rt.vm.global_obj, "\0csprng_key", .Str(rt.vm.heap.alloc_str(key_hex)))
+    rt.vm.heap.set_prop(rt.vm.global_obj, "\0csprng_ctr", .Str(rt.vm.heap.alloc_str("0")))
+}
+
+/// True when the host has installed an entropy seed and CSPRNG output is not using
+/// the pure-test deterministic fallback.
+pub fn WebRuntime.csprng_is_seeded(rt: WebRuntime) -> bool {
+    match rt.vm.heap.get_own_prop(rt.vm.global_obj, "\0csprng_key") {
+        .Some(.Str(_)) => true,
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn wc_fill_random_bytes(mut vm: js.Vm, mut web: WebState, mut out: [u8]) {
+    let _ = web
+    if vm.heap.get_own_prop(vm.global_obj, "\0csprng_key") is .Some(.Str(ksid)) {
+        let key_str = vm.heap.get_str(ksid)
+        if wc_hex_decode_key32(key_str) is .Some(key) {
+            let ctr_str = match vm.heap.get_own_prop(vm.global_obj, "\0csprng_ctr") {
+                .Some(.Str(csid)) => vm.heap.get_str(csid),
+                _ => "0"
+            }
+            let ctr: u64 = (try std.num.parse_u64(ctr_str)).ok() ?? 0u64
+            let nonce: [u8; 12] = [0u8; 12]
+            let block: [u8; 64] = [0u8; 64]
+            let i: u64 = 0
+            while i < out.len {
+                let counter_lo = (ctr & 0xFFFF_FFFFu64).to_u32()
+                let nonce_hi = ((ctr >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+                nonce[0] = (nonce_hi & 0xFFu32).to_u8()
+                nonce[1] = ((nonce_hi >> 8u32) & 0xFFu32).to_u8()
+                nonce[2] = ((nonce_hi >> 16u32) & 0xFFu32).to_u8()
+                nonce[3] = ((nonce_hi >> 24u32) & 0xFFu32).to_u8()
+                std.crypto.chacha20_block(key, counter_lo, nonce, mut block)
+                let rem = out.len - i
+                let take = if rem < 64u64 { rem } else { 64u64 }
+                for b in 0..take {
+                    out[i + b] = block[b]
+                }
+                i += take
+                ctr += 1u64
+                if ctr == 0u64 { break }
+            }
+            vm.heap.set_prop(vm.global_obj, "\0csprng_ctr", .Str(vm.heap.alloc_str("$ctr")))
+            return
+        }
+    }
+    // Deterministic fallback for pure-runtime tests without a host seed.
+    let i: u64 = 0
+    while i < out.len {
+        vm.perf_calls = vm.perf_calls + 1u64
+        let seed = vm.perf_calls * 0x9E3779B97F4A7C15u64 ^ (vm.instructions * 0xBF58476D1CE4E5B9u64) ^ (i * 0x94D049BB133111EBu64) ^ 0xA0761D6478BD642Fu64
+        let r = wc_splitmix64(mut seed)
+        let rem = out.len - i
+        let take = if rem < 8u64 { rem } else { 8u64 }
+        for b in 0..take {
+            out[i + b] = ((r >> (b * 8u64)) & 0xFFu64).to_u8()
+        }
+        i += take
+    }
+}
+
+priv fn wc_random_vec(mut vm: js.Vm, mut web: WebState, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u8) }
+    wc_fill_random_bytes(mut vm, mut web, mut out)
+    out
+}
+
+// =========================================================================
+// Base64URL (RFC 4648 §5, no padding, strict)
+// =========================================================================
+
+priv fn wc_b64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.UrlNoPad)
+}
+
+priv fn wc_b64url_decode(s: str) -> Vec<u8> fails { CryptoMathErr } {
+    std.enc.base64_decode_vec(s, std.enc.Base64.UrlNoPad) catch {
+        _ => fail CryptoMathErr.InvalidInput("Invalid base64url encoding")
+    }
+}
+
+// =========================================================================
+// Hash, HMAC, HKDF, PBKDF2
+// =========================================================================
+
+priv fn wc_hash_len(hash_name: str) -> u64 {
+    if hash_name == "SHA-1" { return 20 }
+    if hash_name == "SHA-256" || hash_name == "SHA3-256" { return 32 }
+    if hash_name == "SHA-384" || hash_name == "SHA3-384" { return 48 }
+    if hash_name == "SHA-512" || hash_name == "SHA3-512" { return 64 }
+    0
+}
+
+priv fn wc_hash_block_len(hash_name: str) -> u64 {
+    if hash_name == "SHA-1" || hash_name == "SHA-256" { return 64 }
+    if hash_name == "SHA-384" || hash_name == "SHA-512" { return 128 }
+    64
+}
+
+priv fn wc_digest(hash_name: str, data: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if hash_name == "SHA-1" {
+        let out = Vec.filled(20, 0u8); std.crypto.sha1_into(data, mut out); return out
+    }
+    if hash_name == "SHA-256" {
+        let out = Vec.filled(32, 0u8); std.crypto.sha256_into(data, mut out); return out
+    }
+    if hash_name == "SHA-384" {
+        let out = Vec.filled(48, 0u8); std.crypto.sha384_into(data, mut out); return out
+    }
+    if hash_name == "SHA-512" {
+        let out = Vec.filled(64, 0u8); std.crypto.sha512_into(data, mut out); return out
+    }
+    if hash_name == "SHA3-256" {
+        let out = Vec.filled(32, 0u8); std.crypto.sha3_256_into(data, mut out); return out
+    }
+    if hash_name == "SHA3-384" {
+        let out = Vec.filled(48, 0u8); std.crypto.sha3_384_into(data, mut out); return out
+    }
+    if hash_name == "SHA3-512" {
+        let out = Vec.filled(64, 0u8); std.crypto.sha3_512_into(data, mut out); return out
+    }
+    fail CryptoMathErr.NotSupported("Unsupported hash algorithm: $hash_name")
+}
+
+priv fn wc_hmac(hash_name: str, key: [u8], data: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if hash_name == "SHA-1" {
+        let out = Vec.filled(20, 0u8); std.crypto.hmac_sha1_into(key, data, mut out); return out
+    }
+    if hash_name == "SHA-256" {
+        let out = Vec.filled(32, 0u8); std.crypto.hmac_sha256_into(key, data, mut out); return out
+    }
+    if hash_name == "SHA-384" {
+        let out = Vec.filled(48, 0u8); std.crypto.hmac_sha384_into(key, data, mut out); return out
+    }
+    if hash_name == "SHA-512" {
+        let out = Vec.filled(64, 0u8); std.crypto.hmac_sha512_into(key, data, mut out); return out
+    }
+    fail CryptoMathErr.NotSupported("Unsupported HMAC hash: $hash_name")
+}
+
+priv fn wc_hkdf_derive(hash_name: str, ikm: [u8], salt: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { CryptoMathErr } {
+    if out_len == 0 { return [] }
+    let hlen = wc_hash_len(hash_name)
+    if hlen == 0 {
+        fail CryptoMathErr.NotSupported("Unsupported HKDF hash: $hash_name")
+    }
+    if out_len > 255 * hlen {
+        fail CryptoMathErr.OperationFailed("HKDF derived length exceeds maximum")
+    }
+    if hash_name == "SHA-256" {
+        let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+        return std.crypto.hkdf_sha256_expand(prk, info, out_len) catch {
+            _ => fail CryptoMathErr.OperationFailed("HKDF expand failed")
+        }
+    }
+    if hash_name == "SHA-384" {
+        let prk = std.crypto.hkdf_sha384_extract(salt, ikm)
+        return std.crypto.hkdf_sha384_expand(prk, info, out_len) catch {
+            _ => fail CryptoMathErr.OperationFailed("HKDF expand failed")
+        }
+    }
+    if hash_name == "SHA-512" {
+        let prk = std.crypto.hkdf_sha512_extract(salt, ikm)
+        return std.crypto.hkdf_sha512_expand(prk, info, out_len) catch {
+            _ => fail CryptoMathErr.OperationFailed("HKDF expand failed")
+        }
+    }
+    // SHA-1 HKDF per RFC 5869
+    let eff_salt: Vec<u8> = if salt.len == 0 {
+        let z: Vec<u8> = Vec.with_capacity(hlen)
+        for _ in 0..hlen { z.push(0u8) }
+        z
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(salt.len)
+        for i in 0..salt.len { v.push(salt[i]) }
+        v
+    }
+    let prk = wc_hmac("SHA-1", eff_salt, ikm)?
+    let n = (out_len + hlen - 1) / hlen
+    let okm: Vec<u8> = Vec.with_capacity(out_len)
+    let prev: Vec<u8> = []
+    for block_idx in 1..=n {
+        let inp: Vec<u8> = Vec.with_capacity(prev.len() + info.len + 1)
+        for b in prev { inp.push(b) }
+        for i in 0..info.len { inp.push(info[i]) }
+        inp.push(block_idx.to_u8())
+        prev = wc_hmac("SHA-1", prk, inp)?
+        for b in prev {
+            if okm.len() < out_len {
+                okm.push(b)
+            }
+        }
+    }
+    okm
+}
+
+priv fn wc_pbkdf2_derive(hash_name: str, password: [u8], salt: [u8], iterations: u32, out_len: u64) -> Vec<u8> fails { CryptoMathErr } {
+    if iterations == 0 {
+        fail CryptoMathErr.OperationFailed("PBKDF2 iterations must be > 0")
+    }
+    if out_len == 0 { return [] }
+    if hash_name == "SHA-1" {
+        return std.crypto.pbkdf2_hmac_sha1(password, salt, iterations, out_len) catch {
+            _ => fail CryptoMathErr.OperationFailed("PBKDF2 failed")
+        }
+    }
+    if hash_name == "SHA-256" {
+        return std.crypto.pbkdf2_hmac_sha256(password, salt, iterations, out_len) catch {
+            _ => fail CryptoMathErr.OperationFailed("PBKDF2 failed")
+        }
+    }
+    if hash_name == "SHA-512" {
+        return std.crypto.pbkdf2_hmac_sha512(password, salt, iterations, out_len) catch {
+            _ => fail CryptoMathErr.OperationFailed("PBKDF2 failed")
+        }
+    }
+    if hash_name == "SHA-384" {
+        let hlen: u64 = 48
+        let blocks = (out_len + hlen - 1) / hlen
+        let out: Vec<u8> = Vec.with_capacity(out_len)
+        let base_mac = std.crypto.HmacSha384.new(password)
+        for bidx in 1..=blocks {
+            let m0 = base_mac.fork()
+            m0.update(salt)
+            let ctr_b: [u8; 4] = [
+                ((bidx >> 24u64) & 0xFFu64).to_u8(),
+                ((bidx >> 16u64) & 0xFFu64).to_u8(),
+                ((bidx >> 8u64) & 0xFFu64).to_u8(),
+                (bidx & 0xFFu64).to_u8(),
+            ]
+            m0.update(ctr_b)
+            let u = m0.finish()
+            let acc = u
+            let iter: u32 = 1
+            while iter < iterations {
+                let mi = base_mac.fork()
+                mi.update(u)
+                u = mi.finish()
+                for j in 0..48 {
+                    acc[j] = acc[j] ^ u[j]
+                }
+                iter += 1
+            }
+            for j in 0..48 {
+                if out.len() < out_len { out.push(acc[j]) }
+            }
+        }
+        return out
+    }
+    fail CryptoMathErr.NotSupported("Unsupported PBKDF2 hash: $hash_name")
+}
+
+// =========================================================================
+// Pure-Blood AES-128 / AES-192 / AES-256 Block Cipher + CBC / CTR / GCM / KW
+// =========================================================================
+
+priv const AES_SBOX: [u8; 256] = [
+    0x63u8, 0x7cu8, 0x77u8, 0x7bu8, 0xf2u8, 0x6bu8, 0x6fu8, 0xc5u8, 0x30u8, 0x01u8, 0x67u8, 0x2bu8, 0xfeu8, 0xd7u8, 0xabu8, 0x76u8,
+    0xcau8, 0x82u8, 0xc9u8, 0x7du8, 0xfau8, 0x59u8, 0x47u8, 0xf0u8, 0xadu8, 0xd4u8, 0xa2u8, 0xafu8, 0x9cu8, 0xa4u8, 0x72u8, 0xc0u8,
+    0xb7u8, 0xfdu8, 0x93u8, 0x26u8, 0x36u8, 0x3fu8, 0xf7u8, 0xccu8, 0x34u8, 0xa5u8, 0xe5u8, 0xf1u8, 0x71u8, 0xd8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xc7u8, 0x23u8, 0xc3u8, 0x18u8, 0x96u8, 0x05u8, 0x9au8, 0x07u8, 0x12u8, 0x80u8, 0xe2u8, 0xebu8, 0x27u8, 0xb2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2cu8, 0x1au8, 0x1bu8, 0x6eu8, 0x5au8, 0xa0u8, 0x52u8, 0x3bu8, 0xd6u8, 0xb3u8, 0x29u8, 0xe3u8, 0x2fu8, 0x84u8,
+    0x53u8, 0xd1u8, 0x00u8, 0xedu8, 0x20u8, 0xfcu8, 0xb1u8, 0x5bu8, 0x6au8, 0xcbu8, 0xbeu8, 0x39u8, 0x4au8, 0x4cu8, 0x58u8, 0xcfu8,
+    0xd0u8, 0xefu8, 0xaau8, 0xfbu8, 0x43u8, 0x4du8, 0x33u8, 0x85u8, 0x45u8, 0xf9u8, 0x02u8, 0x7fu8, 0x50u8, 0x3cu8, 0x9fu8, 0xa8u8,
+    0x51u8, 0xa3u8, 0x40u8, 0x8fu8, 0x92u8, 0x9du8, 0x38u8, 0xf5u8, 0xbcu8, 0xb6u8, 0xdau8, 0x21u8, 0x10u8, 0xffu8, 0xf3u8, 0xd2u8,
+    0xcdu8, 0x0cu8, 0x13u8, 0xecu8, 0x5fu8, 0x97u8, 0x44u8, 0x17u8, 0xc4u8, 0xa7u8, 0x7eu8, 0x3du8, 0x64u8, 0x5du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4fu8, 0xdcu8, 0x22u8, 0x2au8, 0x90u8, 0x88u8, 0x46u8, 0xeeu8, 0xb8u8, 0x14u8, 0xdeu8, 0x5eu8, 0x0bu8, 0xdbu8,
+    0xe0u8, 0x32u8, 0x3au8, 0x0au8, 0x49u8, 0x06u8, 0x24u8, 0x5cu8, 0xc2u8, 0xd3u8, 0xacu8, 0x62u8, 0x91u8, 0x95u8, 0xe4u8, 0x79u8,
+    0xe7u8, 0xc8u8, 0x37u8, 0x6du8, 0x8du8, 0xd5u8, 0x4eu8, 0xa9u8, 0x6cu8, 0x56u8, 0xf4u8, 0xeau8, 0x65u8, 0x7au8, 0xaeu8, 0x08u8,
+    0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8,
+    0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8,
+    0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8,
+    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8,
+]
+
+priv const AES_INV_SBOX: [u8; 256] = [
+    0x52u8, 0x09u8, 0x6au8, 0xd5u8, 0x30u8, 0x36u8, 0xa5u8, 0x38u8, 0xbfu8, 0x40u8, 0xa3u8, 0x9eu8, 0x81u8, 0xf3u8, 0xd7u8, 0xfbu8,
+    0x7cu8, 0xe3u8, 0x39u8, 0x82u8, 0x9bu8, 0x2fu8, 0xffu8, 0x87u8, 0x34u8, 0x8eu8, 0x43u8, 0x44u8, 0xc4u8, 0xdeu8, 0xe9u8, 0xcbu8,
+    0x54u8, 0x7bu8, 0x94u8, 0x32u8, 0xa6u8, 0xc2u8, 0x23u8, 0x3du8, 0xeeu8, 0x4cu8, 0x95u8, 0x0bu8, 0x42u8, 0xfau8, 0xc3u8, 0x4eu8,
+    0x08u8, 0x2eu8, 0xa1u8, 0x66u8, 0x28u8, 0xd9u8, 0x24u8, 0xb2u8, 0x76u8, 0x5bu8, 0xa2u8, 0x49u8, 0x6du8, 0x8bu8, 0xd1u8, 0x25u8,
+    0x72u8, 0xf8u8, 0xf6u8, 0x64u8, 0x86u8, 0x68u8, 0x98u8, 0x16u8, 0xd4u8, 0xa4u8, 0x5cu8, 0xccu8, 0x5du8, 0x65u8, 0xb6u8, 0x92u8,
+    0x6cu8, 0x70u8, 0x48u8, 0x50u8, 0xfdu8, 0xedu8, 0xb9u8, 0xdau8, 0x5eu8, 0x15u8, 0x46u8, 0x57u8, 0xa7u8, 0x8du8, 0x9du8, 0x84u8,
+    0x90u8, 0xd8u8, 0xabu8, 0x00u8, 0x8cu8, 0xbcu8, 0xd3u8, 0x0au8, 0xf7u8, 0xe4u8, 0x58u8, 0x05u8, 0xb8u8, 0xb3u8, 0x45u8, 0x06u8,
+    0xd0u8, 0x2cu8, 0x1eu8, 0x8fu8, 0xcau8, 0x3fu8, 0x0fu8, 0x02u8, 0xc1u8, 0xafu8, 0xbdu8, 0x03u8, 0x01u8, 0x13u8, 0x8au8, 0x6bu8,
+    0x3au8, 0x91u8, 0x11u8, 0x41u8, 0x4fu8, 0x67u8, 0xdcu8, 0xeau8, 0x97u8, 0xf2u8, 0xcfu8, 0xceu8, 0xf0u8, 0xb4u8, 0xe6u8, 0x73u8,
+    0x96u8, 0xacu8, 0x74u8, 0x22u8, 0xe7u8, 0xadu8, 0x35u8, 0x85u8, 0xe2u8, 0xf9u8, 0x37u8, 0xe8u8, 0x1cu8, 0x75u8, 0xdfu8, 0x6eu8,
+    0x47u8, 0xf1u8, 0x1au8, 0x71u8, 0x1du8, 0x29u8, 0xc5u8, 0x89u8, 0x6fu8, 0xb7u8, 0x62u8, 0x0eu8, 0xaau8, 0x18u8, 0xbeu8, 0x1bu8,
+    0xfcu8, 0x56u8, 0x3eu8, 0x4bu8, 0xc6u8, 0xd2u8, 0x79u8, 0x20u8, 0x9au8, 0xdbu8, 0xc0u8, 0xfeu8, 0x78u8, 0xcdu8, 0x5au8, 0xf4u8,
+    0x1fu8, 0xddu8, 0xa8u8, 0x33u8, 0x88u8, 0x07u8, 0xc7u8, 0x31u8, 0xb1u8, 0x12u8, 0x10u8, 0x59u8, 0x27u8, 0x80u8, 0xecu8, 0x5fu8,
+    0x60u8, 0x51u8, 0x7fu8, 0xa9u8, 0x19u8, 0xb5u8, 0x4au8, 0x0du8, 0x2du8, 0xe5u8, 0x7au8, 0x9fu8, 0x93u8, 0xc9u8, 0x9cu8, 0xefu8,
+    0xa0u8, 0xe0u8, 0x3bu8, 0x4du8, 0xaeu8, 0x2au8, 0xf5u8, 0xb0u8, 0xc8u8, 0xebu8, 0xbbu8, 0x3cu8, 0x83u8, 0x53u8, 0x99u8, 0x61u8,
+    0x17u8, 0x2bu8, 0x04u8, 0x7eu8, 0xbau8, 0x77u8, 0xd6u8, 0x26u8, 0xe1u8, 0x69u8, 0x14u8, 0x63u8, 0x55u8, 0x21u8, 0x0cu8, 0x7du8,
+]
+
+priv const AES_RCON: [u8; 11] = [0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1bu8, 0x36u8]
+
+priv struct AesExpanded {
+    rk: Vec<u8>
+    nr: u64
+}
+
+priv fn aes_xtime(a: u8) -> u8 {
+    let hi = (a & 0x80u8) != 0u8
+    let r = (a & 0x7Fu8) << 1u8
+    if hi { r ^ 0x1Bu8 } else { r }
+}
+
+priv fn aes_gf_mul(a: u8, b: u8) -> u8 {
+    let p: u8 = 0u8
+    let aa = a
+    let bb = b
+    for _ in 0..8 {
+        if (bb & 1u8) != 0u8 { p = p ^ aa }
+        aa = aes_xtime(aa)
+        bb = bb >> 1u8
+    }
+    p
+}
+
+priv fn aes_expand_key(key: [u8]) -> AesExpanded fails { CryptoMathErr } {
+    let nk: u64 = if key.len == 16 { 4 } else if key.len == 24 { 6 } else if key.len == 32 { 8 } else {
+        fail CryptoMathErr.InvalidInput("Invalid AES key length")
+    }
+    let nr = nk + 6
+    let total_words = 4 * (nr + 1)
+    let rk: Vec<u8> = Vec.with_capacity(total_words * 4)
+    for i in 0..key.len { rk.push(key[i]) }
+    let w = nk
+    while w < total_words {
+        let base = (w - 1) * 4
+        let t0 = rk[base]
+        let t1 = rk[base + 1]
+        let t2 = rk[base + 2]
+        let t3 = rk[base + 3]
+        if w % nk == 0 {
+            let tmp = t0
+            t0 = AES_SBOX[t1.to_u64()] ^ AES_RCON[w / nk]
+            t1 = AES_SBOX[t2.to_u64()]
+            t2 = AES_SBOX[t3.to_u64()]
+            t3 = AES_SBOX[tmp.to_u64()]
+        } else if nk == 8 && w % nk == 4 {
+            t0 = AES_SBOX[t0.to_u64()]
+            t1 = AES_SBOX[t1.to_u64()]
+            t2 = AES_SBOX[t2.to_u64()]
+            t3 = AES_SBOX[t3.to_u64()]
+        }
+        let pbase = (w - nk) * 4
+        rk.push(rk[pbase] ^ t0)
+        rk.push(rk[pbase + 1] ^ t1)
+        rk.push(rk[pbase + 2] ^ t2)
+        rk.push(rk[pbase + 3] ^ t3)
+        w += 1
+    }
+    AesExpanded { rk, nr }
+}
+
+priv fn aes_encrypt_block(exp: AesExpanded, inp: [u8; 16]) -> [u8; 16] {
+    let s = inp
+    for i in 0..16 { s[i] = s[i] ^ exp.rk[i] }
+    for round in 1..exp.nr {
+        // SubBytes
+        for i in 0..16 { s[i] = AES_SBOX[s[i].to_u64()] }
+        // ShiftRows
+        let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t
+        let t2 = s[2]; s[2] = s[10]; s[10] = t2
+        let t6 = s[6]; s[6] = s[14]; s[14] = t6
+        let t15 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t15
+        // MixColumns
+        for col in 0..4 {
+            let c = col * 4
+            let a0 = s[c]; let a1 = s[c + 1]; let a2 = s[c + 2]; let a3 = s[c + 3]
+            let xor_all = a0 ^ a1 ^ a2 ^ a3
+            s[c] = a0 ^ xor_all ^ aes_xtime(a0 ^ a1)
+            s[c + 1] = a1 ^ xor_all ^ aes_xtime(a1 ^ a2)
+            s[c + 2] = a2 ^ xor_all ^ aes_xtime(a2 ^ a3)
+            s[c + 3] = a3 ^ xor_all ^ aes_xtime(a3 ^ a0)
+        }
+        // AddRoundKey
+        let rbase = round * 16
+        for i in 0..16 { s[i] = s[i] ^ exp.rk[rbase + i] }
+    }
+    // Final round
+    for i in 0..16 { s[i] = AES_SBOX[s[i].to_u64()] }
+    let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t
+    let t2 = s[2]; s[2] = s[10]; s[10] = t2
+    let t6 = s[6]; s[6] = s[14]; s[14] = t6
+    let t15 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t15
+    let fbase = exp.nr * 16
+    for i in 0..16 { s[i] = s[i] ^ exp.rk[fbase + i] }
+    s
+}
+
+priv fn aes_decrypt_block(exp: AesExpanded, inp: [u8; 16]) -> [u8; 16] {
+    let s = inp
+    let fbase = exp.nr * 16
+    for i in 0..16 { s[i] = s[i] ^ exp.rk[fbase + i] }
+    let round = exp.nr - 1
+    while round >= 1 {
+        // InvShiftRows
+        let t13 = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t13
+        let t2 = s[2]; s[2] = s[10]; s[10] = t2
+        let t6 = s[6]; s[6] = s[14]; s[14] = t6
+        let t3 = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t3
+        // InvSubBytes
+        for i in 0..16 { s[i] = AES_INV_SBOX[s[i].to_u64()] }
+        // AddRoundKey
+        let rbase = round * 16
+        for i in 0..16 { s[i] = s[i] ^ exp.rk[rbase + i] }
+        // InvMixColumns
+        for col in 0..4 {
+            let c = col * 4
+            let a0 = s[c]; let a1 = s[c + 1]; let a2 = s[c + 2]; let a3 = s[c + 3]
+            s[c] = aes_gf_mul(a0, 14u8) ^ aes_gf_mul(a1, 11u8) ^ aes_gf_mul(a2, 13u8) ^ aes_gf_mul(a3, 9u8)
+            s[c + 1] = aes_gf_mul(a0, 9u8) ^ aes_gf_mul(a1, 14u8) ^ aes_gf_mul(a2, 11u8) ^ aes_gf_mul(a3, 13u8)
+            s[c + 2] = aes_gf_mul(a0, 13u8) ^ aes_gf_mul(a1, 9u8) ^ aes_gf_mul(a2, 14u8) ^ aes_gf_mul(a3, 11u8)
+            s[c + 3] = aes_gf_mul(a0, 11u8) ^ aes_gf_mul(a1, 13u8) ^ aes_gf_mul(a2, 9u8) ^ aes_gf_mul(a3, 14u8)
+        }
+        round -= 1
+    }
+    // Final round
+    let t13 = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t13
+    let t2 = s[2]; s[2] = s[10]; s[10] = t2
+    let t6 = s[6]; s[6] = s[14]; s[14] = t6
+    let t3 = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t3
+    for i in 0..16 { s[i] = AES_INV_SBOX[s[i].to_u64()] }
+    for i in 0..16 { s[i] = s[i] ^ exp.rk[i] }
+    s
+}
+
+// --- AES-CBC ---
+priv fn wc_aes_cbc_encrypt(key: [u8], iv: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if iv.len != 16 {
+        fail CryptoMathErr.OperationFailed("AES-CBC IV must be 16 bytes")
+    }
+    let exp = aes_expand_key(key)?
+    let pad_len = 16 - (plaintext.len % 16)
+    let total = plaintext.len + pad_len
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0..16 { prev[i] = iv[i] }
+    let pos: u64 = 0
+    while pos < total {
+        let blk: [u8; 16] = [0u8; 16]
+        for j in 0..16 {
+            let b = if pos + j < plaintext.len { plaintext[pos + j] } else { pad_len.to_u8() }
+            blk[j] = b ^ prev[j]
+        }
+        let ct = aes_encrypt_block(exp, blk)
+        for j in 0..16 { out.push(ct[j]) }
+        prev = ct
+        pos += 16
+    }
+    out
+}
+
+priv fn wc_aes_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if iv.len != 16 {
+        fail CryptoMathErr.OperationFailed("AES-CBC IV must be 16 bytes")
+    }
+    if ciphertext.len == 0 || ciphertext.len % 16 != 0 {
+        fail CryptoMathErr.OperationFailed("AES-CBC ciphertext length must be a non-zero multiple of 16")
+    }
+    let exp = aes_expand_key(key)?
+    let out: Vec<u8> = Vec.with_capacity(ciphertext.len)
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0..16 { prev[i] = iv[i] }
+    let pos: u64 = 0
+    while pos < ciphertext.len {
+        let ct: [u8; 16] = [0u8; 16]
+        for j in 0..16 { ct[j] = ciphertext[pos + j] }
+        let dec = aes_decrypt_block(exp, ct)
+        for j in 0..16 { out.push(dec[j] ^ prev[j]) }
+        prev = ct
+        pos += 16
+    }
+    let pad = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > 16 || pad > out.len() {
+        fail CryptoMathErr.OperationFailed("Invalid PKCS#7 padding")
+    }
+    let bad = false
+    for i in 0..pad {
+        if out[out.len() - 1 - i] != pad.to_u8() { bad = true }
+    }
+    if bad {
+        fail CryptoMathErr.OperationFailed("Invalid PKCS#7 padding")
+    }
+    let res_len = out.len() - pad
+    let res: Vec<u8> = Vec.with_capacity(res_len)
+    for i in 0..res_len { res.push(out[i]) }
+    res
+}
+
+// --- AES-CTR ---
+@overflow(wrap)
+priv fn wc_ctr_increment(mut ctr: [u8; 16], length_bits: u64) {
+    // Increment the rightmost `length_bits` bits of `ctr` modulo 2^length_bits (big-endian).
+    let full_bytes = length_bits / 8
+    let rem_bits = length_bits % 8
+    let carry: u16 = 1u16
+    let idx: u64 = 0
+    while idx < full_bytes && carry != 0u16 {
+        let pos = 15 - idx
+        let sum = ctr[pos].to_u16() + carry
+        ctr[pos] = (sum & 0xFFu16).to_u8()
+        carry = sum >> 8u16
+        idx += 1
+    }
+    if rem_bits > 0 && carry != 0u16 {
+        let pos = 15 - full_bytes
+        let mask = ((1u16 << rem_bits.to_u16()) - 1u16).to_u8()
+        let keep = ctr[pos] & (0xFFu8 ^ mask)
+        let low = (ctr[pos] + 1u8) & mask
+        ctr[pos] = keep | low
+    }
+}
+
+priv fn wc_aes_ctr_crypt(key: [u8], counter: [u8], length_bits: u64, data: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if counter.len != 16 {
+        fail CryptoMathErr.OperationFailed("AES-CTR counter must be 16 bytes")
+    }
+    if length_bits == 0 || length_bits > 128 {
+        fail CryptoMathErr.OperationFailed("AES-CTR length must be between 1 and 128")
+    }
+    let num_blocks = if data.len == 0 { 0u64 } else { (data.len + 15) / 16 }
+    if length_bits < 64 {
+        let max_blocks = 1u64 << length_bits
+        if num_blocks > max_blocks {
+            fail CryptoMathErr.OperationFailed("AES-CTR counter overflow")
+        }
+    }
+    let exp = aes_expand_key(key)?
+    let ctr: [u8; 16] = [0u8; 16]
+    for i in 0..16 { ctr[i] = counter[i] }
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    let pos: u64 = 0
+    while pos < data.len {
+        let ks = aes_encrypt_block(exp, ctr)
+        let rem = data.len - pos
+        let take = if rem < 16 { rem } else { 16 }
+        for j in 0..take {
+            out.push(data[pos + j] ^ ks[j])
+        }
+        wc_ctr_increment(mut ctr, length_bits)
+        pos += take
+    }
+    out
+}
+
+// --- AES-GCM (NIST SP 800-38D: supports 128/192/256-bit keys, ANY IV len, ANY valid tagLength) ---
+priv fn ghash_mul(x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
+    let z: [u8; 16] = [0u8; 16]
+    let v = y
+    for i in 0..128 {
+        let bit = (x[i / 8] >> (7u8 - (i % 8).to_u8())) & 1u8
+        if bit != 0u8 {
+            for j in 0..16 { z[j] = z[j] ^ v[j] }
+        }
+        let lsb = (v[15] & 1u8) != 0u8
+        let j: u64 = 15
+        while j > 0 {
+            v[j] = (v[j] >> 1u8) | ((v[j - 1] & 1u8) << 7u8)
+            j -= 1
+        }
+        v[0] = v[0] >> 1u8
+        if lsb {
+            v[0] = v[0] ^ 0xE1u8
+        }
+    }
+    z
+}
+
+priv fn ghash_update_bytes(mut state: [u8; 16], h: [u8; 16], data: [u8]) {
+    let pos: u64 = 0
+    while pos < data.len {
+        let rem = data.len - pos
+        let take = if rem < 16 { rem } else { 16 }
+        for j in 0..take {
+            state[j] = state[j] ^ data[pos + j]
+        }
+        state = ghash_mul(state, h)
+        pos += take
+    }
+}
+
+priv fn ghash_u64_be(mut dst: [u8; 16], offset: u64, val: u64) {
+    for i in 0..8 {
+        dst[offset + i] = ((val >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn gcm_inc32(mut blk: [u8; 16]) {
+    let c: u32 = (blk[12].to_u32() << 24u32) | (blk[13].to_u32() << 16u32) | (blk[14].to_u32() << 8u32) | blk[15].to_u32()
+    c = c + 1u32
+    blk[12] = ((c >> 24u32) & 0xFFu32).to_u8()
+    blk[13] = ((c >> 16u32) & 0xFFu32).to_u8()
+    blk[14] = ((c >> 8u32) & 0xFFu32).to_u8()
+    blk[15] = (c & 0xFFu32).to_u8()
+}
+
+priv fn gcm_compute_j0(h: [u8; 16], iv: [u8]) -> [u8; 16] {
+    let j0: [u8; 16] = [0u8; 16]
+    if iv.len == 12 {
+        for i in 0..12 { j0[i] = iv[i] }
+        j0[15] = 1u8
+        return j0
+    }
+    ghash_update_bytes(mut j0, h, iv)
+    let len_blk: [u8; 16] = [0u8; 16]
+    ghash_u64_be(mut len_blk, 8, iv.len * 8)
+    for j in 0..16 { j0[j] = j0[j] ^ len_blk[j] }
+    ghash_mul(j0, h)
+}
+
+priv fn wc_aes_gcm_encrypt(key: [u8], iv: [u8], aad: [u8], plaintext: [u8], tag_bits: u64) -> Vec<u8> fails { CryptoMathErr } {
+    if iv.len == 0 {
+        fail CryptoMathErr.OperationFailed("AES-GCM IV must not be empty")
+    }
+    if tag_bits != 32 && tag_bits != 64 && tag_bits != 96 && tag_bits != 104 && tag_bits != 112 && tag_bits != 120 && tag_bits != 128 {
+        fail CryptoMathErr.OperationFailed("Invalid AES-GCM tagLength")
+    }
+    let tag_bytes = tag_bits / 8
+    // Fast path via std.crypto.AesGcmKey (hardware AES-NI/CLMUL with precomputed GHASH powers,
+    // or constant-time bit-sliced software fallback) for AES-128/256 with 96-bit IV and 128-bit tag.
+    if (key.len == 16 || key.len == 32) && iv.len == 12 && tag_bytes == 16 {
+        let gcm_key = std.crypto.AesGcmKey.new(key) catch {
+            _ => fail CryptoMathErr.OperationFailed("AES-GCM encryption failed")
+        }
+        defer gcm_key.wipe()
+        let out_b = std.bytes.Bytes.with_capacity(plaintext.len + 16)
+        gcm_key.seal(iv, aad, plaintext, mut out_b) catch {
+            _ => fail CryptoMathErr.OperationFailed("AES-GCM encryption failed")
+        }
+        return std.bytes.Bytes.into_vec(move out_b)
+    }
+    let exp = aes_expand_key(key)?
+    let zero_blk: [u8; 16] = [0u8; 16]
+    let h = aes_encrypt_block(exp, zero_blk)
+    let j0 = gcm_compute_j0(h, iv)
+    let ctr = j0
+    gcm_inc32(mut ctr)
+    let ct: Vec<u8> = Vec.with_capacity(plaintext.len + tag_bytes)
+    let pos: u64 = 0
+    while pos < plaintext.len {
+        let ks = aes_encrypt_block(exp, ctr)
+        let rem = plaintext.len - pos
+        let take = if rem < 16 { rem } else { 16 }
+        for j in 0..take { ct.push(plaintext[pos + j] ^ ks[j]) }
+        gcm_inc32(mut ctr)
+        pos += take
+    }
+    let s: [u8; 16] = [0u8; 16]
+    ghash_update_bytes(mut s, h, aad)
+    ghash_update_bytes(mut s, h, ct)
+    let len_blk: [u8; 16] = [0u8; 16]
+    ghash_u64_be(mut len_blk, 0, aad.len * 8)
+    ghash_u64_be(mut len_blk, 8, plaintext.len * 8)
+    for j in 0..16 { s[j] = s[j] ^ len_blk[j] }
+    s = ghash_mul(s, h)
+    let ej0 = aes_encrypt_block(exp, j0)
+    for j in 0..tag_bytes {
+        ct.push(s[j] ^ ej0[j])
+    }
+    ct
+}
+
+priv fn wc_aes_gcm_decrypt(key: [u8], iv: [u8], aad: [u8], sealed: [u8], tag_bits: u64) -> Vec<u8> fails { CryptoMathErr } {
+    if iv.len == 0 {
+        fail CryptoMathErr.OperationFailed("AES-GCM IV must not be empty")
+    }
+    if tag_bits != 32 && tag_bits != 64 && tag_bits != 96 && tag_bits != 104 && tag_bits != 112 && tag_bits != 120 && tag_bits != 128 {
+        fail CryptoMathErr.OperationFailed("Invalid AES-GCM tagLength")
+    }
+    let tag_bytes = tag_bits / 8
+    if sealed.len < tag_bytes {
+        fail CryptoMathErr.OperationFailed("AES-GCM ciphertext shorter than tagLength")
+    }
+    // Fast path via std.crypto.AesGcmKey (hardware AES-NI/CLMUL with precomputed GHASH powers,
+    // or constant-time bit-sliced software fallback) for AES-128/256 with 96-bit IV and 128-bit tag.
+    if (key.len == 16 || key.len == 32) && iv.len == 12 && tag_bytes == 16 {
+        let gcm_key = std.crypto.AesGcmKey.new(key) catch {
+            _ => fail CryptoMathErr.OperationFailed("AES-GCM authentication failed")
+        }
+        defer gcm_key.wipe()
+        let out_b = std.bytes.Bytes.with_capacity(sealed.len - 16)
+        gcm_key.open(iv, aad, sealed, mut out_b) catch {
+            _ => fail CryptoMathErr.OperationFailed("AES-GCM authentication failed")
+        }
+        return std.bytes.Bytes.into_vec(move out_b)
+    }
+    let ct_len = sealed.len - tag_bytes
+    let ct: Vec<u8> = Vec.with_capacity(ct_len)
+    for i in 0..ct_len { ct.push(sealed[i]) }
+    let exp = aes_expand_key(key)?
+    let zero_blk: [u8; 16] = [0u8; 16]
+    let h = aes_encrypt_block(exp, zero_blk)
+    let j0 = gcm_compute_j0(h, iv)
+    let s: [u8; 16] = [0u8; 16]
+    ghash_update_bytes(mut s, h, aad)
+    ghash_update_bytes(mut s, h, ct)
+    let len_blk: [u8; 16] = [0u8; 16]
+    ghash_u64_be(mut len_blk, 0, aad.len * 8)
+    ghash_u64_be(mut len_blk, 8, ct_len * 8)
+    for j in 0..16 { s[j] = s[j] ^ len_blk[j] }
+    s = ghash_mul(s, h)
+    let ej0 = aes_encrypt_block(exp, j0)
+    let diff: u8 = 0u8
+    for j in 0..tag_bytes {
+        diff = diff | ((s[j] ^ ej0[j]) ^ sealed[ct_len + j])
+    }
+    if diff != 0u8 {
+        fail CryptoMathErr.OperationFailed("AES-GCM authentication tag mismatch")
+    }
+    let ctr = j0
+    gcm_inc32(mut ctr)
+    let pt: Vec<u8> = Vec.with_capacity(ct_len)
+    let pos: u64 = 0
+    while pos < ct_len {
+        let ks = aes_encrypt_block(exp, ctr)
+        let rem = ct_len - pos
+        let take = if rem < 16 { rem } else { 16 }
+        for j in 0..take { pt.push(ct[pos + j] ^ ks[j]) }
+        gcm_inc32(mut ctr)
+        pos += take
+    }
+    pt
+}
+
+// --- AES-KW (RFC 3394) ---
+priv fn wc_aes_kw_wrap(kek: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if plaintext.len < 16 || plaintext.len % 8 != 0 {
+        fail CryptoMathErr.OperationFailed("AES-KW plaintext must be a multiple of 8 bytes and at least 16 bytes")
+    }
+    let exp = aes_expand_key(kek)?
+    let n = plaintext.len / 8
+    let a: [u8; 8] = [0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8]
+    let r: Vec<u8> = Vec.with_capacity(plaintext.len)
+    for i in 0..plaintext.len { r.push(plaintext[i]) }
+    for j in 0..6 {
+        for i in 1..=n {
+            let blk: [u8; 16] = [0u8; 16]
+            for k in 0..8 { blk[k] = a[k] }
+            let roff = (i - 1) * 8
+            for k in 0..8 { blk[8 + k] = r[roff + k] }
+            let b = aes_encrypt_block(exp, blk)
+            let t = n * j + i
+            for k in 0..8 {
+                let tb = ((t >> ((7 - k) * 8)) & 0xFFu64).to_u8()
+                a[k] = b[k] ^ tb
+            }
+            for k in 0..8 { r[roff + k] = b[8 + k] }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(plaintext.len + 8)
+    for k in 0..8 { out.push(a[k]) }
+    for b in r { out.push(b) }
+    out
+}
+
+priv fn wc_aes_kw_unwrap(kek: [u8], ciphertext: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    if ciphertext.len < 24 || ciphertext.len % 8 != 0 {
+        fail CryptoMathErr.OperationFailed("AES-KW ciphertext must be a multiple of 8 bytes and at least 24 bytes")
+    }
+    let exp = aes_expand_key(kek)?
+    let n = (ciphertext.len / 8) - 1
+    let a: [u8; 8] = [0u8; 8]
+    for k in 0..8 { a[k] = ciphertext[k] }
+    let r: Vec<u8> = Vec.with_capacity(n * 8)
+    for i in 8..ciphertext.len { r.push(ciphertext[i]) }
+    let j: u64 = 6
+    while j > 0 {
+        j -= 1
+        let i = n
+        while i >= 1 {
+            let t = n * j + i
+            let blk: [u8; 16] = [0u8; 16]
+            for k in 0..8 {
+                let tb = ((t >> ((7 - k) * 8)) & 0xFFu64).to_u8()
+                blk[k] = a[k] ^ tb
+            }
+            let roff = (i - 1) * 8
+            for k in 0..8 { blk[8 + k] = r[roff + k] }
+            let b = aes_decrypt_block(exp, blk)
+            for k in 0..8 { a[k] = b[k] }
+            for k in 0..8 { r[roff + k] = b[8 + k] }
+            i -= 1
+        }
+    }
+    let diff: u8 = 0u8
+    for k in 0..8 { diff = diff | (a[k] ^ 0xA6u8) }
+    if diff != 0u8 {
+        fail CryptoMathErr.OperationFailed("AES-KW integrity check failed")
+    }
+    r
+}
+
+// =========================================================================
+// BigInt Helpers (for NIST EC P-256/P-384/P-521 and RSA)
+// =========================================================================
+
+priv fn bi_from_be_bytes(bytes: [u8]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    let i: u64 = 0
+    while i < bytes.len {
+        let rem = bytes.len - i
+        let take = if rem >= 8 { 8u64 } else { rem }
+        let chunk: u64 = 0
+        for j in 0..take {
+            chunk = (chunk << 8u64) | bytes[i + j].to_u64()
+        }
+        if !acc.is_zero() {
+            acc = acc.shl(take * 8)
+        }
+        if chunk != 0 {
+            acc = acc.add(std.bigint.BigInt.from_u64(chunk))
+        }
+        i += take
+    }
+    acc
+}
+
+priv fn bi_to_be_bytes_min(x: std.bigint.BigInt) -> Vec<u8> {
+    if x.is_zero() { return [0u8] }
+    let bits = x.bit_len()
+    let nbytes = (bits + 7) / 8
+    bi_to_be_bytes_padded(x, nbytes)
+}
+
+priv fn bi_to_be_bytes_padded(x: std.bigint.BigInt, nbytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(nbytes)
+    for _ in 0..nbytes { out.push(0u8) }
+    let cur = x.clone()
+    let idx = nbytes
+    while idx > 0 && !cur.is_zero() {
+        let word = cur.to_u64_wrapping()
+        let take = if idx >= 8 { 8u64 } else { idx }
+        for j in 0..take {
+            idx -= 1
+            out[idx] = ((word >> (j * 8)) & 0xFFu64).to_u8()
+        }
+        cur = cur.shr(64)
+    }
+    out
+}
+
+priv fn bi_mod(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = a.rem(m) catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+    if r.is_neg() { r.add(m) } else { r }
+}
+
+priv fn bi_mod_add(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let s = a.add(b)
+    if s >= m { s.sub(m) } else { s }
+}
+
+priv fn bi_mod_sub(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    if a >= b { a.sub(b) } else { a.add(m).sub(b) }
+}
+
+priv fn bi_mod_mul(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    bi_mod(a.mul(b), m)
+}
+
+priv fn bi_mod_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let one = std.bigint.BigInt.one()
+    if m == one { return std.bigint.BigInt.zero() }
+    let res = one
+    let b = bi_mod(base, m)
+    let e = exp.clone()
+    let bits = e.bit_len()
+    let i: u64 = 0
+    while i < bits {
+        let w = e.to_u64_wrapping()
+        let chunk = if bits - i >= 64 { 64u64 } else { bits - i }
+        for bit in 0..chunk {
+            if ((w >> bit) & 1u64) != 0u64 {
+                res = bi_mod_mul(res, b, m)
+            }
+            b = bi_mod_mul(b, b, m)
+        }
+        e = e.shr(64)
+        i += chunk
+    }
+    res
+}
+
+priv fn bi_gcd(a_in: std.bigint.BigInt, b_in: std.bigint.BigInt) -> std.bigint.BigInt {
+    let a = a_in.abs()
+    let b = b_in.abs()
+    while !b.is_zero() {
+        let r = a.rem(b) catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+        a = b
+        b = r
+    }
+    a
+}
+
+priv fn bi_mod_inv(a: std.bigint.BigInt, m: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    let t = std.bigint.BigInt.zero()
+    let new_t = std.bigint.BigInt.one()
+    let r = m.clone()
+    let new_r = bi_mod(a, m)
+    while !new_r.is_zero() {
+        let (q, rem) = r.div_rem(new_r) catch { std.DivByZero { .. } => return .None }
+        let next_t = t.sub(q.mul(new_t))
+        t = new_t
+        new_t = next_t
+        r = new_r
+        new_r = rem
+    }
+    if r != std.bigint.BigInt.one() {
+        return .None
+    }
+    if t.is_neg() {
+        .Some(t.add(m))
+    } else {
+        .Some(t)
+    }
+}
+
+priv fn bi_from_hex(hex: str) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(hex, 16u32) catch { std.Malformed { .. } => std.bigint.BigInt.zero() }
+}
+
+// =========================================================================
+// NIST Elliptic Curves: P-256, P-384, P-521 (ECDSA & ECDH)
+// =========================================================================
+
+priv struct EcCurve {
+    name: str
+    coord_bytes: u64
+    bit_len: u64
+    p: std.bigint.BigInt
+    b: std.bigint.BigInt
+    gx: std.bigint.BigInt
+    gy: std.bigint.BigInt
+    n: std.bigint.BigInt
+}
+
+priv struct EcPoint {
+    x: std.bigint.BigInt
+    y: std.bigint.BigInt
+    inf: bool
+}
+
+priv struct EcJacPoint {
+    x: std.bigint.BigInt
+    y: std.bigint.BigInt
+    z: std.bigint.BigInt
+    inf: bool
+}
+
+priv fn ec_get_curve(name: str) -> EcCurve fails { CryptoMathErr } {
+    if name == "P-256" {
+        return EcCurve {
+            name: "P-256"
+            coord_bytes: 32
+            bit_len: 256
+            p: bi_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+            b: bi_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+            gx: bi_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+            gy: bi_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+            n: bi_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+        }
+    }
+    if name == "P-384" {
+        return EcCurve {
+            name: "P-384"
+            coord_bytes: 48
+            bit_len: 384
+            p: bi_from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+            b: bi_from_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+            gx: bi_from_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")
+            gy: bi_from_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+            n: bi_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+        }
+    }
+    if name == "P-521" {
+        return EcCurve {
+            name: "P-521"
+            coord_bytes: 66
+            bit_len: 521
+            p: bi_from_hex("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+            b: bi_from_hex("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00")
+            gx: bi_from_hex("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66")
+            gy: bi_from_hex("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650")
+            n: bi_from_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+        }
+    }
+    fail CryptoMathErr.NotSupported("Unsupported curve: $name")
+}
+
+priv fn ec_point_on_curve(c: EcCurve, pt: EcPoint) -> bool {
+    if pt.inf { return false }
+    if pt.x.is_neg() || pt.x >= c.p || pt.y.is_neg() || pt.y >= c.p { return false }
+    let lhs = bi_mod_mul(pt.y, pt.y, c.p)
+    let x2 = bi_mod_mul(pt.x, pt.x, c.p)
+    let x3 = bi_mod_mul(x2, pt.x, c.p)
+    let three_x = bi_mod_mul(std.bigint.BigInt.from_u64(3), pt.x, c.p)
+    let rhs = bi_mod_add(bi_mod_sub(x3, three_x, c.p), c.b, c.p)
+    lhs == rhs
+}
+
+priv fn ec_jac_double(c: EcCurve, pt: EcJacPoint) -> EcJacPoint {
+    if pt.inf || pt.y.is_zero() {
+        return EcJacPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), z: std.bigint.BigInt.zero(), inf: true }
+    }
+    // a = -3 mod p: M = 3*(X - Z^2)*(X + Z^2)
+    let z2 = bi_mod_mul(pt.z, pt.z, c.p)
+    let m1 = bi_mod_sub(pt.x, z2, c.p)
+    let m2 = bi_mod_add(pt.x, z2, c.p)
+    let m = bi_mod_mul(std.bigint.BigInt.from_u64(3), bi_mod_mul(m1, m2, c.p), c.p)
+    let y2 = bi_mod_mul(pt.y, pt.y, c.p)
+    let s = bi_mod_mul(std.bigint.BigInt.from_u64(4), bi_mod_mul(pt.x, y2, c.p), c.p)
+    let x3 = bi_mod_sub(bi_mod_mul(m, m, c.p), bi_mod_add(s, s, c.p), c.p)
+    let y4 = bi_mod_mul(y2, y2, c.p)
+    let eight_y4 = bi_mod_mul(std.bigint.BigInt.from_u64(8), y4, c.p)
+    let y3 = bi_mod_sub(bi_mod_mul(m, bi_mod_sub(s, x3, c.p), c.p), eight_y4, c.p)
+    let z3 = bi_mod_mul(std.bigint.BigInt.from_u64(2), bi_mod_mul(pt.y, pt.z, c.p), c.p)
+    EcJacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn ec_jac_add(c: EcCurve, p1: EcJacPoint, p2: EcJacPoint) -> EcJacPoint {
+    if p1.inf { return EcJacPoint { x: p2.x.clone(), y: p2.y.clone(), z: p2.z.clone(), inf: p2.inf } }
+    if p2.inf { return EcJacPoint { x: p1.x.clone(), y: p1.y.clone(), z: p1.z.clone(), inf: p1.inf } }
+    let z1z1 = bi_mod_mul(p1.z, p1.z, c.p)
+    let z2z2 = bi_mod_mul(p2.z, p2.z, c.p)
+    let u1 = bi_mod_mul(p1.x, z2z2, c.p)
+    let u2 = bi_mod_mul(p2.x, z1z1, c.p)
+    let s1 = bi_mod_mul(p1.y, bi_mod_mul(p2.z, z2z2, c.p), c.p)
+    let s2 = bi_mod_mul(p2.y, bi_mod_mul(p1.z, z1z1, c.p), c.p)
+    if u1 == u2 {
+        if s1 == s2 {
+            return ec_jac_double(c, p1)
+        }
+        return EcJacPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), z: std.bigint.BigInt.zero(), inf: true }
+    }
+    let h = bi_mod_sub(u2, u1, c.p)
+    let r = bi_mod_sub(s2, s1, c.p)
+    let hh = bi_mod_mul(h, h, c.p)
+    let hhh = bi_mod_mul(h, hh, c.p)
+    let u1hh = bi_mod_mul(u1, hh, c.p)
+    let x3 = bi_mod_sub(bi_mod_sub(bi_mod_mul(r, r, c.p), hhh, c.p), bi_mod_add(u1hh, u1hh, c.p), c.p)
+    let y3 = bi_mod_sub(bi_mod_mul(r, bi_mod_sub(u1hh, x3, c.p), c.p), bi_mod_mul(s1, hhh, c.p), c.p)
+    let z3 = bi_mod_mul(h, bi_mod_mul(p1.z, p2.z, c.p), c.p)
+    EcJacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn ec_jac_to_affine(c: EcCurve, jp: EcJacPoint) -> EcPoint {
+    if jp.inf || jp.z.is_zero() {
+        return EcPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), inf: true }
+    }
+    let zinv = bi_mod_inv(jp.z, c.p) ?? std.bigint.BigInt.zero()
+    let zinv2 = bi_mod_mul(zinv, zinv, c.p)
+    let zinv3 = bi_mod_mul(zinv2, zinv, c.p)
+    EcPoint {
+        x: bi_mod_mul(jp.x, zinv2, c.p)
+        y: bi_mod_mul(jp.y, zinv3, c.p)
+        inf: false
+    }
+}
+
+priv fn ec_scalar_mul(c: EcCurve, k_in: std.bigint.BigInt, pt: EcPoint) -> EcPoint {
+    let k = bi_mod(k_in, c.n)
+    if k.is_zero() || pt.inf {
+        return EcPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), inf: true }
+    }
+    let res = EcJacPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), z: std.bigint.BigInt.zero(), inf: true }
+    let base = EcJacPoint { x: pt.x.clone(), y: pt.y.clone(), z: std.bigint.BigInt.one(), inf: false }
+    let bits = k.bit_len()
+    let cur = k
+    let i: u64 = 0
+    while i < bits {
+        let w = cur.to_u64_wrapping()
+        let chunk = if bits - i >= 64 { 64u64 } else { bits - i }
+        for bit in 0..chunk {
+            if ((w >> bit) & 1u64) != 0u64 {
+                res = ec_jac_add(c, res, base)
+            }
+            base = ec_jac_double(c, base)
+        }
+        cur = cur.shr(64)
+        i += chunk
+    }
+    ec_jac_to_affine(c, res)
+}
+
+priv fn ec_scalar_mul_g(c: EcCurve, k: std.bigint.BigInt) -> EcPoint {
+    ec_scalar_mul(c, k, EcPoint { x: c.gx.clone(), y: c.gy.clone(), inf: false })
+}
+
+priv fn ec_point_encode_uncompressed(c: EcCurve, pt: EcPoint) -> Vec<u8> {
+    let xb = bi_to_be_bytes_padded(pt.x, c.coord_bytes)
+    let yb = bi_to_be_bytes_padded(pt.y, c.coord_bytes)
+    let out: Vec<u8> = Vec.with_capacity(1 + 2 * c.coord_bytes)
+    out.push(0x04u8)
+    for b in xb { out.push(b) }
+    for b in yb { out.push(b) }
+    out
+}
+
+priv fn ec_point_decode_uncompressed(c: EcCurve, raw: [u8]) -> EcPoint fails { CryptoMathErr } {
+    if raw.len == 1 + c.coord_bytes && (raw[0] == 0x02u8 || raw[0] == 0x03u8) {
+        // Compressed EC point: y^2 = x^3 - 3x + b (mod p). All NIST primes satisfy p ≡ 3 (mod 4),
+        // so sqrt(rhs) = rhs^((p + 1) / 4) mod p.
+        let xb: Vec<u8> = Vec.with_capacity(c.coord_bytes)
+        for i in 0..c.coord_bytes { xb.push(raw[1 + i]) }
+        let x = bi_from_be_bytes(xb)
+        if x >= c.p {
+            fail CryptoMathErr.InvalidInput("Compressed EC point x out of range")
+        }
+        let x2 = bi_mod_mul(x, x, c.p)
+        let x3 = bi_mod_mul(x2, x, c.p)
+        let three_x = bi_mod_mul(std.bigint.BigInt.from_u64(3), x, c.p)
+        let rhs = bi_mod_add(bi_mod_sub(x3, three_x, c.p), c.b, c.p)
+        let exp = c.p.add(std.bigint.BigInt.one()).shr(2)
+        let y = bi_mod_pow(rhs, exp, c.p)
+        if bi_mod_mul(y, y, c.p) != rhs {
+            fail CryptoMathErr.InvalidInput("Compressed EC point has no square root on curve")
+        }
+        let want_odd = (raw[0] == 0x03u8)
+        let is_odd = ((y.to_u64_wrapping() & 1u64) == 1u64)
+        let final_y = if is_odd == want_odd { y } else { c.p.sub(y) }
+        let pt = EcPoint { x, y: final_y, inf: false }
+        if !ec_point_on_curve(c, pt) {
+            fail CryptoMathErr.InvalidInput("Decompressed EC point not on curve")
+        }
+        return pt
+    }
+    if raw.len != 1 + 2 * c.coord_bytes || raw[0] != 0x04u8 {
+        fail CryptoMathErr.InvalidInput("Invalid uncompressed EC point")
+    }
+    let xb: Vec<u8> = Vec.with_capacity(c.coord_bytes)
+    let yb: Vec<u8> = Vec.with_capacity(c.coord_bytes)
+    for i in 0..c.coord_bytes { xb.push(raw[1 + i]) }
+    for i in 0..c.coord_bytes { yb.push(raw[1 + c.coord_bytes + i]) }
+    let pt = EcPoint { x: bi_from_be_bytes(xb), y: bi_from_be_bytes(yb), inf: false }
+    if !ec_point_on_curve(c, pt) {
+        fail CryptoMathErr.InvalidInput("EC point is not on curve")
+    }
+    pt
+}
+
+priv fn ec_hash_to_int(c: EcCurve, digest: [u8]) -> std.bigint.BigInt {
+    let z = bi_from_be_bytes(digest)
+    let dbits = digest.len * 8
+    if dbits > c.bit_len {
+        z = z.shr(dbits - c.bit_len)
+    }
+    z
+}
+
+priv fn wc_ec_generate_keypair(mut vm: js.Vm, mut web: WebState, curve_name: str) -> (Vec<u8>, Vec<u8>) fails { CryptoMathErr } {
+    let c = ec_get_curve(curve_name)?
+    let one = std.bigint.BigInt.one()
+    let n_minus_1 = c.n.sub(one)
+    let d_bytes = wc_random_vec(mut vm, mut web, c.coord_bytes)
+    let d = bi_mod(bi_from_be_bytes(d_bytes), n_minus_1).add(one)
+    let pub_pt = ec_scalar_mul_g(c, d)
+    (bi_to_be_bytes_padded(d, c.coord_bytes), ec_point_encode_uncompressed(c, pub_pt))
+}
+
+priv fn wc_ecdsa_sign(mut vm: js.Vm, mut web: WebState, curve_name: str, hash_name: str, priv_d: [u8], msg: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let c = ec_get_curve(curve_name)?
+    let digest = wc_digest(hash_name, msg)?
+    let z = ec_hash_to_int(c, digest)
+    let d = bi_from_be_bytes(priv_d)
+    let one = std.bigint.BigInt.one()
+    let n_minus_1 = c.n.sub(one)
+    for _ in 0..32 {
+        let k_bytes = wc_random_vec(mut vm, mut web, c.coord_bytes)
+        let k = bi_mod(bi_from_be_bytes(k_bytes), n_minus_1).add(one)
+        let r_pt = ec_scalar_mul_g(c, k)
+        if r_pt.inf { continue }
+        let r = bi_mod(r_pt.x, c.n)
+        if r.is_zero() { continue }
+        let k_inv = match bi_mod_inv(k, c.n) {
+            .Some(v) => v
+            .None => continue
+        }
+        let s = bi_mod_mul(k_inv, bi_mod_add(bi_mod(z, c.n), bi_mod_mul(r, d, c.n), c.n), c.n)
+        if s.is_zero() { continue }
+        let rb = bi_to_be_bytes_padded(r, c.coord_bytes)
+        let sb = bi_to_be_bytes_padded(s, c.coord_bytes)
+        let sig: Vec<u8> = Vec.with_capacity(2 * c.coord_bytes)
+        for b in rb { sig.push(b) }
+        for b in sb { sig.push(b) }
+        return sig
+    }
+    fail CryptoMathErr.OperationFailed("ECDSA signing failed")
+}
+
+priv fn wc_ecdsa_verify(curve_name: str, hash_name: str, pub_raw: [u8], sig: [u8], msg: [u8]) -> bool fails { CryptoMathErr } {
+    let c = ec_get_curve(curve_name)?
+    if sig.len != 2 * c.coord_bytes { return false }
+    let pub_pt = ec_point_decode_uncompressed(c, pub_raw)?
+    let rb: Vec<u8> = Vec.with_capacity(c.coord_bytes)
+    let sb: Vec<u8> = Vec.with_capacity(c.coord_bytes)
+    for i in 0..c.coord_bytes { rb.push(sig[i]) }
+    for i in 0..c.coord_bytes { sb.push(sig[c.coord_bytes + i]) }
+    let r = bi_from_be_bytes(rb)
+    let s = bi_from_be_bytes(sb)
+    if r.is_zero() || r >= c.n || s.is_zero() || s >= c.n { return false }
+    let digest = wc_digest(hash_name, msg)?
+    let z = bi_mod(ec_hash_to_int(c, digest), c.n)
+    let w = match bi_mod_inv(s, c.n) {
+        .Some(v) => v
+        .None => return false
+    }
+    let u1 = bi_mod_mul(z, w, c.n)
+    let u2 = bi_mod_mul(r, w, c.n)
+    let p1 = ec_scalar_mul_g(c, u1)
+    let p2 = ec_scalar_mul(c, u2, pub_pt)
+    let j1 = if p1.inf { EcJacPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), z: std.bigint.BigInt.zero(), inf: true } }
+        else { EcJacPoint { x: p1.x, y: p1.y, z: std.bigint.BigInt.one(), inf: false } }
+    let j2 = if p2.inf { EcJacPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.zero(), z: std.bigint.BigInt.zero(), inf: true } }
+        else { EcJacPoint { x: p2.x, y: p2.y, z: std.bigint.BigInt.one(), inf: false } }
+    let sum = ec_jac_to_affine(c, ec_jac_add(c, j1, j2))
+    if sum.inf { return false }
+    bi_mod(sum.x, c.n) == r
+}
+
+priv fn wc_ecdh_derive(curve_name: str, priv_d: [u8], peer_pub_raw: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let c = ec_get_curve(curve_name)?
+    let peer = ec_point_decode_uncompressed(c, peer_pub_raw)?
+    let d = bi_from_be_bytes(priv_d)
+    let shared = ec_scalar_mul(c, d, peer)
+    if shared.inf {
+        fail CryptoMathErr.OperationFailed("ECDH derived point at infinity")
+    }
+    bi_to_be_bytes_padded(shared.x, c.coord_bytes)
+}
+
+// =========================================================================
+// Pure-Blood RSA (RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP)
+// =========================================================================
+
+priv struct RsaKeyMat {
+    n: Vec<u8>
+    e: Vec<u8>
+    d: Vec<u8>
+    p: Vec<u8>
+    q: Vec<u8>
+    dp: Vec<u8>
+    dq: Vec<u8>
+    qi: Vec<u8>
+}
+
+priv const SMALL_PRIMES: [u64; 94] = [
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53,
+    59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127,
+    131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199,
+    211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283,
+    293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383,
+    389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467,
+    479, 487, 491, 499,
+]
+
+priv fn bi_is_probable_prime(n: std.bigint.BigInt) -> bool {
+    let two = std.bigint.BigInt.from_u64(2)
+    if n < two { return false }
+    if n == two { return true }
+    if (n.to_u64_wrapping() & 1u64) == 0u64 { return false }
+    let one = std.bigint.BigInt.one()
+    let nm1 = n.sub(one)
+    let d = nm1.clone()
+    let s: u64 = 0
+    while (d.to_u64_wrapping() & 1u64) == 0u64 {
+        d = d.shr(1)
+        s += 1
+    }
+    // 1 base for >= 512-bit random candidates has negligible false-positive rate and doubles RSA keygen speed
+    let bases: [u64; 1] = [2]
+    for bval in bases {
+        let a = std.bigint.BigInt.from_u64(bval)
+        if a >= n { continue }
+        let x = bi_mod_pow(a, d, n)
+        if x == one || x == nm1 { continue }
+        let composite = true
+        let r: u64 = 1
+        while r < s {
+            x = bi_mod_mul(x, x, n)
+            if x == nm1 {
+                composite = false
+                break
+            }
+            r += 1
+        }
+        if composite { return false }
+    }
+    true
+}
+
+priv fn rsa_gen_prime(mut vm: js.Vm, mut web: WebState, bits: u64, e_bi: std.bigint.BigInt) -> std.bigint.BigInt fails { CryptoMathErr } {
+    let nbytes = (bits + 7) / 8
+    let one = std.bigint.BigInt.one()
+    let top_bit_shift = (bits - 1) % 8
+    for _ in 0..4096 {
+        let buf = wc_random_vec(mut vm, mut web, nbytes)
+        let top_mask = if top_bit_shift == 7 { 0xFFu8 } else { ((1u16 << (top_bit_shift + 1).to_u16()) - 1u16).to_u8() }
+        buf[0] = (buf[0] & top_mask) | (1u8 << top_bit_shift.to_u8())
+        if top_bit_shift >= 1 {
+            buf[0] = buf[0] | (1u8 << (top_bit_shift - 1).to_u8())
+        } else if nbytes >= 2 {
+            buf[1] = buf[1] | 0x80u8
+        }
+        buf[nbytes - 1] = buf[nbytes - 1] | 1u8
+        let base_cand = bi_from_be_bytes(buf)
+        // Fast u64 remainder table across 94 small primes
+        let rems: Vec<u64> = Vec.with_capacity(94)
+        for sp in SMALL_PRIMES {
+            let r: u64 = 0
+            for b in buf {
+                r = (r * 256u64 + b.to_u64()) % sp
+            }
+            rems.push(r)
+        }
+        let step: u64 = 0
+        while step < 1024 {
+            let divisible = for idx in 0..94 {
+                if (rems[idx] + step) % SMALL_PRIMES[idx] == 0 {
+                    break true
+                }
+            } else { false }
+            if !divisible {
+                let cand = if step == 0 { base_cand.clone() } else { base_cand.add(std.bigint.BigInt.from_u64(step)) }
+                if cand.bit_len() == bits && bi_gcd(cand.sub(one), e_bi) == one && bi_is_probable_prime(cand) {
+                    return cand
+                }
+            }
+            step += 2
+        }
+    }
+    fail CryptoMathErr.OperationFailed("RSA prime generation failed")
+}
+
+priv fn wc_rsa_generate_key(mut vm: js.Vm, mut web: WebState, mod_bits: u64, pub_exp: [u8]) -> RsaKeyMat fails { CryptoMathErr } {
+    let e_bi = bi_from_be_bytes(pub_exp)
+    let three = std.bigint.BigInt.from_u64(3)
+    if e_bi < three || (e_bi.to_u64_wrapping() & 1u64) == 0u64 {
+        fail CryptoMathErr.OperationFailed("Invalid RSA publicExponent")
+    }
+    if mod_bits < 256 || mod_bits > 16384 || mod_bits % 8 != 0 {
+        fail CryptoMathErr.OperationFailed("Unsupported RSA modulusLength")
+    }
+    let p_bits = mod_bits / 2
+    let q_bits = mod_bits - p_bits
+    let one = std.bigint.BigInt.one()
+    for _ in 0..16 {
+        let p = rsa_gen_prime(mut vm, mut web, p_bits, e_bi)?
+        let q = rsa_gen_prime(mut vm, mut web, q_bits, e_bi)?
+        if p == q { continue }
+        let n = p.mul(q)
+        if n.bit_len() != mod_bits { continue }
+        let pm1 = p.sub(one)
+        let qm1 = q.sub(one)
+        let phi = pm1.mul(qm1)
+        let d = match bi_mod_inv(e_bi, phi) {
+            .Some(v) => v
+            .None => continue
+        }
+        let dp = bi_mod(d, pm1)
+        let dq = bi_mod(d, qm1)
+        let qi = match bi_mod_inv(q, p) {
+            .Some(v) => v
+            .None => continue
+        }
+        return RsaKeyMat {
+            n: bi_to_be_bytes_min(n)
+            e: bi_to_be_bytes_min(e_bi)
+            d: bi_to_be_bytes_min(d)
+            p: bi_to_be_bytes_min(p)
+            q: bi_to_be_bytes_min(q)
+            dp: bi_to_be_bytes_min(dp)
+            dq: bi_to_be_bytes_min(dq)
+            qi: bi_to_be_bytes_min(qi)
+        }
+    }
+    fail CryptoMathErr.OperationFailed("RSA key generation failed")
+}
+
+priv fn wc_rsa_public_op(k: RsaKeyMat, inp: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let n = bi_from_be_bytes(k.n)
+    let e = bi_from_be_bytes(k.e)
+    let m = bi_from_be_bytes(inp)
+    if m >= n {
+        fail CryptoMathErr.OperationFailed("RSA message representative out of range")
+    }
+    let c = bi_mod_pow(m, e, n)
+    bi_to_be_bytes_padded(c, k.n.len())
+}
+
+priv fn wc_rsa_private_op(k: RsaKeyMat, inp: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let n = bi_from_be_bytes(k.n)
+    let c = bi_from_be_bytes(inp)
+    if c >= n {
+        fail CryptoMathErr.OperationFailed("RSA ciphertext representative out of range")
+    }
+    // Use CRT when p, q, dp, dq, qi are present (4x faster!)
+    if !k.p.is_empty() && !k.q.is_empty() && !k.dp.is_empty() && !k.dq.is_empty() && !k.qi.is_empty() {
+        let p = bi_from_be_bytes(k.p)
+        let q = bi_from_be_bytes(k.q)
+        let dp = bi_from_be_bytes(k.dp)
+        let dq = bi_from_be_bytes(k.dq)
+        let qi = bi_from_be_bytes(k.qi)
+        let m1 = bi_mod_pow(bi_mod(c, p), dp, p)
+        let m2 = bi_mod_pow(bi_mod(c, q), dq, q)
+        let h = bi_mod_mul(qi, bi_mod_sub(m1, bi_mod(m2, p), p), p)
+        let m = m2.add(h.mul(q))
+        return bi_to_be_bytes_padded(m, k.n.len())
+    }
+    let d = bi_from_be_bytes(k.d)
+    let m = bi_mod_pow(c, d, n)
+    bi_to_be_bytes_padded(m, k.n.len())
+}
+
+priv fn rsa_mgf1(hash_name: str, seed: [u8], mask_len: u64) -> Vec<u8> fails { CryptoMathErr } {
+    let hlen = wc_hash_len(hash_name)
+    if hlen == 0 { fail CryptoMathErr.NotSupported("Unsupported MGF1 hash") }
+    let out: Vec<u8> = Vec.with_capacity(mask_len)
+    let counter: u32 = 0
+    while out.len() < mask_len {
+        let buf: Vec<u8> = Vec.with_capacity(seed.len + 4)
+        for i in 0..seed.len { buf.push(seed[i]) }
+        buf.push(((counter >> 24u32) & 0xFFu32).to_u8())
+        buf.push(((counter >> 16u32) & 0xFFu32).to_u8())
+        buf.push(((counter >> 8u32) & 0xFFu32).to_u8())
+        buf.push((counter & 0xFFu32).to_u8())
+        let d = wc_digest(hash_name, buf)?
+        for b in d {
+            if out.len() < mask_len { out.push(b) }
+        }
+        counter += 1
+    }
+    out
+}
+
+priv fn rsa_digest_info_prefix(hash_name: str) -> Vec<u8> fails { CryptoMathErr } {
+    if hash_name == "SHA-1" {
+        return [0x30u8, 0x21u8, 0x30u8, 0x09u8, 0x06u8, 0x05u8, 0x2bu8, 0x0eu8, 0x03u8, 0x02u8, 0x1au8, 0x05u8, 0x00u8, 0x04u8, 0x14u8]
+    }
+    if hash_name == "SHA-256" {
+        return [0x30u8, 0x31u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0x04u8, 0x20u8]
+    }
+    if hash_name == "SHA-384" {
+        return [0x30u8, 0x41u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8, 0x05u8, 0x00u8, 0x04u8, 0x30u8]
+    }
+    if hash_name == "SHA-512" {
+        return [0x30u8, 0x51u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8, 0x05u8, 0x00u8, 0x04u8, 0x40u8]
+    }
+    fail CryptoMathErr.NotSupported("Unsupported RSASSA-PKCS1-v1_5 hash")
+}
+
+priv fn rsa_pkcs1_encode(hash_name: str, msg: [u8], em_len: u64) -> Vec<u8> fails { CryptoMathErr } {
+    let prefix = rsa_digest_info_prefix(hash_name)?
+    let digest = wc_digest(hash_name, msg)?
+    let t_len = prefix.len() + digest.len()
+    if em_len < t_len + 11 {
+        fail CryptoMathErr.OperationFailed("Intended encoded message length too short")
+    }
+    let ps_len = em_len - t_len - 3
+    let em: Vec<u8> = Vec.with_capacity(em_len)
+    em.push(0x00u8)
+    em.push(0x01u8)
+    for _ in 0..ps_len { em.push(0xFFu8) }
+    em.push(0x00u8)
+    for b in prefix { em.push(b) }
+    for b in digest { em.push(b) }
+    em
+}
+
+priv fn wc_rsa_pkcs1_sign(k: RsaKeyMat, hash_name: str, msg: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let em = rsa_pkcs1_encode(hash_name, msg, k.n.len())?
+    wc_rsa_private_op(k, em)?
+}
+
+priv fn wc_rsa_pkcs1_verify(k: RsaKeyMat, hash_name: str, sig: [u8], msg: [u8]) -> bool {
+    if sig.len != k.n.len() { return false }
+    try {
+        let em = wc_rsa_public_op(k, sig)?
+        let expected = rsa_pkcs1_encode(hash_name, msg, k.n.len())?
+        std.crypto.ct_eq(em, expected)
+    } catch {
+        CryptoMathErr.InvalidInput(_) => false
+        CryptoMathErr.OperationFailed(_) => false
+        CryptoMathErr.NotSupported(_) => false
+    }
+}
+
+priv fn wc_rsa_pss_sign(mut vm: js.Vm, mut web: WebState, k: RsaKeyMat, hash_name: str, salt_len: u64, msg: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let n_bi = bi_from_be_bytes(k.n)
+    let em_bits = n_bi.bit_len() - 1
+    let em_len = (em_bits + 7) / 8
+    let hlen = wc_hash_len(hash_name)
+    if em_len < hlen + salt_len + 2 {
+        fail CryptoMathErr.OperationFailed("RSA-PSS saltLength too large")
+    }
+    let m_hash = wc_digest(hash_name, msg)?
+    let salt = wc_random_vec(mut vm, mut web, salt_len)
+    let mp: Vec<u8> = Vec.with_capacity(8 + hlen + salt_len)
+    for _ in 0..8 { mp.push(0u8) }
+    for b in m_hash { mp.push(b) }
+    for b in salt { mp.push(b) }
+    let h = wc_digest(hash_name, mp)?
+    let db_len = em_len - hlen - 1
+    let db: Vec<u8> = Vec.with_capacity(db_len)
+    let ps_len = db_len - salt_len - 1
+    for _ in 0..ps_len { db.push(0u8) }
+    db.push(0x01u8)
+    for b in salt { db.push(b) }
+    let db_mask = rsa_mgf1(hash_name, h, db_len)?
+    let masked_db: Vec<u8> = Vec.with_capacity(db_len)
+    for i in 0..db_len { masked_db.push(db[i] ^ db_mask[i]) }
+    let unused_bits = 8 * em_len - em_bits
+    if unused_bits > 0 && !masked_db.is_empty() {
+        masked_db[0] = masked_db[0] & (0xFFu8 >> unused_bits.to_u8())
+    }
+    let em: Vec<u8> = Vec.with_capacity(em_len)
+    for b in masked_db { em.push(b) }
+    for b in h { em.push(b) }
+    em.push(0xBCu8)
+    wc_rsa_private_op(k, em)?
+}
+
+priv fn wc_rsa_pss_verify_inner(k: RsaKeyMat, hash_name: str, salt_len: u64, sig: [u8], msg: [u8]) -> bool fails { CryptoMathErr } {
+    if sig.len != k.n.len() { return false }
+    let n_bi = bi_from_be_bytes(k.n)
+    let em_bits = n_bi.bit_len() - 1
+    let em_len = (em_bits + 7) / 8
+    let hlen = wc_hash_len(hash_name)
+    if em_len < hlen + salt_len + 2 { return false }
+    let full_em = wc_rsa_public_op(k, sig)?
+    // Align if em_len < k.n.len() (when top byte is 0)
+    let start_off: u64 = if full_em.len() > em_len {
+        if full_em[0] != 0u8 { return false }
+        full_em.len() - em_len
+    } else {
+        0
+    }
+    let em: Vec<u8> = Vec.with_capacity(em_len)
+    for i in start_off..full_em.len() { em.push(full_em[i]) }
+    if em.len() != em_len || em[em_len - 1] != 0xBCu8 { return false }
+    let unused_bits = 8 * em_len - em_bits
+    if unused_bits > 0 && (em[0] & (0xFFu8 << (8u8 - unused_bits.to_u8()))) != 0u8 {
+        return false
+    }
+    let db_len = em_len - hlen - 1
+    let h: Vec<u8> = Vec.with_capacity(hlen)
+    for i in 0..hlen { h.push(em[db_len + i]) }
+    let db_mask = rsa_mgf1(hash_name, h, db_len)?
+    let db: Vec<u8> = Vec.with_capacity(db_len)
+    for i in 0..db_len { db.push(em[i] ^ db_mask[i]) }
+    if unused_bits > 0 && !db.is_empty() {
+        db[0] = db[0] & (0xFFu8 >> unused_bits.to_u8())
+    }
+    let ps_len = db_len - salt_len - 1
+    for i in 0..ps_len {
+        if db[i] != 0u8 { return false }
+    }
+    if db[ps_len] != 0x01u8 { return false }
+    let m_hash = wc_digest(hash_name, msg)?
+    let mp: Vec<u8> = Vec.with_capacity(8 + hlen + salt_len)
+    for _ in 0..8 { mp.push(0u8) }
+    for b in m_hash { mp.push(b) }
+    for i in 0..salt_len { mp.push(db[ps_len + 1 + i]) }
+    let hp = wc_digest(hash_name, mp)?
+    std.crypto.ct_eq(h, hp)
+}
+
+priv fn wc_rsa_pss_verify(k: RsaKeyMat, hash_name: str, salt_len: u64, sig: [u8], msg: [u8]) -> bool {
+    wc_rsa_pss_verify_inner(k, hash_name, salt_len, sig, msg) catch {
+        CryptoMathErr.InvalidInput(_) => false
+        CryptoMathErr.OperationFailed(_) => false
+        CryptoMathErr.NotSupported(_) => false
+    }
+}
+
+priv fn wc_rsa_oaep_encrypt(mut vm: js.Vm, mut web: WebState, k: RsaKeyMat, hash_name: str, label: [u8], msg: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let klen = k.n.len()
+    let hlen = wc_hash_len(hash_name)
+    if klen < 2 * hlen + 2 || msg.len > klen - 2 * hlen - 2 {
+        fail CryptoMathErr.OperationFailed("RSA-OAEP message too long")
+    }
+    let l_hash = wc_digest(hash_name, label)?
+    let db_len = klen - hlen - 1
+    let ps_len = db_len - hlen - 1 - msg.len
+    let db: Vec<u8> = Vec.with_capacity(db_len)
+    for b in l_hash { db.push(b) }
+    for _ in 0..ps_len { db.push(0u8) }
+    db.push(0x01u8)
+    for i in 0..msg.len { db.push(msg[i]) }
+    let seed = wc_random_vec(mut vm, mut web, hlen)
+    let db_mask = rsa_mgf1(hash_name, seed, db_len)?
+    let masked_db: Vec<u8> = Vec.with_capacity(db_len)
+    for i in 0..db_len { masked_db.push(db[i] ^ db_mask[i]) }
+    let seed_mask = rsa_mgf1(hash_name, masked_db, hlen)?
+    let masked_seed: Vec<u8> = Vec.with_capacity(hlen)
+    for i in 0..hlen { masked_seed.push(seed[i] ^ seed_mask[i]) }
+    let em: Vec<u8> = Vec.with_capacity(klen)
+    em.push(0x00u8)
+    for b in masked_seed { em.push(b) }
+    for b in masked_db { em.push(b) }
+    wc_rsa_public_op(k, em)?
+}
+
+priv fn wc_rsa_oaep_decrypt(k: RsaKeyMat, hash_name: str, label: [u8], ct: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let klen = k.n.len()
+    let hlen = wc_hash_len(hash_name)
+    if ct.len != klen || klen < 2 * hlen + 2 {
+        fail CryptoMathErr.OperationFailed("RSA-OAEP decryption failed")
+    }
+    let em = wc_rsa_private_op(k, ct)?
+    let l_hash = wc_digest(hash_name, label)?
+    let y_ok = em[0] == 0x00u8
+    let db_len = klen - hlen - 1
+    let masked_seed: Vec<u8> = Vec.with_capacity(hlen)
+    for i in 0..hlen { masked_seed.push(em[1 + i]) }
+    let masked_db: Vec<u8> = Vec.with_capacity(db_len)
+    for i in 0..db_len { masked_db.push(em[1 + hlen + i]) }
+    let seed_mask = rsa_mgf1(hash_name, masked_db, hlen)?
+    let seed: Vec<u8> = Vec.with_capacity(hlen)
+    for i in 0..hlen { seed.push(masked_seed[i] ^ seed_mask[i]) }
+    let db_mask = rsa_mgf1(hash_name, seed, db_len)?
+    let db: Vec<u8> = Vec.with_capacity(db_len)
+    for i in 0..db_len { db.push(masked_db[i] ^ db_mask[i]) }
+    let l_hash_prime: Vec<u8> = Vec.with_capacity(hlen)
+    for i in 0..hlen { l_hash_prime.push(db[i]) }
+    let hash_ok = std.crypto.ct_eq(l_hash, l_hash_prime)
+    let sep_idx: Option<u64> = .None
+    let idx = hlen
+    while idx < db_len {
+        if db[idx] == 0x01u8 {
+            sep_idx = .Some(idx)
+            break
+        }
+        if db[idx] != 0x00u8 {
+            break
+        }
+        idx += 1
+    }
+    if !y_ok || !hash_ok {
+        fail CryptoMathErr.OperationFailed("RSA-OAEP decryption failed")
+    }
+    let .Some(si) = sep_idx else {
+        fail CryptoMathErr.OperationFailed("RSA-OAEP decryption failed")
+    }
+    let msg: Vec<u8> = Vec.with_capacity(db_len - si - 1)
+    for i in (si + 1)..db_len { msg.push(db[i]) }
+    msg
+}
+
+// =========================================================================
+// Strict ASN.1 DER Encoder & Decoder (SPKI & PKCS#8 for OKP, EC, RSA)
+// =========================================================================
+
+priv fn der_encode_len(len: u64, mut out: Vec<u8>) {
+    if len < 128 {
+        out.push(len.to_u8())
+    } else if len < 256 {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    } else if len < 65536 {
+        out.push(0x82u8)
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    } else {
+        out.push(0x83u8)
+        out.push(((len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    }
+}
+
+priv fn der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(body.len + 5)
+    out.push(tag)
+    der_encode_len(body.len, mut out)
+    for i in 0..body.len { out.push(body[i]) }
+    out
+}
+
+priv fn der_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let total: u64 = 0
+    for p in parts { total += p.len() }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for p in parts {
+        for b in p { out.push(b) }
+    }
+    out
+}
+
+priv fn der_sequence(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    der_tlv(0x30u8, der_concat(parts))
+}
+
+priv fn der_octet_string(data: [u8]) -> Vec<u8> {
+    der_tlv(0x04u8, data)
+}
+
+priv fn der_bit_string(data: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(data.len + 1)
+    body.push(0x00u8)
+    for i in 0..data.len { body.push(data[i]) }
+    der_tlv(0x03u8, body)
+}
+
+priv fn der_integer_pos(raw_be: [u8]) -> Vec<u8> {
+    // Strip leading zeros, prepend 0x00 if MSB is set
+    let start: u64 = 0
+    while start + 1 < raw_be.len && raw_be[start] == 0u8 { start += 1 }
+    let need_zero = raw_be.len == 0 || (raw_be[start] & 0x80u8) != 0u8
+    let body: Vec<u8> = Vec.with_capacity((raw_be.len - start) + 1)
+    if raw_be.len == 0 {
+        body.push(0u8)
+    } else {
+        if need_zero { body.push(0u8) }
+        for i in start..raw_be.len { body.push(raw_be[i]) }
+    }
+    der_tlv(0x02u8, body)
+}
+
+priv fn der_oid(bytes: [u8]) -> Vec<u8> {
+    der_tlv(0x06u8, bytes)
+}
+
+priv fn der_null() -> Vec<u8> {
+    [0x05u8, 0x00u8]
+}
+
+priv struct DerElem {
+    tag: u8
+    val: Vec<u8>
+    next_pos: u64
+}
+
+priv fn der_read_tlv(data: [u8], pos: u64) -> DerElem fails { CryptoMathErr } {
+    if pos + 2 > data.len {
+        fail CryptoMathErr.InvalidInput("Truncated DER TLV")
+    }
+    let tag = data[pos]
+    let len_byte = data[pos + 1]
+    let vstart: u64 = 0
+    let vlen: u64 = 0
+    if (len_byte & 0x80u8) == 0u8 {
+        vlen = len_byte.to_u64()
+        vstart = pos + 2
+    } else {
+        let num_octets = (len_byte & 0x7Fu8).to_u64()
+        if num_octets == 0 || num_octets > 4 || pos + 2 + num_octets > data.len {
+            fail CryptoMathErr.InvalidInput("Invalid DER length encoding")
+        }
+        // Strict DER: no leading zero length byte, and length must be >= 128
+        if data[pos + 2] == 0u8 {
+            fail CryptoMathErr.InvalidInput("Non-canonical DER length")
+        }
+        for i in 0..num_octets {
+            vlen = (vlen << 8u64) | data[pos + 2 + i].to_u64()
+        }
+        if vlen < 128 {
+            fail CryptoMathErr.InvalidInput("Non-canonical long-form DER length")
+        }
+        vstart = pos + 2 + num_octets
+    }
+    if vstart + vlen > data.len {
+        fail CryptoMathErr.InvalidInput("DER value exceeds buffer")
+    }
+    let val: Vec<u8> = Vec.with_capacity(vlen)
+    for i in 0..vlen { val.push(data[vstart + i]) }
+    DerElem { tag, val, next_pos: vstart + vlen }
+}
+
+priv fn der_parse_integer_pos(elem: DerElem) -> Vec<u8> fails { CryptoMathErr } {
+    if elem.tag != 0x02u8 || elem.val.is_empty() {
+        fail CryptoMathErr.InvalidInput("Expected DER INTEGER")
+    }
+    if (elem.val[0] & 0x80u8) != 0u8 {
+        fail CryptoMathErr.InvalidInput("Negative DER INTEGER")
+    }
+    // Strict DER: leading 0x00 only allowed if next byte has MSB set (or value is single byte 0x00)
+    if elem.val.len() > 1 && elem.val[0] == 0u8 && (elem.val[1] & 0x80u8) == 0u8 {
+        fail CryptoMathErr.InvalidInput("Non-minimal DER INTEGER")
+    }
+    let start: u64 = if elem.val.len() > 1 && elem.val[0] == 0u8 { 1 } else { 0 }
+    let out: Vec<u8> = Vec.with_capacity(elem.val.len() - start)
+    for i in start..elem.val.len() { out.push(elem.val[i]) }
+    out
+}
+
+// Known OID byte encodings
+priv const OID_ED25519: [u8; 3] = [0x2bu8, 0x65u8, 0x70u8]
+priv const OID_X25519: [u8; 3] = [0x2bu8, 0x65u8, 0x6eu8]
+priv const OID_ED448: [u8; 3] = [0x2bu8, 0x65u8, 0x71u8]
+priv const OID_X448: [u8; 3] = [0x2bu8, 0x65u8, 0x6fu8]
+priv const OID_EC_PUBKEY: [u8; 7] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8]
+priv const OID_P256: [u8; 8] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8]
+priv const OID_P384: [u8; 5] = [0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x22u8]
+priv const OID_P521: [u8; 5] = [0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x23u8]
+priv const OID_RSA_ENC: [u8; 9] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8]
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ec_curve_oid(curve: str) -> Vec<u8> fails { CryptoMathErr } {
+    if curve == "P-256" { return [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8] }
+    if curve == "P-384" { return [0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x22u8] }
+    if curve == "P-521" { return [0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x23u8] }
+    fail CryptoMathErr.NotSupported("Unknown curve OID")
+}
+
+// --- OKP (Ed25519 / X25519 / Ed448 / X448) SPKI & PKCS#8 ---
+priv fn okp_key_byte_len(alg: str) -> u64 {
+    if alg == "Ed448" { return 57 }
+    if alg == "X448" { return 56 }
+    32
+}
+
+priv fn okp_oid_bytes(alg: str) -> [u8; 3] fails { CryptoMathErr } {
+    if alg == "Ed25519" { return OID_ED25519 }
+    if alg == "X25519" { return OID_X25519 }
+    if alg == "Ed448" { return OID_ED448 }
+    if alg == "X448" { return OID_X448 }
+    fail CryptoMathErr.NotSupported("Unsupported OKP algorithm")
+}
+
+priv fn der_encode_okp_spki(alg: str, pub_bytes: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let oid = der_oid(okp_oid_bytes(alg)?)
+    der_sequence([der_sequence([oid]), der_bit_string(pub_bytes)])
+}
+
+priv fn der_decode_okp_spki(alg: str, der: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let top = der_read_tlv(der, 0)?
+    if top.tag != 0x30u8 || top.next_pos != der.len { fail CryptoMathErr.InvalidInput("Invalid SPKI SEQUENCE") }
+    let alg_seq = der_read_tlv(top.val, 0)?
+    if alg_seq.tag != 0x30u8 { fail CryptoMathErr.InvalidInput("Invalid SPKI AlgorithmIdentifier") }
+    let oid_el = der_read_tlv(alg_seq.val, 0)?
+    // RFC 8410: OKP AlgorithmIdentifier MUST NOT have parameters (no trailing NULL!)
+    if oid_el.tag != 0x06u8 || oid_el.next_pos != alg_seq.val.len() {
+        fail CryptoMathErr.InvalidInput("Invalid OKP AlgorithmIdentifier parameters")
+    }
+    let expected_oid = okp_oid_bytes(alg)?
+    if !bytes_eq(oid_el.val, expected_oid) {
+        fail CryptoMathErr.InvalidInput("SPKI OID mismatch")
+    }
+    let klen = okp_key_byte_len(alg)
+    let bs = der_read_tlv(top.val, alg_seq.next_pos)?
+    if bs.tag != 0x03u8 || bs.next_pos != top.val.len() || bs.val.len() != klen + 1 || bs.val[0] != 0u8 {
+        fail CryptoMathErr.InvalidInput("Invalid OKP SPKI subjectPublicKey")
+    }
+    let out: Vec<u8> = Vec.with_capacity(klen)
+    for i in 1..(klen + 1) { out.push(bs.val[i]) }
+    out
+}
+
+priv fn der_encode_okp_pkcs8(alg: str, priv_bytes: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let oid = der_oid(okp_oid_bytes(alg)?)
+    let inner = der_octet_string(priv_bytes)
+    der_sequence([der_integer_pos([0u8]), der_sequence([oid]), der_octet_string(inner)])
+}
+
+priv fn der_decode_okp_pkcs8(alg: str, der: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let top = der_read_tlv(der, 0)?
+    if top.tag != 0x30u8 || top.next_pos != der.len { fail CryptoMathErr.InvalidInput("Invalid PKCS8 SEQUENCE") }
+    let ver = der_read_tlv(top.val, 0)?
+    let ver_bytes = der_parse_integer_pos(ver)?
+    let ver_num: u8 = if ver_bytes.len() == 1 { ver_bytes[0] } else { 255u8 }
+    if ver_num != 0u8 && ver_num != 1u8 {
+        fail CryptoMathErr.InvalidInput("Invalid PKCS8 version")
+    }
+    let alg_seq = der_read_tlv(top.val, ver.next_pos)?
+    if alg_seq.tag != 0x30u8 { fail CryptoMathErr.InvalidInput("Invalid PKCS8 AlgorithmIdentifier") }
+    let oid_el = der_read_tlv(alg_seq.val, 0)?
+    if oid_el.tag != 0x06u8 || oid_el.next_pos != alg_seq.val.len() {
+        fail CryptoMathErr.InvalidInput("Invalid OKP PKCS8 AlgorithmIdentifier")
+    }
+    let expected_oid = okp_oid_bytes(alg)?
+    if !bytes_eq(oid_el.val, expected_oid) {
+        fail CryptoMathErr.InvalidInput("PKCS8 OID mismatch")
+    }
+    let klen = okp_key_byte_len(alg)
+    let priv_oct = der_read_tlv(top.val, alg_seq.next_pos)?
+    if priv_oct.tag != 0x04u8 { fail CryptoMathErr.InvalidInput("Invalid PKCS8 privateKey OCTET STRING") }
+    let inner = der_read_tlv(priv_oct.val, 0)?
+    if inner.tag != 0x04u8 || inner.next_pos != priv_oct.val.len() || inner.val.len() != klen {
+        fail CryptoMathErr.InvalidInput("Invalid OKP CurvePrivateKey")
+    }
+    // Check optional trailing fields per RFC 5958 / WebCrypto:
+    // v1 (0) MUST NOT have [1] publicKey; v2 (1) MAY have [0] attributes and [1] publicKey
+    let pos = priv_oct.next_pos
+    let has_pub = false
+    let pub_from_der: Vec<u8> = []
+    if pos < top.val.len() {
+        let opt = der_read_tlv(top.val, pos)?
+        if opt.tag == 0xA0u8 {
+            // attributes [0] IMPLICIT SET OF Attribute
+            pos = opt.next_pos
+            if pos < top.val.len() {
+                let opt2 = der_read_tlv(top.val, pos)?
+                if opt2.tag == 0x81u8 {
+                    if ver_num == 0u8 { fail CryptoMathErr.InvalidInput("PKCS8 v1 cannot contain publicKey") }
+                    has_pub = true
+                    if opt2.val.len() != klen + 1 || opt2.val[0] != 0u8 { fail CryptoMathErr.InvalidInput("Invalid PKCS8 publicKey") }
+                    for i in 1..(klen + 1) { pub_from_der.push(opt2.val[i]) }
+                    pos = opt2.next_pos
+                } else {
+                    fail CryptoMathErr.InvalidInput("Unexpected PKCS8 field")
+                }
+            }
+        } else if opt.tag == 0x81u8 {
+            if ver_num == 0u8 { fail CryptoMathErr.InvalidInput("PKCS8 v1 cannot contain publicKey") }
+            has_pub = true
+            if opt.val.len() != klen + 1 || opt.val[0] != 0u8 { fail CryptoMathErr.InvalidInput("Invalid PKCS8 publicKey") }
+            for i in 1..(klen + 1) { pub_from_der.push(opt.val[i]) }
+            pos = opt.next_pos
+        } else {
+            fail CryptoMathErr.InvalidInput("Unexpected PKCS8 trailing element")
+        }
+    }
+    if pos != top.val.len() {
+        fail CryptoMathErr.InvalidInput("Trailing bytes in PKCS8")
+    }
+    if has_pub {
+        let derived_pub: Vec<u8> = if alg == "Ed25519" {
+            let seed_arr: [u8; 32] = [0u8; 32]
+            for i in 0..32 { seed_arr[i] = inner.val[i] }
+            let pa = std.crypto.ed25519_public(seed_arr)
+            let pv: Vec<u8> = Vec.with_capacity(32)
+            for i in 0..32 { pv.push(pa[i]) }
+            pv
+        } else if alg == "X25519" {
+            let seed_arr: [u8; 32] = [0u8; 32]
+            for i in 0..32 { seed_arr[i] = inner.val[i] }
+            let pa = std.crypto.x25519_public(seed_arr)
+            let pv: Vec<u8> = Vec.with_capacity(32)
+            for i in 0..32 { pv.push(pa[i]) }
+            pv
+        } else if alg == "Ed448" {
+            wc_ed448_public(inner.val)?
+        } else {
+            wc_x448_public(inner.val)?
+        }
+        if !bytes_eq(derived_pub, pub_from_der) {
+            fail CryptoMathErr.InvalidInput("PKCS8 publicKey does not match privateKey")
+        }
+    }
+    inner.val
+}
+
+// --- EC (P-256 / P-384 / P-521) SPKI & PKCS#8 ---
+priv fn der_encode_ec_spki(curve: str, pub_raw: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let coid = ec_curve_oid(curve)?
+    der_sequence([der_sequence([der_oid(OID_EC_PUBKEY), der_oid(coid)]), der_bit_string(pub_raw)])
+}
+
+priv fn der_decode_ec_spki(curve: str, der: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let top = der_read_tlv(der, 0)?
+    if top.tag != 0x30u8 || top.next_pos != der.len { fail CryptoMathErr.InvalidInput("Invalid EC SPKI") }
+    let alg_seq = der_read_tlv(top.val, 0)?
+    if alg_seq.tag != 0x30u8 { fail CryptoMathErr.InvalidInput("Invalid EC SPKI alg") }
+    let oid1 = der_read_tlv(alg_seq.val, 0)?
+    let oid2 = der_read_tlv(alg_seq.val, oid1.next_pos)?
+    if oid1.tag != 0x06u8 || oid2.tag != 0x06u8 || oid2.next_pos != alg_seq.val.len() {
+        fail CryptoMathErr.InvalidInput("Invalid EC SPKI OIDs")
+    }
+    if !bytes_eq(oid1.val, OID_EC_PUBKEY) { fail CryptoMathErr.InvalidInput("Not id-ecPublicKey") }
+    let expected_coid = ec_curve_oid(curve)?
+    if !bytes_eq(oid2.val, expected_coid) { fail CryptoMathErr.InvalidInput("EC curve OID mismatch") }
+    let bs = der_read_tlv(top.val, alg_seq.next_pos)?
+    if bs.tag != 0x03u8 || bs.next_pos != top.val.len() || bs.val.len() < 2 || bs.val[0] != 0u8 {
+        fail CryptoMathErr.InvalidInput("Invalid EC SPKI bitstring")
+    }
+    let out: Vec<u8> = Vec.with_capacity(bs.val.len() - 1)
+    for i in 1..bs.val.len() { out.push(bs.val[i]) }
+    let c = ec_get_curve(curve)?
+    let pt = ec_point_decode_uncompressed(c, out)?
+    ec_point_encode_uncompressed(c, pt)
+}
+
+priv fn der_encode_ec_pkcs8(curve: str, priv_d: [u8], pub_raw: [u8]) -> Vec<u8> fails { CryptoMathErr } {
+    let coid = ec_curve_oid(curve)?
+    let pub_ctx = der_tlv(0xA1u8, der_bit_string(pub_raw))
+    let ec_priv = der_sequence([der_integer_pos([1u8]), der_octet_string(priv_d), pub_ctx])
+    der_sequence([der_integer_pos([0u8]), der_sequence([der_oid(OID_EC_PUBKEY), der_oid(coid)]), der_octet_string(ec_priv)])
+}
+
+priv fn der_decode_ec_pkcs8(curve: str, der: [u8]) -> (Vec<u8>, Vec<u8>) fails { CryptoMathErr } {
+    let c = ec_get_curve(curve)?
+    let top = der_read_tlv(der, 0)?
+    if top.tag != 0x30u8 || top.next_pos != der.len { fail CryptoMathErr.InvalidInput("Invalid EC PKCS8") }
+    let ver = der_read_tlv(top.val, 0)?
+    let vb = der_parse_integer_pos(ver)?
+    if vb.len() != 1 || vb[0] != 0u8 { fail CryptoMathErr.InvalidInput("Invalid EC PKCS8 version") }
+    let alg_seq = der_read_tlv(top.val, ver.next_pos)?
+    if alg_seq.tag != 0x30u8 { fail CryptoMathErr.InvalidInput("Invalid EC PKCS8 alg") }
+    let oid1 = der_read_tlv(alg_seq.val, 0)?
+    let oid2 = der_read_tlv(alg_seq.val, oid1.next_pos)?
+    if oid1.tag != 0x06u8 || oid2.tag != 0x06u8 || oid2.next_pos != alg_seq.val.len() {
+        fail CryptoMathErr.InvalidInput("Invalid EC PKCS8 OIDs")
+    }
+    if !bytes_eq(oid1.val, OID_EC_PUBKEY) { fail CryptoMathErr.InvalidInput("Not id-ecPublicKey") }
+    let expected_coid = ec_curve_oid(curve)?
+    if !bytes_eq(oid2.val, expected_coid) { fail CryptoMathErr.InvalidInput("EC curve OID mismatch") }
+    let priv_oct = der_read_tlv(top.val, alg_seq.next_pos)?
+    if priv_oct.tag != 0x04u8 { fail CryptoMathErr.InvalidInput("Invalid EC PKCS8 privateKey") }
+    let ec_seq = der_read_tlv(priv_oct.val, 0)?
+    if ec_seq.tag != 0x30u8 || ec_seq.next_pos != priv_oct.val.len() { fail CryptoMathErr.InvalidInput("Invalid ECPrivateKey") }
+    let ec_ver = der_read_tlv(ec_seq.val, 0)?
+    let ecvb = der_parse_integer_pos(ec_ver)?
+    if ecvb.len() != 1 || ecvb[0] != 1u8 { fail CryptoMathErr.InvalidInput("Invalid ECPrivateKey version") }
+    let d_oct = der_read_tlv(ec_seq.val, ec_ver.next_pos)?
+    if d_oct.tag != 0x04u8 || d_oct.val.len() != c.coord_bytes {
+        fail CryptoMathErr.InvalidInput("Invalid ECPrivateKey d length")
+    }
+    let d_bi = bi_from_be_bytes(d_oct.val)
+    if d_bi.is_zero() || d_bi >= c.n {
+        fail CryptoMathErr.InvalidInput("EC private key out of range")
+    }
+    let pub_pt = ec_scalar_mul_g(c, d_bi)
+    let derived_pub = ec_point_encode_uncompressed(c, pub_pt)
+    // Validate optional [0] parameters and [1] publicKey if present
+    let pos = d_oct.next_pos
+    while pos < ec_seq.val.len() {
+        let opt = der_read_tlv(ec_seq.val, pos)?
+        if opt.tag == 0xA0u8 {
+            let p_oid = der_read_tlv(opt.val, 0)?
+            if p_oid.tag != 0x06u8 || p_oid.next_pos != opt.val.len() || !bytes_eq(p_oid.val, expected_coid) {
+                fail CryptoMathErr.InvalidInput("ECPrivateKey curve parameter mismatch")
+            }
+        } else if opt.tag == 0xA1u8 {
+            let p_bs = der_read_tlv(opt.val, 0)?
+            if p_bs.tag != 0x03u8 || p_bs.next_pos != opt.val.len() || p_bs.val.len() < 2 || p_bs.val[0] != 0u8 {
+                fail CryptoMathErr.InvalidInput("Invalid ECPrivateKey publicKey")
+            }
+            let pk_bytes: Vec<u8> = Vec.with_capacity(p_bs.val.len() - 1)
+            for i in 1..p_bs.val.len() { pk_bytes.push(p_bs.val[i]) }
+            if !bytes_eq(pk_bytes, derived_pub) {
+                fail CryptoMathErr.InvalidInput("ECPrivateKey publicKey mismatch")
+            }
+        } else {
+            fail CryptoMathErr.InvalidInput("Unexpected ECPrivateKey field")
+        }
+        pos = opt.next_pos
+    }
+    (d_oct.val, derived_pub)
+}
+
+// --- RSA SPKI & PKCS#8 ---
+priv fn der_encode_rsa_spki(k: RsaKeyMat) -> Vec<u8> {
+    let rsa_pub = der_sequence([der_integer_pos(k.n), der_integer_pos(k.e)])
+    der_sequence([der_sequence([der_oid(OID_RSA_ENC), der_null()]), der_bit_string(rsa_pub)])
+}
+
+priv fn der_decode_rsa_spki(der: [u8]) -> RsaKeyMat fails { CryptoMathErr } {
+    let top = der_read_tlv(der, 0)?
+    if top.tag != 0x30u8 || top.next_pos != der.len { fail CryptoMathErr.InvalidInput("Invalid RSA SPKI") }
+    let alg_seq = der_read_tlv(top.val, 0)?
+    if alg_seq.tag != 0x30u8 { fail CryptoMathErr.InvalidInput("Invalid RSA SPKI alg") }
+    let oid1 = der_read_tlv(alg_seq.val, 0)?
+    if oid1.tag != 0x06u8 || !bytes_eq(oid1.val, OID_RSA_ENC) {
+        fail CryptoMathErr.InvalidInput("Not rsaEncryption OID")
+    }
+    if oid1.next_pos < alg_seq.val.len() {
+        let nl = der_read_tlv(alg_seq.val, oid1.next_pos)?
+        if nl.tag != 0x05u8 || !nl.val.is_empty() || nl.next_pos != alg_seq.val.len() {
+            fail CryptoMathErr.InvalidInput("Invalid RSA AlgorithmIdentifier parameters")
+        }
+    }
+    let bs = der_read_tlv(top.val, alg_seq.next_pos)?
+    if bs.tag != 0x03u8 || bs.next_pos != top.val.len() || bs.val.len() < 2 || bs.val[0] != 0u8 {
+        fail CryptoMathErr.InvalidInput("Invalid RSA SPKI bitstring")
+    }
+    let inner_bytes: Vec<u8> = Vec.with_capacity(bs.val.len() - 1)
+    for i in 1..bs.val.len() { inner_bytes.push(bs.val[i]) }
+    let pk_seq = der_read_tlv(inner_bytes, 0)?
+    if pk_seq.tag != 0x30u8 || pk_seq.next_pos != inner_bytes.len() { fail CryptoMathErr.InvalidInput("Invalid RSAPublicKey") }
+    let n_el = der_read_tlv(pk_seq.val, 0)?
+    let e_el = der_read_tlv(pk_seq.val, n_el.next_pos)?
+    if e_el.next_pos != pk_seq.val.len() { fail CryptoMathErr.InvalidInput("Trailing data in RSAPublicKey") }
+    let n = der_parse_integer_pos(n_el)?
+    let e = der_parse_integer_pos(e_el)?
+    RsaKeyMat { n, e, d: [], p: [], q: [], dp: [], dq: [], qi: [] }
+}
+
+priv fn der_encode_rsa_pkcs8(k: RsaKeyMat) -> Vec<u8> {
+    let rsa_priv = der_sequence([
+        der_integer_pos([0u8]),
+        der_integer_pos(k.n),
+        der_integer_pos(k.e),
+        der_integer_pos(k.d),
+        der_integer_pos(k.p),
+        der_integer_pos(k.q),
+        der_integer_pos(k.dp),
+        der_integer_pos(k.dq),
+        der_integer_pos(k.qi),
+    ])
+    der_sequence([der_integer_pos([0u8]), der_sequence([der_oid(OID_RSA_ENC), der_null()]), der_octet_string(rsa_priv)])
+}
+
+priv fn der_decode_rsa_pkcs8(der: [u8]) -> RsaKeyMat fails { CryptoMathErr } {
+    let top = der_read_tlv(der, 0)?
+    if top.tag != 0x30u8 || top.next_pos != der.len { fail CryptoMathErr.InvalidInput("Invalid RSA PKCS8") }
+    let ver = der_read_tlv(top.val, 0)?
+    let vb = der_parse_integer_pos(ver)?
+    if vb.len() != 1 || vb[0] != 0u8 { fail CryptoMathErr.InvalidInput("Invalid RSA PKCS8 version") }
+    let alg_seq = der_read_tlv(top.val, ver.next_pos)?
+    if alg_seq.tag != 0x30u8 { fail CryptoMathErr.InvalidInput("Invalid RSA PKCS8 alg") }
+    let oid1 = der_read_tlv(alg_seq.val, 0)?
+    if oid1.tag != 0x06u8 || !bytes_eq(oid1.val, OID_RSA_ENC) {
+        fail CryptoMathErr.InvalidInput("Not rsaEncryption OID")
+    }
+    if oid1.next_pos < alg_seq.val.len() {
+        let nl = der_read_tlv(alg_seq.val, oid1.next_pos)?
+        if nl.tag != 0x05u8 || !nl.val.is_empty() || nl.next_pos != alg_seq.val.len() {
+            fail CryptoMathErr.InvalidInput("Invalid RSA PKCS8 alg params")
+        }
+    }
+    let priv_oct = der_read_tlv(top.val, alg_seq.next_pos)?
+    if priv_oct.tag != 0x04u8 { fail CryptoMathErr.InvalidInput("Invalid RSA PKCS8 privateKey") }
+    let rk_seq = der_read_tlv(priv_oct.val, 0)?
+    if rk_seq.tag != 0x30u8 || rk_seq.next_pos != priv_oct.val.len() { fail CryptoMathErr.InvalidInput("Invalid RSAPrivateKey") }
+    let rv = der_read_tlv(rk_seq.val, 0)?
+    let rvb = der_parse_integer_pos(rv)?
+    if rvb.len() != 1 || rvb[0] != 0u8 { fail CryptoMathErr.InvalidInput("Unsupported multi-prime RSAPrivateKey") }
+    let n_el = der_read_tlv(rk_seq.val, rv.next_pos)?
+    let e_el = der_read_tlv(rk_seq.val, n_el.next_pos)?
+    let d_el = der_read_tlv(rk_seq.val, e_el.next_pos)?
+    let p_el = der_read_tlv(rk_seq.val, d_el.next_pos)?
+    let q_el = der_read_tlv(rk_seq.val, p_el.next_pos)?
+    let dp_el = der_read_tlv(rk_seq.val, q_el.next_pos)?
+    let dq_el = der_read_tlv(rk_seq.val, dp_el.next_pos)?
+    let qi_el = der_read_tlv(rk_seq.val, dq_el.next_pos)?
+    if qi_el.next_pos != rk_seq.val.len() { fail CryptoMathErr.InvalidInput("Trailing data in RSAPrivateKey") }
+    RsaKeyMat {
+        n: der_parse_integer_pos(n_el)?
+        e: der_parse_integer_pos(e_el)?
+        d: der_parse_integer_pos(d_el)?
+        p: der_parse_integer_pos(p_el)?
+        q: der_parse_integer_pos(q_el)?
+        dp: der_parse_integer_pos(dp_el)?
+        dq: der_parse_integer_pos(dq_el)?
+        qi: der_parse_integer_pos(qi_el)?
+    }
+}

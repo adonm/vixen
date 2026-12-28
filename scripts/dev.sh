@@ -17,11 +17,20 @@ Usage: ./scripts/dev.sh <command> [args...]
 
 Commands:
   setup-os-deps      Install OS-level build/packaging packages (Debian/Ubuntu apt or macOS brew)
-  fetch              Fetch locked Blood workspace packages (blood pkg fetch)
-  check              Type-check all Blood workspace packages (blood check --all-errors)
-  lint               Run Blood lint across pkg/, bin/, app/ (and shellcheck if installed)
+  fetch              Fetch locked Blood workspace packages (delegated to tools/dev)
+  check              Type-check all Blood workspace packages (delegated to tools/dev)
+  lint               Run Blood lint across pkg/, tools/, bin/, app/ + shellcheck
   test               Run all Blood workspace tests natively (blood test)
-  test-vm            Run fast Blood VM test lane on pure packages
+  test-fast          Run pure caps:[] packages on the VM lane (tools/dev)
+  test-io            Run I/O packages natively (tools/dev)
+  test-changed       Run tests only for changed packages (tools/dev)
+  pbt                Run native Blood property-based tests (tools/dev)
+  test-vm            Alias for test-fast (pure VM lane)
+  audit-safety       Capability/unsafe/FFI workspace audit (tools/dev)
+  quality            Run bandage against bandage.toml + baseline (tools/dev)
+  wpt-build|wpt      Build/run the unified WPT runner (tools/dev)
+  bench-build|bench|bench-all  JS engine/DOM benchmarks (tools/dev)
+  worktree|worktree-clean      Isolated swarm worktrees at ../.vixen-wt (tools/dev)
   build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
   build-dev          Fast local dev build (--dev) of all 3 binaries
   build-release-lto  Alias for release build (--release --lto thin, with --pgo support)
@@ -41,6 +50,20 @@ run_shellcheck() {
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s sh scripts/install.sh
     shellcheck scripts/dev.sh scripts/build-appimage.sh scripts/package-release.sh scripts/ci-setup-swap.sh
+  fi
+}
+
+# Canonical Blood tooling CLI (tools/dev): builds .tmp/vixen-dev on demand.
+ensure_vixen_dev() {
+  mkdir -p .tmp
+  local stale=0
+  if [[ ! -x .tmp/vixen-dev ]]; then
+    stale=1
+  elif find tools/dev -type f -newer .tmp/vixen-dev -print -quit | grep -q .; then
+    stale=1
+  fi
+  if [[ "$stale" -eq 1 ]]; then
+    blood build --release dev.main -o .tmp/vixen-dev
   fi
 }
 
@@ -83,7 +106,7 @@ train_pgo_profile() {
       profraws+=("$f")
     fi
   done
-  if (( ${#profraws[@]} == 0 )); then
+  if [[ -z "${profraws[*]:-}" ]]; then
     echo "==> PGO training produced no .profraw files; continuing without PGO" >&2
     return 1
   fi
@@ -122,16 +145,21 @@ cmd_build() {
 
   local global_pgo_args=()
   local vixen_pgo_args=()
+  local global_pgo_count=0
+  local vixen_pgo_count=0
   if [[ "$pgo_requested" -eq 1 ]]; then
     local spec="${pgo_spec:-${VIXEN_PROFDATA:-$ROOT/.tmp/vixen.profdata}}"
     if [[ "$spec" == use=* || "$spec" == generate=* || "$spec" == off ]]; then
       global_pgo_args=(--pgo "$spec")
+      global_pgo_count=1
     else
       if [[ -s "$spec" ]]; then
         global_pgo_args=(--pgo "use=$spec")
+        global_pgo_count=1
       elif command -v llvm-profdata >/dev/null 2>&1; then
         if train_pgo_profile "$spec"; then
           vixen_pgo_args=(--pgo "use=$spec")
+          vixen_pgo_count=1
         fi
       else
         echo "warning: llvm-profdata not found; building without PGO" >&2
@@ -139,12 +167,19 @@ cmd_build() {
     fi
   fi
 
-  build_one_binary vixen_net.main .tmp/vixen-net "${global_pgo_args[@]}"
-  build_one_binary vixen_tab.main .tmp/vixen-tab "${global_pgo_args[@]}"
-  if [[ ${#vixen_pgo_args[@]} -gt 0 ]]; then
-    build_one_binary vixen.main .tmp/vixen "${vixen_pgo_args[@]}"
+  if [[ "$global_pgo_count" -eq 1 ]]; then
+    build_one_binary vixen_net.main .tmp/vixen-net "${global_pgo_args[@]}"
+    build_one_binary vixen_tab.main .tmp/vixen-tab "${global_pgo_args[@]}"
   else
+    build_one_binary vixen_net.main .tmp/vixen-net
+    build_one_binary vixen_tab.main .tmp/vixen-tab
+  fi
+  if [[ "$vixen_pgo_count" -eq 1 ]]; then
+    build_one_binary vixen.main .tmp/vixen "${vixen_pgo_args[@]}"
+  elif [[ "$global_pgo_count" -eq 1 ]]; then
     build_one_binary vixen.main .tmp/vixen "${global_pgo_args[@]}"
+  else
+    build_one_binary vixen.main .tmp/vixen
   fi
   ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
 }
@@ -219,21 +254,21 @@ case "$cmd" in
       brew install librsvg jq shellcheck
     fi
     ;;
-  fetch)
-    blood pkg fetch
-    ;;
-  check)
-    blood check --all-errors
+  fetch|check|test-fast|test-io|test-changed|pbt|test-native|wpt-build|wpt|bench-build|bench|bench-all|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
+    ensure_vixen_dev
+    exec .tmp/vixen-dev "$cmd" "$@"
     ;;
   lint)
-    blood lint pkg bin app
+    ensure_vixen_dev
+    .tmp/vixen-dev lint "$@"
     run_shellcheck
     ;;
   test)
     blood test
     ;;
   test-vm)
-    BLOOD_TEST_VM=1 blood test pkg/conformance bin/vixen-net bin/vixen-tab
+    ensure_vixen_dev
+    .tmp/vixen-dev test-fast "$@"
     ;;
   build)
     cmd_build "$@"
@@ -265,10 +300,9 @@ case "$cmd" in
     ;;
   verify)
     blood --version
-    blood check --all-errors
-    blood lint pkg bin app
+    ensure_vixen_dev
+    .tmp/vixen-dev verify
     run_shellcheck
-    blood test
     cmd_build
     if [[ "$(uname -s)" == "Linux" ]]; then ldd .tmp/vixen; else otool -L .tmp/vixen; fi
     .tmp/vixen --version

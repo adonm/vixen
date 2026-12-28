@@ -1,0 +1,593 @@
+namespace layout
+
+/// Viewport dimensions (CSS pixels) for headless `FragmentTree` layout & incremental relayout.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub width: f32 = 800.0
+    pub height: f32 = 600.0
+}
+
+/// Retained incremental box-tree & invalidation snapshot carried inside a `FragmentTree`
+/// so stateless `relayout_dirty_subtrees(prev_tree, doc, styles, viewport, dirty_nodes)` can
+/// reuse unchanged subtrees in O(dirty_path) without rebuilding `LayoutExtras` or the Box Tree.
+priv struct RetainedIncrementalSnapshot {
+    dom_node_count: u64 = 0
+    keep_all_elements: bool = false
+    url: std.url.Url
+    title: str = ""
+    canvas_background: Option<css.Rgba> = .None
+    font_metrics: FontMetricsSpec = FontMetricsSpec {}
+    html_opt: Option<web_html.NodeId> = .None
+    body_opt: Option<web_html.NodeId> = .None
+    root_cb_rtl: bool = false
+    root_cb_vert: bool = false
+    root_blocks: Vec<BlockId> = []
+    blocks: Vec<BlockNode> = []
+    extras: LayoutExtras
+    links: Vec<LinkSummary> = []
+    anchors: Vec<AnchorEntry> = []
+    images: Vec<ImageMeta> = []
+    svg_count: u64 = 0
+    canvas_count: u64 = 0
+    form_controls: Vec<FormControlMeta> = []
+    parent_of_block: Vec<u32> = []
+    dom_to_block: Vec<u32> = []
+    style_hashes: Vec<u64> = []
+    subtree_has_abs: Vec<bool> = []
+    subtree_has_fixed: Vec<bool> = []
+    subtree_has_escaping_oof: Vec<bool> = []
+    subtree_has_float: Vec<bool> = []
+}
+
+priv fn default_layout_url() -> std.url.Url {
+    std.url.Url {
+        text: "about:blank"
+        scheme: "about"
+        userinfo: ""
+        host: ""
+        port: .None
+        path: "blank"
+        query: .None
+        fragment: .None
+    }
+}
+
+/// Quick check whether a `.Paragraph` or `.CodeBlock` block's visible text changed relative to `dom`.
+priv fn paragraph_or_code_text_differs(
+    blk: BlockNode,
+    dom: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+) -> bool {
+    if blk.image.is_some() || blk.svg_markup.is_some() || blk.form_control.is_some() || blk.is_canvas {
+        return false
+    }
+    match blk.kind {
+        .Paragraph { text, .. } => {
+            let cur = web_html.collapse_ws(visible_text_content(dom, styles, nid))
+            cur != text
+        }
+        .CodeBlock { text } => {
+            let cur = trim_newlines(visible_text_content(dom, styles, nid))
+            cur != text
+        }
+        _ => false
+    }
+}
+
+/// Rebuild a single dirty `.Paragraph` or `.CodeBlock` block's inline text/runs/links in place
+/// (bit-exact with `flush_inline_children_of` / `flush_inline_for_block` / `finalize_inline_block`),
+/// enabling O(dirty_path) incremental relayout on single-node text & inline mutations without a full rebuild!
+priv fn rebuild_paragraph_block_in_place(
+    mut blk: BlockNode,
+    dom: web_html.Arena,
+    styles: css.Tree,
+    extras: LayoutExtras,
+    base_url: std.url.Url,
+    viewport_width: f32,
+) -> bool {
+    if blk.image.is_some() || blk.svg_markup.is_some() || blk.form_control.is_some() || blk.is_canvas {
+        return false
+    }
+    if blk.tag.starts_with("__") { return false }
+    let dom_id = blk.dom_id
+    if dom_id.index() >= dom.nodes.len() { return false }
+
+    if blk.kind is .CodeBlock { .. } {
+        let raw = trim_newlines(visible_text_content(dom, styles, dom_id))
+        if raw.is_empty() { return false }
+        blk.kind = BlockKind.CodeBlock { text: move raw }
+        return true
+    }
+
+    let list_marker: Option<str> = match blk.kind {
+        .Paragraph { list_marker, .. } => list_marker.clone()
+        _ => return false
+    }
+
+    let style = blk.style
+    let text_buf = std.bytes.Bytes.new()
+    let runs: Vec<TextRun> = []
+    let links: Vec<InlineLink> = []
+    let images: Vec<ImageMeta> = []
+    let inline_anchors: Vec<str> = []
+    let block_rtl = is_bidi_override(style.unicode_bidi) && style.direction == .Rtl
+    let use_fast = !extras.has_any_shadow_or_slot
+    let host_pre_line = get_layout_extra(extras, dom_id).white_space_pre_line
+
+    if style.before_content is .Some(bc) {
+        emit_pseudo_text(bc, style, mut text_buf, mut runs)
+    }
+    if use_fast {
+        let cur = dom.nodes[dom_id.index()].first_child
+        while cur is .Some(cid) {
+            collect_inline(
+                dom, styles, base_url, viewport_width, true, cid, .None, .None, block_rtl, 0,
+                mut text_buf, mut runs, mut links, mut images, mut inline_anchors, host_pre_line,
+            )
+            cur = dom.nodes[cid.index()].next_sibling
+        }
+    } else {
+        let kids = flattened_children_ids(dom, styles, dom_id)
+        for cid in kids {
+            collect_inline(
+                dom, styles, base_url, viewport_width, false, cid, .None, .None, block_rtl, 0,
+                mut text_buf, mut runs, mut links, mut images, mut inline_anchors, host_pre_line,
+            )
+        }
+    }
+    if style.after_content is .Some(ac) {
+        emit_pseudo_text(ac, style, mut text_buf, mut runs)
+    }
+
+    let raw_text = text_buf.to_str() ?? ""
+    let rb: [u8] = raw_text
+    let n = rb.len()
+    if n == 0 { return false }
+    let leading: u64 = 0
+    while leading < n && (rb[leading] == ' ' || rb[leading] == '\t' || rb[leading] == '\n' || rb[leading] == '\r') {
+        leading += 1
+    }
+    if leading == n { return false }
+    let trailing_end = n
+    while trailing_end > leading && (rb[trailing_end - 1] == ' ' || rb[trailing_end - 1] == '\t' || rb[trailing_end - 1] == '\n' || rb[trailing_end - 1] == '\r') {
+        trailing_end -= 1
+    }
+
+    let fast_no_trim = leading == 0 && trailing_end == n && rb[0] < 0x80 && rb[n - 1] < 0x80
+    let trimmed = if fast_no_trim {
+        move raw_text
+    } else {
+        let t = raw_text.trim()
+        if t.is_empty() { return false }
+        move t
+    }
+    let max_len = trimmed.len()
+
+    let adj_runs: Vec<TextRun> = if fast_no_trim {
+        move runs
+    } else {
+        let ar: Vec<TextRun> = Vec.with_capacity(runs.len())
+        for r in runs {
+            let s = if r.start > leading { r.start - leading } else { 0 }
+            let e = if r.end > leading { r.end - leading } else { 0 }
+            let s_clamped = std.num.min(s, max_len)
+            let e_clamped = std.num.min(e, max_len)
+            if s_clamped < e_clamped {
+                ar.push(TextRun { start: s_clamped, end: e_clamped, ..r })
+            }
+        }
+        move ar
+    }
+
+    let adj_links: Vec<InlineLink> = if fast_no_trim {
+        move links
+    } else if links.is_empty() {
+        []
+    } else {
+        let al: Vec<InlineLink> = Vec.with_capacity(links.len())
+        for l in links {
+            let s = if l.start > leading { l.start - leading } else { 0 }
+            let e = if l.end > leading { l.end - leading } else { 0 }
+            let s_clamped = std.num.min(s, max_len)
+            let e_clamped = std.num.min(e, max_len)
+            if s_clamped < e_clamped {
+                al.push(InlineLink { start: s_clamped, end: e_clamped, href: l.href.clone() })
+            }
+        }
+        move al
+    }
+
+    blk.kind = BlockKind.Paragraph {
+        text: move trimmed
+        runs: move adj_runs
+        links: move adj_links
+        list_marker: move list_marker
+    }
+    true
+}
+
+/// Handle a dirty `.Text` node or inline descendant (whose `dom_to_block == NO_FRAG`) by
+/// locating its enclosing `.Paragraph` or `.CodeBlock` ancestor block and rebuilding ONLY
+/// that single block's inline runs in-place + marking its ancestor spine dirty.
+priv fn try_update_dirty_inline_descendant(
+    mut cache: Cache,
+    dom: web_html.Arena,
+    styles: css.Tree,
+    extras: LayoutExtras,
+    nid: web_html.NodeId,
+    base_url: std.url.Url,
+    viewport_width: f32,
+) -> bool {
+    let ni = nid.index()
+    if ni >= dom.nodes.len() { return false }
+    let is_inline_safe = match dom.nodes[ni].kind {
+        .Text(_) => true
+        .Element(el) => {
+            if ni >= styles.styles.len() {
+                false
+            } else {
+                let st = styles.styles[ni]
+                st.display == .Inline
+                    && st.position == .Static
+                    && st.float_mode == .None
+                    && !is_embedded_block_tag(el.tag)
+                    && !is_inline_block_node(dom, styles, extras, nid)
+            }
+        }
+        _ => false
+    }
+    if !is_inline_safe { return false }
+
+    let cur = dom.nodes[ni].parent
+    let guard: u32 = 0
+    while cur is .Some(anc) && guard < 64 {
+        let ai = anc.index()
+        if ai < cache.dom_to_block.len() {
+            let bid_raw = cache.dom_to_block[ai]
+            if bid_raw != NO_FRAG {
+                let bi = bid_raw.to_u64()
+                if bi < cache.blocks.len() {
+                    if cache.blocks[bi].kind is .Paragraph { .. } || cache.blocks[bi].kind is .CodeBlock { .. } {
+                        if rebuild_paragraph_block_in_place(mut cache.blocks[bi], dom, styles, extras, base_url, viewport_width) {
+                            mark_block_damage(mut cache, bid_raw, Damage.self_geometry())
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        cur = dom.nodes[ai].parent
+        guard += 1
+    }
+    false
+}
+
+/// Snapshot a `Cache`'s published `FragmentTree` alongside its retained incremental box-tree
+/// metadata so `relayout_dirty_subtrees(prev_tree, ...)` can reuse unchanged subtrees cleanly.
+priv fn publish_retained_fragment_tree(mut cache: Cache) -> FragmentTree {
+    let doc_snap = cache.to_display_doc()
+    let extras_snap = match cache.extras {
+        .Some(ex) => ex.clone()
+        .None => LayoutExtras {
+            by_dom: []
+            pool: []
+            str_pool: []
+            hints_by_dom: []
+            hints_pool: []
+            logical_by_dom: []
+            logical_pool: []
+            before_by_dom: []
+            before_pool: []
+            after_by_dom: []
+            after_pool: []
+            clear_by_dom: []
+        }
+    }
+    let snap = RetainedIncrementalSnapshot {
+        dom_node_count: cache.dom_node_count
+        keep_all_elements: cache.keep_all_elements
+        url: cache.url.clone() ?? default_layout_url()
+        title: cache.title.clone()
+        canvas_background: cache.canvas_background
+        font_metrics: cache.font_metrics
+        html_opt: cache.html_opt
+        body_opt: cache.body_opt
+        root_cb_rtl: cache.root_cb_rtl
+        root_cb_vert: cache.root_cb_vert
+        root_blocks: cache.root_blocks.clone()
+        blocks: cache.blocks.clone()
+        extras: move extras_snap
+        links: cache.links.clone()
+        anchors: cache.anchors.clone()
+        images: cache.images.clone()
+        svg_count: cache.svg_count
+        canvas_count: cache.canvas_count
+        form_controls: cache.form_controls.clone()
+        parent_of_block: cache.parent_of_block.clone()
+        dom_to_block: cache.dom_to_block.clone()
+        style_hashes: cache.style_hashes.clone()
+        subtree_has_abs: cache.subtree_has_abs.clone()
+        subtree_has_fixed: cache.subtree_has_fixed.clone()
+        subtree_has_escaping_oof: cache.subtree_has_escaping_oof.clone()
+        subtree_has_float: cache.subtree_has_float.clone()
+    }
+    let out = std.mem.replace(mut cache.tree, FragmentTree {})
+    out.doc_snapshot = .Some(move doc_snap)
+    out.inc_snapshot = .Some(move snap)
+    out
+}
+
+/// Hydrate a `Cache` from a previously published `FragmentTree`'s retained incremental snapshot.
+priv fn hydrate_cache_from_tree(prev_tree: FragmentTree) -> Option<Cache> {
+    let .Some(snap) = prev_tree.inc_snapshot else { return .None }
+    let bn = snap.blocks.len()
+    let damage: Vec<u8> = Vec.with_capacity(bn)
+    let slot_idx: Vec<u32> = Vec.with_capacity(bn)
+    let iv: Vec<bool> = Vec.with_capacity(bn)
+    let ivals: Vec<IntrinsicWidths> = Vec.with_capacity(bn)
+    let icv: Vec<bool> = Vec.with_capacity(bn)
+    let icvals: Vec<IntrinsicWidths> = Vec.with_capacity(bn)
+    for _ in 0..bn {
+        damage.push(DAMAGE_NONE)
+        slot_idx.push(0)
+        iv.push(false)
+        ivals.push(IntrinsicWidths { min_w: 0.0, max_w: 0.0 })
+        icv.push(false)
+        icvals.push(IntrinsicWidths { min_w: 0.0, max_w: 0.0 })
+    }
+    let tree_copy = FragmentTree {
+        fragments: prev_tree.fragments.clone()
+        root_frags: prev_tree.root_frags.clone()
+        child_ids: prev_tree.child_ids.clone()
+        node_to_frag: prev_tree.node_to_frag.clone()
+        block_to_frag: prev_tree.block_to_frag.clone()
+        viewport_width: prev_tree.viewport_width
+        viewport_height: prev_tree.viewport_height
+        content_height: prev_tree.content_height
+        dom_version: prev_tree.dom_version
+        has_pending_shifts: prev_tree.has_pending_shifts
+        reused_subtrees: prev_tree.reused_subtrees
+        relaid_out_blocks: prev_tree.relaid_out_blocks
+        doc_snapshot: .None
+        inc_snapshot: .None
+    }
+    .Some(Cache {
+        enabled: true
+        node_count: bn
+        slot_idx
+        slot_pool: []
+        intrinsic_valid: iv
+        intrinsic_vals: ivals
+        intrinsic_content_valid: icv
+        intrinsic_content_vals: icvals
+        initialized: true
+        record_fragments: false
+        inc_active: false
+        keep_all_elements: snap.keep_all_elements
+        dom_node_count: snap.dom_node_count
+        dom_version: prev_tree.dom_version
+        viewport_width: prev_tree.viewport_width
+        viewport_height: prev_tree.viewport_height
+        content_height: prev_tree.content_height
+        url: .Some(snap.url.clone())
+        title: snap.title.clone()
+        canvas_background: snap.canvas_background
+        font_metrics: snap.font_metrics
+        html_opt: snap.html_opt
+        body_opt: snap.body_opt
+        root_cb_rtl: snap.root_cb_rtl
+        root_cb_vert: snap.root_cb_vert
+        root_blocks: snap.root_blocks.clone()
+        blocks: snap.blocks.clone()
+        extras: .Some(snap.extras.clone())
+        links: snap.links.clone()
+        anchors: snap.anchors.clone()
+        images: snap.images.clone()
+        svg_count: snap.svg_count
+        canvas_count: snap.canvas_count
+        form_controls: snap.form_controls.clone()
+        parent_of_block: snap.parent_of_block.clone()
+        dom_to_block: snap.dom_to_block.clone()
+        damage
+        style_hashes: snap.style_hashes.clone()
+        subtree_has_abs: snap.subtree_has_abs.clone()
+        subtree_has_fixed: snap.subtree_has_fixed.clone()
+        subtree_has_escaping_oof: snap.subtree_has_escaping_oof.clone()
+        subtree_has_float: snap.subtree_has_float.clone()
+        dirty_list: []
+        tree: move tree_copy
+    })
+}
+
+/// Lay out a DOM document and style tree into an immutable `FragmentTree` (with retained
+/// incremental state so subsequent `relayout_dirty_subtrees` calls reuse unchanged subtrees).
+pub fn layout_to_fragments(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    viewport: Viewport,
+) -> FragmentTree {
+    let cache = Cache.new()
+    let _ = layout_document_full_into_cache(
+        mut cache, doc, styles, default_layout_url(), viewport.width, viewport.height, FontMetricsSpec {}, false,
+    )
+    publish_retained_fragment_tree(mut cache)
+}
+
+/// Incrementally relayout only dirty subtrees of `prev_tree`, reusing unchanged `Fragment`
+/// subtrees in O(dirty_path) with lazy offset translation when siblings shift height/position,
+/// and falling back cleanly to full subtree layout when intrinsic sizing, flex/grid tracks,
+/// or percentage constraints depend on changed descendants.
+pub fn relayout_dirty_subtrees(
+    prev_tree: FragmentTree,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    viewport: Viewport,
+    dirty_nodes: Vec<web_html.NodeId>,
+) -> FragmentTree {
+    let .Some(cache) = hydrate_cache_from_tree(prev_tree) else {
+        return layout_to_fragments(doc, styles, viewport)
+    }
+    let _ = relayout_incremental(
+        mut cache, doc, styles, dirty_nodes, viewport.width, viewport.height,
+    )
+    publish_retained_fragment_tree(mut cache)
+}
+
+/// Effective border-box rect of fragment `fid` in `tree`, applying any lazy ancestor shifts.
+pub fn FragmentTree.fragment_rect(tree: FragmentTree, fid: FragId) -> Rect {
+    let fi = fid.index()
+    if fi >= tree.fragments.len() { return Rect {} }
+    let f = tree.fragments[fi]
+    if !tree.has_pending_shifts { return f.rect }
+    let (dx, dy) = frag_ancestor_shift(tree, fid)
+    Rect {
+        x: f.rect.x + dx
+        y: f.rect.y + dy
+        width: f.rect.width
+        height: f.rect.height
+    }
+}
+
+/// Persistent in-place incremental layout engine holding the Box Tree, Taffy 9-slot intrinsic
+/// caches, damage flags, and live `FragmentTree` with zero per-frame box-tree cloning.
+pub struct IncrementalLayoutState {
+    pub cache: Cache = Cache.new()
+    pub viewport: Viewport = Viewport {}
+    pub url: std.url.Url
+    /// Calibrated host font metrics retained with the incremental box tree. Changing this
+    /// value invalidates the retained cache and triggers a fresh full layout with the new
+    /// metrics on the next `layout(...)` / `relayout_dirty_subtrees(...)` call.
+    pub font_metrics: FontMetricsSpec = FontMetricsSpec {}
+}
+
+pub fn IncrementalLayoutState.new() -> IncrementalLayoutState {
+    IncrementalLayoutState {
+        cache: Cache.new()
+        viewport: Viewport {}
+        url: default_layout_url()
+    }
+}
+
+pub fn IncrementalLayoutState.with_url(url: std.url.Url) -> IncrementalLayoutState {
+    IncrementalLayoutState {
+        cache: Cache.new()
+        viewport: Viewport {}
+        url: url.clone()
+    }
+}
+
+/// Construct an `IncrementalLayoutState` pre-configured with a base URL and calibrated
+/// `FontMetricsSpec` (used on every Vixen tab commit so custom metrics stay on the fast path).
+pub fn IncrementalLayoutState.with_url_and_font_metrics(
+    url: std.url.Url,
+    font_metrics: FontMetricsSpec,
+) -> IncrementalLayoutState {
+    IncrementalLayoutState {
+        cache: Cache.new()
+        viewport: Viewport {}
+        url: url.clone()
+        font_metrics
+    }
+}
+
+/// Update the retained `FontMetricsSpec` and report whether it actually changed.
+pub fn IncrementalLayoutState.set_font_metrics(
+    mut st: IncrementalLayoutState,
+    font_metrics: FontMetricsSpec,
+) -> bool {
+    if st.font_metrics == font_metrics {
+        return false
+    }
+    st.font_metrics = font_metrics
+    true
+}
+
+/// Run an initial full layout into `IncrementalLayoutState`.
+pub fn IncrementalLayoutState.layout(
+    mut st: IncrementalLayoutState,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    viewport: Viewport,
+) -> PassStats {
+    st.viewport = viewport
+    layout_document_full_into_cache(
+        mut st.cache,
+        doc,
+        styles,
+        st.url.clone(),
+        viewport.width,
+        viewport.height,
+        st.font_metrics,
+        false,
+    )
+}
+
+/// Run an O(dirty_path) incremental relayout in-place on `IncrementalLayoutState`, reusing all
+/// unchanged `Fragment` subtrees without cloning the Box Tree. If the calibrated
+/// `FontMetricsSpec` changed since the retained layout was built, the cache is refreshed with a
+/// full layout using the new metrics before subsequent incremental passes resume.
+pub fn IncrementalLayoutState.relayout_dirty_subtrees(
+    mut st: IncrementalLayoutState,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    viewport: Viewport,
+    dirty_nodes: Vec<web_html.NodeId>,
+) -> PassStats {
+    st.viewport = viewport
+    if st.cache.font_metrics != st.font_metrics {
+        return layout_document_full_into_cache(
+            mut st.cache,
+            doc,
+            styles,
+            st.url.clone(),
+            viewport.width,
+            viewport.height,
+            st.font_metrics,
+            st.cache.keep_all_elements,
+        )
+    }
+    relayout_incremental(mut st.cache, doc, styles, dirty_nodes, viewport.width, viewport.height)
+}
+
+/// Return a lightweight geometry `FragmentTree` snapshot of the current state (O(N) flat copy,
+/// zero Box Tree clone).
+pub fn IncrementalLayoutState.fragment_tree(st: IncrementalLayoutState) -> FragmentTree {
+    FragmentTree {
+        fragments: st.cache.tree.fragments.clone()
+        root_frags: st.cache.tree.root_frags.clone()
+        child_ids: st.cache.tree.child_ids.clone()
+        node_to_frag: st.cache.tree.node_to_frag.clone()
+        block_to_frag: st.cache.tree.block_to_frag.clone()
+        viewport_width: st.cache.tree.viewport_width
+        viewport_height: st.cache.tree.viewport_height
+        content_height: st.cache.tree.content_height
+        dom_version: st.cache.tree.dom_version
+        has_pending_shifts: st.cache.tree.has_pending_shifts
+        reused_subtrees: st.cache.tree.reused_subtrees
+        relaid_out_blocks: st.cache.tree.relaid_out_blocks
+        doc_snapshot: .None
+        inc_snapshot: .None
+    }
+}
+
+pub fn IncrementalLayoutState.bounding_box(st: IncrementalLayoutState, nid: web_html.NodeId) -> Option<Rect> {
+    st.cache.tree.bounding_box(nid)
+}
+
+pub fn IncrementalLayoutState.fragment_for_node(st: IncrementalLayoutState, nid: web_html.NodeId) -> Option<Fragment> {
+    st.cache.tree.fragment_for_node(nid)
+}
+
+pub fn IncrementalLayoutState.hit_test(st: IncrementalLayoutState, x: f32, y: f32) -> Option<web_html.NodeId> {
+    st.cache.tree.hit_test(x, y)
+}
+
+pub fn IncrementalLayoutState.to_display_doc(mut st: IncrementalLayoutState) -> DisplayDoc {
+    st.cache.to_display_doc()
+}
+
+pub fn IncrementalLayoutState.last_pass(st: IncrementalLayoutState) -> PassStats {
+    st.cache.last_pass
+}

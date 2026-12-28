@@ -1,0 +1,890 @@
+namespace web_html
+
+/// Incremental chunked WHATWG HTML5 streaming parser.
+///
+/// Accepts arbitrary chunk splits via `push_chunk(chunk: str)` or raw byte chunks
+/// via `push_bytes(raw: [u8])` (including 1-byte, mid-UTF-8, mid-CRLF, mid-tag,
+/// mid-entity, and mid-`<script>`/`<style>` splits) and produces a bit-exact
+/// identical `Doc` (`Arena`) to `parse_html(full_html)`.
+pub struct StreamingParser {
+    priv parser: Parser
+    priv buf: std.bytes.Bytes
+    priv utf8_pending: Vec<u8>
+    priv pending_cr: bool = false
+    priv finished: bool = false
+}
+
+/// Create a new streaming HTML5 document parser (scripting enabled).
+pub fn StreamingParser.new() -> StreamingParser {
+    StreamingParser.new_with_scripting(true)
+}
+
+/// Create a new streaming HTML5 document parser with explicit scripting flag.
+pub fn StreamingParser.new_with_scripting(scripting: bool) -> StreamingParser {
+    StreamingParser {
+        parser: parser_new(256, false, scripting),
+        buf: std.bytes.Bytes.with_capacity(4096),
+        utf8_pending: [],
+    }
+}
+
+/// Create a new streaming HTML5 fragment parser in the given context element.
+pub fn StreamingParser.new_fragment(context_tag: str, context_ns: str) -> StreamingParser {
+    StreamingParser {
+        parser: parser_new_fragment(64, context_tag, context_ns, true),
+        buf: std.bytes.Bytes.new(),
+        utf8_pending: [],
+    }
+}
+
+priv enum StreamTok {
+    Ready(Token)
+    NeedMore
+}
+
+@inline
+@overflow(wrap)
+priv fn starts_at_prefix(b: [u8], offset: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    let avail = b.len - offset
+    if avail >= nb.len { return false }
+    for j in 0..avail {
+        if b[offset + j] != nb[j] { return false }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn starts_ci_prefix(b: [u8], offset: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    let avail = b.len - offset
+    if avail >= nb.len { return false }
+    for j in 0..avail {
+        let x = b[offset + j]
+        let y = nb[j]
+        if x != y && ascii_lower_b(x) != ascii_lower_b(y) {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn is_ascii_digit_b(c: u8) -> bool {
+    (c - '0') <= 9
+}
+
+@inline
+@overflow(wrap)
+priv fn is_ascii_hex_b(c: u8) -> bool {
+    (c - '0') <= 9 || ((c | 32) - 'a') <= 5
+}
+
+/// If `b[start..end]` ends with a potentially incomplete HTML5 character reference
+/// (`&`, `&#`, `&#x...`, `&#123...`, or `&name` up to 31 ASCII alnum chars),
+/// return the index of that trailing `&` so the caller can hold it across chunks.
+@overflow(wrap)
+priv fn trailing_incomplete_entity_pos(b: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start { return .None }
+    let last = b[end - 1]
+    if last != '&' && last != '#' && !std.text.is_ascii_alnum(last) {
+        return .None
+    }
+    let k = end
+    while k > start {
+        k -= 1
+        let ch = b[k]
+        if ch == '&' {
+            let after = k + 1
+            if after >= end { return .Some(k) }
+            let first = b[after]
+            if first == '#' {
+                let d_start = after + 1
+                if d_start >= end { return .Some(k) }
+                let f2 = b[d_start]
+                if f2 == 'x' || f2 == 'X' {
+                    let j = d_start + 1
+                    while j < end {
+                        if !is_ascii_hex_b(b[j]) { return .None }
+                        j += 1
+                    }
+                    return .Some(k)
+                }
+                let j = d_start
+                while j < end {
+                    if !is_ascii_digit_b(b[j]) { return .None }
+                    j += 1
+                }
+                return .Some(k)
+            }
+            if is_ascii_alpha(first) {
+                let name_len = end - after
+                if name_len > 31 { return .None }
+                let j = after
+                while j < end {
+                    if !std.text.is_ascii_alnum(b[j]) { return .None }
+                    j += 1
+                }
+                return .Some(k)
+            }
+            return .None
+        }
+        if ch != '#' && !std.text.is_ascii_alnum(ch) {
+            return .None
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn find_script_end_tag_stream(
+    b: [u8],
+    start: u64,
+    mut substate: u8,
+    eof: bool,
+) -> (Option<u64>, u64) {
+    let n = b.len
+    let i = start
+    while i < n {
+        if substate == 0 {
+            let pos = find_byte_simd(b, i, n, '<')
+            if pos >= n { return (.None, n) }
+            if pos + 3 < n && b[pos + 1] == '!' && b[pos + 2] == '-' && b[pos + 3] == '-' {
+                substate = 1
+                i = pos + 4
+                continue
+            }
+            if pos + 8 < n && b[pos + 1] == '/' && starts_ci_at_bytes(b, pos + 2, "script")
+                && is_end_tag_boundary(b[pos + 8])
+            {
+                return (.Some(pos), pos)
+            }
+            if !eof && pos + 8 >= n {
+                if pos + 1 >= n || b[pos + 1] == '/' || b[pos + 1] == '!' {
+                    return (.None, pos)
+                }
+            }
+            i = pos + 1
+        } else if substate == 1 {
+            let pos = find_either2_simd(b, i, n, '<', '-')
+            if pos >= n { return (.None, n) }
+            if b[pos] == '-' {
+                if pos + 2 < n {
+                    if b[pos + 1] == '-' && b[pos + 2] == '>' {
+                        substate = 0
+                        i = pos + 3
+                        continue
+                    }
+                    i = pos + 1
+                    continue
+                }
+                if !eof { return (.None, pos) }
+                i = pos + 1
+            } else {
+                if pos + 7 < n && starts_ci_at_bytes(b, pos + 1, "script")
+                    && is_end_tag_boundary(b[pos + 7])
+                {
+                    substate = 2
+                    i = pos + 7
+                    continue
+                }
+                if pos + 8 < n && b[pos + 1] == '/' && starts_ci_at_bytes(b, pos + 2, "script")
+                    && is_end_tag_boundary(b[pos + 8])
+                {
+                    return (.Some(pos), pos)
+                }
+                if !eof && pos + 8 >= n {
+                    return (.None, pos)
+                }
+                i = pos + 1
+            }
+        } else {
+            let pos = find_either2_simd(b, i, n, '<', '-')
+            if pos >= n { return (.None, n) }
+            if b[pos] == '-' {
+                if pos + 2 < n {
+                    if b[pos + 1] == '-' && b[pos + 2] == '>' {
+                        substate = 0
+                        i = pos + 3
+                        continue
+                    }
+                    i = pos + 1
+                    continue
+                }
+                if !eof { return (.None, pos) }
+                i = pos + 1
+            } else {
+                if pos + 8 < n && b[pos + 1] == '/' && starts_ci_at_bytes(b, pos + 2, "script")
+                    && is_end_tag_boundary(b[pos + 8])
+                {
+                    substate = 1
+                    i = pos + 8
+                    continue
+                }
+                if !eof && pos + 8 >= n {
+                    return (.None, pos)
+                }
+                i = pos + 1
+            }
+        }
+    }
+    (.None, n)
+}
+
+@overflow(wrap)
+priv fn next_token_stream(
+    mut tok: Tokenizer,
+    input: str,
+    b: [u8],
+    in_foreign: bool,
+    eof: bool,
+) -> StreamTok {
+    let n = b.len
+    while true {
+        match tok.state {
+            .Plaintext => {
+                if tok.pos >= n {
+                    return if eof { .Ready(.Eof) } else { .NeedMore }
+                }
+                let s = replace_nul_slice(input, b, tok.pos, n)
+                tok.pos = n
+                return .Ready(.Chars { text: move s, has_nul: false })
+            }
+            .RawtextFragment => {
+                if tok.pos >= n {
+                    return if eof { .Ready(.Eof) } else { .NeedMore }
+                }
+                let s = replace_nul_slice(input, b, tok.pos, n)
+                tok.pos = n
+                return .Ready(.Chars { text: move s, has_nul: false })
+            }
+            .RcdataFragment => {
+                if tok.pos >= n {
+                    return if eof { .Ready(.Eof) } else { .NeedMore }
+                }
+                let safe_end = n
+                if !eof {
+                    if trailing_incomplete_entity_pos(b, tok.pos, n) is .Some(amp_pos) {
+                        safe_end = amp_pos
+                    }
+                }
+                if safe_end <= tok.pos {
+                    return .NeedMore
+                }
+                let start = tok.pos
+                tok.pos = safe_end
+                let s = if contains_byte_simd(b, start, safe_end, '&') {
+                    replace_nul_with_fffd(decode_entities_bytes(b, start, safe_end, false))
+                } else {
+                    replace_nul_slice(input, b, start, safe_end)
+                }
+                return .Ready(.Chars { text: move s, has_nul: false })
+            }
+            .Rcdata(raw_tag) => {
+                let tag = raw_tag.clone()
+                if tok.pos >= n {
+                    if eof {
+                        tok.state = .Data
+                        return .Ready(.Eof)
+                    }
+                    return .NeedMore
+                }
+                if find_matching_end_tag(b, tok.pos, tag) is .Some(end_pos) {
+                    if end_pos > tok.pos {
+                        let start = tok.pos
+                        tok.pos = end_pos
+                        let s = if contains_byte_simd(b, start, end_pos, '&') {
+                            replace_nul_with_fffd(decode_entities_bytes(b, start, end_pos, false))
+                        } else {
+                            replace_nul_slice(input, b, start, end_pos)
+                        }
+                        return .Ready(.Chars { text: move s, has_nul: false })
+                    }
+                    let after_name = end_pos + 2 + tag.len()
+                    if after_name < n && b[after_name] == '>' {
+                        tok.state = .Data
+                        tok.pos = after_name + 1
+                        return .Ready(.EndTag(move tag))
+                    }
+                    if skip_tag_attrs_to_gt(b, after_name) is .Some(next_pos) {
+                        tok.state = .Data
+                        tok.pos = next_pos
+                        return .Ready(.EndTag(move tag))
+                    }
+                    if !eof { return .NeedMore }
+                    tok.state = .Data
+                    tok.pos = n
+                    return .Ready(.Eof)
+                } else {
+                    let safe_end = n
+                    if !eof {
+                        let hold = tag.len() + 2
+                        let tail_start = if n > tok.pos + hold { n - hold } else { tok.pos }
+                        safe_end = find_byte_simd(b, tail_start, n, '<')
+                        if safe_end == n && safe_end > tok.pos {
+                            if trailing_incomplete_entity_pos(b, tok.pos, safe_end) is .Some(amp_pos) {
+                                safe_end = amp_pos
+                            }
+                        }
+                    }
+                    if safe_end <= tok.pos {
+                        return .NeedMore
+                    }
+                    let start = tok.pos
+                    tok.pos = safe_end
+                    let s = if contains_byte_simd(b, start, safe_end, '&') {
+                        replace_nul_with_fffd(decode_entities_bytes(b, start, safe_end, false))
+                    } else {
+                        replace_nul_slice(input, b, start, safe_end)
+                    }
+                    return .Ready(.Chars { text: move s, has_nul: false })
+                }
+            }
+            .Rawtext(raw_tag) => {
+                let tag = raw_tag.clone()
+                if tok.pos >= n {
+                    if eof {
+                        tok.state = .Data
+                        return .Ready(.Eof)
+                    }
+                    return .NeedMore
+                }
+                if find_matching_end_tag(b, tok.pos, tag) is .Some(end_pos) {
+                    if end_pos > tok.pos {
+                        let start = tok.pos
+                        tok.pos = end_pos
+                        return .Ready(.Chars {
+                            text: replace_nul_slice(input, b, start, end_pos),
+                            has_nul: false,
+                        })
+                    }
+                    let after_name = end_pos + 2 + tag.len()
+                    if after_name < n && b[after_name] == '>' {
+                        tok.state = .Data
+                        tok.pos = after_name + 1
+                        return .Ready(.EndTag(move tag))
+                    }
+                    if skip_tag_attrs_to_gt(b, after_name) is .Some(next_pos) {
+                        tok.state = .Data
+                        tok.pos = next_pos
+                        return .Ready(.EndTag(move tag))
+                    }
+                    if !eof { return .NeedMore }
+                    tok.state = .Data
+                    tok.pos = n
+                    return .Ready(.Eof)
+                } else {
+                    let safe_end = n
+                    if !eof {
+                        let hold = tag.len() + 2
+                        let tail_start = if n > tok.pos + hold { n - hold } else { tok.pos }
+                        safe_end = find_byte_simd(b, tail_start, n, '<')
+                    }
+                    if safe_end <= tok.pos {
+                        return .NeedMore
+                    }
+                    let start = tok.pos
+                    tok.pos = safe_end
+                    return .Ready(.Chars {
+                        text: replace_nul_slice(input, b, start, safe_end),
+                        has_nul: false,
+                    })
+                }
+            }
+            .ScriptData => {
+                if tok.pos >= n {
+                    if eof {
+                        tok.state = .Data
+                        tok.script_substate = 0
+                        return .Ready(.Eof)
+                    }
+                    return .NeedMore
+                }
+                let sub = tok.script_substate
+                let (end_opt, safe_end) = find_script_end_tag_stream(b, tok.pos, mut sub, eof)
+                tok.script_substate = sub
+                if end_opt is .Some(end_pos) {
+                    if end_pos > tok.pos {
+                        let start = tok.pos
+                        tok.pos = end_pos
+                        return .Ready(.Chars {
+                            text: replace_nul_slice(input, b, start, end_pos),
+                            has_nul: false,
+                        })
+                    }
+                    let after_name = end_pos + 8
+                    if after_name < n && b[after_name] == '>' {
+                        tok.state = .Data
+                        tok.script_substate = 0
+                        tok.pos = after_name + 1
+                        return .Ready(.EndTag("script"))
+                    }
+                    if skip_tag_attrs_to_gt(b, after_name) is .Some(next_pos) {
+                        tok.state = .Data
+                        tok.script_substate = 0
+                        tok.pos = next_pos
+                        return .Ready(.EndTag("script"))
+                    }
+                    if !eof { return .NeedMore }
+                    tok.state = .Data
+                    tok.script_substate = 0
+                    tok.pos = n
+                    return .Ready(.Eof)
+                }
+                if safe_end <= tok.pos {
+                    return .NeedMore
+                }
+                let start = tok.pos
+                tok.pos = safe_end
+                return .Ready(.Chars {
+                    text: replace_nul_slice(input, b, start, safe_end),
+                    has_nul: false,
+                })
+            }
+            .Data => {
+                if tok.pos >= n {
+                    return if eof { .Ready(.Eof) } else { .NeedMore }
+                }
+                let i = tok.pos
+                if b[i] == '<' {
+                    if i + 1 >= n {
+                        if !eof { return .NeedMore }
+                        tok.pos = n
+                        return .Ready(.Chars { text: "<", has_nul: false })
+                    }
+                    let next_b = b[i + 1]
+                    if is_ascii_alpha(next_b) {
+                        if !eof && find_byte_simd(b, i + 1, n, '>') >= n {
+                            return .NeedMore
+                        }
+                        let saved = tok.pos
+                        let st = tok_scan_start_tag(mut tok, input, b)
+                        if !eof && st is .Eof {
+                            tok.pos = saved
+                            return .NeedMore
+                        }
+                        return .Ready(move st)
+                    }
+                    if next_b == '/' {
+                        if i + 2 >= n {
+                            if !eof { return .NeedMore }
+                            tok.pos = n
+                            return .Ready(.Chars { text: "</", has_nul: false })
+                        }
+                        let c2 = b[i + 2]
+                        if is_ascii_alpha(c2) {
+                            if !eof && find_byte_simd(b, i + 2, n, '>') >= n {
+                                return .NeedMore
+                            }
+                            let saved = tok.pos
+                            let et = tok_scan_end_tag(mut tok, input, b)
+                            if !eof && et is .Eof {
+                                tok.pos = saved
+                                return .NeedMore
+                            }
+                            return .Ready(move et)
+                        }
+                        if c2 == '>' {
+                            tok.pos = i + 3
+                            continue
+                        }
+                        if !eof && find_byte_simd(b, i + 2, n, '>') >= n {
+                            return .NeedMore
+                        }
+                        return .Ready(tok_scan_bogus_comment(mut tok, input, b, i + 2))
+                    }
+                    if next_b == '!' {
+                        if !eof {
+                            if starts_at_prefix(b, i, "<!--")
+                                || starts_ci_prefix(b, i, "<!doctype")
+                                || (in_foreign && starts_at_prefix(b, i, "<![CDATA["))
+                            {
+                                return .NeedMore
+                            }
+                        }
+                        if starts_at_bytes(b, i, "<!--") {
+                            if tok_scan_comment_opt(mut tok, input, b, eof) is .Some(ct) {
+                                return .Ready(move ct)
+                            }
+                            return .NeedMore
+                        }
+                        if starts_ci_at_bytes(b, i, "<!doctype") {
+                            if !eof && find_byte_simd(b, i + 9, n, '>') >= n {
+                                return .NeedMore
+                            }
+                            return .Ready(tok_scan_doctype(mut tok, input, b))
+                        }
+                        if in_foreign && starts_at_bytes(b, i, "<![CDATA[") {
+                            if find_substr_from_bytes(b, i + 9, "]]>") is .Some(end_c) {
+                                let cv: view str = input[(i + 9)..end_c]
+                                tok.pos = end_c + 3
+                                if cv.is_empty() { continue }
+                                return .Ready(.Chars {
+                                    text: cv.to_owned(),
+                                    has_nul: contains_byte_simd(b, i + 9, end_c, 0),
+                                })
+                            } else {
+                                if !eof { return .NeedMore }
+                                let cv: view str = input[(i + 9)..n]
+                                tok.pos = n
+                                if cv.is_empty() { return .Ready(.Eof) }
+                                return .Ready(.Chars {
+                                    text: cv.to_owned(),
+                                    has_nul: contains_byte_simd(b, i + 9, n, 0),
+                                })
+                            }
+                        }
+                        if !eof && find_byte_simd(b, i + 2, n, '>') >= n {
+                            return .NeedMore
+                        }
+                        return .Ready(tok_scan_bogus_comment(mut tok, input, b, i + 2))
+                    }
+                    if next_b == '?' {
+                        if tok_scan_pi_opt(mut tok, input, b, eof) is .Some(pt) {
+                            return .Ready(move pt)
+                        }
+                        return .NeedMore
+                    }
+                    tok.pos = i + 1
+                    return .Ready(.Chars { text: "<", has_nul: false })
+                }
+
+                let (end_pos, has_amp, has_nul) = scan_data_text_simd(b, i, n)
+                let emit_end = end_pos
+                if !eof && end_pos == n && has_amp {
+                    if trailing_incomplete_entity_pos(b, i, end_pos) is .Some(amp_pos) {
+                        emit_end = amp_pos
+                    }
+                }
+                if emit_end <= i {
+                    return .NeedMore
+                }
+                tok.pos = emit_end
+                if !has_amp {
+                    let rv: view str = input[i..emit_end]
+                    return .Ready(.Chars { text: rv.to_owned(), has_nul })
+                }
+                let slice_has_amp = if emit_end == end_pos {
+                    true
+                } else {
+                    contains_byte_simd(b, i, emit_end, '&')
+                }
+                let slice_has_nul = if !has_nul {
+                    false
+                } else if emit_end == end_pos {
+                    true
+                } else {
+                    contains_byte_simd(b, i, emit_end, 0)
+                }
+                if !slice_has_amp {
+                    let rv: view str = input[i..emit_end]
+                    return .Ready(.Chars { text: rv.to_owned(), has_nul: slice_has_nul })
+                }
+                return .Ready(.Chars {
+                    text: decode_entities_bytes(b, i, emit_end, false),
+                    has_nul: slice_has_nul,
+                })
+            }
+        }
+    }
+    .NeedMore
+}
+
+@inline
+priv fn utf8_expected_len(b0: u8) -> u64 {
+    if b0 < 0x80 {
+        1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+        2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+        3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+@inline
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+@inline
+priv fn utf8_second_valid(b0: u8, b1: u8) -> bool {
+    if b0 == 0xE0 {
+        b1 >= 0xA0 && b1 <= 0xBF
+    } else if b0 == 0xED {
+        b1 >= 0x80 && b1 <= 0x9F
+    } else if b0 == 0xF0 {
+        b1 >= 0x90 && b1 <= 0xBF
+    } else if b0 == 0xF4 {
+        b1 >= 0x80 && b1 <= 0x8F
+    } else {
+        is_utf8_cont(b1)
+    }
+}
+
+priv fn is_valid_utf8_prefix(bs: [u8]) -> bool {
+    let len = bs.len
+    if len == 0 || len > 3 { return false }
+    let b0 = bs[0]
+    let need = utf8_expected_len(b0)
+    if need <= len { return false }
+    if len >= 2 && !utf8_second_valid(b0, bs[1]) { return false }
+    if len >= 3 && !is_utf8_cont(bs[2]) { return false }
+    true
+}
+
+priv fn is_valid_utf8_bytes(bs: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(bs)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+/// Decode an arbitrary raw byte chunk into valid UTF-8, holding any incomplete
+/// trailing 1..3-byte UTF-8 sequence in `pending` for the next chunk.
+priv fn decode_utf8_stream(mut pending: Vec<u8>, raw: [u8], mut out: std.bytes.Bytes) {
+    let n = raw.len
+    let i: u64 = 0
+
+    // Complete any pending multi-byte sequence from the previous chunk.
+    while !pending.is_empty() && i < n {
+        let b0 = pending[0]
+        let need = utf8_expected_len(b0)
+        let cur = raw[i]
+        let valid_next = if pending.len() == 1 {
+            utf8_second_valid(b0, cur)
+        } else {
+            is_utf8_cont(cur)
+        }
+        if valid_next {
+            pending.push(cur)
+            i += 1
+            if pending.len() == need {
+                out.push_bytes(pending)
+                pending.clear()
+            }
+        } else {
+            // Ill-formed sequence: emit U+FFFD and reprocess `cur`.
+            out.push_str("\u{FFFD}")
+            pending.clear()
+        }
+    }
+    if i >= n { return }
+
+    // Fast path: remaining slice is already valid UTF-8.
+    let rest = raw[i..n]
+    if is_valid_utf8_bytes(rest) {
+        out.push_bytes(rest)
+        return
+    }
+
+    // Fast path: valid UTF-8 except for a trailing incomplete 1..3-byte prefix.
+    let rlen = rest.len
+    let max_back = std.num.min(rlen, 3)
+    for back in 1..=max_back {
+        let split = rlen - back
+        if is_valid_utf8_prefix(rest[split..rlen]) && is_valid_utf8_bytes(rest[0..split]) {
+            if split > 0 {
+                out.push_bytes(rest[0..split])
+            }
+            for k in split..rlen {
+                pending.push(rest[k])
+            }
+            return
+        }
+    }
+
+    // General byte-by-byte WHATWG UTF-8 decoding with maximal-subpart U+FFFD.
+    let j = i
+    while j < n {
+        let b0 = raw[j]
+        if b0 < 0x80 {
+            let start = j
+            j += 1
+            while j < n && raw[j] < 0x80 { j += 1 }
+            out.push_bytes(raw[start..j])
+            continue
+        }
+        let need = utf8_expected_len(b0)
+        if need == 0 {
+            out.push_str("\u{FFFD}")
+            j += 1
+            continue
+        }
+        if j + 1 >= n {
+            pending.push(b0)
+            break
+        }
+        let b1 = raw[j + 1]
+        if !utf8_second_valid(b0, b1) {
+            out.push_str("\u{FFFD}")
+            j += 1
+            continue
+        }
+        if need == 2 {
+            out.push_bytes(raw[j..(j + 2)])
+            j += 2
+            continue
+        }
+        if j + 2 >= n {
+            pending.push(b0)
+            pending.push(b1)
+            break
+        }
+        let b2 = raw[j + 2]
+        if !is_utf8_cont(b2) {
+            out.push_str("\u{FFFD}")
+            j += 2
+            continue
+        }
+        if need == 3 {
+            out.push_bytes(raw[j..(j + 3)])
+            j += 3
+            continue
+        }
+        if j + 3 >= n {
+            pending.push(b0)
+            pending.push(b1)
+            pending.push(b2)
+            break
+        }
+        let b3 = raw[j + 3]
+        if !is_utf8_cont(b3) {
+            out.push_str("\u{FFFD}")
+            j += 3
+            continue
+        }
+        out.push_bytes(raw[j..(j + 4)])
+        j += 4
+    }
+}
+
+/// Append `raw` UTF-8 bytes into `sp.buf`, normalizing `\r\n` and `\r` to `\n`
+/// seamlessly across arbitrary chunk boundaries via `sp.pending_cr`.
+@overflow(wrap)
+priv fn StreamingParser.append_normalized(mut sp: StreamingParser, raw: [u8]) {
+    let n = raw.len
+    if n == 0 { return }
+    let start: u64 = 0
+    if sp.pending_cr {
+        sp.pending_cr = false
+        if raw[0] == '\n' {
+            start = 1
+        }
+    }
+    if start >= n { return }
+    let first_cr = find_byte_simd(raw, start, n, '\r')
+    if first_cr >= n {
+        sp.buf.push_bytes(raw[start..n])
+        return
+    }
+    let i = start
+    while i < n {
+        let next_cr = find_byte_simd(raw, i, n, '\r')
+        if next_cr > i {
+            sp.buf.push_bytes(raw[i..next_cr])
+        }
+        if next_cr >= n { break }
+        sp.buf.push_byte('\n')
+        if next_cr + 1 < n {
+            if raw[next_cr + 1] == '\n' {
+                i = next_cr + 2
+            } else {
+                i = next_cr + 1
+            }
+        } else {
+            sp.pending_cr = true
+            break
+        }
+    }
+}
+
+priv fn StreamingParser.pump_slice(mut sp: StreamingParser, input: str, b: [u8], eof: bool) {
+    while true {
+        let foreign = parser_in_foreign(sp.parser)
+        match next_token_stream(mut sp.parser.tok, input, b, foreign, eof) {
+            .NeedMore => break
+            .Ready(tok) => {
+                if parser_ingest_token(mut sp.parser, move tok, foreign) {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn StreamingParser.pump_buf(mut sp: StreamingParser, eof: bool) {
+    let s = sp.buf.to_str() ?? ""
+    let b: [u8] = s
+    sp.parser.tok.pos = 0
+    sp.pump_slice(s, b, eof)
+    let consumed = sp.parser.tok.pos
+    if consumed >= b.len {
+        sp.buf.clear()
+    } else if consumed > 0 {
+        sp.buf.clear()
+        sp.buf.push_bytes(b[consumed..b.len])
+    }
+    sp.parser.tok.pos = 0
+}
+
+/// Feed the next UTF-8 string chunk into the streaming HTML5 parser.
+pub fn StreamingParser.push_chunk(mut sp: StreamingParser, chunk: str) {
+    if sp.finished || chunk.is_empty() { return }
+    if !sp.utf8_pending.is_empty() {
+        sp.utf8_pending.clear()
+        sp.buf.push_str("\u{FFFD}")
+    }
+    let raw: [u8] = chunk
+    // Zero-copy fast path when carry buffer is empty and chunk has no CR normalization needed.
+    if sp.buf.is_empty() && !sp.pending_cr && find_byte_simd(raw, 0, raw.len, '\r') >= raw.len {
+        sp.parser.tok.pos = 0
+        sp.pump_slice(chunk, raw, false)
+        let consumed = sp.parser.tok.pos
+        if consumed < raw.len {
+            sp.buf.push_bytes(raw[consumed..raw.len])
+        }
+        sp.parser.tok.pos = 0
+        return
+    }
+    sp.append_normalized(raw)
+    sp.pump_buf(false)
+}
+
+/// Feed the next raw byte chunk into the streaming HTML5 parser (supports arbitrary
+/// splits in the middle of multi-byte UTF-8 sequences).
+pub fn StreamingParser.push_bytes(mut sp: StreamingParser, raw: [u8]) {
+    if sp.finished || raw.len == 0 { return }
+    if sp.utf8_pending.is_empty() && is_valid_utf8_bytes(raw) {
+        sp.append_normalized(raw)
+        sp.pump_buf(false)
+        return
+    }
+    let decoded = std.bytes.Bytes.with_capacity(raw.len + 4)
+    decode_utf8_stream(mut sp.utf8_pending, raw, mut decoded)
+    if !decoded.is_empty() {
+        sp.append_normalized(decoded.view_of())
+        sp.pump_buf(false)
+    }
+}
+
+/// Signal end-of-stream, flush all buffered state, finalize declarative shadow roots,
+/// and return the completed DOM `Arena`.
+pub fn StreamingParser.finish(mut sp: StreamingParser) -> Arena {
+    if !sp.finished {
+        sp.finished = true
+        if !sp.utf8_pending.is_empty() {
+            sp.utf8_pending.clear()
+            sp.buf.push_str("\u{FFFD}")
+        }
+        sp.pump_buf(true)
+    }
+    std.mem.replace(mut sp.parser.arena, Arena.new())
+}

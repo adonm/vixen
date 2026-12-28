@@ -1,0 +1,1440 @@
+namespace automation
+
+/// JSON-RPC 2.0 request ID value (`int`, `str`, or `null`).
+@derive(Eq, Show)
+pub enum RpcId {
+    Int(i64)
+    Str(str)
+    Null
+    Absent
+}
+
+priv fn parse_rpc_id(root: std.json.Value) -> RpcId {
+    match root.get_view("id") {
+        .Some(v) => match v.kind() {
+            .Number => match v.as_i64() {
+                .Some(n) => .Int(n)
+                .None => .Null
+            }
+            .Str => match v.as_str() {
+                .Some(s) => .Str(s)
+                .None => .Null
+            }
+            .Null => .Null
+            _ => .Null
+        }
+        .None => .Absent
+    }
+}
+
+priv fn write_rpc_id(mut w: std.json.Writer, id: RpcId) {
+    match id {
+        .Int(n) => w.field_i64("id", n)
+        .Str(s) => w.field_str("id", s)
+        .Null => w.field_null("id")
+        .Absent => w.field_null("id")
+    }
+}
+
+priv fn cdp_error(id: RpcId, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn cdp_ok_raw(id: RpcId, result_json: str) -> str {
+    let w = std.json.Writer.with_capacity(result_json.len() + 48)
+    w.begin_object()
+    write_rpc_id(mut w, id)
+    let _ = try {
+        w.field_raw("result", result_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("result")
+            w.begin_object()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn cdp_event(method: str, params_json: str, echo_sid: Option<str>) -> str {
+    let w = std.json.Writer.with_capacity(params_json.len() + method.len() + 64)
+    w.begin_object()
+    w.field_str("method", method)
+    let _ = try {
+        w.field_raw("params", params_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("params")
+            w.begin_object()
+            w.end_object()
+        }
+    }
+    if echo_sid is .Some(sid) {
+        if !sid.is_empty() {
+            w.field_str("sessionId", sid)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn request_session_id(root: std.json.Value) -> Option<str> {
+    if val_opt_str(root, "sessionId") is .Some(sid) {
+        if !sid.is_empty() {
+            return .Some(move sid)
+        }
+    }
+    .None
+}
+
+priv fn with_response_session_id(move resp: str, echo_sid: Option<str>) -> str {
+    let .Some(sid) = echo_sid else {
+        return move resp
+    }
+    if sid.is_empty() || resp.len() < 2 || !resp.ends_with("}") {
+        return move resp
+    }
+    let w = std.json.Writer.with_capacity(sid.len() + 24)
+    w.begin_object()
+    w.field_str("sessionId", sid)
+    w.end_object()
+    let sid_obj = w.finish()
+    let sid_tail: view str = sid_obj[1..sid_obj.len()]
+    let head: view str = resp[0..(resp.len() - 1)]
+    let out = std.bytes.Bytes.with_capacity(resp.len() + sid_tail.len() + 1)
+    out.push_str(head)
+    if head.len() > 1 {
+        out.push_byte(',')
+    }
+    out.push_str(sid_tail)
+    out.to_str() ?? move resp
+}
+
+priv fn opt_str_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone())
+        .None => b.clone()
+    }
+}
+
+priv fn val_opt_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+}
+
+priv fn val_opt_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_f64()
+        .None => .None
+    }
+}
+
+priv fn val_opt_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64()
+        .None => .None
+    }
+}
+
+priv fn val_opt_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+priv fn val_opt_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool()
+        .None => .None
+    }
+}
+
+priv fn resolve_cdp_session(
+    pool: SessionPool,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> Option<str> {
+    if val_opt_str(root, "sessionId") is .Some(sid) {
+        if !sid.is_empty() {
+            return pool.resolve_session_id(.Some(sid))
+        }
+    }
+    if params_opt is .Some(params) {
+        if val_opt_str(params, "sessionId") is .Some(sid) {
+            if !sid.is_empty() {
+                return pool.resolve_session_id(.Some(sid))
+            }
+        }
+        if val_opt_str(params, "targetId") is .Some(tid) {
+            if !tid.is_empty() {
+                return pool.resolve_session_id(.Some(tid))
+            }
+        }
+        if val_opt_str(params, "frameId") is .Some(fid) {
+            if !fid.is_empty() {
+                return pool.resolve_session_id(.Some(fid))
+            }
+        }
+    }
+    pool.resolve_session_id(.None)
+}
+
+priv fn dispatch_cdp_simple(
+    mut pool: SessionPool,
+    id: RpcId,
+    method: str,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    match method {
+        "Browser.getVersion" => cdp_browser_get_version(id)
+        "Target.createBrowserContext" => cdp_target_create_browser_context(mut pool, id)
+        "Target.disposeBrowserContext" => cdp_target_dispose_browser_context(mut pool, id, params_opt)
+        "Target.createTarget" => cdp_target_create(mut pool, id, params_opt)
+        "Target.closeTarget" => cdp_target_close(mut pool, id, root, params_opt)
+        "Target.getTargets" => cdp_target_get_targets(pool, id)
+        "Page.enable" | "DOM.enable" | "CSS.enable" | "Accessibility.enable" | "Runtime.enable" | "Audits.enable" => {
+            cdp_ok_raw(id, "{}")
+        }
+        "Page.getFrameTree" => cdp_page_get_frame_tree(pool, id, root, params_opt)
+        "Page.getLayoutMetrics" => cdp_page_get_layout_metrics(pool, id, root, params_opt)
+        "Page.runAudit" | "Audits.runAudit" => cdp_run_audit(mut pool, id, root, params_opt)
+        "Page.setViewport" | "Emulation.setDeviceMetricsOverride" => {
+            cdp_set_viewport(mut pool, id, root, params_opt)
+        }
+        "Runtime.evaluate" => cdp_runtime_evaluate(mut pool, id, root, params_opt)
+        _ => dispatch_cdp_dom_css_input(mut pool, id, method, root, params_opt)
+    }
+}
+
+priv fn dispatch_cdp_dom_css_input(
+    mut pool: SessionPool,
+    id: RpcId,
+    method: str,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    match method {
+        "DOM.getDocument" => cdp_dom_get_document(pool, id, root, params_opt)
+        "DOM.querySelector" => cdp_dom_query_selector(pool, id, root, params_opt)
+        "DOM.querySelectorAll" => cdp_dom_query_selector_all(pool, id, root, params_opt)
+        "DOM.getOuterHTML" => cdp_dom_get_outer_html(pool, id, root, params_opt)
+        "DOM.getBoxModel" => cdp_dom_get_box_model(pool, id, root, params_opt)
+        "DOM.setAttributeValue" => cdp_dom_set_attribute_value(mut pool, id, root, params_opt)
+        "DOM.setNodeValue" => cdp_dom_set_node_value(mut pool, id, root, params_opt)
+        "CSS.getComputedStyleForNode" => cdp_css_get_computed_style(pool, id, root, params_opt)
+        "CSS.setStyleTexts" => cdp_css_set_style_texts(mut pool, id, root, params_opt)
+        "Accessibility.getFullAXTree" => cdp_accessibility_get_full_ax_tree(mut pool, id, root, params_opt)
+        "Accessibility.getDiffSnapshot" => cdp_accessibility_get_diff_snapshot(mut pool, id, root, params_opt)
+        "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse(mut pool, id, root, params_opt)
+        "Input.insertText" => cdp_input_insert_text(mut pool, id, root, params_opt)
+        _ => cdp_error(id, -32601, "Method not found: $method")
+    }
+}
+
+/// Dispatch a single Chrome DevTools Protocol (CDP) JSON-RPC 2.0 request against `pool`,
+/// returning `(response_json, emitted_event_jsons)`.
+pub fn handle_cdp_json_with_events(mut pool: SessionPool, raw_json: str) -> (str, Vec<str>) {
+    let root = match (try std.json.Value.parse(raw_json)).ok() {
+        .Some(v) => move v
+        .None => return (cdp_error(.Null, -32700, "Parse error: invalid JSON"), [])
+    }
+    if !root.is_object() {
+        return (cdp_error(.Null, -32600, "Invalid Request: expected JSON object"), [])
+    }
+    let id = parse_rpc_id(root)
+    let echo_sid = request_session_id(root)
+    let .Some(method) = val_opt_str(root, "method") else {
+        return (with_response_session_id(move cdp_error(id, -32600, "Invalid Request: missing 'method'"), echo_sid), [])
+    }
+    let params_opt = root.get_view("params")
+
+    let pair: (str, Vec<str>) = match method {
+        "Target.attachToTarget" => cdp_target_attach_with_events(pool, id, params_opt)
+        "Page.setDocumentContent" => cdp_page_set_document_content_with_events(mut pool, id, root, params_opt, echo_sid)
+        "Page.reload" => cdp_page_reload_with_events(mut pool, id, root, params_opt, echo_sid)
+        _ => (dispatch_cdp_simple(mut pool, id, method, root, params_opt), [])
+    }
+    (with_response_session_id(move pair.0, echo_sid), move pair.1)
+}
+
+/// Dispatch a single Chrome DevTools Protocol (CDP) JSON-RPC 2.0 request against `pool`.
+pub fn handle_cdp_json(mut pool: SessionPool, raw_json: str) -> str {
+    handle_cdp_json_with_events(mut pool, raw_json).0
+}
+
+priv fn cdp_browser_get_version(id: RpcId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", "1.3")
+    w.field_str("product", "blood-headless/0.1.0")
+    w.field_str("revision", "0.1.0")
+    w.field_str("userAgent", "BloodHeadless/0.1.0")
+    w.field_str("jsVersion", "blood-js/0.1.0")
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_target_create_browser_context(mut pool: SessionPool, id: RpcId) -> str {
+    let cid = pool.create_browser_context()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("browserContextId", cid)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_target_dispose_browser_context(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'browserContextId'")
+    }
+    let .Some(cid) = val_opt_str(p, "browserContextId") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'browserContextId'")
+    }
+    if cid.is_empty() {
+        return cdp_error(id, -32602, "Invalid params: empty 'browserContextId'")
+    }
+    if !pool.dispose_browser_context(cid) {
+        return cdp_error(id, -32000, "Failed to find browser context with id: $cid")
+    }
+    cdp_ok_raw(id, "{}")
+}
+
+priv fn cdp_target_create(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let url = "about:blank"
+    let width: f32 = 1280.0
+    let height: f32 = 720.0
+    let ctx_id_opt: Option<str> = .None
+    if params_opt is .Some(p) {
+        if val_opt_str(p, "url") is .Some(u) {
+            if !u.trim().is_empty() {
+                url = u
+            }
+        }
+        if val_opt_f64(p, "width") is .Some(w) {
+            width = w.to_f32()
+        }
+        if val_opt_f64(p, "height") is .Some(h) {
+            height = h.to_f32()
+        }
+        if val_opt_str(p, "browserContextId") is .Some(cid) {
+            if !cid.is_empty() {
+                if !pool.has_browser_context(cid) {
+                    return cdp_error(id, -32000, "Failed to find browser context with id: $cid")
+                }
+                ctx_id_opt = .Some(move cid)
+            }
+        }
+    }
+    let sid = pool.create_page_with_viewport(url, width, height)
+    if ctx_id_opt is .Some(cid) {
+        if pool.find_page_index(sid) is .Some(idx) {
+            pool.pages[idx].browser_context_id = .Some(move cid)
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("targetId", sid)
+    w.field_str("sessionId", sid)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_target_close(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let target_id_opt: Option<str> = match params_opt {
+        .Some(p) => opt_str_or(val_opt_str(p, "targetId"), val_opt_str(p, "sessionId"))
+        .None => .None
+    }
+    let sid_opt = opt_str_or(target_id_opt, val_opt_str(root, "sessionId"))
+    let .Some(sid) = sid_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'targetId'")
+    }
+    let ok = pool.close_page(sid)
+    if !ok {
+        return cdp_error(id, -32000, "No target with given id found: $sid")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", true)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn write_cdp_target_info(mut w: std.json.Writer, p: PageSession) {
+    let tab = p.state.tabs[0]
+    w.begin_object()
+    w.field_str("targetId", p.session_id)
+    w.field_str("type", "page")
+    w.field_str("title", tab.title)
+    w.field_str("url", tab.url.href())
+    w.field_bool("attached", true)
+    w.field_bool("canAccessOpener", false)
+    if p.browser_context_id is .Some(cid) {
+        w.field_str("browserContextId", cid)
+    }
+    w.end_object()
+}
+
+priv fn cdp_target_get_targets(pool: SessionPool, id: RpcId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("targetInfos")
+    w.begin_array()
+    for p in pool.pages {
+        write_cdp_target_info(mut w, p)
+    }
+    w.end_array()
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_target_attach_with_events(
+    pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> (str, Vec<str>) {
+    let .Some(p) = params_opt else {
+        return (cdp_error(id, -32602, "Invalid params: missing 'targetId'"), [])
+    }
+    let .Some(tid) = val_opt_str(p, "targetId") else {
+        return (cdp_error(id, -32602, "Invalid params: missing 'targetId'"), [])
+    }
+    let .Some(idx) = pool.find_page_index(tid) else {
+        return (cdp_error(id, -32000, "No target with given id found: $tid"), [])
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sessionId", tid)
+    w.end_object()
+    let resp = cdp_ok_raw(id, w.finish())
+
+    let ew = std.json.Writer.new()
+    ew.begin_object()
+    ew.field_str("sessionId", tid)
+    ew.key("targetInfo")
+    write_cdp_target_info(mut ew, pool.pages[idx])
+    ew.field_bool("waitingForDebugger", false)
+    ew.end_object()
+    let ev = cdp_event("Target.attachedToTarget", ew.finish(), .None)
+    (move resp, [move ev])
+}
+
+priv fn build_page_navigation_events(
+    pool: SessionPool,
+    sid: str,
+    echo_sid: Option<str>,
+) -> Vec<str> {
+    let .Some(idx) = pool.find_page_index(sid) else {
+        return []
+    }
+    let tab = pool.pages[idx].state.tabs[0]
+    let nav_w = std.json.Writer.new()
+    nav_w.begin_object()
+    nav_w.key("frame")
+    nav_w.begin_object()
+    nav_w.field_str("id", sid)
+    nav_w.field_str("url", tab.url.href())
+    nav_w.field_str("name", tab.title)
+    nav_w.field_str("mimeType", "text/html")
+    nav_w.end_object()
+    nav_w.end_object()
+    let ev_nav = cdp_event("Page.frameNavigated", nav_w.finish(), echo_sid)
+
+    let load_w = std.json.Writer.new()
+    load_w.begin_object()
+    load_w.field_f64("timestamp", pool.pages[idx].nav_history.len().to_f64())
+    load_w.end_object()
+    let ev_load = cdp_event("Page.loadEventFired", load_w.finish(), echo_sid)
+    [move ev_nav, move ev_load]
+}
+
+priv fn cdp_page_set_document_content_with_events(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+    echo_sid: Option<str>,
+) -> (str, Vec<str>) {
+    let .Some(p) = params_opt else {
+        return (cdp_error(id, -32602, "Invalid params: missing 'html'"), [])
+    }
+    let .Some(html_src) = val_opt_str(p, "html") else {
+        return (cdp_error(id, -32602, "Invalid params: missing 'html'"), [])
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return (cdp_error(id, -32000, "No active target session"), [])
+    }
+    let url = val_opt_str(p, "url") ?? ""
+    if !pool.load_html(sid, url, html_src) {
+        return (cdp_error(id, -32000, "Failed to set document content for target: $sid"), [])
+    }
+    let events = build_page_navigation_events(pool, sid, echo_sid)
+    (cdp_ok_raw(id, "{}"), move events)
+}
+
+priv fn cdp_page_get_frame_tree(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(idx) = pool.find_page_index(sid) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    let tab = pool.pages[idx].state.tabs[0]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("frameTree")
+    w.begin_object()
+    w.key("frame")
+    w.begin_object()
+    w.field_str("id", sid)
+    w.field_str("url", tab.url.href())
+    w.field_str("name", tab.title)
+    w.field_str("mimeType", "text/html")
+    w.end_object()
+    w.key("childFrames")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_page_reload_with_events(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+    echo_sid: Option<str>,
+) -> (str, Vec<str>) {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return (cdp_error(id, -32000, "No active target session"), [])
+    }
+    if !pool.reload_page(sid) {
+        return (cdp_error(id, -32000, "Target not found: $sid"), [])
+    }
+    let events = build_page_navigation_events(pool, sid, echo_sid)
+    (cdp_ok_raw(id, "{}"), move events)
+}
+
+priv fn cdp_set_viewport(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'width' and 'height'")
+    }
+    let .Some(width) = val_opt_f64(p, "width") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'width'")
+    }
+    let .Some(height) = val_opt_f64(p, "height") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'height'")
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return cdp_error(id, -32602, "Invalid params: width and height must be positive")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let _ = pool.set_viewport(sid, width.to_f32(), height.to_f32())
+    cdp_ok_raw(id, "{}")
+}
+
+priv fn cdp_runtime_evaluate(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'expression'")
+    }
+    let .Some(expr) = val_opt_str(p, "expression") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'expression'")
+    }
+    let return_by_value = val_opt_bool(p, "returnByValue") ?? false
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(out) = pool.eval_js(sid, expr) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if out.ok {
+        w.key("result")
+        w.begin_object()
+        w.field_str("type", out.value_type)
+        let is_primitive = out.value_type == "boolean"
+            || out.value_type == "number"
+            || out.value_type == "string"
+            || out.value_json == "null"
+        if (return_by_value || is_primitive) && !out.value_json.is_empty() {
+            let _ = try {
+                w.field_raw("value", out.value_json)?
+            } catch {
+                std.json.Bad { .. } => {
+                    w.field_str("value", out.description)
+                }
+            }
+        }
+        if !out.description.is_empty() {
+            w.field_str("description", out.description)
+        }
+        w.end_object()
+    } else {
+        let err_msg = out.exception ?? out.description
+        w.key("result")
+        w.begin_object()
+        w.field_str("type", "object")
+        w.field_str("subtype", "error")
+        w.field_str("description", err_msg)
+        w.end_object()
+        w.key("exceptionDetails")
+        w.begin_object()
+        w.field_i64("exceptionId", 1)
+        w.field_str("text", "Uncaught")
+        w.field_i64("lineNumber", 0)
+        w.field_i64("columnNumber", 0)
+        w.key("exception")
+        w.begin_object()
+        w.field_str("type", "object")
+        w.field_str("subtype", "error")
+        w.field_str("description", err_msg)
+        w.end_object()
+        w.end_object()
+    }
+    if !out.console_logs.is_empty() {
+        w.key("consoleLogs")
+        w.begin_array()
+        for line in out.console_logs {
+            w.str(line)
+        }
+        w.end_array()
+    }
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn write_cdp_dom_node(
+    mut w: std.json.Writer,
+    dom: web_html.Arena,
+    url: str,
+    nid: web_html.NodeId,
+    depth: i64,
+) {
+    let idx = nid.index()
+    if idx >= dom.nodes.len() { return }
+    let node = dom.nodes[idx]
+    let child_ids = dom.children_ids(nid)
+    w.begin_object()
+    w.field_u64("nodeId", nid.raw.to_u64())
+    w.field_u64("backendNodeId", nid.raw.to_u64())
+    match node.kind {
+        .Document => {
+            w.field_i64("nodeType", 9)
+            w.field_str("nodeName", "#document")
+            w.field_str("localName", "")
+            w.field_str("nodeValue", "")
+            w.field_str("documentURL", url)
+            w.field_u64("childNodeCount", child_ids.len())
+        }
+        .Element(el) => {
+            w.field_i64("nodeType", 1)
+            w.field_str("nodeName", ascii_upper(el.tag))
+            w.field_str("localName", el.tag)
+            w.field_str("nodeValue", "")
+            w.field_u64("childNodeCount", child_ids.len())
+            w.key("attributes")
+            w.begin_array()
+            for a in el.attrs {
+                w.str(a.name)
+                w.str(a.value)
+            }
+            w.end_array()
+        }
+        .Text(t) => {
+            w.field_i64("nodeType", 3)
+            w.field_str("nodeName", "#text")
+            w.field_str("localName", "")
+            w.field_str("nodeValue", t)
+        }
+        .Comment(c) => {
+            w.field_i64("nodeType", 8)
+            w.field_str("nodeName", "#comment")
+            w.field_str("localName", "")
+            w.field_str("nodeValue", c)
+        }
+    }
+    if !child_ids.is_empty() && (depth < 0 || depth > 0) {
+        let next_depth = if depth < 0 { -1 } else { depth - 1 }
+        w.key("children")
+        w.begin_array()
+        for cid in child_ids {
+            write_cdp_dom_node(mut w, dom, url, cid, next_depth)
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn cdp_dom_get_document(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(idx) = pool.find_page_index(sid) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    let depth: i64 = match params_opt {
+        .Some(p) => val_opt_i64(p, "depth") ?? 2
+        .None => 2
+    }
+    let tab = pool.pages[idx].state.tabs[0]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("root")
+    write_cdp_dom_node(mut w, tab.dom, tab.url.href(), web_html.ROOT_NODE, depth)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_dom_query_selector(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'selector'")
+    }
+    let .Some(selector) = val_opt_str(p, "selector") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'selector'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let base_node = match val_opt_u64(p, "nodeId") {
+        .Some(raw) => web_html.NodeId { raw: raw.to_u32() }
+        .None => web_html.ROOT_NODE
+    }
+    let found_raw: u64 = match pool.query_selector_from(sid, base_node, selector) {
+        .Some(nid) => nid.raw.to_u64()
+        .None => 0
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("nodeId", found_raw)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_dom_query_selector_all(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'selector'")
+    }
+    let .Some(selector) = val_opt_str(p, "selector") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'selector'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let base_node = match val_opt_u64(p, "nodeId") {
+        .Some(raw) => web_html.NodeId { raw: raw.to_u32() }
+        .None => web_html.ROOT_NODE
+    }
+    let hits = pool.query_selector_all_from(sid, base_node, selector)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("nodeIds")
+    w.begin_array()
+    for nid in hits {
+        w.u64(nid.raw.to_u64())
+    }
+    w.end_array()
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_dom_get_outer_html(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let nid = match params_opt {
+        .Some(p) => match val_opt_u64(p, "nodeId") {
+            .Some(raw) => web_html.NodeId { raw: raw.to_u32() }
+            .None => web_html.ROOT_NODE
+        }
+        .None => web_html.ROOT_NODE
+    }
+    let .Some(outer) = pool.get_outer_html(sid, nid) else {
+        return cdp_error(id, -32000, "Could not find node with given id")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("outerHTML", outer)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn write_quad(mut w: std.json.Writer, x: f32, y: f32, width: f32, height: f32) {
+    let x2 = x + width
+    let y2 = y + height
+    w.begin_array()
+    w.f32(x)
+    w.f32(y)
+    w.f32(x2)
+    w.f32(y)
+    w.f32(x2)
+    w.f32(y2)
+    w.f32(x)
+    w.f32(y2)
+    w.end_array()
+}
+
+priv fn cdp_dom_get_box_model(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId'")
+    }
+    let .Some(raw_nid) = val_opt_u64(p, "nodeId") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(bm) = pool.get_box_model(sid, web_html.NodeId { raw: raw_nid.to_u32() }) else {
+        return cdp_error(id, -32000, "Could not compute box model for nodeId $raw_nid")
+    }
+    let px = bm.x + bm.border_left
+    let py = bm.y + bm.border_top
+    let pw = std.f32.max(0.0, bm.width - bm.border_left - bm.border_right)
+    let ph = std.f32.max(0.0, bm.height - bm.border_top - bm.border_bottom)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("model")
+    w.begin_object()
+    w.key("content")
+    write_quad(mut w, bm.content_x, bm.content_y, bm.content_width, bm.content_height)
+    w.key("padding")
+    write_quad(mut w, px, py, pw, ph)
+    w.key("border")
+    write_quad(mut w, bm.x, bm.y, bm.width, bm.height)
+    w.key("margin")
+    write_quad(mut w, bm.x, bm.y, bm.width, bm.height)
+    w.field_f32("width", bm.width)
+    w.field_f32("height", bm.height)
+    w.end_object()
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_input_dispatch_mouse(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing mouse event fields")
+    }
+    let .Some(ev_type) = val_opt_str(p, "type") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'type'")
+    }
+    let .Some(x) = val_opt_f64(p, "x") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'x'")
+    }
+    let .Some(y) = val_opt_f64(p, "y") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'y'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let _ = pool.dispatch_mouse_event(sid, ev_type, x.to_f32(), y.to_f32())
+    cdp_ok_raw(id, "{}")
+}
+
+priv fn cdp_input_insert_text(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'text'")
+    }
+    let .Some(text) = val_opt_str(p, "text") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'text'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let _ = pool.type_text(sid, "", text)
+    cdp_ok_raw(id, "{}")
+}
+
+priv fn parse_u64_decimal(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let bs: [u8] = t
+    let acc: u64 = 0
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn cdp_page_get_layout_metrics(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(lm) = pool.get_layout_metrics(sid) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("layoutViewport")
+    w.begin_object()
+    w.field_f32("pageX", lm.scroll_x)
+    w.field_f32("pageY", lm.scroll_y)
+    w.field_f32("clientWidth", lm.viewport_width)
+    w.field_f32("clientHeight", lm.viewport_height)
+    w.end_object()
+
+    w.key("visualViewport")
+    w.begin_object()
+    w.field_f32("offsetX", 0.0)
+    w.field_f32("offsetY", 0.0)
+    w.field_f32("pageX", lm.scroll_x)
+    w.field_f32("pageY", lm.scroll_y)
+    w.field_f32("clientWidth", lm.viewport_width)
+    w.field_f32("clientHeight", lm.viewport_height)
+    w.field_f32("scale", 1.0)
+    w.field_f32("zoom", lm.zoom)
+    w.end_object()
+
+    w.key("contentSize")
+    w.begin_object()
+    w.field_f32("x", 0.0)
+    w.field_f32("y", 0.0)
+    w.field_f32("width", lm.content_width)
+    w.field_f32("height", lm.content_height)
+    w.end_object()
+
+    w.key("cssLayoutViewport")
+    w.begin_object()
+    w.field_f32("pageX", lm.scroll_x)
+    w.field_f32("pageY", lm.scroll_y)
+    w.field_f32("clientWidth", lm.viewport_width)
+    w.field_f32("clientHeight", lm.viewport_height)
+    w.end_object()
+
+    w.key("cssVisualViewport")
+    w.begin_object()
+    w.field_f32("offsetX", 0.0)
+    w.field_f32("offsetY", 0.0)
+    w.field_f32("pageX", lm.scroll_x)
+    w.field_f32("pageY", lm.scroll_y)
+    w.field_f32("clientWidth", lm.viewport_width)
+    w.field_f32("clientHeight", lm.viewport_height)
+    w.field_f32("scale", 1.0)
+    w.field_f32("zoom", lm.zoom)
+    w.end_object()
+
+    w.key("cssContentSize")
+    w.begin_object()
+    w.field_f32("x", 0.0)
+    w.field_f32("y", 0.0)
+    w.field_f32("width", lm.content_width)
+    w.field_f32("height", lm.content_height)
+    w.end_object()
+
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_dom_set_attribute_value(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId', 'name', 'value'")
+    }
+    let .Some(raw_nid) = val_opt_u64(p, "nodeId") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId'")
+    }
+    let .Some(name) = val_opt_str(p, "name") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'name'")
+    }
+    let .Some(value) = val_opt_str(p, "value") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'value'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let nid = web_html.NodeId { raw: raw_nid.to_u32() }
+    if pool.set_attribute(sid, nid, name, value).is_none() {
+        return cdp_error(id, -32000, "Could not find node with given id: $raw_nid")
+    }
+    cdp_ok_raw(id, "{}")
+}
+
+priv fn cdp_dom_set_node_value(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId' and 'value'")
+    }
+    let .Some(raw_nid) = val_opt_u64(p, "nodeId") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId'")
+    }
+    let .Some(value) = val_opt_str(p, "value") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'value'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let nid = web_html.NodeId { raw: raw_nid.to_u32() }
+    if pool.set_node_value(sid, nid, value).is_none() {
+        return cdp_error(id, -32000, "Could not find node with given id: $raw_nid")
+    }
+    cdp_ok_raw(id, "{}")
+}
+
+priv fn cdp_css_get_computed_style(
+    pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId'")
+    }
+    let .Some(raw_nid) = val_opt_u64(p, "nodeId") else {
+        return cdp_error(id, -32602, "Invalid params: missing 'nodeId'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let nid = web_html.NodeId { raw: raw_nid.to_u32() }
+    let .Some(style_map) = pool.get_computed_style(sid, nid) else {
+        return cdp_error(id, -32000, "Could not find node with given id: $raw_nid")
+    }
+    let keys: Vec<str> = Vec.with_capacity(style_map.len())
+    for k in style_map.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+
+    let w = std.json.Writer.with_capacity(keys.len() * 48 + 64)
+    w.begin_object()
+    w.key("computedStyle")
+    w.begin_array()
+    for k in keys {
+        if style_map.lookup(k) is .Some(val) {
+            w.begin_object()
+            w.field_str("name", k)
+            w.field_str("value", val)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn write_cdp_style_entry(
+    mut w: std.json.Writer,
+    sheet_id: str,
+    css_text: str,
+) {
+    let block = css.parse_inline_style(css_text)
+    w.begin_object()
+    w.field_str("styleSheetId", sheet_id)
+    w.field_str("cssText", block.css_text())
+    w.key("cssProperties")
+    w.begin_array()
+    for ent in block.entries {
+        w.begin_object()
+        w.field_str("name", ent.name)
+        w.field_str("value", ent.value)
+        if ent.important {
+            w.field_bool("important", true)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn apply_single_cdp_style_edit(
+    mut pool: SessionPool,
+    sid: str,
+    edit: std.json.Value,
+) -> Option<(str, str)> {
+    // 1. Direct `nodeId` or `styleSheetId: "inline:<nodeId>"` inline-style edit
+    let inline_nid_opt: Option<u64> = match val_opt_u64(edit, "nodeId") {
+        .Some(raw) => .Some(raw)
+        .None => match val_opt_str(edit, "styleSheetId") {
+            .Some(ssid) if ssid.starts_with("inline:") => {
+                let tail_v: view str = ssid[7..ssid.len()]
+                parse_u64_decimal(tail_v.to_owned())
+            }
+            _ => .None
+        }
+    }
+    if inline_nid_opt is .Some(raw_nid) {
+        let nid = web_html.NodeId { raw: raw_nid.to_u32() }
+        if val_opt_str(edit, "property") is .Some(prop) {
+            let val = val_opt_str(edit, "value") ?? ""
+            if pool.set_style_for_node(sid, nid, prop, val).is_none() {
+                return .None
+            }
+        } else {
+            let txt = val_opt_str(edit, "text") ?? ""
+            if pool.set_style_text_for_node(sid, nid, txt).is_none() {
+                return .None
+            }
+        }
+        let css_now = match pool.find_page_index(sid) {
+            .Some(pidx) => match pool.pages[pidx].state.tabs[0].dom.nodes[nid.index()].kind {
+                .Element(el) => el.attr("style") ?? ""
+                _ => ""
+            }
+            .None => ""
+        }
+        return .Some(("inline:$raw_nid", move css_now))
+    }
+
+    // 2. Stylesheet rule splice edit (`styleSheetId` + `ruleIndex`)
+    if val_opt_str(edit, "styleSheetId") is .Some(ssid) {
+        if parse_u64_decimal(ssid) is .Some(sheet_idx) {
+            let rule_idx = val_opt_u64(edit, "ruleIndex") ?? 0
+            if val_opt_str(edit, "property") is .Some(prop) {
+                let val = val_opt_str(edit, "value") ?? ""
+                if pool.set_stylesheet_rule_property(sid, sheet_idx, rule_idx, prop, val).is_none() {
+                    return .None
+                }
+            } else {
+                let txt = val_opt_str(edit, "text") ?? ""
+                if pool.set_stylesheet_rule_text(sid, sheet_idx, rule_idx, txt).is_none() {
+                    return .None
+                }
+            }
+            let css_now = match pool.find_page_index(sid) {
+                .Some(pidx) => {
+                    let sheets = pool.pages[pidx].state.tabs[0].parsed_sheets
+                    if sheet_idx < sheets.len() && rule_idx < sheets[sheet_idx].rules.len() {
+                        css.DeclBlock.from_rule(sheets[sheet_idx].rules[rule_idx]).css_text()
+                    } else {
+                        ""
+                    }
+                }
+                .None => ""
+            }
+            return .Some((ssid.clone(), move css_now))
+        }
+    }
+    .None
+}
+
+priv fn cdp_css_set_style_texts(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return cdp_error(id, -32602, "Invalid params: missing 'edits'")
+    }
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+
+    let results: Vec<(str, str)> = []
+    if p.get_view("edits") is .Some(edits_arr) {
+        if edits_arr.kind() != .Array {
+            return cdp_error(id, -32602, "Invalid params: 'edits' must be an array")
+        }
+        for i in 0..edits_arr.len() {
+            if edits_arr.at_view(i) is .Some(ed) {
+                let .Some(res) = apply_single_cdp_style_edit(mut pool, sid, ed) else {
+                    return cdp_error(id, -32602, "Invalid style edit at index $i")
+                }
+                results.push(move res)
+            }
+        }
+    } else if val_opt_u64(p, "nodeId").is_some() || val_opt_str(p, "styleSheetId").is_some() {
+        let .Some(res) = apply_single_cdp_style_edit(mut pool, sid, p) else {
+            return cdp_error(id, -32602, "Invalid style edit params")
+        }
+        results.push(move res)
+    } else {
+        return cdp_error(id, -32602, "Invalid params: missing 'edits'")
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("styles")
+    w.begin_array()
+    for pair in results {
+        write_cdp_style_entry(mut w, pair.0, pair.1)
+    }
+    w.end_array()
+    if pool.last_frame_stats(sid) is .Some(st) {
+        w.key("stats")
+        w.begin_object()
+        w.field_bool("incrementalStyle", st.incremental_style)
+        w.field_bool("incrementalLayout", st.incremental_layout)
+        w.field_u64("fullRebuilds", st.full_rebuilds)
+        w.field_u64("reusedSubtrees", st.reused_subtrees)
+        w.field_u64("relaidOutBlocks", st.relaid_out_blocks)
+        w.end_object()
+    }
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn collect_ax_indices_with_depth(
+    snap: A11ySnapshot,
+    idx: u64,
+    depth: i64,
+    max_depth: i64,
+    mut out: Vec<u64>,
+) {
+    if idx >= snap.nodes.len() { return }
+    out.push(idx)
+    if max_depth >= 0 && depth >= max_depth { return }
+    for ci in snap.nodes[idx].children {
+        collect_ax_indices_with_depth(snap, ci, depth + 1, max_depth, mut out)
+    }
+}
+
+priv fn cdp_accessibility_get_full_ax_tree(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(snap) = pool.extract_a11y_snapshot_obj(sid) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    let max_depth: i64 = match params_opt {
+        .Some(p) => val_opt_i64(p, "depth") ?? -1
+        .None => -1
+    }
+
+    let ordered: Vec<u64> = Vec.with_capacity(snap.nodes.len())
+    for ri in snap.root_indices {
+        collect_ax_indices_with_depth(snap, ri, 0, max_depth, mut ordered)
+    }
+
+    let w = std.json.Writer.with_capacity(ordered.len() * 160 + 64)
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for ni in ordered {
+        let n = snap.nodes[ni]
+        w.begin_object()
+        w.field_str("nodeId", n.ref_id)
+        w.field_str("ref", n.ref_id)
+        w.field_u64("backendDOMNodeId", n.node_id.raw.to_u64())
+        w.field_bool("ignored", false)
+
+        w.key("role")
+        w.begin_object()
+        w.field_str("type", "role")
+        w.field_str("value", n.role)
+        w.end_object()
+
+        w.key("name")
+        w.begin_object()
+        w.field_str("type", "computedString")
+        w.field_str("value", n.name)
+        w.end_object()
+
+        if !n.value.is_empty() {
+            w.key("value")
+            w.begin_object()
+            w.field_str("type", "string")
+            w.field_str("value", n.value)
+            w.end_object()
+        }
+
+        if n.bbox is .Some(b) {
+            w.key("bounds")
+            w.begin_object()
+            w.field_f32("x", b.x)
+            w.field_f32("y", b.y)
+            w.field_f32("width", b.width)
+            w.field_f32("height", b.height)
+            w.end_object()
+        }
+
+        if !n.children.is_empty() {
+            w.key("childIds")
+            w.begin_array()
+            for ci in n.children {
+                if ci < snap.nodes.len() {
+                    w.str(snap.nodes[ci].ref_id)
+                }
+            }
+            w.end_array()
+        }
+
+        if n.level > 0 || !n.href.is_empty() {
+            w.key("properties")
+            w.begin_array()
+            if n.level > 0 {
+                w.begin_object()
+                w.field_str("name", "level")
+                w.key("value")
+                w.begin_object()
+                w.field_str("type", "integer")
+                w.field_u64("value", n.level.to_u64())
+                w.end_object()
+                w.end_object()
+            }
+            if !n.href.is_empty() {
+                w.begin_object()
+                w.field_str("name", "url")
+                w.key("value")
+                w.begin_object()
+                w.field_str("type", "string")
+                w.field_str("value", n.href)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+        }
+
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_accessibility_get_diff_snapshot(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let full = match params_opt {
+        .Some(p) => val_opt_bool(p, "full") ?? false
+        .None => false
+    }
+    let is_initial = match pool.find_page_index(sid) {
+        .Some(idx) => !pool.pages[idx].has_snapshot || full
+        .None => true
+    }
+    let .Some(diff) = pool.diff_snapshot(sid, full) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    let w = std.json.Writer.with_capacity(diff.len() + 64)
+    w.begin_object()
+    w.field_str("diff", diff)
+    w.field_bool("isInitial", is_initial)
+    w.end_object()
+    cdp_ok_raw(id, w.finish())
+}
+
+priv fn cdp_run_audit(
+    mut pool: SessionPool,
+    id: RpcId,
+    root: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_cdp_session(pool, root, params_opt) else {
+        return cdp_error(id, -32000, "No active target session")
+    }
+    let .Some(report) = pool.audit_page(sid) else {
+        return cdp_error(id, -32000, "Target not found: $sid")
+    }
+    cdp_ok_raw(id, report.to_json())
+}

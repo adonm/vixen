@@ -1,0 +1,470 @@
+namespace browser_ipc
+
+// =========================================================================
+// Unit & Property-Based Tests for `shm_ring.blood`
+// (Aligned Binary SPSC SHM Ring, CRC32C, Anti-Replay, OriginCapToken, BlobRef)
+// =========================================================================
+
+test "ShmRing wraparound backpressure role enforcement and Producer-Consumer handoff" {
+    // Reject non-power-of-two capacity and zero epoch
+    match try ShmRing.create_loopback(100u64, 1u32) {
+        .Ok(r) => { r.close(); assert false }
+        .Err(e) => assert e is .InvalidCapacity
+    }
+    match try ShmRing.create_loopback(32u64, 1u32) {
+        .Ok(r) => { r.close(); assert false }
+        .Err(e) => assert e is .InvalidCapacity
+    }
+    match try ShmRing.create_loopback(128u64, 0u32) {
+        .Ok(r) => { r.close(); assert false }
+        .Err(e) => assert e is .InvalidMapping
+    }
+
+    // Exercise SharedRwPin constructor paths statically (empty handle returns None)
+    match std.SharedRwHandle.empty().try_pin() {
+        .Some(pin) => {
+            let r = ShmRing.create(move pin, 128u64, 1u32)?
+            defer r.close()
+            r.fence_seq_cst()
+        }
+        .None => ()
+    }
+    match std.SharedRwHandle.empty().try_pin() {
+        .Some(pin) => {
+            let r = ShmRing.attach_producer(move pin)?
+            r.close()
+        }
+        .None => ()
+    }
+    match std.SharedRwHandle.empty().try_pin() {
+        .Some(pin) => {
+            let r = ShmRing.attach_consumer(move pin)?
+            r.close()
+        }
+        .None => ()
+    }
+
+    // Separate Producer -> raw bytes -> Consumer handoff and role checks
+    let raw_buf = {
+        let prod = ShmRing.create_in_memory(128u64, 7u32)?
+        errdefer prod.close()
+        assert prod.capacity() == 128u64
+        assert prod.epoch() == 7u32
+        assert prod.role() == .Producer
+        assert prod.is_empty()
+        assert prod.free_bytes() == 128u64
+        let tmp_out = std.bytes.Bytes.new()
+        assert (try prod.try_pop_frame_into(mut tmp_out)) is .Err(.NotOwner)
+
+        prod.try_push_frame(11u16, 0u16, 0u64, 1001u64, std.bytes.of_str("hello-shm").view_of())?
+        // Capacity 128: frame 0 takes align8(40+9)=56 bytes; frame 1 takes 56 bytes; total 112 bytes
+        prod.try_push_frame(12u16, 0u16, 1u64, 1002u64, std.bytes.of_str("second-ok").view_of())?
+        // Third frame needs 48+ bytes, only 16 free -> WouldBlock
+        assert (try prod.try_push_frame(13u16, 0u16, 2u64, 1003u64, std.bytes.of_str("blocked").view_of()))
+            is .Err(.WouldBlock)
+        // Frame larger than capacity -> FrameTooLarge
+        let huge = Vec.with_capacity<u8>(200u64)
+        for _ in 0..200 { huge.push(0xABu8) }
+        assert (try prod.try_push_frame(14u16, 0u16, 2u64, 1004u64, huge.view_of()))
+            is .Err(.FrameTooLarge(_))
+
+        let .Some(b) = prod.into_bytes() else {
+            assert false
+            return
+        }
+        b
+    }
+
+    {
+        let cons = ShmRing.attach_in_memory(move raw_buf, .Consumer)?
+        defer cons.close()
+        assert cons.role() == .Consumer
+        assert cons.used_bytes() == 112u64
+        // Consumer cannot push
+        assert (try cons.try_push_frame(1u16, 0u16, 2u64, 1u64, [])) is .Err(.NotOwner)
+
+        let out = std.bytes.Bytes.new()
+        let .Some(h0) = cons.try_pop_frame_into(mut out)? else {
+            assert false
+            return
+        }
+        assert h0.kind == 11u16
+        assert h0.seq == 0u64
+        assert h0.nonce == 1001u64
+        assert h0.epoch == 7u32
+        assert out.to_str()? == "hello-shm"
+        assert cons.expected_next_seq() == 1u64
+
+        let .Some(h1) = cons.try_pop_frame_into(mut out)? else {
+            assert false
+            return
+        }
+        assert h1.kind == 12u16
+        assert h1.seq == 1u64
+        assert out.to_str()? == "second-ok"
+        assert cons.is_empty()
+        assert cons.try_pop_frame_into(mut out)? is .None
+    }
+
+    // Heavy multi-wraparound test in loopback mode across odd/even payload lengths
+    {
+        let loop_ring = ShmRing.create_loopback(128u64, 3u32)?
+        defer loop_ring.close()
+        let out2 = std.bytes.Bytes.new()
+        for i in 0..40 {
+            let plen = (i % 19)
+            let payload = Vec.with_capacity<u8>(plen)
+            for j in 0..plen {
+                payload.push(((i * 13 + j * 7) & 0xFF).to_u8())
+            }
+            loop_ring.try_push_frame((i % 250).to_u16(), 0u16, i, i * 100u64 + 5u64, payload.view_of())?
+            let .Some(hdr) = loop_ring.try_pop_frame_into(mut out2)? else {
+                assert false
+                return
+            }
+            assert hdr.seq == i
+            assert hdr.nonce == i * 100u64 + 5u64
+            assert out2.len() == plen
+            for j in 0..plen {
+                assert out2.byte(j) == payload[j]
+            }
+        }
+        assert loop_ring.is_empty()
+    }
+}
+
+test "ShmRing rejects corrupt CRC32C truncated frames replay seq and wrong epoch without advancing head" {
+    let out = std.bytes.Bytes.new()
+
+    // 1. Corrupt payload byte -> ChecksumMismatch, head unchanged
+    {
+        let r1 = ShmRing.create_loopback(256u64, 10u32)?
+        defer r1.close()
+        r1.try_push_frame(1u16, 0u16, 0u64, 55u64, std.bytes.of_str("integrity-check").view_of())?
+        let used_before = r1.used_bytes()
+        // Payload starts at SHM_DATA_OFF (0x60) + SHM_FRAME_HEADER_BYTES (40) = 136
+        r1.corrupt_raw_byte(SHM_DATA_OFF + SHM_FRAME_HEADER_BYTES + 3u64, 0x01u8)
+        let res_crc = try r1.try_pop_frame_into(mut out)
+        let .Err(e_crc) = res_crc else {
+            assert false
+            return
+        }
+        assert e_crc is .ChecksumMismatch { .. }
+        assert e_crc.message().contains("CRC32C")
+        assert r1.used_bytes() == used_before
+    }
+
+    // 2. Corrupt frame magic -> CorruptFrame, head unchanged
+    {
+        let r2 = ShmRing.create_loopback(256u64, 10u32)?
+        defer r2.close()
+        r2.try_push_frame(1u16, 0u16, 0u64, 55u64, std.bytes.of_str("abc").view_of())?
+        r2.corrupt_raw_byte(SHM_DATA_OFF, 0xFFu8)
+        assert (try r2.try_pop_frame_into(mut out)) is .Err(.CorruptFrame(_))
+        assert r2.used_bytes() > 0u64
+    }
+
+    // 3. Truncated frame (corrupt tail to less than header bytes)
+    {
+        let r3 = ShmRing.create_loopback(256u64, 10u32)?
+        defer r3.close()
+        r3.try_push_frame(1u16, 0u16, 0u64, 55u64, std.bytes.of_str("truncated-test").view_of())?
+        // Flip tail low byte from 56 (0x38) -> 16 (0x10) by XORing 0x28
+        r3.corrupt_raw_byte(SHM_TAIL_OFF, 0x28u8)
+        assert (try r3.try_pop_frame_into(mut out)) is .Err(.CorruptFrame(_))
+    }
+
+    // 4. Monotonic sequence replay rejected
+    {
+        let r4 = ShmRing.create_loopback(256u64, 10u32)?
+        defer r4.close()
+        r4.try_push_frame(1u16, 0u16, 5u64, 1u64, std.bytes.of_str("first").view_of())?
+        r4.try_push_frame(1u16, 0u16, 5u64, 2u64, std.bytes.of_str("replay-same-seq").view_of())?
+        let .Some(h_first) = r4.try_pop_frame_into(mut out)? else {
+            assert false
+            return
+        }
+        assert h_first.seq == 5u64
+        assert r4.expected_next_seq() == 6u64
+        let res_rep = try r4.try_pop_frame_into(mut out)
+        let .Err(e_rep) = res_rep else {
+            assert false
+            return
+        }
+        assert e_rep is .SequenceReplay { expected_min: 6u64, actual: 5u64 }
+        assert e_rep.message().contains("replay")
+    }
+
+    // 5. Epoch mismatch rejected (stale frame from epoch 10 read by epoch 11 consumer)
+    let buf5 = {
+        let r5 = ShmRing.create_loopback(256u64, 10u32)?
+        errdefer r5.close()
+        r5.try_push_frame(1u16, 0u16, 0u64, 1u64, std.bytes.of_str("old-epoch").view_of())?
+        // Mutate ring header epoch byte from 10 -> 11 before consumer attaches
+        r5.corrupt_raw_byte(SHM_EPOCH_OFF, 0x01u8)
+        let .Some(b) = r5.into_bytes() else {
+            assert false
+            return
+        }
+        b
+    }
+    {
+        let c5 = ShmRing.attach_in_memory(move buf5, .Consumer)?
+        defer c5.close()
+        assert c5.epoch() == 11u32
+        let res_ep = try c5.try_pop_frame_into(mut out)
+        let .Err(e_ep) = res_ep else {
+            assert false
+            return
+        }
+        assert e_ep is .EpochMismatch { expected: 11u32, actual: 10u32 }
+        assert e_ep.message().contains("epoch")
+    }
+}
+
+test "ShmRing BLAKE3 OriginCapToken auth verifies valid tokens and rejects forgery PID expiry perms nonce" {
+    let auth = CapAuthority.from_seed(std.bytes.of_str("broker-secret-seed-s21").view_of())
+    let origin = "https://secure.example:443"
+    let pid = 4242u32
+    let now_ms = 1_700_000_500u64
+    let tok = auth.mint(origin, pid, CAP_STORAGE | CAP_NAV, 1_700_000_000u64, 1_700_030_000u64, 998877u64)
+    let tok2 = auth.mint(origin, pid, CAP_STORAGE, 1_700_000_000u64, 1_700_030_000u64, 998878u64)
+    let msg = std.bytes.of_str("render-commit-payload")
+
+    // Valid authorized push/pop + negative checks without advancing head
+    {
+        let ring = ShmRing.create_loopback(512u64, 21u32)?
+        defer ring.close()
+        ring.push_authorized(tok, 7u16, 0u16, 0u64, msg.view_of())?
+        let .Some(af) = ring.pop_authorized_for_pid(auth, origin, pid, CAP_STORAGE, now_ms)? else {
+            assert false
+            return
+        }
+        assert af.header.kind == 7u16
+        assert af.header.seq == 0u64
+        assert af.header.nonce == 998877u64
+        assert af.header.epoch == 21u32
+        assert af.token == tok
+        assert af.payload == msg
+
+        // Wrong PID rejected without advancing head
+        ring.push_authorized(tok2, 7u16, 0u16, 1u64, msg.view_of())?
+        let used_before = ring.used_bytes()
+        assert (try ring.pop_authorized_for_pid(auth, origin, pid + 1u32, CAP_STORAGE, now_ms))
+            is .Err(.PidMismatch { .. })
+        assert ring.used_bytes() == used_before
+
+        // Wrong origin rejected
+        assert (try ring.pop_authorized_for_pid(auth, "https://evil.example:443", pid, CAP_STORAGE, now_ms))
+            is .Err(.OriginMismatch { .. })
+        // Missing perm rejected
+        assert (try ring.pop_authorized_for_pid(auth, origin, pid, CAP_AUTOMATION, now_ms))
+            is .Err(.PermissionDenied { .. })
+        // Expired timestamp rejected
+        assert (try ring.pop_authorized_for_pid(auth, origin, pid, CAP_STORAGE, 1_700_099_999u64))
+            is .Err(.TokenExpired)
+        // Wrong authority key rejected
+        let other_auth = CapAuthority.from_seed(std.bytes.of_str("attacker-seed").view_of())
+        assert (try ring.pop_authorized_for_pid(other_auth, origin, pid, CAP_STORAGE, now_ms))
+            is .Err(.InvalidToken(_))
+
+        // Valid verification still succeeds because head was never advanced on rejection!
+        let .Some(af2) = ring.pop_authorized_for_pid(auth, origin, pid, CAP_STORAGE, now_ms)? else {
+            assert false
+            return
+        }
+        assert af2.header.seq == 1u64
+    }
+
+    // Nonce mismatch between frame header and embedded token rejected
+    {
+        let r_nonce = ShmRing.create_loopback(512u64, 21u32)?
+        defer r_nonce.close()
+        let wire = std.bytes.Bytes.new()
+        encode_cap_token_into(tok2, mut wire)
+        wire.push_str("body")
+        r_nonce.try_push_frame(7u16, SHM_FLAG_AUTH_TOKEN, 0u64, tok2.nonce + 1u64, wire.view_of())?
+        let res_n = try r_nonce.pop_authorized_for_pid(auth, origin, pid, CAP_STORAGE, now_ms)
+        let .Err(e_n) = res_n else {
+            assert false
+            return
+        }
+        assert e_n is .NonceMismatch { .. }
+        assert e_n.message().contains("nonce")
+    }
+}
+
+test "BlobRef validates bounds overflow seals BLAKE3 digest RGBA geometry and wire codec" {
+    // Backing region: 4096 bytes, valid RGBA 16x16 frame (1024 bytes) at offset 256
+    let backing: Vec<u8> = Vec.with_capacity(4096u64)
+    for i in 0..4096 {
+        backing.push(((i * 31 + 7) & 0xFF).to_u8())
+    }
+    let slice = backing[256u64..1280u64]
+    let blob = BlobRef.from_bytes(256u64, slice, BLOB_SEALS_REQUIRED)
+    blob.validate(backing.len(), BLOB_SEALS_REQUIRED)?
+    blob.validate_rgba_frame(backing.len(), 16u32, 16u32, 64u32)?
+
+    let extracted = blob.verify_and_extract(backing.view_of(), BLOB_SEALS_REQUIRED)?
+    assert extracted.len() == 1024u64
+    assert extracted[0] == backing[256]
+    assert extracted[1023] == backing[1279]
+
+    // Wire round-trip (fixed 52 bytes)
+    let enc = std.bytes.Bytes.new()
+    blob.encode_into(mut enc)
+    assert enc.len() == BLOB_REF_ENCODED_BYTES
+    let (dec, next_off) = BlobRef.decode_at(enc.view_of(), 0u64)?
+    assert dec == blob
+    assert next_off == BLOB_REF_ENCODED_BYTES
+
+    // Negative cases:
+    // 1. Zero length
+    let zero_b = BlobRef { offset: 0u64, len: 0u64, seal_flags: BLOB_SEALS_REQUIRED, digest: blob.digest }
+    assert (try zero_b.validate(4096u64, BLOB_SEALS_REQUIRED)) is .Err(.ZeroLength)
+    // 2. Exceeds BLOB_MAX_BYTES
+    let big_b = BlobRef { offset: 0u64, len: BLOB_MAX_BYTES + 1u64, seal_flags: BLOB_SEALS_REQUIRED, digest: blob.digest }
+    assert (try big_b.validate(BLOB_MAX_BYTES + 100u64, BLOB_SEALS_REQUIRED)) is .Err(.TooLarge(_))
+    // 3. u64 offset + len overflow
+    let ovf_b = BlobRef { offset: std.u64.MAX - 16u64, len: 64u64, seal_flags: BLOB_SEALS_REQUIRED, digest: blob.digest }
+    assert (try ovf_b.validate(4096u64, BLOB_SEALS_REQUIRED)) is .Err(.RangeOverflow)
+    // 4. Out of bounds
+    let oob_b = BlobRef { offset: 3500u64, len: 1024u64, seal_flags: BLOB_SEALS_REQUIRED, digest: blob.digest }
+    let .Err(e_oob) = try oob_b.validate(4096u64, BLOB_SEALS_REQUIRED) else {
+        assert false
+        return
+    }
+    assert e_oob is .OutOfBounds { .. }
+    assert e_oob.message().contains("exceeds mapped region")
+    // 5. Missing F_SEAL_WRITE seal
+    let unsealed = BlobRef { offset: 256u64, len: 1024u64, seal_flags: F_SEAL_SHRINK | F_SEAL_GROW, digest: blob.digest }
+    assert (try unsealed.validate(4096u64, BLOB_SEALS_REQUIRED)) is .Err(.MissingRequiredSeals { .. })
+    // 6. Digest mismatch on tampered region byte
+    backing[500] = backing[500] ^ 0x80u8
+    assert (try blob.verify_and_extract(backing.view_of(), BLOB_SEALS_REQUIRED)) is .Err(.DigestMismatch)
+    // 7. Invalid RGBA geometry (stride < width*4 and buffer too small)
+    assert (try blob.validate_rgba_frame(4096u64, 16u32, 16u32, 32u32)) is .Err(.InvalidFrameGeometry(_))
+    assert (try blob.validate_rgba_frame(4096u64, 32u32, 32u32, 128u32)) is .Err(.InvalidFrameGeometry(_))
+    // 8. Truncated wire decoding
+    let short_raw: [u8; 10] = [0u8; 10]
+    assert (try BlobRef.decode_at(short_raw, 0u64)) is .Err(.TruncatedEncoding)
+}
+
+@tag("pbt")
+test "pbt ShmRing wraparound FIFO matches model enforces WouldBlock and monotonic seq" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let caps: [u64; 3] = [128u64, 256u64, 512u64]
+    let cap = caps[t.pick(3)]
+    let epoch = t.uint_span(1u64, 1000u64).to_u32()
+    let ring = ShmRing.create_loopback(cap, epoch)?
+    defer ring.close()
+
+    let model_kinds: Vec<u16> = []
+    let model_seqs: Vec<u64> = []
+    let model_nonces: Vec<u64> = []
+    let model_payloads: Vec<Vec<u8>> = []
+    let model_head: u64 = 0u64
+    let expected_used: u64 = 0u64
+    let next_seq: u64 = t.pick(100)
+    let out = std.bytes.Bytes.new()
+
+    let steps = t.uint_span(15u64, 45u64)
+    for _ in 0..steps {
+        if t.bool() {
+            // Push random frame
+            let plen = t.uint_span(0u64, cap / 2u64)
+            let payload = Vec.with_capacity<u8>(plen)
+            for _ in 0..plen {
+                payload.push(t.pick(256).to_u8())
+            }
+            let kind = t.pick(500).to_u16()
+            let seq = next_seq
+            next_seq += 1u64
+            let nonce = t.uint_span(0u64, 1_000_000u64)
+            let stride = shm_frame_stride(plen)
+            let res = try ring.try_push_frame(kind, 0u16, seq, nonce, payload.view_of())
+            if stride > cap {
+                assert res is .Err(.FrameTooLarge(_))
+            } else if stride > cap - expected_used {
+                assert res is .Err(.WouldBlock)
+            } else {
+                assert res.is_ok()
+                model_kinds.push(kind)
+                model_seqs.push(seq)
+                model_nonces.push(nonce)
+                model_payloads.push(move payload)
+                expected_used += stride
+            }
+        } else {
+            // Pop frame and compare against FIFO model
+            let pop_res = ring.try_pop_frame_into(mut out)?
+            if model_head == model_seqs.len() {
+                assert pop_res is .None
+            } else {
+                let .Some(hdr) = pop_res else {
+                    assert false
+                    return
+                }
+                assert hdr.kind == model_kinds[model_head]
+                assert hdr.seq == model_seqs[model_head]
+                assert hdr.nonce == model_nonces[model_head]
+                assert hdr.epoch == epoch
+                let exp = model_payloads[model_head].view_of()
+                assert out.len() == exp.len()
+                for i in 0..exp.len() {
+                    assert out.byte(i) == exp[i]
+                }
+                expected_used -= shm_frame_stride(exp.len())
+                model_head += 1u64
+            }
+        }
+        assert ring.used_bytes() == expected_used
+    }
+}
+
+@tag("pbt")
+test "pbt ShmRing arbitrary corrupt bytes and BlobRef decode never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cap: u64 = 128u64
+    let ring = ShmRing.create_loopback(cap, 42u32)?
+    defer ring.close()
+    let auth = CapAuthority.from_seed(std.bytes.of_str("pbt-shm-key").view_of())
+    let origin = "https://pbt.shm:443"
+    let tok = auth.mint(origin, 77u32, CAP_ALL, 100u64, 500u64, t.uint_span(1u64, 99999u64))
+    let plen = t.uint_span(0u64, 24u64)
+    let payload = Vec.with_capacity<u8>(plen)
+    for _ in 0..plen { payload.push(t.pick(256).to_u8()) }
+
+    if (try ring.push_authorized(tok, 3u16, 0u16, 0u64, payload.view_of())).is_ok() {
+        let used = ring.used_bytes()
+        // Flip 1 random bit inside the written frame header+payload
+        let flip_off = SHM_DATA_OFF + t.pick(used)
+        let bit = (1u8 << t.pick(8).to_u8())
+        ring.corrupt_raw_byte(flip_off, bit)
+        let res = try ring.pop_authorized_for_pid(auth, origin, 77u32, CAP_STORAGE, 200u64)
+        if flip_off < SHM_DATA_OFF + SHM_FRAME_HEADER_BYTES {
+            assert res.is_err()
+        }
+    }
+
+    // Arbitrary random bytes fed to attach_in_memory & BlobRef.decode_at never panic
+    let raw = t.bytes(224)
+    let mem = std.bytes.Bytes.with_capacity(raw.len())
+    mem.push_bytes(raw.view_of())
+    match try ShmRing.attach_in_memory(move mem, .Consumer) {
+        .Ok(r) => {
+            defer r.close()
+            let out = std.bytes.Bytes.new()
+            let _ = try r.try_pop_frame_into(mut out)
+        }
+        .Err(_) => ()
+    }
+    match try BlobRef.decode_at(raw.view_of(), 0u64) {
+        .Ok((b, _)) => {
+            let _ = try b.validate(raw.len(), BLOB_SEALS_REQUIRED)
+            let _ = try b.verify_and_extract(raw.view_of(), BLOB_SEALS_REQUIRED)
+        }
+        .Err(_) => ()
+    }
+    assert true
+}

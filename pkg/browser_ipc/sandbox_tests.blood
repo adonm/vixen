@@ -1,0 +1,461 @@
+namespace browser_ipc
+
+// =========================================================================
+// Unit & Property-Based Tests for `sandbox.blood`
+// (Landlock ABI v1-v6, SandboxPlan, Seccomp-BPF Builder/Validator/Evaluator)
+// =========================================================================
+
+test "landlock ABI v1 to v11 masks and UAPI ruleset encoding" {
+    assert landlock_fs_mask(0u32) == 0u64
+    assert landlock_net_mask(0u32) == 0u64
+    assert landlock_scope_mask(0u32) == 0u64
+
+    // ABI v1: 13 FS bits (0..12), no net, no scope
+    assert landlock_fs_mask(1u32) == 0x1FFFu64
+    assert landlock_net_mask(1u32) == 0u64
+    assert landlock_scope_mask(1u32) == 0u64
+
+    // ABI v2: adds REFER (bit 13)
+    assert landlock_fs_mask(2u32) == 0x3FFFu64
+    // ABI v3: adds TRUNCATE (bit 14)
+    assert landlock_fs_mask(3u32) == 0x7FFFu64
+    // ABI v4: adds TCP bind/connect net bits
+    assert landlock_fs_mask(4u32) == 0x7FFFu64
+    assert landlock_net_mask(4u32) == (LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP)
+    assert landlock_scope_mask(4u32) == 0u64
+    // ABI v5: adds IOCTL_DEV (bit 15)
+    assert landlock_fs_mask(5u32) == 0xFFFFu64
+    // ABI v6: adds IPC scopes (abstract UNIX socket + signal)
+    assert landlock_fs_mask(6u32) == 0xFFFFu64
+    assert landlock_scope_mask(6u32) == (LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL)
+    // Future ABIs (7..11+) clamp to ABI v6 known bits
+    assert landlock_fs_mask(11u32) == landlock_fs_mask(6u32)
+    assert landlock_net_mask(11u32) == landlock_net_mask(6u32)
+    assert landlock_scope_mask(11u32) == landlock_scope_mask(6u32)
+
+    // UAPI ruleset struct sizes & LE wire encoding
+    let r0 = LandlockRulesetAttr.empty_deny_all(0u32, true)
+    assert r0.uapi_attr_size() == 0u64
+    assert !r0.is_empty_deny_all()
+
+    let r3 = LandlockRulesetAttr.empty_deny_all(3u32, true)
+    assert r3.uapi_attr_size() == 8u64
+    assert r3.is_empty_deny_all()
+    let buf3 = std.bytes.Bytes.new()
+    r3.encode_uapi_le(mut buf3)
+    assert buf3.len() == 8u64
+
+    let r4 = LandlockRulesetAttr.empty_deny_all(4u32, true)
+    assert r4.uapi_attr_size() == 16u64
+    assert r4.is_empty_deny_all()
+    let buf4 = std.bytes.Bytes.new()
+    r4.encode_uapi_le(mut buf4)
+    assert buf4.len() == 16u64
+
+    let r6 = LandlockRulesetAttr.empty_deny_all(6u32, true)
+    assert r6.uapi_attr_size() == 24u64
+    assert r6.is_empty_deny_all()
+    let buf6 = std.bytes.Bytes.new()
+    r6.encode_uapi_le(mut buf6)
+    assert buf6.len() == 24u64
+
+    // Non-zero allow rules is NOT empty deny-all
+    let r_nonempty = LandlockRulesetAttr {
+        abi: 6u32
+        handled_access_fs: landlock_fs_mask(6u32)
+        handled_access_net: landlock_net_mask(6u32)
+        scoped: landlock_scope_mask(6u32)
+        allow_rules_count: 1u32
+    }
+    assert !r_nonempty.is_empty_deny_all()
+}
+
+test "SandboxPlan validation enforces strict confinement invariants" {
+    let plan = SandboxPlan.for_tab("https://example.com:443", 1u64, .X86_64)
+    assert plan.validate() is .None
+    assert plan.allow_net_none
+    assert plan.strict_seccomp
+    assert plan.cgroup_mem_bytes == 268_435_456u64
+    assert plan.max_fds == 16u32
+
+    let hard = SandboxPlan.for_profile("https://bank.test:443", 7u64, .Aarch64, .StrictHardened, 6u32)
+    assert hard.validate() is .None
+    assert hard.cgroup_mem_bytes == 134_217_728u64
+    assert hard.max_fds == 12u32
+
+    // Empty / wildcard site_key rejected
+    let bad_site = SandboxPlan.for_tab("https://*.example.com:443", 1u64, .X86_64)
+    let .Some(err_site) = bad_site.validate() else {
+        assert false
+        return
+    }
+    assert err_site is .InvalidPolicy(_)
+    assert err_site.message().contains("site_key")
+
+    // Epoch 0 rejected
+    let bad_epoch = SandboxPlan.for_tab("https://example.com:443", 0u64, .X86_64)
+    assert bad_epoch.validate() is .Some(.InvalidPolicy(_))
+
+    // ABI < 4 rejected
+    let bad_abi = SandboxPlan.for_profile("https://example.com:443", 2u64, .X86_64, .StrictLite, 3u32)
+    let .Some(err_abi) = bad_abi.validate() else {
+        assert false
+        return
+    }
+    assert err_abi is .UnsupportedAbi(3u32)
+    assert err_abi.message().contains("3")
+
+    // Hard-denied syscall (execve = 59) inserted into allowlist rejected
+    let bad_allow = SandboxPlan.for_tab("https://example.com:443", 3u64, .X86_64)
+    bad_allow.seccomp_allow = [0u32, 1u32, 59u32]
+    assert bad_allow.validate() is .Some(.InvalidPolicy(_))
+
+    // Unsorted allowlist rejected
+    let unsorted = SandboxPlan.for_tab("https://example.com:443", 3u64, .X86_64)
+    unsorted.seccomp_allow = [10u32, 5u32]
+    assert unsorted.validate() is .Some(.InvalidPolicy(_))
+
+    // Unsupported audit arch rejected by seccomp_filter
+    let res = try plan.seccomp_filter(AUDIT_ARCH_I386)
+    let .Err(err_arch) = res else {
+        assert false
+        return
+    }
+    assert err_arch is .UnsupportedArch(_)
+    assert err_arch.message().contains("architecture")
+}
+
+test "x86_64 seccomp-BPF allows tight allowlist and kills dangerous syscalls and PROT_EXEC" {
+    let plan = SandboxPlan.for_tab("https://app.example:443", 42u64, .X86_64)
+    let bpf = plan.seccomp_filter(AUDIT_ARCH_X86_64)?
+    assert bpf.len() > 20u64 && bpf.len() <= BPF_MAXINSNS
+    validate_seccomp_bpf(bpf.view_of())?
+
+    // Wire encoding is exact 8 bytes per sock_filter instruction
+    let raw = std.bytes.Bytes.new()
+    encode_seccomp_bpf_into(bpf.view_of(), mut raw)
+    assert raw.len() == bpf.len() * 8u64
+
+    // Every allowlisted syscall succeeds with safe arguments
+    for nr in plan.seccomp_allow {
+        let args: [u64; 6] = if nr == SYS_X86_64_ARCH_PRCTL {
+            [ARCH_SET_FS.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64]
+        } else if nr == SYS_X86_64_MMAP || nr == SYS_X86_64_MPROTECT {
+            // PROT_READ | PROT_WRITE = 3 (no PROT_EXEC)
+            [0u64, 4096u64, 3u64, 0u64, 0u64, 0u64]
+        } else {
+            [0u64; 6]
+        }
+        let act = eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+            nr
+            arch: AUDIT_ARCH_X86_64
+            args
+        })?
+        assert act == SECCOMP_RET_ALLOW
+    }
+
+    // arch_prctl ARCH_GET_FS also allowed, other codes killed
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: SYS_X86_64_ARCH_PRCTL
+        arch: AUDIT_ARCH_X86_64
+        args: [ARCH_GET_FS.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64]
+    })? == SECCOMP_RET_ALLOW
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: SYS_X86_64_ARCH_PRCTL
+        arch: AUDIT_ARCH_X86_64
+        args: [0x1004u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    })? == SECCOMP_RET_KILL_PROCESS
+
+    // mmap / mprotect with PROT_EXEC MUST return KILL_PROCESS
+    let exec_prots: [u64; 4] = [
+        PROT_EXEC.to_u64(),
+        (1u32 | PROT_EXEC).to_u64(),
+        (3u32 | PROT_EXEC).to_u64(),
+        (1u64 << 32u64) | 3u64, // upper-32 bit smuggling attempt
+    ]
+    for p in exec_prots {
+        assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+            nr: SYS_X86_64_MMAP
+            arch: AUDIT_ARCH_X86_64
+            args: [0u64, 4096u64, p, 0u64, 0u64, 0u64]
+        })? == SECCOMP_RET_KILL_PROCESS
+        assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+            nr: SYS_X86_64_MPROTECT
+            arch: AUDIT_ARCH_X86_64
+            args: [0u64, 4096u64, p, 0u64, 0u64, 0u64]
+        })? == SECCOMP_RET_KILL_PROCESS
+    }
+
+    // clone3 returns ERRNO(ENOSYS)
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: SYS_X86_64_CLONE3
+        arch: AUDIT_ARCH_X86_64
+    })? == (SECCOMP_RET_ERRNO | ENOSYS)
+
+    // Blocked dangerous syscalls ALL return KILL_PROCESS
+    let blocked: [u32; 22] = [
+        2u32,   // open
+        41u32,  // socket
+        42u32,  // connect
+        49u32,  // bind
+        56u32,  // clone
+        57u32,  // fork
+        58u32,  // vfork
+        59u32,  // execve
+        62u32,  // kill
+        101u32, // ptrace
+        157u32, // prctl
+        165u32, // mount
+        250u32, // keyctl
+        257u32, // openat
+        272u32, // unshare
+        308u32, // setns
+        317u32, // seccomp
+        321u32, // bpf
+        322u32, // execveat
+        323u32, // userfaultfd
+        425u32, // io_uring_setup
+        426u32, // io_uring_enter
+    ]
+    for nr in blocked {
+        assert is_denied_syscall(.X86_64, nr)
+        assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+            nr
+            arch: AUDIT_ARCH_X86_64
+        })? == SECCOMP_RET_KILL_PROCESS
+    }
+
+    // Wrong arch (i386 or aarch64) and x32 compat syscall bit MUST return KILL_PROCESS
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: 0u32
+        arch: AUDIT_ARCH_I386
+    })? == SECCOMP_RET_KILL_PROCESS
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: 63u32
+        arch: AUDIT_ARCH_AARCH64
+    })? == SECCOMP_RET_KILL_PROCESS
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: X32_SYSCALL_BIT | 0u32
+        arch: AUDIT_ARCH_X86_64
+    })? == SECCOMP_RET_KILL_PROCESS
+}
+
+test "aarch64 seccomp-BPF allows tight allowlist and kills dangerous syscalls and PROT_EXEC" {
+    let plan = SandboxPlan.for_tab("https://arm.example:443", 99u64, .Aarch64)
+    let bpf = plan.seccomp_filter(AUDIT_ARCH_AARCH64)?
+    validate_seccomp_bpf(bpf.view_of())?
+
+    for nr in plan.seccomp_allow {
+        let args: [u64; 6] = if nr == SYS_AARCH64_MMAP || nr == SYS_AARCH64_MPROTECT {
+            [0u64, 4096u64, 3u64, 0u64, 0u64, 0u64]
+        } else {
+            [0u64; 6]
+        }
+        assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+            nr
+            arch: AUDIT_ARCH_AARCH64
+            args
+        })? == SECCOMP_RET_ALLOW
+    }
+
+    // mmap / mprotect with PROT_EXEC killed
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: SYS_AARCH64_MMAP
+        arch: AUDIT_ARCH_AARCH64
+        args: [0u64, 4096u64, 5u64, 0u64, 0u64, 0u64]
+    })? == SECCOMP_RET_KILL_PROCESS
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: SYS_AARCH64_MPROTECT
+        arch: AUDIT_ARCH_AARCH64
+        args: [0u64, 4096u64, 4u64, 0u64, 0u64, 0u64]
+    })? == SECCOMP_RET_KILL_PROCESS
+
+    // clone3 -> ENOSYS
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: SYS_AARCH64_CLONE3
+        arch: AUDIT_ARCH_AARCH64
+    })? == (SECCOMP_RET_ERRNO | ENOSYS)
+
+    // Blocked dangerous aarch64 syscalls -> KILL_PROCESS
+    let blocked: [u32; 12] = [
+        40u32,  // mount
+        56u32,  // openat
+        117u32, // ptrace
+        198u32, // socket
+        200u32, // bind
+        203u32, // connect
+        220u32, // clone
+        221u32, // execve
+        280u32, // bpf
+        281u32, // execveat
+        282u32, // userfaultfd
+        425u32, // io_uring_setup
+    ]
+    for nr in blocked {
+        assert is_denied_syscall(.Aarch64, nr)
+        assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+            nr
+            arch: AUDIT_ARCH_AARCH64
+        })? == SECCOMP_RET_KILL_PROCESS
+    }
+
+    // Wrong arch (x86_64) killed
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: 63u32
+        arch: AUDIT_ARCH_X86_64
+    })? == SECCOMP_RET_KILL_PROCESS
+}
+
+test "seccomp-BPF non-strict audit mode logs denied syscalls and static validator rejects malformed BPF" {
+    let plan = SandboxPlan.for_tab("https://debug.example:443", 5u64, .X86_64)
+    plan.strict_seccomp = false
+    let bpf = plan.build_seccomp_bpf()?
+    // Denied syscall logs in non-strict mode
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: 59u32
+        arch: AUDIT_ARCH_X86_64
+    })? == SECCOMP_RET_LOG
+    // Wrong architecture STILL fails closed with KILL_PROCESS
+    assert eval_seccomp_bpf(bpf.view_of(), SeccompEvalInput {
+        nr: 0u32
+        arch: AUDIT_ARCH_I386
+    })? == SECCOMP_RET_KILL_PROCESS
+
+    // Static validator negative cases
+    let empty: Vec<SockFilter> = []
+    assert (try validate_seccomp_bpf(empty.view_of())) is .Err(.InvalidBpfProgram(_))
+
+    // Missing arch load at pc 0
+    let no_arch: [SockFilter; 2] = [
+        SockFilter.stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFF),
+        SockFilter.stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+    ]
+    assert (try validate_seccomp_bpf(no_arch)) is .Err(.InvalidBpfProgram(_))
+
+    // Out-of-bounds jump
+    let bad_jmp: [SockFilter; 3] = [
+        SockFilter.stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFF),
+        SockFilter.jump(BPF_JMP_JEQ_K, AUDIT_ARCH_X86_64, 5u8, 0u8),
+        SockFilter.stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+    ]
+    assert (try validate_seccomp_bpf(bad_jmp)) is .Err(.InvalidBpfProgram(_))
+
+    // Unaligned LD_W_ABS offset
+    let bad_off: [SockFilter; 3] = [
+        SockFilter.stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFF),
+        SockFilter.stmt(BPF_LD_W_ABS, 3u32),
+        SockFilter.stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+    ]
+    assert (try validate_seccomp_bpf(bad_off)) is .Err(.InvalidBpfProgram(_))
+
+    // Invalid SECCOMP_RET value
+    let bad_ret: [SockFilter; 2] = [
+        SockFilter.stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFF),
+        SockFilter.stmt(BPF_RET_K, 0x1234_0000u32),
+    ]
+    let res_ret = try validate_seccomp_bpf(bad_ret)
+    let .Err(e_ret) = res_ret else {
+        assert false
+        return
+    }
+    assert e_ret is .InvalidBpfProgram(_)
+    assert e_ret.message().contains("invalid SECCOMP_RET")
+
+    // Multi-chunk (>200 entries) custom allowlist exercises JA chunking & passes validator
+    let big_plan = SandboxPlan.for_tab("https://chunk.example:443", 8u64, .X86_64)
+    let big_allow: Vec<u32> = Vec.with_capacity(220u64)
+    for i in 0..220 {
+        big_allow.push((1000 + i).to_u32())
+    }
+    big_plan.seccomp_allow = move big_allow
+    let big_bpf = big_plan.build_seccomp_bpf()?
+    assert eval_seccomp_bpf(big_bpf.view_of(), SeccompEvalInput {
+        nr: 1000u32
+        arch: AUDIT_ARCH_X86_64
+    })? == SECCOMP_RET_ALLOW
+    assert eval_seccomp_bpf(big_bpf.view_of(), SeccompEvalInput {
+        nr: 1219u32
+        arch: AUDIT_ARCH_X86_64
+    })? == SECCOMP_RET_ALLOW
+    assert eval_seccomp_bpf(big_bpf.view_of(), SeccompEvalInput {
+        nr: 1220u32
+        arch: AUDIT_ARCH_X86_64
+    })? == SECCOMP_RET_KILL_PROCESS
+}
+
+@tag("pbt")
+test "pbt seccomp-BPF bytecode matches exact policy oracle for arbitrary syscalls args and arch" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let arch = if t.bool() { SandboxArch.X86_64 } else { SandboxArch.Aarch64 }
+    let plan = SandboxPlan.for_tab("https://pbt.example:443", 11u64, arch)
+    let bpf = plan.build_seccomp_bpf()?
+
+    let mmap_nr = if arch == .X86_64 { SYS_X86_64_MMAP } else { SYS_AARCH64_MMAP }
+    let mprotect_nr = if arch == .X86_64 { SYS_X86_64_MPROTECT } else { SYS_AARCH64_MPROTECT }
+    let clone3_nr = if arch == .X86_64 { SYS_X86_64_CLONE3 } else { SYS_AARCH64_CLONE3 }
+
+    for _ in 0..32 {
+        let nr = match t.pick(5) {
+            0 => plan.seccomp_allow[t.pick(plan.seccomp_allow.len())]
+            1 => mmap_nr
+            2 => mprotect_nr
+            3 => clone3_nr
+            _ => t.uint_span(0u64, 500u64).to_u32()
+        }
+        let test_arch = match t.pick(6) {
+            0 => AUDIT_ARCH_I386
+            1 => if arch == .X86_64 { AUDIT_ARCH_AARCH64 } else { AUDIT_ARCH_X86_64 }
+            _ => arch.audit_arch()
+        }
+        let arg0 = if t.bool() { ARCH_SET_FS.to_u64() } else { t.uint_span(0u64, 8192u64) }
+        let prot = t.uint_span(0u64, 15u64) | (if t.pick(6) == 0 { 1u64 << 33u64 } else { 0u64 })
+        let input = SeccompEvalInput {
+            nr
+            arch: test_arch
+            ip: 0x400000u64
+            args: [arg0, 4096u64, prot, 0u64, 0u64, 0u64]
+        }
+        let actual = eval_seccomp_bpf(bpf.view_of(), input)?
+
+        // Reference policy oracle
+        let expected = if test_arch != arch.audit_arch() {
+            SECCOMP_RET_KILL_PROCESS
+        } else if arch == .X86_64 && nr >= X32_SYSCALL_BIT {
+            SECCOMP_RET_KILL_PROCESS
+        } else if nr == clone3_nr {
+            SECCOMP_RET_ERRNO | ENOSYS
+        } else if nr == mmap_nr || nr == mprotect_nr {
+            let lo = (prot & 0xFFFF_FFFFu64).to_u32()
+            let hi = (prot >> 32u64).to_u32()
+            if (lo & PROT_EXEC) == 0u32 && hi == 0u32 {
+                SECCOMP_RET_ALLOW
+            } else {
+                SECCOMP_RET_KILL_PROCESS
+            }
+        } else if arch == .X86_64 && nr == SYS_X86_64_ARCH_PRCTL {
+            if arg0 == ARCH_SET_FS.to_u64() || arg0 == ARCH_GET_FS.to_u64() {
+                SECCOMP_RET_ALLOW
+            } else {
+                SECCOMP_RET_KILL_PROCESS
+            }
+        } else if plan.syscall_allowed(nr) {
+            SECCOMP_RET_ALLOW
+        } else {
+            SECCOMP_RET_KILL_PROCESS
+        }
+        assert actual == expected
+    }
+}
+
+@tag("pbt")
+test "pbt landlock ABI masks are monotonic and never set bits beyond ABI v6" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a = t.uint_span(0u64, 32u64).to_u32()
+    let b = t.uint_span(a.to_u64(), 32u64).to_u32()
+    assert (landlock_fs_mask(a) & landlock_fs_mask(b)) == landlock_fs_mask(a)
+    assert (landlock_net_mask(a) & landlock_net_mask(b)) == landlock_net_mask(a)
+    assert (landlock_scope_mask(a) & landlock_scope_mask(b)) == landlock_scope_mask(a)
+    assert (landlock_fs_mask(b) & (~0xFFFFu64)) == 0u64
+    assert (landlock_net_mask(b) & (~0x3u64)) == 0u64
+    assert (landlock_scope_mask(b) & (~0x3u64)) == 0u64
+}

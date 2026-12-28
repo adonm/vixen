@@ -1,0 +1,950 @@
+namespace paint
+
+// ---------------------------------------------------------------------------
+// Incremental Damage-Rect 64×64 `TileCache` (`caps: []`, zero `unsafe`).
+// Maintains per-tile DisplayList content hashes, repaints only tiles whose
+// intersecting display-list hash changed or that overlap explicit `DamageRect`s,
+// and SIMD-blits dirty 64×64 tiles into `cache.framebuffer` with bit-exact
+// byte-for-byte parity against full-frame rasterization.
+// ---------------------------------------------------------------------------
+
+/// Fixed tile edge length in pixels (64×64 RGBA8 = 16 KiB, fits cleanly in L1d cache).
+pub const TILE_SIZE: u32 = 64
+
+/// Axis-aligned damage rectangle in document/framebuffer pixels.
+@derive(Copy, Eq, Show)
+pub struct DamageRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// Telemetry returned by `rasterize_incremental`.
+@derive(Copy, Eq, Show)
+pub struct TileRenderStats {
+    pub total_tiles: u64 = 0
+    pub tiles_reused: u64 = 0
+    pub tiles_repainted: u64 = 0
+}
+
+/// Combined telemetry + coalesced pixel-space damage rectangles for a presenter
+/// (e.g. Vixen's Wayland multi-rect `wp_surface.damage_buffer` upload path).
+@derive(Eq, Show)
+pub struct TileIncrementalResult {
+    pub stats: TileRenderStats = TileRenderStats {}
+    pub damage_rects: Vec<DamageRect> = []
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedDrawOp {
+    op_index: u64
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+    clip: ClipI32
+    opacity: f32
+    tf: TransformState
+}
+
+/// Fixed 64×64 tile cache holding persistent RGBA8 framebuffer pixels and per-tile hashes.
+pub struct TileCache {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    pub framebuffer: RasterBuffer = RasterBuffer { width: 0, height: 0, rgba: [] }
+    priv tile_hashes: Vec<u64> = []
+    priv tile_valid: Vec<bool> = []
+    priv next_hashes: Vec<u64> = []
+    priv dirty_flags: Vec<bool> = []
+    priv tile_scratch: Vec<u8> = []
+    priv resolved_ops: Vec<ResolvedDrawOp> = []
+    priv tile_counts: Vec<u32> = []
+    priv tile_offsets: Vec<u32> = []
+    priv bin_entries: Vec<u32> = []
+}
+
+/// Create a new `TileCache` sized for a `width × height` RGBA8 framebuffer.
+pub fn TileCache.new(width: u32, height: u32) -> TileCache {
+    let cols = if width == 0 { 0u32 } else { (width + TILE_SIZE - 1) / TILE_SIZE }
+    let rows = if height == 0 { 0u32 } else { (height + TILE_SIZE - 1) / TILE_SIZE }
+    let total_tiles = cols.to_u64() * rows.to_u64()
+    let fb_bytes = width.to_u64() * height.to_u64() * 4
+    let rgba: Vec<u8> = Vec.with_capacity(fb_bytes)
+    for _ in 0..fb_bytes { rgba.push(0u8) }
+
+    let hashes: Vec<u64> = Vec.with_capacity(total_tiles)
+    let valid: Vec<bool> = Vec.with_capacity(total_tiles)
+    let next_h: Vec<u64> = Vec.with_capacity(total_tiles)
+    let dirty: Vec<bool> = Vec.with_capacity(total_tiles)
+    let counts: Vec<u32> = Vec.with_capacity(total_tiles)
+    let offsets: Vec<u32> = Vec.with_capacity(total_tiles + 1)
+    for _ in 0..total_tiles {
+        hashes.push(0u64)
+        valid.push(false)
+        next_h.push(0u64)
+        dirty.push(false)
+        counts.push(0u32)
+        offsets.push(0u32)
+    }
+    offsets.push(0u32)
+
+    let scratch_bytes = TILE_SIZE.to_u64() * TILE_SIZE.to_u64() * 4
+    let scratch: Vec<u8> = Vec.with_capacity(scratch_bytes)
+    for _ in 0..scratch_bytes { scratch.push(0u8) }
+
+    TileCache {
+        width
+        height
+        cols
+        rows
+        framebuffer: RasterBuffer { width, height, rgba: move rgba }
+        tile_hashes: move hashes
+        tile_valid: move valid
+        next_hashes: move next_h
+        dirty_flags: move dirty
+        tile_scratch: move scratch
+        resolved_ops: []
+        tile_counts: move counts
+        tile_offsets: move offsets
+        bin_entries: []
+    }
+}
+
+/// Resize `cache` if dimensions changed (invalidating all cached tiles on resize).
+pub fn TileCache.resize(mut cache: TileCache, width: u32, height: u32) {
+    if cache.width == width && cache.height == height { return }
+    let fresh = TileCache.new(width, height)
+    cache.width = fresh.width
+    cache.height = fresh.height
+    cache.cols = fresh.cols
+    cache.rows = fresh.rows
+    cache.framebuffer = move fresh.framebuffer
+    cache.tile_hashes = move fresh.tile_hashes
+    cache.tile_valid = move fresh.tile_valid
+    cache.next_hashes = move fresh.next_hashes
+    cache.dirty_flags = move fresh.dirty_flags
+    cache.tile_scratch = move fresh.tile_scratch
+    cache.resolved_ops.clear()
+    cache.tile_counts = move fresh.tile_counts
+    cache.tile_offsets = move fresh.tile_offsets
+    cache.bin_entries.clear()
+}
+
+/// Mark every cached tile invalid so the next frame repaints the full grid.
+pub fn TileCache.invalidate_all(mut cache: TileCache) {
+    for i in 0..cache.tile_valid.len() {
+        cache.tile_valid[i] = false
+    }
+}
+
+/// Return the total number of 64×64 tiles in `cache`.
+pub fn TileCache.tile_count(cache: TileCache) -> u64 {
+    cache.cols.to_u64() * cache.rows.to_u64()
+}
+
+/// Return coalesced pixel-space damage rectangles covering every tile dirtied by the most
+/// recent `rasterize_incremental` call. Adjacent dirty tiles in a row are merged into a
+/// single horizontal span, and identical spans across consecutive rows are merged vertically,
+/// yielding minimal `Vec<DamageRect>` ready for Wayland multi-rect buffer damage.
+pub fn TileCache.damage_rects(cache: TileCache) -> Vec<DamageRect> {
+    let out: Vec<DamageRect> = []
+    if cache.width == 0 || cache.height == 0 || cache.cols == 0 || cache.rows == 0 {
+        return out
+    }
+    let ts_i32 = TILE_SIZE.to_i32()
+    let cols_i32 = cache.cols.to_i32()
+    let width_i32 = cache.width.to_i32()
+    let height_i32 = cache.height.to_i32()
+    let cols_u64 = cache.cols.to_u64()
+    let active: Vec<u64> = []
+    for ty in 0..cache.rows.to_u64() {
+        let row_t = ty * cols_u64
+        let y0 = (ty * TILE_SIZE.to_u64()).to_i32()
+        let y1 = i32_min(height_i32, y0 + ts_i32)
+        let next_active: Vec<u64> = []
+        if y1 > y0 {
+            let tx: i32 = 0
+            while tx < cols_i32 {
+                let tid = row_t + tx.to_u64()
+                if !cache.dirty_flags[tid] {
+                    tx += 1
+                    continue
+                }
+                let start = tx
+                while tx < cols_i32 && cache.dirty_flags[row_t + tx.to_u64()] {
+                    tx += 1
+                }
+                let x0 = start * ts_i32
+                let x1 = i32_min(width_i32, tx * ts_i32)
+                if x1 <= x0 { continue }
+                let run_w = x1 - x0
+                let merged_idx: Option<u64> = .None
+                for ai in 0..active.len() {
+                    let idx = active[ai]
+                    let prev = out[idx]
+                    if prev.x == x0 && prev.width == run_w && prev.y + prev.height == y0 {
+                        merged_idx = .Some(idx)
+                        break
+                    }
+                }
+                if merged_idx is .Some(idx) {
+                    out[idx].height = y1 - out[idx].y
+                    next_active.push(idx)
+                } else {
+                    let idx = out.len()
+                    out.push(DamageRect { x: x0, y: y0, width: run_w, height: y1 - y0 })
+                    next_active.push(idx)
+                }
+            }
+        }
+        active = move next_active
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fast deterministic 64-bit mixing (FNV-1a / SplitMix64) for per-tile hashing
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    let y = x * 0x9E37_79B9_7F4A_7C15u64
+    y ^ (y >> 31u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_u32(h: u64, v: u32) -> u64 {
+    hash_mix_u64(h, v.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_f32(h: u64, v: f32) -> u64 {
+    let bits = if v == 0.0 { 0u32 } else { v.to_bits() }
+    hash_mix_u32(h, bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_rgba(h: u64, c: css.Rgba) -> u64 {
+    let packed: u32 = c.r.to_u32()
+        | (c.g.to_u32() << 8u32)
+        | (c.b.to_u32() << 16u32)
+        | (c.a.to_u32() << 24u32)
+    hash_mix_u32(h, packed)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_rect(h: u64, r: layout.Rect) -> u64 {
+    let h1 = hash_mix_f32(h, r.x)
+    let h2 = hash_mix_f32(h1, r.y)
+    let h3 = hash_mix_f32(h2, r.width)
+    hash_mix_f32(h3, r.height)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_clip(h: u64, c: ClipI32) -> u64 {
+    let h1 = hash_mix_u32(h, c.x0.to_u32())
+    let h2 = hash_mix_u32(h1, c.y0.to_u32())
+    let h3 = hash_mix_u32(h2, c.x1.to_u32())
+    hash_mix_u32(h3, c.y1.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_tf(h: u64, tf: TransformState) -> u64 {
+    let h1 = hash_mix_f32(h, tf.tx)
+    let h2 = hash_mix_f32(h1, tf.ty)
+    let h3 = hash_mix_f32(h2, tf.sx)
+    hash_mix_f32(h3, tf.sy)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_mix_border_style(h: u64, style: css.BorderStyle) -> u64 {
+    let tag: u32 = match style {
+        .None => 0
+        .Hidden => 1
+        .Solid => 2
+        .Dashed => 3
+        .Dotted => 4
+        .Double => 5
+        .Groove => 6
+        .Ridge => 7
+        .Inset => 8
+        .Outset => 9
+    }
+    hash_mix_u32(h, tag)
+}
+
+@overflow(wrap)
+priv fn hash_mix_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let out = hash_mix_u64(h, bs.len)
+    for i in 0..bs.len {
+        out = hash_mix_u32(out, bs[i].to_u32())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hash_mix_stops(h: u64, stops: Vec<GradientStop>) -> u64 {
+    let out = hash_mix_u64(h, stops.len())
+    for st in stops {
+        out = hash_mix_rgba(out, st.color)
+        out = hash_mix_f32(out, st.position)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hash_mix_canvas_cmds(h: u64, cmds: Vec<CanvasDrawCmd>) -> u64 {
+    let out = hash_mix_u64(h, cmds.len())
+    for cmd in cmds {
+        match cmd {
+            .FillRect { rect, color } => {
+                out = hash_mix_u32(out, 1)
+                out = hash_mix_rect(out, rect)
+                out = hash_mix_rgba(out, color)
+            }
+            .StrokeRect { rect, color, line_width } => {
+                out = hash_mix_u32(out, 2)
+                out = hash_mix_rect(out, rect)
+                out = hash_mix_rgba(out, color)
+                out = hash_mix_f32(out, line_width)
+            }
+            .ClearRect { rect } => {
+                out = hash_mix_u32(out, 3)
+                out = hash_mix_rect(out, rect)
+            }
+            .Save => out = hash_mix_u32(out, 4)
+            .Restore => out = hash_mix_u32(out, 5)
+            .GlobalAlpha { alpha } => {
+                out = hash_mix_u32(out, 6)
+                out = hash_mix_f32(out, alpha)
+            }
+            .Line { x1, y1, x2, y2, color, line_width } => {
+                out = hash_mix_u32(out, 7)
+                out = hash_mix_f32(out, x1)
+                out = hash_mix_f32(out, y1)
+                out = hash_mix_f32(out, x2)
+                out = hash_mix_f32(out, y2)
+                out = hash_mix_rgba(out, color)
+                out = hash_mix_f32(out, line_width)
+            }
+            .Arc { cx, cy, radius, start_angle, end_angle, color, fill, line_width } => {
+                out = hash_mix_u32(out, 8)
+                out = hash_mix_f32(out, cx)
+                out = hash_mix_f32(out, cy)
+                out = hash_mix_f32(out, radius)
+                out = hash_mix_f32(out, start_angle)
+                out = hash_mix_f32(out, end_angle)
+                out = hash_mix_rgba(out, color)
+                out = hash_mix_u32(out, if fill { 1 } else { 0 })
+                out = hash_mix_f32(out, line_width)
+            }
+            .FillText { text, x, y, color, font_size } => {
+                out = hash_mix_u32(out, 9)
+                out = hash_mix_str(out, text)
+                out = hash_mix_f32(out, x)
+                out = hash_mix_f32(out, y)
+                out = hash_mix_rgba(out, color)
+                out = hash_mix_f32(out, font_size)
+            }
+            .Transform { a, b, c, d, e, f } => {
+                out = hash_mix_u32(out, 10)
+                out = hash_mix_f32(out, a)
+                out = hash_mix_f32(out, b)
+                out = hash_mix_f32(out, c)
+                out = hash_mix_f32(out, d)
+                out = hash_mix_f32(out, e)
+                out = hash_mix_f32(out, f)
+            }
+        }
+    }
+    out
+}
+
+/// Compute the document-space pixel bounding box and content hash for a single drawable `Op`.
+/// Returns `(has_draw, x0, y0, x1, y1, op_hash)`.
+@overflow(wrap)
+priv fn resolve_drawable_op_bounds_and_hash(
+    op: Op,
+    cur_clip: ClipI32,
+    cur_opacity: f32,
+    cur_tf: TransformState,
+) -> (bool, i32, i32, i32, i32, u64) {
+    if cur_clip.x1 <= cur_clip.x0 || cur_clip.y1 <= cur_clip.y0 || cur_opacity <= 0.0 {
+        return (false, 0, 0, 0, 0, 0)
+    }
+    let seed = hash_mix_tf(hash_mix_f32(hash_mix_clip(0xCBF2_9CE4_8422_2325u64, cur_clip), cur_opacity), cur_tf)
+    match op {
+        .FillRect { rect, color, radius } => {
+            if modulate_alpha(color.a, cur_opacity) == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_f32(hash_mix_rgba(hash_mix_rect(hash_mix_u32(seed, 1), rect), color), radius)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .Rule { rect, color } => {
+            if modulate_alpha(color.a, cur_opacity) == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_rgba(hash_mix_rect(hash_mix_u32(seed, 2), rect), color)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .BorderRect { rect, color, width: bw, radius } => {
+            if modulate_alpha(color.a, cur_opacity) == 0 || bw <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_f32(hash_mix_f32(hash_mix_rgba(hash_mix_rect(hash_mix_u32(seed, 3), rect), color), bw), radius)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .StyledBorderRect { rect, color, width: bw, radii, style } => {
+            if modulate_alpha(color.a, cur_opacity) == 0 || bw <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 || style == .None || style == .Hidden {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_border_style(hash_mix_f32(hash_mix_rgba(hash_mix_rect(hash_mix_u32(seed, 4), rect), color), bw), style)
+            let h2 = hash_mix_f32(hash_mix_f32(hash_mix_f32(hash_mix_f32(h, radii.top_left), radii.top_right), radii.bottom_right), radii.bottom_left)
+            (true, b.x0, b.y0, b.x1, b.y1, h2)
+        }
+        .OutlineRect { rect, color, width: ow, offset, radius, style } => {
+            if modulate_alpha(color.a, cur_opacity) == 0 || ow <= 0.0 || style == .None || style == .Hidden {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let expand = offset + ow
+            let out_rect = layout.Rect {
+                x: rect.x - expand
+                y: rect.y - expand
+                width: rect.width + expand * 2.0
+                height: rect.height + expand * 2.0
+            }
+            let tr = apply_transform_rect(out_rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_border_style(hash_mix_f32(hash_mix_f32(hash_mix_f32(hash_mix_rgba(hash_mix_rect(hash_mix_u32(seed, 5), rect), color), ow), offset), radius), style)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .LinearGradientRect { rect, angle_deg, stops, radius } => {
+            if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_f32(hash_mix_stops(hash_mix_f32(hash_mix_rect(hash_mix_u32(seed, 6), rect), angle_deg), stops), radius)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .RadialGradientRect { rect, cx_pct, cy_pct, stops, radius } => {
+            if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_f32(hash_mix_stops(hash_mix_f32(hash_mix_f32(hash_mix_rect(hash_mix_u32(seed, 7), rect), cx_pct), cy_pct), stops), radius)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .BoxShadow { rect, offset_x, offset_y, blur_radius, spread_radius, color, radius, inset } => {
+            if modulate_alpha(color.a, cur_opacity) == 0 || inset {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let sx = tr.x + offset_x * cur_tf.sx - spread_radius
+            let sy = tr.y + offset_y * cur_tf.sy - spread_radius
+            let sw = tr.width + spread_radius * 2.0
+            let sh = tr.height + spread_radius * 2.0
+            if sw <= 0.0 || sh <= 0.0 { return (false, 0, 0, 0, 0, 0) }
+            let blur_px = if blur_radius > 0.5 { ceil_i32(blur_radius * 0.5) } else { 0 }
+            let pad = if blur_px > 0 { i32_min(blur_px, 32) * 2 } else { 0 }
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(sx) - pad
+                y0: floor_i32(sy) - pad
+                x1: ceil_i32(sx + sw) + pad
+                y1: ceil_i32(sy + sh) + pad
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_f32(
+                hash_mix_rgba(
+                    hash_mix_f32(hash_mix_f32(hash_mix_f32(hash_mix_f32(hash_mix_rect(hash_mix_u32(seed, 8), rect), offset_x), offset_y), blur_radius), spread_radius),
+                    color,
+                ),
+                radius,
+            )
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .Text { rect, text, color, font_size, bold, monospace } => {
+            if text.is_empty() || modulate_alpha(color.a, cur_opacity) == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let glyph_h = f32_max(1.0, f32_min(tr.height, font_size * 0.65))
+            let glyph_y = tr.y + (tr.height - glyph_h) * 0.5
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(glyph_y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(glyph_y + glyph_h)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let flags: u32 = (if bold { 1u32 } else { 0u32 }) | (if monospace { 2u32 } else { 0u32 })
+            let h = hash_mix_u32(hash_mix_f32(hash_mix_rgba(hash_mix_str(hash_mix_rect(hash_mix_u32(seed, 9), rect), text), color), font_size), flags)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        .CanvasDraw { rect, dom_id, cmds } => {
+            if cmds.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
+                return (false, 0, 0, 0, 0, 0)
+            }
+            let tr = apply_transform_rect(rect, cur_tf)
+            let b = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if b.x1 <= b.x0 || b.y1 <= b.y0 { return (false, 0, 0, 0, 0, 0) }
+            let h = hash_mix_canvas_cmds(hash_mix_u32(hash_mix_rect(hash_mix_u32(seed, 10), rect), dom_id), cmds)
+            (true, b.x0, b.y0, b.x1, b.y1, h)
+        }
+        _ => (false, 0, 0, 0, 0, 0)
+    }
+}
+
+/// Incrementally rasterize `list` into `cache.framebuffer` using the fixed 64×64 tile grid.
+/// Only tiles whose per-tile DisplayList hash changed (compared to the prior frame) or that
+/// intersect any explicit `DamageRect` in `damage` are re-rasterized and SIMD-blitted into
+/// `cache.framebuffer`. Guarantees byte-for-byte RGBA parity with `rasterize_display_list`.
+@overflow(wrap)
+pub fn rasterize_incremental(
+    mut cache: TileCache,
+    list: DisplayList,
+    damage: [DamageRect],
+) -> TileRenderStats {
+    let w = cache.width
+    let h = cache.height
+    let cols = cache.cols
+    let rows = cache.rows
+    let total_tiles = cols.to_u64() * rows.to_u64()
+    if w == 0 || h == 0 || total_tiles == 0 {
+        return TileRenderStats {}
+    }
+
+    let ts_i32 = TILE_SIZE.to_i32()
+    let cols_i32 = cols.to_i32()
+    let rows_i32 = rows.to_i32()
+    let cols_u64 = cols.to_u64()
+
+    // 1. Seed every tile's next hash with the frame background color.
+    let bg_hash = hash_mix_rgba(0x517C_C1B7_2722_0A95u64, list.background)
+    for t in 0..total_tiles {
+        cache.next_hashes[t] = bg_hash
+        cache.dirty_flags[t] = false
+    }
+
+    // 2. Single O(ops) pass: resolve clips/opacity/transforms, compute bounds + hashes,
+    //    and fold each drawable op's hash into every intersecting tile.
+    cache.resolved_ops.clear()
+    let root_clip = ClipI32 { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
+    let clip_stack: Vec<ClipI32> = []
+    let cur_clip = root_clip
+    let opacity_stack: Vec<f32> = []
+    let cur_opacity: f32 = 1.0
+    let tf_stack: Vec<TransformState> = []
+    let cur_tf = TransformState { tx: 0.0, ty: 0.0, sx: 1.0, sy: 1.0 }
+
+    let n_ops = list.ops.len()
+    for oi in 0..n_ops {
+        let op = list.ops[oi]
+        match op {
+            .PushClip { rect, .. } => {
+                clip_stack.push(cur_clip)
+                let tr = apply_transform_rect(rect, cur_tf)
+                let op_clip = ClipI32 {
+                    x0: floor_i32(tr.x)
+                    y0: floor_i32(tr.y)
+                    x1: ceil_i32(tr.x + tr.width)
+                    y1: ceil_i32(tr.y + tr.height)
+                }
+                cur_clip = intersect_clip(cur_clip, op_clip)
+            }
+            .PopClip => {
+                if (try clip_stack.pop()).ok() is .Some(prev) { cur_clip = prev }
+            }
+            .PushScroll { rect, .. } => {
+                clip_stack.push(cur_clip)
+                let tr = apply_transform_rect(rect, cur_tf)
+                let op_clip = ClipI32 {
+                    x0: floor_i32(tr.x)
+                    y0: floor_i32(tr.y)
+                    x1: ceil_i32(tr.x + tr.width)
+                    y1: ceil_i32(tr.y + tr.height)
+                }
+                cur_clip = intersect_clip(cur_clip, op_clip)
+            }
+            .PopScroll => {
+                if (try clip_stack.pop()).ok() is .Some(prev) { cur_clip = prev }
+            }
+            .PushOpacity { alpha } => {
+                opacity_stack.push(cur_opacity)
+                cur_opacity = cur_opacity * std.num.clamp(alpha, 0.0, 1.0)
+            }
+            .PopOpacity => {
+                if (try opacity_stack.pop()).ok() is .Some(prev) { cur_opacity = prev }
+            }
+            .PushTransform { tx, ty, sx, sy } => {
+                tf_stack.push(cur_tf)
+                cur_tf = TransformState {
+                    tx: cur_tf.tx + tx * cur_tf.sx
+                    ty: cur_tf.ty + ty * cur_tf.sy
+                    sx: cur_tf.sx * sx
+                    sy: cur_tf.sy * sy
+                }
+            }
+            .PopTransform => {
+                if (try tf_stack.pop()).ok() is .Some(prev) { cur_tf = prev }
+            }
+            _ => {
+                let (has_draw, x0, y0, x1, y1, op_h) = resolve_drawable_op_bounds_and_hash(op, cur_clip, cur_opacity, cur_tf)
+                if has_draw {
+                    cache.resolved_ops.push(ResolvedDrawOp {
+                        op_index: oi
+                        x0
+                        y0
+                        x1
+                        y1
+                        clip: cur_clip
+                        opacity: cur_opacity
+                        tf: cur_tf
+                    })
+                    let tx0 = i32_max(0, x0 / ts_i32)
+                    let ty0 = i32_max(0, y0 / ts_i32)
+                    let tx1 = i32_min(cols_i32 - 1, (x1 - 1) / ts_i32)
+                    let ty1 = i32_min(rows_i32 - 1, (y1 - 1) / ts_i32)
+                    let ty = ty0
+                    while ty <= ty1 {
+                        let row_t = ty.to_u64() * cols_u64
+                        let tx = tx0
+                        while tx <= tx1 {
+                            let tid = row_t + tx.to_u64()
+                            cache.next_hashes[tid] = hash_mix_u64(cache.next_hashes[tid], op_h)
+                            tx += 1
+                        }
+                        ty += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Mark dirty tiles from explicit `DamageRect`s.
+    for d in damage {
+        if d.width <= 0 || d.height <= 0 { continue }
+        let dx0 = i32_max(0, d.x)
+        let dy0 = i32_max(0, d.y)
+        let dx1 = i32_min(w.to_i32(), d.x + d.width)
+        let dy1 = i32_min(h.to_i32(), d.y + d.height)
+        if dx1 <= dx0 || dy1 <= dy0 { continue }
+        let tx0 = dx0 / ts_i32
+        let ty0 = dy0 / ts_i32
+        let tx1 = i32_min(cols_i32 - 1, (dx1 - 1) / ts_i32)
+        let ty1 = i32_min(rows_i32 - 1, (dy1 - 1) / ts_i32)
+        let ty = ty0
+        while ty <= ty1 {
+            let row_t = ty.to_u64() * cols_u64
+            let tx = tx0
+            while tx <= tx1 {
+                cache.dirty_flags[row_t + tx.to_u64()] = true
+                tx += 1
+            }
+            ty += 1
+        }
+    }
+
+    // 4. Combine with per-tile hash invalidation & initial validity.
+    let repainted: u64 = 0
+    for tid in 0..total_tiles {
+        if !cache.tile_valid[tid] || cache.next_hashes[tid] != cache.tile_hashes[tid] {
+            cache.dirty_flags[tid] = true
+        }
+        if cache.dirty_flags[tid] {
+            repainted += 1
+        }
+    }
+
+    if repainted == 0 {
+        return TileRenderStats {
+            total_tiles
+            tiles_reused: total_tiles
+            tiles_repainted: 0
+        }
+    }
+
+    let fb_stride = w.to_u64() * 4
+    let bg = list.background
+    let n_draw = cache.resolved_ops.len()
+
+    // 5. Repaint dirty tiles.
+    //    For large repaints (e.g. cold full-frame > 32 dirty tiles), build a flat CSR tile bin
+    //    so each dirty tile visits only its own intersecting ops.
+    //    For small incremental repaints (<= 32 dirty tiles), scan `resolved_ops` with fast 4-int reject.
+    if repainted > 32 && n_draw > 0 {
+        for tid in 0..total_tiles {
+            cache.tile_counts[tid] = 0u32
+        }
+        for di in 0..n_draw {
+            let ro = cache.resolved_ops[di]
+            let tx0 = i32_max(0, ro.x0 / ts_i32)
+            let ty0 = i32_max(0, ro.y0 / ts_i32)
+            let tx1 = i32_min(cols_i32 - 1, (ro.x1 - 1) / ts_i32)
+            let ty1 = i32_min(rows_i32 - 1, (ro.y1 - 1) / ts_i32)
+            let ty = ty0
+            while ty <= ty1 {
+                let row_t = ty.to_u64() * cols_u64
+                let tx = tx0
+                while tx <= tx1 {
+                    let tid = row_t + tx.to_u64()
+                    if cache.dirty_flags[tid] {
+                        cache.tile_counts[tid] += 1u32
+                    }
+                    tx += 1
+                }
+                ty += 1
+            }
+        }
+        let running: u32 = 0
+        for tid in 0..total_tiles {
+            cache.tile_offsets[tid] = running
+            running += cache.tile_counts[tid]
+            cache.tile_counts[tid] = 0u32
+        }
+        cache.tile_offsets[total_tiles] = running
+
+        let total_bins = running.to_u64()
+        cache.bin_entries.clear()
+        cache.bin_entries.reserve(total_bins)
+        for _ in 0..total_bins { cache.bin_entries.push(0u32) }
+
+        for di in 0..n_draw {
+            let ro = cache.resolved_ops[di]
+            let tx0 = i32_max(0, ro.x0 / ts_i32)
+            let ty0 = i32_max(0, ro.y0 / ts_i32)
+            let tx1 = i32_min(cols_i32 - 1, (ro.x1 - 1) / ts_i32)
+            let ty1 = i32_min(rows_i32 - 1, (ro.y1 - 1) / ts_i32)
+            let ty = ty0
+            while ty <= ty1 {
+                let row_t = ty.to_u64() * cols_u64
+                let tx = tx0
+                while tx <= tx1 {
+                    let tid = row_t + tx.to_u64()
+                    if cache.dirty_flags[tid] {
+                        let slot = (cache.tile_offsets[tid] + cache.tile_counts[tid]).to_u64()
+                        cache.bin_entries[slot] = di.to_u32()
+                        cache.tile_counts[tid] += 1u32
+                    }
+                    tx += 1
+                }
+                ty += 1
+            }
+        }
+
+        for ty_u in 0..rows.to_u64() {
+            let origin_y = (ty_u * TILE_SIZE.to_u64()).to_i32()
+            let tile_h = i32_min(ts_i32, h.to_i32() - origin_y)
+            for tx_u in 0..cols_u64 {
+                let tid = ty_u * cols_u64 + tx_u
+                if !cache.dirty_flags[tid] { continue }
+                let origin_x = (tx_u * TILE_SIZE.to_u64()).to_i32()
+                let tile_w = i32_min(ts_i32, w.to_i32() - origin_x)
+                let tile_stride = tile_w.to_u64() * 4
+                let tile_clip = ClipI32 {
+                    x0: origin_x
+                    y0: origin_y
+                    x1: origin_x + tile_w
+                    y1: origin_y + tile_h
+                }
+
+                // Clear 64×64 L1-hot tile scratch with background via SIMD span fill.
+                let row_y: i32 = 0
+                while row_y < tile_h {
+                    fill_span_opaque_simd(mut cache.tile_scratch, 0, tile_w, row_y.to_u64() * tile_stride, bg.r, bg.g, bg.b, bg.a)
+                    row_y += 1
+                }
+
+                // Rasterize only ops binned to this tile.
+                let b0 = cache.tile_offsets[tid].to_u64()
+                let b1 = cache.tile_offsets[tid + 1].to_u64()
+                for bi in b0..b1 {
+                    let ro = cache.resolved_ops[cache.bin_entries[bi].to_u64()]
+                    let eff_clip = intersect_clip(ro.clip, tile_clip)
+                    if eff_clip.x1 > eff_clip.x0 && eff_clip.y1 > eff_clip.y0 {
+                        rasterize_drawable_op_region(
+                            list.ops[ro.op_index], bg, mut cache.tile_scratch, tile_stride,
+                            origin_x, origin_y, eff_clip, ro.opacity, ro.tf, true,
+                        )
+                    }
+                }
+
+                // Blit tile scratch scanlines into `cache.framebuffer.rgba` via SIMD copy.
+                let by: i32 = 0
+                while by < tile_h {
+                    let dst_off = (origin_y + by).to_u64() * fb_stride + origin_x.to_u64() * 4
+                    let src_off = by.to_u64() * tile_stride
+                    copy_span_simd(mut cache.framebuffer.rgba, dst_off, cache.tile_scratch.view_of(), src_off, tile_stride)
+                    by += 1
+                }
+
+                cache.tile_hashes[tid] = cache.next_hashes[tid]
+                cache.tile_valid[tid] = true
+            }
+        }
+    } else {
+        for ty_u in 0..rows.to_u64() {
+            let origin_y = (ty_u * TILE_SIZE.to_u64()).to_i32()
+            let tile_h = i32_min(ts_i32, h.to_i32() - origin_y)
+            for tx_u in 0..cols_u64 {
+                let tid = ty_u * cols_u64 + tx_u
+                if !cache.dirty_flags[tid] { continue }
+                let origin_x = (tx_u * TILE_SIZE.to_u64()).to_i32()
+                let tile_w = i32_min(ts_i32, w.to_i32() - origin_x)
+                let tile_stride = tile_w.to_u64() * 4
+                let tile_x1 = origin_x + tile_w
+                let tile_y1 = origin_y + tile_h
+                let tile_clip = ClipI32 {
+                    x0: origin_x
+                    y0: origin_y
+                    x1: tile_x1
+                    y1: tile_y1
+                }
+
+                // Clear L1-hot tile scratch with background via SIMD span fill.
+                let row_y: i32 = 0
+                while row_y < tile_h {
+                    fill_span_opaque_simd(mut cache.tile_scratch, 0, tile_w, row_y.to_u64() * tile_stride, bg.r, bg.g, bg.b, bg.a)
+                    row_y += 1
+                }
+
+                // Scan pre-resolved ops with 4-int bbox rejection.
+                for di in 0..n_draw {
+                    let ro = cache.resolved_ops[di]
+                    if ro.x1 <= origin_x || ro.x0 >= tile_x1 || ro.y1 <= origin_y || ro.y0 >= tile_y1 {
+                        continue
+                    }
+                    let eff_clip = intersect_clip(ro.clip, tile_clip)
+                    if eff_clip.x1 > eff_clip.x0 && eff_clip.y1 > eff_clip.y0 {
+                        rasterize_drawable_op_region(
+                            list.ops[ro.op_index], bg, mut cache.tile_scratch, tile_stride,
+                            origin_x, origin_y, eff_clip, ro.opacity, ro.tf, true,
+                        )
+                    }
+                }
+
+                // Blit tile scratch scanlines into `cache.framebuffer.rgba` via SIMD copy.
+                let by: i32 = 0
+                while by < tile_h {
+                    let dst_off = (origin_y + by).to_u64() * fb_stride + origin_x.to_u64() * 4
+                    let src_off = by.to_u64() * tile_stride
+                    copy_span_simd(mut cache.framebuffer.rgba, dst_off, cache.tile_scratch.view_of(), src_off, tile_stride)
+                    by += 1
+                }
+
+                cache.tile_hashes[tid] = cache.next_hashes[tid]
+                cache.tile_valid[tid] = true
+            }
+        }
+    }
+
+    TileRenderStats {
+        total_tiles
+        tiles_reused: total_tiles - repainted
+        tiles_repainted: repainted
+    }
+}
+
+/// Incrementally rasterize `list` and return both tile telemetry and coalesced pixel-space
+/// `DamageRect`s describing the exact framebuffer regions repainted this frame.
+pub fn rasterize_incremental_with_damage(
+    mut cache: TileCache,
+    list: DisplayList,
+    damage: [DamageRect],
+) -> TileIncrementalResult {
+    let stats = rasterize_incremental(mut cache, list, damage)
+    let rects = cache.damage_rects()
+    TileIncrementalResult {
+        stats
+        damage_rects: move rects
+    }
+}
+
+/// Convenience wrapper that incrementally updates `cache` and copies the resulting RGBA pixels
+/// into an external `RasterBuffer` `fb` (resizing `cache` if needed).
+pub fn rasterize_incremental_into(
+    mut cache: TileCache,
+    list: DisplayList,
+    damage: [DamageRect],
+    mut fb: RasterBuffer,
+) -> TileRenderStats {
+    if cache.width != fb.width || cache.height != fb.height {
+        cache.resize(fb.width, fb.height)
+    }
+    let stats = rasterize_incremental(mut cache, list, damage)
+    let expected = fb.width.to_u64() * fb.height.to_u64() * 4
+    if fb.rgba.len() == expected && cache.framebuffer.rgba.len() == expected {
+        copy_span_simd(mut fb.rgba, 0, cache.framebuffer.rgba.view_of(), 0, expected)
+    }
+    stats
+}

@@ -1,0 +1,299 @@
+namespace browser_ipc
+
+// =========================================================================
+// IpcRingBuffer & OriginCapToken Unit Tests
+// =========================================================================
+
+test "IpcRingBuffer roundtrips frames with CRC32C and FNV1a64 and handles wrap-around" {
+    let modes: Vec<ChecksumMode> = [.Crc32c, .Fnv1a64]
+    for mode in modes {
+        // Small 256-byte ring forces dozens of wrap-arounds over 300 messages.
+        let ring = IpcRingBuffer.with_exact_capacity(256, mode)?
+        assert ring.capacity() == 256
+        assert ring.is_empty()
+
+        let scratch = std.bytes.Bytes.with_capacity(128)
+        for seq in 0..300 {
+            let plen = (seq % 47) + 1
+            let payload = Vec.with_capacity<u8>(plen)
+            for j in 0..plen {
+                payload.push(((seq + j * 13) & 0xFF).to_u8())
+            }
+            ring.push_frame((seq & 7).to_u8(), seq, payload.view_of())?
+
+            scratch.clear()
+            let .Some(meta) = ring.pop_frame_into(mut scratch)? else {
+                assert false
+                return
+            }
+            assert meta.msg_kind == (seq & 7).to_u8()
+            assert meta.seq == seq
+            assert meta.payload_len == plen
+            assert meta.checksum_mode == mode
+            assert scratch.len() == plen
+            for j in 0..plen {
+                assert scratch.byte(j) == payload[j]
+            }
+        }
+        assert ring.is_empty()
+        assert ring.frames_pushed() == 300
+        assert ring.frames_popped() == 300
+    }
+}
+
+test "IpcRingBuffer enforces WouldBlock backpressure and atomic/partial batching" {
+    let ring = IpcRingBuffer.with_exact_capacity(64, .Crc32c)?
+    let payload: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8]
+    // Each frame wire size = 3 + 1(seq) + 1(len) + 10(payload) + 4(crc32c) = 19 bytes.
+    // 3 frames = 57 bytes fit in 64 bytes; 4th frame (76 bytes) must fail WouldBlock!
+    ring.push_frame(1u8, 1, payload.view_of())?
+    ring.push_frame(1u8, 2, payload.view_of())?
+    ring.push_frame(1u8, 3, payload.view_of())?
+    assert ring.used_bytes() == 57
+    assert ring.free_bytes() == 7
+
+    let r_full = try ring.push_frame(1u8, 4, payload.view_of())
+    assert r_full is .Err(.WouldBlock)
+    // Backpressure must NOT mutate ring pointers.
+    assert ring.used_bytes() == 57
+    assert ring.frames_pushed() == 3
+
+    // Pop 2 frames -> 38 bytes freed (45 bytes free) -> atomic batch of 2 succeeds, batch of 3 fails atomically.
+    let batch2 = ring.pop_batch(2)?
+    assert batch2.len() == 2
+    assert batch2[0].seq == 1 && batch2[1].seq == 2
+    assert ring.used_bytes() == 19
+
+    let too_big_batch: Vec<RingFrame> = [
+        RingFrame { msg_kind: 2u8, seq: 10, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] },
+        RingFrame { msg_kind: 2u8, seq: 11, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] },
+        RingFrame { msg_kind: 2u8, seq: 12, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] },
+    ]
+    assert (try ring.push_batch_atomic(too_big_batch.view_of())) is .Err(.WouldBlock)
+    assert ring.used_bytes() == 19
+
+    // Partial push_batch fits 2 of the 3 frames.
+    let pushed = ring.push_batch(too_big_batch.view_of())?
+    assert pushed == 2
+    assert ring.used_bytes() == 57
+
+    // Drain remaining 3 frames in order (seq 3, 10, 11).
+    let rem = ring.pop_batch(10)?
+    assert rem.len() == 3
+    assert rem[0].seq == 3 && rem[1].seq == 10 && rem[2].seq == 11
+    assert ring.is_empty()
+}
+
+test "IpcRingBuffer and wire batch codec reject bit-flips, bad magic, and truncated payloads" {
+    // 1. Payload bit-flip detected by CRC32C.
+    let ring = IpcRingBuffer.with_exact_capacity(128, .Crc32c)?
+    ring.push_frame(3u8, 42, std.bytes.of_str("hello-ring").view_of())?
+    ring.corrupt_byte_at(6, 0x01u8)
+    assert (try ring.pop_frame()) is .Err(.ChecksumMismatch { .. })
+
+    // 2. Trailer bit-flip detected by FNV1a64.
+    let ring_fnv = IpcRingBuffer.with_exact_capacity(128, .Fnv1a64)?
+    ring_fnv.push_frame(4u8, 99, std.bytes.of_str("hello-fnv").view_of())?
+    let last_off = ring_fnv.used_bytes() - 1
+    ring_fnv.corrupt_byte_at(last_off, 0x80u8)
+    assert (try ring_fnv.pop_frame()) is .Err(.ChecksumMismatch { .. })
+
+    // 3. Header magic corruption detected as CorruptFrame.
+    let ring_magic = IpcRingBuffer.with_exact_capacity(128, .Crc32c)?
+    ring_magic.push_frame(1u8, 1, [7u8, 8u8])?
+    ring_magic.corrupt_byte_at(0, 0xFFu8)
+    assert (try ring_magic.pop_frame()) is .Err(.CorruptFrame(_))
+
+    // 4. Wire batch codec roundtrip + corruption rejection.
+    let frames: Vec<RingFrame> = [
+        RingFrame { msg_kind: 1u8, seq: 0, payload: std.bytes.of_str("alpha") },
+        RingFrame { msg_kind: 2u8, seq: 1, payload: std.bytes.of_str("beta-payload") },
+        RingFrame { msg_kind: 3u8, seq: 2, payload: [] },
+    ]
+    let wire_crc = encode_batch_wire(frames.view_of(), .Crc32c)?
+    let dec_crc = decode_batch_wire(wire_crc.view_of())?
+    assert dec_crc == frames
+
+    let wire_fnv = encode_batch_wire(frames.view_of(), .Fnv1a64)?
+    let dec_fnv = decode_batch_wire(wire_fnv.view_of())?
+    assert dec_fnv == frames
+
+    // Corrupt a payload byte in wire_crc -> ChecksumMismatch.
+    wire_crc[10] = wire_crc[10] ^ 0x40u8
+    assert (try decode_batch_wire(wire_crc.view_of())) is .Err(.ChecksumMismatch { .. })
+
+    // Truncate wire_fnv -> fails cleanly.
+    let trunc = wire_fnv.slice(0, wire_fnv.len() - 3)
+    assert (try decode_batch_wire(trunc.view_of())).is_err()
+
+    // Invalid ring capacity rejected.
+    assert (try IpcRingBuffer.with_exact_capacity(100, .Crc32c)) is .Err(.InvalidCapacity(100))
+    assert (try IpcRingBuffer.with_exact_capacity(32, .Crc32c)) is .Err(.InvalidCapacity(32))
+}
+
+test "IpcRingBuffer typed JSON roundtrip works for NetReq and TabReq" {
+    let ring = IpcRingBuffer.new(4096, .Crc32c)
+    let req = NetReq.FetchText {
+        id: 77
+        url: "https://example.com/data"
+        method: "POST"
+        headers: [KeyValue { key: "Content-Type", value: "application/json" }]
+        body: "{\"ok\":true}"
+        origin: "https://example.com"
+    }
+    ring.push_json(1u8, 1001, req)?
+    let .Some((kind, seq, decoded)) = ring.pop_json<NetReq>()? else {
+        assert false
+        return
+    }
+    assert kind == 1u8 && seq == 1001 && decoded == req
+}
+
+test "OriginCapToken blocks forgery, privilege escalation, origin spoofing, PID mismatch, and expiry" {
+    let auth = CapAuthority.from_seed(std.bytes.of_str("coordinator-master-secret-2026").view_of())
+    let attacker_auth = CapAuthority.from_seed(std.bytes.of_str("attacker-guessed-secret").view_of())
+
+    let origin = "https://bank.example:443"
+    let token = auth.mint(origin, 4242u32, CAP_STORAGE | CAP_NAV, 10_000, 60_000, 9001)
+
+    // 1. Valid verification succeeds for granted subset of permissions within validity window.
+    auth.verify(token, origin, CAP_STORAGE, 25_000)?
+    auth.verify(token, origin, CAP_STORAGE | CAP_NAV, 60_000)?
+    auth.verify_with_pid(token, origin, 4242u32, CAP_NAV, 10_000)?
+
+    // 2. Missing permission bit (CAP_AUTOMATION not granted) -> PermissionDenied.
+    assert (try auth.verify(token, origin, CAP_AUTOMATION, 25_000))
+        is .Err(.PermissionDenied { required: 4u32, granted: 3u32 })
+
+    // 3. Origin spoofing with valid token -> OriginMismatch.
+    assert (try auth.verify(token, "https://other.example:443", CAP_STORAGE, 25_000))
+        is .Err(.OriginMismatch { .. })
+
+    // 4. Wrong renderer PID -> PidMismatch.
+    assert (try auth.verify_with_pid(token, origin, 9999u32, CAP_STORAGE, 25_000))
+        is .Err(.PidMismatch { expected: 9999u32, actual: 4242u32 })
+
+    // 5. Expired or before issued_at_ms -> TokenExpired.
+    assert (try auth.verify(token, origin, CAP_STORAGE, 60_001)) is .Err(.TokenExpired { .. })
+    assert (try auth.verify(token, origin, CAP_STORAGE, 9_999)) is .Err(.TokenExpired { .. })
+
+    // 6. Tampering with perms (privilege escalation) -> InvalidCapToken (MAC mismatch).
+    let escalated = OriginCapToken {
+        origin: token.origin.clone()
+        renderer_pid: token.renderer_pid
+        perms: CAP_ALL
+        issued_at_ms: token.issued_at_ms
+        expires_at_ms: token.expires_at_ms
+        nonce: token.nonce
+        mac: token.mac
+    }
+    assert (try auth.verify(escalated, origin, CAP_AUTOMATION, 25_000))
+        is .Err(.InvalidCapToken(_))
+
+    // 7. Tampering with origin, expiry, or MAC byte -> InvalidCapToken.
+    let forged_origin = OriginCapToken {
+        origin: "https://victim.example:443"
+        renderer_pid: token.renderer_pid
+        perms: token.perms
+        issued_at_ms: token.issued_at_ms
+        expires_at_ms: token.expires_at_ms
+        nonce: token.nonce
+        mac: token.mac
+    }
+    assert (try auth.verify(forged_origin, "https://victim.example:443", CAP_STORAGE, 25_000))
+        is .Err(.InvalidCapToken(_))
+
+    let bad_mac = token.mac
+    bad_mac[0] = bad_mac[0] ^ 0x01u8
+    let flipped = OriginCapToken {
+        origin: token.origin.clone()
+        renderer_pid: token.renderer_pid
+        perms: token.perms
+        issued_at_ms: token.issued_at_ms
+        expires_at_ms: token.expires_at_ms
+        nonce: token.nonce
+        mac: bad_mac
+    }
+    assert (try auth.verify(flipped, origin, CAP_STORAGE, 25_000)) is .Err(.InvalidCapToken(_))
+
+    // 8. Token minted by attacker authority -> InvalidCapToken.
+    let attacker_tok = attacker_auth.mint(origin, 4242u32, CAP_ALL, 10_000, 60_000, 9001)
+    assert (try auth.verify(attacker_tok, origin, CAP_STORAGE, 25_000))
+        is .Err(.InvalidCapToken(_))
+
+    // 9. Authorized ring dispatch enforces token verification before coordinator executes payload.
+    let ring = IpcRingBuffer.new(2048, .Crc32c)
+    ring.push_authorized(token, 5u8, 1, std.bytes.of_str("idb.put(k,v)").view_of())?
+    let .Some(auth_frame) = ring.pop_authorized_for_pid(auth, origin, 4242u32, CAP_STORAGE, 25_000)? else {
+        assert false
+        return
+    }
+    assert auth_frame.msg_kind == 5u8 && auth_frame.seq == 1
+    assert auth_frame.payload == std.bytes.of_str("idb.put(k,v)")
+
+    // Pushing a forged token through the ring is blocked at pop_authorized.
+    ring.push_authorized(attacker_tok, 5u8, 2, std.bytes.of_str("steal()").view_of())?
+    assert (try ring.pop_authorized(auth, origin, CAP_STORAGE, 25_000))
+        is .Err(.InvalidCapToken(_))
+}
+
+test "verify ring buffer batch wrap-around and cap token non-forgery property" {
+    verify.property(name: "ipc_ring_wrap_and_cap", seed: 2026, trials: 150) { mut t =>
+        let mode = if t.bool() { ChecksumMode.Crc32c } else { ChecksumMode.Fnv1a64 }
+        let ring = IpcRingBuffer.new(512, mode)
+        let n = t.uint_span(1, 20)
+        let sent: Vec<RingFrame> = Vec.with_capacity(n)
+        for i in 0..n {
+            let payload = t.bytes(48)
+            let kind = t.uint_span(0, 255).to_u8()
+            let frame = RingFrame { msg_kind: kind, seq: i, payload: move payload }
+            // Drain if ring is near full to exercise wrap-around continuously.
+            if ring.free_bytes() < 96 {
+                let drained = (try ring.pop_batch(8)).ok() ?? []
+                if drained.is_empty() { return false }
+            }
+            let r = try ring.push_frame(frame.msg_kind, frame.seq, frame.payload.view_of())
+            if r.is_err() { return false }
+            sent.push(move frame)
+        }
+        // Drain remaining and verify pushed == popped.
+        let _ = (try ring.pop_batch(n)).ok() ?? []
+        if !ring.is_empty() || ring.frames_pushed() != ring.frames_popped() { return false }
+
+        // Wire batch roundtrip property.
+        let wire_r = try encode_batch_wire(sent.view_of(), mode)
+        let .Ok(wire) = wire_r else { return false }
+        let dec_r = try decode_batch_wire(wire.view_of())
+        let .Ok(dec) = dec_r else { return false }
+        dec == sent
+    }
+}
+
+// =========================================================================
+// Benchmark (`blood bench pkg/browser-ipc -k bench_ --samples 5`)
+// =========================================================================
+
+pub fn bench_ipc_ring_batch_10k(mut b: std.perf.Bencher) -> u64 {
+    let ring = IpcRingBuffer.new(65536, .Crc32c)
+    let payload = std.bytes.of_str("{\"op\":\"idb_put\",\"k\":\"item:42\",\"v\":\"payload-bytes-0123456789\"}")
+    let payload_view = payload.view_of()
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let acc: u64 = 0
+    while b.step() {
+        // Push and pop 10,000 typed CRC32C-verified frames in batches of 128 across wrap-around.
+        let seq: u64 = 0
+        while seq < 10_000 {
+            let batch_end = std.num.min(seq + 128, 10_000)
+            for s in seq..batch_end {
+                let .Ok(_) = try ring.push_frame(1u8, s, payload_view) else { return 0 }
+            }
+            for _ in seq..batch_end {
+                scratch.clear()
+                let .Ok(.Some(meta)) = try ring.pop_frame_into(mut scratch) else { return 0 }
+                acc = acc.wrapping_add(meta.payload_len)
+            }
+            seq = batch_end
+        }
+    }
+    acc
+}

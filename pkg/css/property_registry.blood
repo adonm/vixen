@@ -1,0 +1,1293 @@
+namespace css
+
+/// Errors produced when validating or registering a CSS custom property
+/// via CSS Properties and Values Level 1 (`@property` / `CSS.registerProperty`).
+@derive(Copy, Eq, Show)
+pub enum PropertyError {
+    /// Property name is not a valid `<custom-property-name>` (must start with `--`
+    /// and have at least one valid identifier character after `--`).
+    InvalidName
+    /// Syntax definition string is malformed or unsupported.
+    InvalidSyntax
+    /// Non-universal syntax (`syntax != "*"`) requires an `initial-value`.
+    MissingInitialValue
+    /// `initial-value` either fails to match `syntax` or is not computationally independent.
+    InvalidInitialValue
+    /// A custom property with this name was already registered via `register_property`.
+    AlreadyRegistered
+}
+
+/// Registered CSS custom property definition (CSS Properties and Values Level 1).
+@derive(Eq, Show)
+pub struct PropertyDefinition {
+    pub name: str
+    pub syntax: str
+    pub inherits: bool
+    pub initial_value: Option<str> = .None
+}
+
+/// Registry of CSS custom property definitions from both `@property` stylesheet rules
+/// and imperative `CSS.registerProperty(...)` registrations.
+///
+/// Per CSS Properties and Values Level 1:
+/// - Imperative (`register_property`) registrations take precedence over `@property` rules.
+/// - Later `@property` rules in stylesheet order override earlier `@property` rules.
+pub struct PropertyRegistry {
+    priv at_rules: Map<str, PropertyDefinition> = Map.new()
+    priv js_regs: Map<str, PropertyDefinition> = Map.new()
+}
+
+pub fn PropertyRegistry.new() -> PropertyRegistry {
+    PropertyRegistry {}
+}
+
+/// Validate a CSS `<custom-property-name>` (CSS Custom Properties Level 1).
+/// Rejects `"--"` (empty name after `--`), non-`--` prefixes, and unescaped
+/// whitespace / syntax-breaking characters.
+pub fn is_valid_custom_property_name(name: str) -> bool {
+    let b: [u8] = name
+    let n = b.len()
+    if n < 3 || b[0] != '-' || b[1] != '-' {
+        return false
+    }
+    let i: u64 = 2
+    while i < n {
+        let ch = b[i]
+        if ch == '\\' {
+            if i + 1 >= n { return false }
+            let next = b[i + 1]
+            if next == '\n' || next == '\r' || next == 0x0c { return false }
+            i += 2
+            continue
+        }
+        if is_ws(ch)
+            || ch == 0
+            || ch == ':'
+            || ch == ';'
+            || ch == '{'
+            || ch == '}'
+            || ch == '('
+            || ch == ')'
+            || ch == '['
+            || ch == ']'
+            || ch == '"'
+            || ch == '\''
+            || ch == ','
+            || ch == '/'
+            || ch == '!'
+        {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn prop_is_css_wide_kw(lw: str) -> bool {
+    lw == "initial"
+        || lw == "inherit"
+        || lw == "unset"
+        || lw == "revert"
+        || lw == "revert-layer"
+}
+
+priv fn prop_is_valid_custom_ident(raw: str) -> bool {
+    let t = raw.trim()
+    let b: [u8] = t
+    let n = b.len()
+    if n == 0 { return false }
+    let lw = ascii_lower_fast(t)
+    if prop_is_css_wide_kw(lw) || lw == "default" {
+        return false
+    }
+    // CSS ident start: alpha, '_', non-ASCII, escape, or '-' followed by non-digit/non-end (or '--')
+    let i: u64 = 0
+    if b[0] == '-' {
+        if n == 1 { return false }
+        if is_ascii_digit(b[1]) { return false }
+        i = 1
+    } else if is_ascii_digit(b[0]) {
+        return false
+    }
+    while i < n {
+        let ch = b[i]
+        if ch == '\\' {
+            if i + 1 >= n { return false }
+            let next = b[i + 1]
+            if next == '\n' || next == '\r' || next == 0x0c { return false }
+            i += 2
+            continue
+        }
+        if !is_ident_char(ch) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn prop_is_supported_data_type(tok: str) -> bool {
+    tok == "<length>"
+        || tok == "<number>"
+        || tok == "<percentage>"
+        || tok == "<length-percentage>"
+        || tok == "<color>"
+        || tok == "<integer>"
+        || tok == "<angle>"
+        || tok == "<time>"
+        || tok == "<resolution>"
+        || tok == "<custom-ident>"
+        || tok == "<ident>"
+        || tok == "<string>"
+        || tok == "<url>"
+        || tok == "<image>"
+        || tok == "<transform-function>"
+        || tok == "<transform-list>"
+}
+
+priv fn prop_split_top_level(s: str, sep: u8) -> Vec<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let pdepth: u32 = 0
+    let bdepth: u32 = 0
+    let brdepth: u32 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = b[i]
+        if quote != 0 {
+            if ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+        } else if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        } else if ch == '(' {
+            pdepth += 1
+        } else if ch == ')' && pdepth > 0 {
+            pdepth -= 1
+        } else if ch == '[' {
+            bdepth += 1
+        } else if ch == ']' && bdepth > 0 {
+            bdepth -= 1
+        } else if ch == '{' {
+            brdepth += 1
+        } else if ch == '}' && brdepth > 0 {
+            brdepth -= 1
+        } else if pdepth == 0 && bdepth == 0 && brdepth == 0 && ch == sep {
+            let v: view str = s[start..i]
+            out.push(v.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let v: view str = s[start..n]
+    out.push(v.to_owned())
+    out
+}
+
+priv fn prop_split_ws_top_level(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(b[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let pdepth: u32 = 0
+        let bdepth: u32 = 0
+        let brdepth: u32 = 0
+        let quote: u8 = 0
+        while i < n {
+            let ch = b[i]
+            if quote != 0 {
+                if ch == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if ch == quote { quote = 0 }
+                i += 1
+                continue
+            }
+            if ch == '"' || ch == '\'' {
+                quote = ch
+            } else if ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            } else if ch == '(' {
+                pdepth += 1
+            } else if ch == ')' && pdepth > 0 {
+                pdepth -= 1
+            } else if ch == '[' {
+                bdepth += 1
+            } else if ch == ']' && bdepth > 0 {
+                bdepth -= 1
+            } else if ch == '{' {
+                brdepth += 1
+            } else if ch == '}' && brdepth > 0 {
+                brdepth -= 1
+            } else if pdepth == 0 && bdepth == 0 && brdepth == 0 && is_ws(ch) {
+                break
+            }
+            i += 1
+        }
+        let v: view str = s[start..i]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+priv fn prop_validate_single_syntax_component(raw_comp: str) -> Option<str> {
+    let comp = raw_comp.trim()
+    let n = comp.len()
+    if n == 0 { return .None }
+    if comp == "*" { return .None }
+    let mult = ""
+    let base = comp.clone()
+    let last_b = comp.byte(n - 1)
+    if last_b == '+' || last_b == '#' {
+        if n < 2 { return .None }
+        let prev_b = comp.byte(n - 2)
+        if is_ws(prev_b) { return .None }
+        mult = if last_b == '+' { "+" } else { "#" }
+        let bv: view str = comp[0..(n - 1)]
+        base = bv.to_owned()
+    }
+    if base.is_empty() { return .None }
+    if base.starts_with("<") {
+        if !base.ends_with(">") { return .None }
+        let base_lw = ascii_lower_fast(base)
+        if !prop_is_supported_data_type(base_lw) {
+            return .None
+        }
+        // Per CSS Properties & Values 1 §3.1: `<transform-list>` is already a pre-multiplied
+        // type and cannot be followed by `+` or `#`.
+        if base_lw == "<transform-list>" && !mult.is_empty() {
+            return .None
+        }
+        return .Some("$base_lw$mult")
+    }
+    if !prop_is_valid_custom_ident(base) {
+        return .None
+    }
+    .Some("$base$mult")
+}
+
+/// Validate and normalize a CSS Properties and Values Level 1 syntax definition string.
+/// Returns `.Some(normalized_syntax)` on success, or `.None` if malformed.
+pub fn normalize_property_syntax(syntax: str) -> Option<str> {
+    let t = syntax.trim()
+    if t.is_empty() { return .None }
+    if t == "*" { return .Some("*") }
+    let parts = prop_split_top_level(t, '|')
+    if parts.is_empty() { return .None }
+    let norm_parts: Vec<str> = Vec.with_capacity(parts.len())
+    for p in parts {
+        let .Some(nc) = prop_validate_single_syntax_component(p) else {
+            return .None
+        }
+        norm_parts.push(nc)
+    }
+    .Some(std.text.join(norm_parts, " | "))
+}
+
+/// Return `true` iff `syntax` is a valid CSS Properties and Values Level 1 syntax string.
+pub fn validate_property_syntax(syntax: str) -> bool {
+    normalize_property_syntax(syntax).is_some()
+}
+
+priv fn prop_parse_num_and_unit(raw: str) -> Option<(f64, str)> {
+    let t = raw.trim()
+    let b: [u8] = t
+    let n = b.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    if b[i] == '+' || b[i] == '-' { i += 1 }
+    let has_digit = false
+    while i < n && is_ascii_digit(b[i]) {
+        has_digit = true
+        i += 1
+    }
+    if i < n && b[i] == '.' {
+        i += 1
+        while i < n && is_ascii_digit(b[i]) {
+            has_digit = true
+            i += 1
+        }
+    }
+    if !has_digit { return .None }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        let exp_start = i
+        i += 1
+        if i < n && (b[i] == '+' || b[i] == '-') { i += 1 }
+        let exp_digits = false
+        while i < n && is_ascii_digit(b[i]) {
+            exp_digits = true
+            i += 1
+        }
+        if !exp_digits { i = exp_start }
+    }
+    let num_v: view str = t[0..i]
+    let unit_v: view str = t[i..n]
+    let .Some(nv) = parse_f64_css(num_v.to_owned()) else { return .None }
+    if !std.f64.is_finite(nv) { return .None }
+    .Some((nv, ascii_lower_fast(unit_v.to_owned())))
+}
+
+priv fn prop_format_f64(v: f64) -> str {
+    let val = if std.f64.abs(v) < 1e-12 { 0.0 } else { v }
+    let rounded = std.f64.round(val)
+    if std.f64.abs(val - rounded) < 1e-9 && std.f64.abs(rounded) < 9e15 {
+        return "${rounded.to_i64()}"
+    }
+    // Round to 6 decimal places and strip trailing fractional zeros.
+    let neg = val < 0.0
+    let av = if neg { -val } else { val }
+    let scaled = std.f64.round(av * 1000000.0).to_i64()
+    let whole = scaled / 1000000
+    let frac = scaled % 1000000
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac == 0 {
+        return "$sign$whole"
+    }
+    let fbuf = "$frac"
+    let padded = ""
+    let pad_zeros = if fbuf.len() < 6 { 6 - fbuf.len() } else { 0 }
+    for _ in 0..pad_zeros {
+        padded.push("0")
+    }
+    padded.push(fbuf)
+    let pb: [u8] = padded
+    let end = pb.len()
+    while end > 0 && pb[end - 1] == '0' {
+        end -= 1
+    }
+    let fv: view str = padded[0..end]
+    "$sign$whole.${fv.to_owned()}"
+}
+
+priv fn prop_is_abs_length_unit(u: str) -> bool {
+    u == "px" || u == "cm" || u == "mm" || u == "q" || u == "in" || u == "pt" || u == "pc"
+}
+
+priv fn prop_is_rel_length_unit(u: str) -> bool {
+    u == "em"
+        || u == "rem"
+        || u == "ex"
+        || u == "rex"
+        || u == "cap"
+        || u == "rcap"
+        || u == "ch"
+        || u == "rch"
+        || u == "ic"
+        || u == "ric"
+        || u == "lh"
+        || u == "rlh"
+        || u == "vw"
+        || u == "vh"
+        || u == "vi"
+        || u == "vb"
+        || u == "vmin"
+        || u == "vmax"
+        || u == "svw"
+        || u == "svh"
+        || u == "svi"
+        || u == "svb"
+        || u == "svmin"
+        || u == "svmax"
+        || u == "lvw"
+        || u == "lvh"
+        || u == "lvi"
+        || u == "lvb"
+        || u == "lvmin"
+        || u == "lvmax"
+        || u == "dvw"
+        || u == "dvh"
+        || u == "dvi"
+        || u == "dvb"
+        || u == "dvmin"
+        || u == "dvmax"
+        || u == "cqw"
+        || u == "cqh"
+        || u == "cqi"
+        || u == "cqb"
+        || u == "cqmin"
+        || u == "cqmax"
+}
+
+priv fn prop_abs_length_to_px(v: f64, u: str) -> Option<f64> {
+    if u == "px" { return .Some(v) }
+    if u == "in" { return .Some(v * 96.0) }
+    if u == "cm" { return .Some(v * 96.0 / 2.54) }
+    if u == "mm" { return .Some(v * 96.0 / 25.4) }
+    if u == "q" { return .Some(v * 96.0 / 101.6) }
+    if u == "pt" { return .Some(v * 96.0 / 72.0) }
+    if u == "pc" { return .Some(v * 16.0) }
+    .None
+}
+
+priv fn prop_angle_to_deg(v: f64, u: str) -> Option<f64> {
+    if u == "deg" { return .Some(v) }
+    if u == "grad" { return .Some(v * 0.9) }
+    if u == "turn" { return .Some(v * 360.0) }
+    if u == "rad" { return .Some(v * 180.0 / 3.14159265358979323846) }
+    .None
+}
+
+priv fn prop_time_to_sec(v: f64, u: str) -> Option<f64> {
+    if u == "s" { return .Some(v) }
+    if u == "ms" { return .Some(v / 1000.0) }
+    .None
+}
+
+priv fn prop_res_to_dppx(v: f64, u: str) -> Option<f64> {
+    if v < 0.0 { return .None }
+    if u == "dppx" || u == "x" { return .Some(v) }
+    if u == "dpi" { return .Some(v / 96.0) }
+    if u == "dpcm" { return .Some(v * 2.54 / 96.0) }
+    .None
+}
+
+priv fn prop_format_rgba(c: Rgba) -> str {
+    if c.a == 255 {
+        return "rgb(${c.r}, ${c.g}, ${c.b})"
+    }
+    let alpha = c.a.to_f64() / 255.0
+    "rgba(${c.r}, ${c.g}, ${c.b}, ${prop_format_f64(alpha)})"
+}
+
+priv fn prop_has_subst_fn(raw: str) -> bool {
+    let b: [u8] = raw
+    if contains_var_call_bytes(b) { return true }
+    let lw = ascii_lower_fast(raw)
+    lw.contains("env(") || lw.contains("attr(") || lw.contains("if(")
+}
+
+priv fn prop_is_math_fn_call(t: str) -> bool {
+    let lw = ascii_lower_fast(t)
+    if !lw.ends_with(")") { return false }
+    lw.starts_with("calc(")
+        || lw.starts_with("min(")
+        || lw.starts_with("max(")
+        || lw.starts_with("clamp(")
+        || lw.starts_with("abs(")
+        || lw.starts_with("sign(")
+        || lw.starts_with("round(")
+        || lw.starts_with("mod(")
+        || lw.starts_with("rem(")
+}
+
+priv fn prop_calc_has_relative_unit(raw: str) -> bool {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ascii_digit(b[i]) || (b[i] == '.' && i + 1 < n && is_ascii_digit(b[i + 1])) {
+            while i < n && (is_ascii_digit(b[i]) || b[i] == '.') { i += 1 }
+            let us = i
+            while i < n && is_ascii_alpha(b[i]) { i += 1 }
+            if i > us {
+                let uv: view str = raw[us..i]
+                let ulw = ascii_lower_fast(uv.to_owned())
+                if prop_is_rel_length_unit(ulw) {
+                    return true
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn prop_has_balanced_parens(raw: str) -> bool {
+    let b: [u8] = raw
+    let n = b.len()
+    let pdepth: i32 = 0
+    let bdepth: i32 = 0
+    let brdepth: i32 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = b[i]
+        if quote != 0 {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+        } else if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        } else if ch == '(' {
+            pdepth += 1
+        } else if ch == ')' {
+            pdepth -= 1
+            if pdepth < 0 { return false }
+        } else if ch == '[' {
+            bdepth += 1
+        } else if ch == ']' {
+            bdepth -= 1
+            if bdepth < 0 { return false }
+        } else if ch == '{' {
+            brdepth += 1
+        } else if ch == '}' {
+            brdepth -= 1
+            if brdepth < 0 { return false }
+        }
+        i += 1
+    }
+    quote == 0 && pdepth == 0 && bdepth == 0 && brdepth == 0
+}
+
+priv fn prop_eval_simple_calc(raw: str, want_kind: u8, require_indep: bool) -> Option<str> {
+    // Simple constant folding for `calc(a + b)` / `calc(a - b)` / `calc(a * n)` / `calc(a / n)`
+    // when operands are absolute lengths, percentages, numbers, angles, or times.
+    // want_kind: 0=length, 1=length-percentage, 2=number, 3=integer, 4=percentage, 5=angle, 6=time
+    let t = raw.trim()
+    if !prop_has_balanced_parens(t) { return .None }
+    if require_indep && prop_calc_has_relative_unit(t) { return .None }
+    let lw = ascii_lower_fast(t)
+    if !lw.starts_with("calc(") || !lw.ends_with(")") {
+        if prop_is_math_fn_call(t) {
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    let iv: view str = t[5..(t.len() - 1)]
+    let inner = iv.to_owned().trim()
+    if inner.is_empty() { return .None }
+    // Handle single-term `calc(10px)` or `calc(2 + 3)` / `calc(10px + 20px)`
+    let toks = prop_split_ws_top_level(inner)
+    if toks.len() == 1 {
+        let single = toks[0]
+        if prop_parse_num_and_unit(single) is .Some((nv, nu)) {
+            if want_kind == 0 {
+                if prop_abs_length_to_px(nv, nu) is .Some(px) { return .Some("${prop_format_f64(px)}px") }
+                if !require_indep && prop_is_rel_length_unit(nu) { return .Some("${prop_format_f64(nv)}$nu") }
+                if nv == 0.0 && nu.is_empty() { return .Some("0px") }
+                return .None
+            }
+            if want_kind == 1 {
+                if nu == "%" { return .Some("${prop_format_f64(nv)}%") }
+                if prop_abs_length_to_px(nv, nu) is .Some(px) { return .Some("${prop_format_f64(px)}px") }
+                if !require_indep && prop_is_rel_length_unit(nu) { return .Some("${prop_format_f64(nv)}$nu") }
+                if nv == 0.0 && nu.is_empty() { return .Some("0px") }
+                return .None
+            }
+            if want_kind == 2 && nu.is_empty() { return .Some(prop_format_f64(nv)) }
+            if want_kind == 3 && nu.is_empty() { return .Some("${std.f64.round(nv).to_i64()}") }
+            if want_kind == 4 && nu == "%" { return .Some("${prop_format_f64(nv)}%") }
+            if want_kind == 5 {
+                if prop_angle_to_deg(nv, nu) is .Some(deg) { return .Some("${prop_format_f64(deg)}deg") }
+                return .None
+            }
+            if want_kind == 6 {
+                if prop_time_to_sec(nv, nu) is .Some(sec) { return .Some("${prop_format_f64(sec)}s") }
+                return .None
+            }
+        }
+        return .None
+    }
+    if toks.len() == 3 && (toks[1] == "+" || toks[1] == "-" || toks[1] == "*" || toks[1] == "/") {
+        let op = toks[1]
+        if prop_parse_num_and_unit(toks[0]) is .Some((a_v, a_u))
+            && prop_parse_num_and_unit(toks[2]) is .Some((b_v, b_u))
+        {
+            if op == "+" || op == "-" {
+                let sign = if op == "+" { 1.0 } else { -1.0 }
+                if want_kind == 0 || want_kind == 1 {
+                    if prop_abs_length_to_px(a_v, a_u) is .Some(apx)
+                        && prop_abs_length_to_px(b_v, b_u) is .Some(bpx)
+                    {
+                        return .Some("${prop_format_f64(apx + sign * bpx)}px")
+                    }
+                    if want_kind == 1 && a_u == "%" && b_u == "%" {
+                        return .Some("${prop_format_f64(a_v + sign * b_v)}%")
+                    }
+                    // Mixed length + percentage in `<length-percentage>` is valid and stays `calc(...)`
+                    if want_kind == 1 {
+                        let a_ok = a_u == "%" || prop_is_abs_length_unit(a_u) || (!require_indep && prop_is_rel_length_unit(a_u))
+                        let b_ok = b_u == "%" || prop_is_abs_length_unit(b_u) || (!require_indep && prop_is_rel_length_unit(b_u))
+                        if a_ok && b_ok { return .Some("calc($inner)") }
+                    }
+                    return .None
+                }
+                if want_kind == 2 && a_u.is_empty() && b_u.is_empty() {
+                    return .Some(prop_format_f64(a_v + sign * b_v))
+                }
+                if want_kind == 3 && a_u.is_empty() && b_u.is_empty() {
+                    return .Some("${std.f64.round(a_v + sign * b_v).to_i64()}")
+                }
+                if want_kind == 4 && a_u == "%" && b_u == "%" {
+                    return .Some("${prop_format_f64(a_v + sign * b_v)}%")
+                }
+                if want_kind == 5 {
+                    if prop_angle_to_deg(a_v, a_u) is .Some(ad) && prop_angle_to_deg(b_v, b_u) is .Some(bd) {
+                        return .Some("${prop_format_f64(ad + sign * bd)}deg")
+                    }
+                }
+                if want_kind == 6 {
+                    if prop_time_to_sec(a_v, a_u) is .Some(at) && prop_time_to_sec(b_v, b_u) is .Some(bt) {
+                        return .Some("${prop_format_f64(at + sign * bt)}s")
+                    }
+                }
+                return .None
+            }
+            if op == "*" || op == "/" {
+                if op == "/" && (!b_u.is_empty() || std.f64.abs(b_v) < 1e-18) { return .None }
+                let (val_n, val_u, scale) = if op == "/" {
+                    (a_v, a_u, 1.0 / b_v)
+                } else if b_u.is_empty() {
+                    (a_v, a_u, b_v)
+                } else if a_u.is_empty() {
+                    (b_v, b_u, a_v)
+                } else {
+                    return .None
+                }
+                let res = val_n * scale
+                if want_kind == 0 || want_kind == 1 {
+                    if prop_abs_length_to_px(res, val_u) is .Some(px) { return .Some("${prop_format_f64(px)}px") }
+                    if want_kind == 1 && val_u == "%" { return .Some("${prop_format_f64(res)}%") }
+                    if !require_indep && prop_is_rel_length_unit(val_u) { return .Some("${prop_format_f64(res)}$val_u") }
+                    return .None
+                }
+                if want_kind == 2 && val_u.is_empty() { return .Some(prop_format_f64(res)) }
+                if want_kind == 3 && val_u.is_empty() { return .Some("${std.f64.round(res).to_i64()}") }
+                if want_kind == 4 && val_u == "%" { return .Some("${prop_format_f64(res)}%") }
+                if want_kind == 5 {
+                    if prop_angle_to_deg(res, val_u) is .Some(d) { return .Some("${prop_format_f64(d)}deg") }
+                }
+                if want_kind == 6 {
+                    if prop_time_to_sec(res, val_u) is .Some(s) { return .Some("${prop_format_f64(s)}s") }
+                }
+                return .None
+            }
+        }
+    }
+    // Preserve balanced non-relative calc expression for complex expressions
+    if want_kind <= 1 && !inner.is_empty() {
+        return .Some("calc($inner)")
+    }
+    .None
+}
+
+priv fn prop_is_valid_transform_fn(tok: str) -> bool {
+    let t = tok.trim()
+    let lw = ascii_lower_fast(t)
+    if !lw.ends_with(")") || !prop_has_balanced_parens(t) { return false }
+    lw.starts_with("translate(")
+        || lw.starts_with("translatex(")
+        || lw.starts_with("translatey(")
+        || lw.starts_with("translatez(")
+        || lw.starts_with("translate3d(")
+        || lw.starts_with("scale(")
+        || lw.starts_with("scalex(")
+        || lw.starts_with("scaley(")
+        || lw.starts_with("scalez(")
+        || lw.starts_with("scale3d(")
+        || lw.starts_with("rotate(")
+        || lw.starts_with("rotatex(")
+        || lw.starts_with("rotatey(")
+        || lw.starts_with("rotatez(")
+        || lw.starts_with("rotate3d(")
+        || lw.starts_with("skew(")
+        || lw.starts_with("skewx(")
+        || lw.starts_with("skewy(")
+        || lw.starts_with("matrix(")
+        || lw.starts_with("matrix3d(")
+        || lw.starts_with("perspective(")
+}
+
+priv fn prop_validate_value_inner(syntax: str, raw_val: str, require_indep: bool) -> Option<str> {
+    let syn = syntax.trim()
+    if syn == "*" {
+        if !prop_has_balanced_parens(raw_val) { return .None }
+        if require_indep && prop_has_subst_fn(raw_val) { return .None }
+        return .Some(raw_val.clone())
+    }
+    let t = raw_val.trim()
+    if t.is_empty() { return .None }
+    if prop_has_subst_fn(t) { return .None }
+    // Handle `|` alternation
+    if syn.contains("|") {
+        let alts = prop_split_top_level(syn, '|')
+        for alt in alts {
+            if alt.trim().is_empty() { return .None }
+        }
+        for alt in alts {
+            if prop_validate_value_inner(alt, t, require_indep) is .Some(cv) {
+                return .Some(cv)
+            }
+        }
+        return .None
+    }
+    // Handle `+` (space-separated list)
+    if syn.ends_with("+") && syn.len() > 1 {
+        let prev_b = syn.byte(syn.len() - 2)
+        if is_ws(prev_b) { return .None }
+        let bv: view str = syn[0..(syn.len() - 1)]
+        let base = bv.to_owned().trim()
+        let toks = prop_split_ws_top_level(t)
+        if toks.is_empty() { return .None }
+        let out: Vec<str> = Vec.with_capacity(toks.len())
+        for tk in toks {
+            let .Some(cv) = prop_validate_value_inner(base, tk, require_indep) else { return .None }
+            out.push(cv)
+        }
+        return .Some(std.text.join(out, " "))
+    }
+    // Handle `#` (comma-separated list)
+    if syn.ends_with("#") && syn.len() > 1 {
+        let prev_b = syn.byte(syn.len() - 2)
+        if is_ws(prev_b) { return .None }
+        let bv: view str = syn[0..(syn.len() - 1)]
+        let base = bv.to_owned().trim()
+        let parts = prop_split_top_level(t, ',')
+        if parts.is_empty() { return .None }
+        let out: Vec<str> = Vec.with_capacity(parts.len())
+        for p in parts {
+            let .Some(cv) = prop_validate_value_inner(base, p, require_indep) else { return .None }
+            out.push(cv)
+        }
+        return .Some(std.text.join(out, ", "))
+    }
+
+    let syn_lw = if syn.starts_with("<") { ascii_lower_fast(syn) } else { syn.clone() }
+    if syn_lw == "<length>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 0, require_indep)
+        }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        if nu.is_empty() {
+            return if nv == 0.0 { .Some("0px") } else { .None }
+        }
+        if prop_abs_length_to_px(nv, nu) is .Some(px) {
+            return .Some("${prop_format_f64(px)}px")
+        }
+        if !require_indep && prop_is_rel_length_unit(nu) {
+            return .Some("${prop_format_f64(nv)}$nu")
+        }
+        return .None
+    }
+    if syn_lw == "<length-percentage>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 1, require_indep)
+        }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        if nu.is_empty() {
+            return if nv == 0.0 { .Some("0px") } else { .None }
+        }
+        if nu == "%" {
+            return .Some("${prop_format_f64(nv)}%")
+        }
+        if prop_abs_length_to_px(nv, nu) is .Some(px) {
+            return .Some("${prop_format_f64(px)}px")
+        }
+        if !require_indep && prop_is_rel_length_unit(nu) {
+            return .Some("${prop_format_f64(nv)}$nu")
+        }
+        return .None
+    }
+    if syn_lw == "<number>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 2, require_indep)
+        }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        if !nu.is_empty() { return .None }
+        return .Some(prop_format_f64(nv))
+    }
+    if syn_lw == "<integer>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 3, require_indep)
+        }
+        // Strict CSS integer: optional sign + digits only (no decimal point or exponent)
+        let tb: [u8] = t
+        let tn = tb.len()
+        let ti: u64 = 0
+        if ti < tn && (tb[ti] == '+' || tb[ti] == '-') { ti += 1 }
+        if ti >= tn { return .None }
+        while ti < tn {
+            if !is_ascii_digit(tb[ti]) { return .None }
+            ti += 1
+        }
+        let iv = (try std.num.parse_i64(t)).ok()
+        if iv is .Some(n) { return .Some("$n") }
+        return .None
+    }
+    if syn_lw == "<percentage>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 4, require_indep)
+        }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        if nu != "%" { return .None }
+        return .Some("${prop_format_f64(nv)}%")
+    }
+    if syn_lw == "<angle>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 5, require_indep)
+        }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        if nu.is_empty() {
+            return if nv == 0.0 { .Some("0deg") } else { .None }
+        }
+        let .Some(deg) = prop_angle_to_deg(nv, nu) else { return .None }
+        return .Some("${prop_format_f64(deg)}deg")
+    }
+    if syn_lw == "<time>" {
+        if prop_is_math_fn_call(t) {
+            return prop_eval_simple_calc(t, 6, require_indep)
+        }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        let .Some(sec) = prop_time_to_sec(nv, nu) else { return .None }
+        return .Some("${prop_format_f64(sec)}s")
+    }
+    if syn_lw == "<resolution>" {
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        let .Some(dppx) = prop_res_to_dppx(nv, nu) else { return .None }
+        return .Some("${prop_format_f64(dppx)}dppx")
+    }
+    if syn_lw == "<color>" {
+        let lw = ascii_lower_fast(t)
+        if lw == "currentcolor" {
+            // `currentcolor` depends on the element's computed `color`, so it is NOT
+            // computationally independent for `initial-value`!
+            if require_indep { return .None }
+            return .Some("currentcolor")
+        }
+        let .Some(rgba) = parse_color(t) else { return .None }
+        return .Some(prop_format_rgba(rgba))
+    }
+    if syn_lw == "<custom-ident>" || syn_lw == "<ident>" {
+        if prop_is_valid_custom_ident(t) {
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    if syn_lw == "<string>" {
+        let tn = t.len()
+        if tn >= 2 {
+            let first = t.byte(0)
+            let last = t.byte(tn - 1)
+            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                let iv: view str = t[1..(tn - 1)]
+                return .Some("\"${iv.to_owned()}\"")
+            }
+        }
+        return .None
+    }
+    if syn_lw == "<url>" {
+        let lw = ascii_lower_fast(t)
+        if lw.starts_with("url(") && lw.ends_with(")") && prop_has_balanced_parens(t) {
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    if syn_lw == "<image>" {
+        let lw = ascii_lower_fast(t)
+        if (lw.starts_with("url(")
+            || lw.starts_with("linear-gradient(")
+            || lw.starts_with("radial-gradient(")
+            || lw.starts_with("conic-gradient(")
+            || lw.starts_with("repeating-linear-gradient(")
+            || lw.starts_with("repeating-radial-gradient(")
+            || lw.starts_with("repeating-conic-gradient("))
+            && lw.ends_with(")")
+            && prop_has_balanced_parens(t)
+        {
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    if syn_lw == "<transform-function>" {
+        if prop_is_valid_transform_fn(t) {
+            if require_indep && prop_calc_has_relative_unit(t) { return .None }
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    if syn_lw == "<transform-list>" {
+        let toks = prop_split_ws_top_level(t)
+        if toks.is_empty() { return .None }
+        for tk in toks {
+            if !prop_is_valid_transform_fn(tk) { return .None }
+            if require_indep && prop_calc_has_relative_unit(tk) { return .None }
+        }
+        return .Some(std.text.join(toks, " "))
+    }
+    // Literal `<custom-ident>` keyword syntax (case-sensitive per CSS Properties & Values 1)
+    if !syn.starts_with("<") && prop_is_valid_custom_ident(syn) {
+        return if t == syn { .Some(t.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Validate and canonicalize a custom property value against `syntax`.
+/// Returns `.Some(canonical_value)` if valid, or `.None` on type mismatch.
+pub fn validate_property_value(syntax: str, raw_val: str) -> Option<str> {
+    let .Some(norm_syn) = normalize_property_syntax(syntax) else { return .None }
+    prop_validate_value_inner(norm_syn, raw_val, false)
+}
+
+/// Check whether `initial_value` is both valid for `syntax` and computationally independent
+/// (contains no font-relative / viewport-relative / container-relative units, no `currentcolor`,
+/// and no `var()`/`env()`/`attr()` substitution functions).
+pub fn is_computationally_independent(syntax: str, initial_value: str) -> bool {
+    let .Some(norm_syn) = normalize_property_syntax(syntax) else { return false }
+    prop_validate_value_inner(norm_syn, initial_value, true).is_some()
+}
+
+priv fn validate_property_definition(def: PropertyDefinition) -> PropertyDefinition fails { PropertyError } {
+    if !is_valid_custom_property_name(def.name) {
+        fail .InvalidName
+    }
+    let .Some(norm_syn) = normalize_property_syntax(def.syntax) else {
+        fail .InvalidSyntax
+    }
+    if norm_syn == "*" {
+        let iv_out: Option<str> = match def.initial_value {
+            .Some(iv) => {
+                if !prop_has_balanced_parens(iv) || prop_has_subst_fn(iv) {
+                    fail .InvalidInitialValue
+                }
+                .Some(iv.clone())
+            }
+            .None => .None
+        }
+        return PropertyDefinition {
+            name: def.name.clone()
+            syntax: norm_syn
+            inherits: def.inherits
+            initial_value: iv_out
+        }
+    }
+    let .Some(iv) = def.initial_value else {
+        fail .MissingInitialValue
+    }
+    let .Some(canon_iv) = prop_validate_value_inner(norm_syn, iv, true) else {
+        fail .InvalidInitialValue
+    }
+    PropertyDefinition {
+        name: def.name.clone()
+        syntax: norm_syn
+        inherits: def.inherits
+        initial_value: .Some(canon_iv)
+    }
+}
+
+/// Imperatively register a custom property (equivalent to `CSS.registerProperty(definition)`).
+/// Fails with `PropertyError` if the name, syntax, or initial value is invalid, or if the
+/// property was already registered imperatively.
+pub fn PropertyRegistry.register_property(
+    mut reg: PropertyRegistry,
+    def: PropertyDefinition,
+) fails { PropertyError } {
+    let valid = validate_property_definition(def)?
+    if reg.js_regs.contains(valid.name) {
+        fail .AlreadyRegistered
+    }
+    let key = valid.name.clone()
+    reg.js_regs.insert(key, move valid)
+}
+
+/// Register a property definition originating from an `@property` stylesheet rule.
+/// Later `@property` rules overwrite earlier `@property` rules, while imperative
+/// `register_property` definitions continue to take precedence on lookup.
+pub fn PropertyRegistry.register_at_property(
+    mut reg: PropertyRegistry,
+    def: PropertyDefinition,
+) -> bool {
+    let valid = try { validate_property_definition(def)? } catch {
+        PropertyError.InvalidName
+        | PropertyError.InvalidSyntax
+        | PropertyError.MissingInitialValue
+        | PropertyError.InvalidInitialValue
+        | PropertyError.AlreadyRegistered => return false
+    }
+    let key = valid.name.clone()
+    reg.at_rules.insert(key, move valid)
+    true
+}
+
+/// Look up a registered custom property by exact name (`--*`).
+/// Imperative `register_property` registrations take precedence over `@property` rules.
+pub fn PropertyRegistry.lookup(reg: PropertyRegistry, name: str) -> Option<PropertyDefinition> {
+    if reg.js_regs.lookup(name) is .Some(d) {
+        return .Some(d.clone())
+    }
+    if reg.at_rules.lookup(name) is .Some(d) {
+        return .Some(d.clone())
+    }
+    .None
+}
+
+pub fn PropertyRegistry.contains(reg: PropertyRegistry, name: str) -> bool {
+    reg.js_regs.contains(name) || reg.at_rules.contains(name)
+}
+
+pub fn PropertyRegistry.len(reg: PropertyRegistry) -> u64 {
+    let count = reg.js_regs.len()
+    let keys = reg.at_rules.keys_view()
+    for i in 0..keys.len() {
+        if !reg.js_regs.contains(keys[i]) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn unquote_css_string_token(raw: str) -> Option<str> {
+    let t = raw.trim()
+    let b: [u8] = t
+    let n = b.len()
+    if n < 2 { return .None }
+    let q = b[0]
+    if (q != '"' && q != '\'') || b[n - 1] != q { return .None }
+    let out = std.bytes.Bytes.with_capacity(n - 2)
+    let i: u64 = 1
+    while i < n - 1 {
+        let ch = b[i]
+        if ch == '\\' && i + 1 < n - 1 {
+            out.push_byte(b[i + 1])
+            i += 2
+            continue
+        }
+        if ch == q {
+            // Unescaped quote in the middle -> multiple tokens, not a single string token
+            return .None
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Parse a single `@property --name { syntax: "..."; inherits: true|false; initial-value: ...; }` rule.
+/// Returns `.Some(PropertyDefinition)` if the rule and all required descriptors are valid
+/// (including computational independence of `initial-value`), or `.None` otherwise.
+pub fn parse_at_property_rule(rule_css: str) -> Option<PropertyDefinition> {
+    let cleaned = strip_css_comments(rule_css)
+    let t = cleaned.trim()
+    let lw = ascii_lower_fast(t)
+    if !lw.starts_with("@property") { return .None }
+    let tb: [u8] = t
+    let n = tb.len()
+    if n <= 9 || !is_ws(tb[9]) { return .None }
+    let brace_open: Option<u64> = .None
+    let i: u64 = 9
+    while i < n {
+        if tb[i] == '{' {
+            brace_open = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(bo) = brace_open else { return .None }
+    let brace_close: Option<u64> = .None
+    let j = n
+    while j > bo {
+        j -= 1
+        if !is_ws(tb[j]) {
+            if tb[j] == '}' { brace_close = .Some(j) }
+            break
+        }
+    }
+    let .Some(bc) = brace_close else { return .None }
+    let name_v: view str = t[9..bo]
+    let prop_name = name_v.to_owned().trim()
+    if !is_valid_custom_property_name(prop_name) { return .None }
+
+    let body_v: view str = t[(bo + 1)..bc]
+    let body = body_v.to_owned()
+    let decls = parse_declarations(body)
+    let syn_opt: Option<str> = .None
+    let inh_opt: Option<bool> = .None
+    let iv_opt: Option<str> = .None
+    for d in decls {
+        // Descriptors inside @property do NOT allow !important per spec.
+        if d.important { continue }
+        let dk = ascii_lower_fast(d.property.trim())
+        if dk == "syntax" {
+            if unquote_css_string_token(d.value) is .Some(unq) {
+                syn_opt = .Some(unq)
+            }
+        } else if dk == "inherits" {
+            let ilw = ascii_lower_fast(d.value.trim())
+            if ilw == "true" {
+                inh_opt = .Some(true)
+            } else if ilw == "false" {
+                inh_opt = .Some(false)
+            }
+        } else if dk == "initial-value" {
+            iv_opt = .Some(d.value.clone())
+        }
+    }
+    let .Some(syn) = syn_opt else { return .None }
+    let .Some(inh) = inh_opt else { return .None }
+    let raw_def = PropertyDefinition {
+        name: prop_name
+        syntax: syn
+        inherits: inh
+        initial_value: iv_opt
+    }
+    let valid = try { validate_property_definition(raw_def)? } catch {
+        PropertyError.InvalidName
+        | PropertyError.InvalidSyntax
+        | PropertyError.MissingInitialValue
+        | PropertyError.InvalidInitialValue
+        | PropertyError.AlreadyRegistered => return .None
+    }
+    .Some(valid)
+}
+
+/// Extract all valid `@property` rules from a CSS stylesheet string in source order.
+pub fn parse_at_property_rules(stylesheet_css: str) -> Vec<PropertyDefinition> {
+    let out: Vec<PropertyDefinition> = []
+    if !contains_ascii_ci(stylesheet_css, "@property") {
+        return out
+    }
+    let cleaned = strip_css_comments(stylesheet_css)
+    let b: [u8] = cleaned
+    let n = b.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let ch = b[i]
+        if quote != 0 {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+            i += 1
+            continue
+        }
+        if ch == '@' && i + 9 < n && bytes_eq_ascii_ci(b, i, i + 9, "@property") && is_ws(b[i + 9]) {
+            let start = i
+            let j = i + 9
+            let q2: u8 = 0
+            while j < n {
+                let c2 = b[j]
+                if q2 != 0 {
+                    if c2 == '\\' && j + 1 < n { j += 2; continue }
+                    if c2 == q2 { q2 = 0 }
+                    j += 1
+                    continue
+                }
+                if c2 == '"' || c2 == '\'' { q2 = c2; j += 1; continue }
+                if c2 == '{' || c2 == ';' { break }
+                j += 1
+            }
+            if j < n && b[j] == '{' {
+                let depth: u32 = 1
+                let k = j + 1
+                let q3: u8 = 0
+                while k < n && depth > 0 {
+                    let c3 = b[k]
+                    if q3 != 0 {
+                        if c3 == '\\' && k + 1 < n { k += 2; continue }
+                        if c3 == q3 { q3 = 0 }
+                        k += 1
+                        continue
+                    }
+                    if c3 == '"' || c3 == '\'' { q3 = c3; k += 1; continue }
+                    if c3 == '{' { depth += 1 }
+                    else if c3 == '}' { depth -= 1 }
+                    k += 1
+                }
+                let rule_v: view str = cleaned[start..k]
+                if parse_at_property_rule(rule_v.to_owned()) is .Some(def) {
+                    out.push(move def)
+                }
+                i = k
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parse all valid `@property` rules from `stylesheet_css` and register them into `reg`.
+/// Returns the number of valid `@property` rules registered.
+pub fn PropertyRegistry.register_from_stylesheet(
+    mut reg: PropertyRegistry,
+    stylesheet_css: str,
+) -> u64 {
+    let defs = parse_at_property_rules(stylesheet_css)
+    let count: u64 = 0
+    for d in defs {
+        if reg.register_at_property(d) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Resolve a custom property's computed value using `registry` (CSS Properties and Values Level 1):
+/// - For registered properties: handles `initial`, `inherit`, `unset`, `revert`, `revert-layer`,
+///   typed syntax validation & canonicalization, non-inheriting fallback to `initial_value`,
+///   and invalid-at-computed-value-time fallback to `inherited_val` (if `inherits`) or `initial_value`.
+/// - For unregistered properties: always inherits; `initial` resets to guaranteed-invalid (`.None`).
+pub fn resolve_custom_property(
+    registry: PropertyRegistry,
+    name: str,
+    raw_val: Option<str>,
+    inherited_val: Option<str>,
+) -> Option<str> {
+    if registry.lookup(name) is .Some(def) {
+        let fallback: Option<str> = if def.inherits && inherited_val.is_some() {
+            inherited_val.clone()
+        } else {
+            def.initial_value.clone()
+        }
+        let .Some(rv) = raw_val else {
+            return fallback
+        }
+        let trimmed = rv.trim()
+        let lw = ascii_lower_fast(trimmed)
+        if lw == "initial" {
+            return def.initial_value.clone()
+        }
+        if lw == "inherit" {
+            return if inherited_val.is_some() { inherited_val.clone() } else { def.initial_value.clone() }
+        }
+        if lw == "unset" || lw == "revert" || lw == "revert-layer" {
+            return fallback
+        }
+        if def.syntax == "*" {
+            return .Some(rv.clone())
+        }
+        if prop_validate_value_inner(def.syntax, rv, false) is .Some(canon) {
+            return .Some(canon)
+        }
+        // Invalid at computed-value time -> fall back to inherited value (if inherits) else initial value.
+        return fallback
+    }
+    // Unregistered custom property: inherits by default, initial value is guaranteed-invalid (.None).
+    let .Some(rv) = raw_val else {
+        return inherited_val.clone()
+    }
+    let lw = ascii_lower_fast(rv.trim())
+    if lw == "initial" {
+        return .None
+    }
+    if lw == "inherit" || lw == "unset" || lw == "revert" || lw == "revert-layer" {
+        return inherited_val.clone()
+    }
+    .Some(rv.clone())
+}

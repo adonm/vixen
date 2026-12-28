@@ -1,0 +1,235 @@
+namespace web_cap
+
+// ============================================================================
+// Wave 6B: Native Blood VM Property-Based Tests (`--engine vm --tag pbt`)
+// Pure safe Blood (`caps: []`, zero `unsafe`, zero FFI).
+// ============================================================================
+
+priv fn pbt_scalar_needs_encode(b: u8, set: PercentEncodeSet) -> bool {
+    if b < 0x20u8 || b > 0x7Eu8 {
+        return true
+    }
+    let frag = b == ' ' || b == '"' || b == '<' || b == '>' || b == '`'
+    let query = b == ' ' || b == '"' || b == '#' || b == '<' || b == '>'
+    let squery = query || b == '\''
+    let path = query || b == '?' || b == '`' || b == '{' || b == '}'
+    let ui = path || b == '/' || b == ':' || b == ';' || b == '=' || b == '@'
+        || (b >= '[' && b <= '^') || b == '|'
+    let comp = ui || b == '$' || b == '%' || b == '&' || b == '+' || b == ','
+    let form = comp || b == '!' || b == '\'' || b == '(' || b == ')' || b == '~'
+    match set {
+        .C0Control => false
+        .Fragment => frag
+        .Query => query
+        .SpecialQuery => squery
+        .Path => path
+        .Userinfo => ui
+        .Component => comp
+        .ApplicationXWWWFormUrlencoded => form
+    }
+}
+
+priv fn pbt_scalar_percent_encode(input: str, set: PercentEncodeSet) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if pbt_scalar_needs_encode(b, set) {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pbt_gen_tricky_utf8(mut t: std.Tape, max_len: u64) -> str {
+    // Explicitly hit SIMD 31/32/33/64-byte boundaries plus UTF-8, %, +, NUL, ASCII 31/32/33/64
+    let target_len = match t.pick(8) {
+        0 => 0u64
+        1 => 31u64
+        2 => 32u64
+        3 => 33u64
+        4 => 64u64
+        _ => t.uint_span(0, max_len)
+    }
+    let palette: [str; 20] = [
+        "a", "Z", "0", " ", "%", "+", "\0", "\x1F", "!", "@",
+        "~", "?", "#", "&", "=", "/", ":", "é", "→", "🦀",
+    ]
+    let out = std.bytes.Bytes.with_capacity(target_len + 8)
+    while out.len() < target_len {
+        let choice = t.pick(22)
+        if choice < 20 {
+            out.push_str(palette[choice])
+        } else if choice == 20 {
+            // Printable ASCII byte
+            let b = t.uint_span(32, 126).to_u8()
+            out.push_byte(b)
+        } else {
+            // C0 control byte (0..31) or DEL (127)
+            let b = if t.bool() { t.uint_span(0, 31).to_u8() } else { 127u8 }
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@tag("pbt")
+test "pbt web_cap percent_encode SIMD matches scalar and round-trips through percent_decode" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = pbt_gen_tricky_utf8(mut t, 192)
+    t.show("input_len", s.len())
+
+    let sets: [PercentEncodeSet; 8] = [
+        .C0Control,
+        .Fragment,
+        .Query,
+        .SpecialQuery,
+        .Path,
+        .Userinfo,
+        .Component,
+        .ApplicationXWWWFormUrlencoded,
+    ]
+    let set = sets[t.pick(8)]
+    let simd_enc = utf8_percent_encode(s, set)
+    let scalar_enc = pbt_scalar_percent_encode(s, set)
+    assert simd_enc == scalar_enc
+
+    // Sets that encode '%' itself (Component, ApplicationXWWWFormUrlencoded) always round-trip losslessly!
+    let comp_enc = utf8_percent_encode(s, .Component)
+    assert comp_enc == pbt_scalar_percent_encode(s, .Component)
+    assert percent_decode(comp_enc) == s
+
+    let form_enc = utf8_percent_encode(s, .ApplicationXWWWFormUrlencoded)
+    assert form_enc == pbt_scalar_percent_encode(s, .ApplicationXWWWFormUrlencoded)
+    assert percent_decode(form_enc) == s
+}
+
+@tag("pbt")
+test "pbt web_cap UrlSearchParams serialize parse round-trip preserves exact entries and order" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.uint_span(0, 12)
+    let sp = UrlSearchParams.new()
+    for _ in 0..n {
+        let k = pbt_gen_tricky_utf8(mut t, 48)
+        let v = pbt_gen_tricky_utf8(mut t, 48)
+        sp.append(k, v)
+    }
+
+    let wire = sp.to_string()
+    t.show("wire", wire)
+    let reparsed = UrlSearchParams.parse(wire)
+
+    // Note: an empty key AND empty value pair ("") serializes to "" if it's the only entry,
+    // which UrlSearchParams.parse("") parses as 0 entries per WHATWG spec; all non-empty pairs
+    // or multi-entry lists with non-empty keys/values round-trip cleanly. Let's check exact parity
+    // whenever every entry has non-empty key or value!
+    let all_nonempty = true
+    for e in sp.entries {
+        if e.name.is_empty() && e.value.is_empty() {
+            all_nonempty = false
+        }
+    }
+    if all_nonempty {
+        assert reparsed.size() == sp.size()
+        assert reparsed.entries == sp.entries
+        assert reparsed.to_string() == wire
+    } else {
+        // Still idempotent after first parse->serialize cycle
+        assert UrlSearchParams.parse(reparsed.to_string()).entries == reparsed.entries
+    }
+}
+
+priv fn pbt_gen_ident(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alpha: [u8; 36] = [
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+        'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    ]
+    let len = t.uint_span(min_len, max_len)
+    let out = std.bytes.Bytes.with_capacity(len)
+    // Start with a letter so host labels never look like IPv4 octets
+    out.push_byte(alpha[t.pick(26)])
+    for _ in 1..len {
+        out.push_byte(alpha[t.pick(36)])
+    }
+    out.to_str() ?? "a"
+}
+
+@tag("pbt")
+test "pbt web_cap Url parse idempotence and UrlPattern literal self-match" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let scheme = if t.bool() { "https" } else { "http" }
+    let sub = pbt_gen_ident(mut t, 2, 8)
+    let dom = pbt_gen_ident(mut t, 2, 8)
+    let tld = if t.bool() { "com" } else { "org" }
+
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("$scheme://$sub.$dom.$tld")
+    if t.pick(3) == 0 {
+        let port = t.uint_span(1024, 65000)
+        out.push_str(":$port")
+    }
+    let segs = t.uint_span(0, 4)
+    if segs == 0 {
+        out.push_byte('/')
+    } else {
+        for _ in 0..segs {
+            out.push_byte('/')
+            out.push_str(pbt_gen_ident(mut t, 1, 10))
+        }
+    }
+    if t.bool() {
+        out.push_byte('?')
+        out.push_str(pbt_gen_ident(mut t, 1, 6))
+        out.push_byte('=')
+        out.push_str(pbt_gen_ident(mut t, 1, 8))
+    }
+    if t.bool() {
+        out.push_byte('#')
+        out.push_str(pbt_gen_ident(mut t, 1, 8))
+    }
+
+    let raw = out.to_str() ?? "https://a.b.com/"
+    t.show("raw", raw)
+
+    let u1 = Url.parse(raw)?
+    let href1 = u1.href()
+    let u2 = Url.parse(href1)?
+    assert u2 == u1
+    assert u2.href() == href1
+
+    // Literal UrlPattern self-match (generated URL contains no pattern metacharacters)
+    let pat = UrlPattern.parse(href1, .None)?
+    assert pat.test(href1)
+    assert pat.test_url(u1)
+}
+
+@tag("pbt")
+test "pbt web_cap arbitrary garbage never panics Url UrlPattern CacheControl CspPolicy" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base = t.utf8(64)
+    let delims: [u8; 20] = [
+        ':', '/', '?', '#', '@', '[', ']', '%', '(', ')',
+        '{', '}', '*', ',', ';', '=', '\'', '"', '\0', ' ',
+    ]
+    let out = std.bytes.Bytes.with_capacity(140)
+    out.push_str(base)
+    let extra = t.uint_span(0, 64)
+    for _ in 0..extra {
+        out.push_byte(delims[t.pick(20)])
+    }
+    let garbage = out.to_str() ?? ""
+    t.show("garbage", garbage)
+
+    let _ = try Url.parse(garbage)
+    let _ = try UrlPattern.parse(garbage, .None)
+    let _ = CacheControl.parse(garbage)
+    let csp = CspPolicy.parse(garbage)
+    let _ = csp.allows("script-src", garbage, "https://example.com", .None)
+    assert true
+}

@@ -1,0 +1,237 @@
+namespace web_storage
+
+/// Per-origin isolated persistent key-value store backed by Blood's `kv` (`B2SST01` sorted tables)
+/// with an in-memory write/tombstone layer flushed into a compacted SST file on disk.
+pub struct OriginKv {
+    priv path: str
+    priv has_disk_sst: bool
+    priv pending: Map<str, Option<str>>
+}
+
+priv fn origin_prefix(origin: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(origin.len() + 1)
+    buf.push_str(origin)
+    buf.push_byte(0)
+    buf.into_str() ?? ""
+}
+
+priv fn composite_key(origin: str, key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(origin.len() + 1 + key.len())
+    buf.push_str(origin)
+    buf.push_byte(0)
+    buf.push_str(key)
+    buf.into_str() ?? ""
+}
+
+priv fn open_sst(path: str, verify: kv.VerifyMode) -> kv.SstReader needs { std.sys.Fs } fails { Error } {
+    try { kv.SstReader.open_mapped(path, verify)? } catch {
+        e => fail .InvalidData("failed to open kv sst '$path': ${std.text.show(e)}")
+    }
+}
+
+priv fn close_sst_quiet(move reader: kv.SstReader) needs { std.sys.Fs } {
+    let _ = (try kv.SstReader.close(move reader)).ok()
+}
+
+priv fn decode_kv_utf8(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        e => fail .InvalidData("invalid utf-8 in kv sst at byte ${e.at}")
+    }
+}
+
+priv fn read_disk_entries(path: str) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let merged: Map<str, str> = Map.new()
+    let reader = open_sst(path, .Fast)?
+    defer close_sst_quiet(move reader)
+    let it = kv.TableIter.new(kv.MAX_SEQ)
+    try { it.seek_first(reader)? } catch {
+        e => fail .InvalidData("failed to seek kv sst '$path': ${std.text.show(e)}")
+    }
+    while it.valid() {
+        if it.kind() is kv.ValueKind.Put {
+            let k = decode_kv_utf8(it.key_view())?
+            let v = decode_kv_utf8(it.val_view())?
+            merged.insert(move k, move v)
+        }
+        try { it.next(reader)? } catch {
+            e => fail .InvalidData("failed to iterate kv sst '$path': ${std.text.show(e)}")
+        }
+    }
+    merged
+}
+
+priv fn disk_get_inner(path: str, comp: str) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
+    let reader = kv.SstReader.open_mapped(path, .Fast)?
+    defer close_sst_quiet(move reader)
+    let scratch = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let hit = reader.get_into(comp, kv.MAX_SEQ, mut scratch, mut out)?
+    if hit is kv.LookupHit.Put { .. } {
+        (try out.to_str()).ok()
+    } else {
+        .None
+    }
+}
+
+priv fn disk_get(path: str, comp: str) -> Option<str> needs { std.sys.Fs } {
+    match (try disk_get_inner(path, comp)).ok() {
+        .Some(found) => found
+        .None => .None
+    }
+}
+
+priv fn disk_collect_origin_keys_inner(
+    path: str,
+    prefix: str,
+    mut live: Set<str>,
+) needs { std.sys.Fs } fails { kv.Error } {
+    let reader = kv.SstReader.open_mapped(path, .Fast)?
+    defer close_sst_quiet(move reader)
+    let prefix_bytes: [u8] = prefix
+    let it = kv.TableIter.new(kv.MAX_SEQ)
+    it.seek(reader, prefix_bytes)?
+    while it.valid() {
+        let kbytes = it.key_view()
+        if !std.bytes.starts_with(kbytes, prefix_bytes) { break }
+        if it.kind() is kv.ValueKind.Put {
+            let suffix = kbytes[prefix_bytes.len..kbytes.len]
+            if (try std.text.from_utf8_slice(suffix)).ok() is .Some(user_key) {
+                let _ = live.insert(move user_key)
+            }
+        }
+        it.next(reader)?
+    }
+}
+
+priv fn disk_collect_origin_keys(path: str, prefix: str, mut live: Set<str>) needs { std.sys.Fs } {
+    let _ = (try disk_collect_origin_keys_inner(path, prefix, mut live)).ok()
+}
+
+/// Open an origin-scoped KV store backed by a `B2SST01` table at `path`.
+/// If `path` already exists on disk, its footer and BLAKE3 seal are verified immediately.
+pub fn OriginKv.open(path: str) -> OriginKv needs { std.sys.Fs } fails { Error } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        e => fail .InvalidData("failed to stat kv sst '$path': ${std.text.show(e)}")
+    }
+    if exists {
+        let reader = open_sst(path, .Full)?
+        try { kv.SstReader.close(move reader)? } catch {
+            e => fail .InvalidData("failed to close kv sst '$path': ${std.text.show(e)}")
+        }
+    }
+    OriginKv {
+        path: path.clone()
+        has_disk_sst: exists
+        pending: Map.new()
+    }
+}
+
+/// Buffer a key/value write strictly scoped to `origin`.
+pub fn OriginKv.put(mut store: OriginKv, origin: str, key: str, value: str) {
+    let comp = composite_key(origin, key)
+    store.pending.insert(move comp, .Some(value.clone()))
+}
+
+/// Look up `key` strictly within `origin`, merging the live write layer over the on-disk SST.
+pub fn OriginKv.get(store: OriginKv, origin: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let comp = composite_key(origin, key)
+    if store.pending.lookup(comp) is .Some(entry) {
+        return entry
+    }
+    if !store.has_disk_sst { return .None }
+    disk_get(store.path, comp)
+}
+
+/// Record a tombstone deleting `key` strictly within `origin`.
+pub fn OriginKv.delete(mut store: OriginKv, origin: str, key: str) {
+    let comp = composite_key(origin, key)
+    store.pending.insert(move comp, .None)
+}
+
+/// Return all live keys scoped strictly to `origin` in ascending lexicographical order.
+pub fn OriginKv.list_keys(store: OriginKv, origin: str) -> Vec<str> needs { std.sys.Fs } {
+    let prefix = origin_prefix(origin)
+    let live: Set<str> = Set.new()
+    if store.has_disk_sst {
+        disk_collect_origin_keys(store.path, prefix, mut live)
+    }
+    for comp in store.pending.keys_view() {
+        if comp.starts_with(prefix) {
+            let uv: view str = comp[prefix.len()..]
+            let user_key = uv.to_owned()
+            if store.pending.lookup(comp) is .Some(opt_val) {
+                match opt_val {
+                    .Some(_) => {
+                        let _ = live.insert(move user_key)
+                    }
+                    .None => {
+                        let _ = live.remove(user_key)
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(live.len())
+    for k in live.items_view() {
+        out.push(k.clone())
+    }
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+/// Compact live writes and tombstones with existing on-disk entries into a fresh `B2SST01`
+/// table at `store.path`, verify the reopened SST reader, and clear pending writes/tombstones.
+pub fn OriginKv.flush(mut store: OriginKv) -> () needs { std.sys.Fs } fails { Error } {
+    let merged: Map<str, str> = if store.has_disk_sst {
+        read_disk_entries(store.path)?
+    } else {
+        Map.new()
+    }
+    for comp in store.pending.keys_view() {
+        if store.pending.lookup(comp) is .Some(opt_val) {
+            match opt_val {
+                .Some(v) => merged.insert(comp.clone(), move v)
+                .None => {
+                    let _ = merged.remove(comp)
+                }
+            }
+        }
+    }
+
+    let sorted_keys: Vec<str> = Vec.with_capacity(merged.len())
+    for k in merged.keys_view() {
+        sorted_keys.push(k.clone())
+    }
+    sorted_keys.sort_by { a, b => std.bytes.cmp(a, b) }
+
+    let builder = try { kv.SstBuilder.new(kv.SstOptions {})? } catch {
+        e => fail .InvalidData("failed to create kv sst builder: ${std.text.show(e)}")
+    }
+    for k in sorted_keys {
+        if merged.lookup(k) is .Some(v) {
+            try { builder.add(k, 1, kv.ValueKind.Put, v)? } catch {
+                e => fail .InvalidData("failed to append kv sst entry: ${std.text.show(e)}")
+            }
+        }
+    }
+    let sst_bytes = kv.SstBuilder.finish_vec(move builder)
+
+    if std.path.parent_view_in(std.path.host_flavor(), store.path) is .Some(pv) {
+        let parent = pv.to_owned()
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                e => fail .InvalidData("failed to create kv directory '$parent': ${std.text.show(e)}")
+            }
+        }
+    }
+    try { std.sys.Fs.write(store.path, sst_bytes)? } catch {
+        e => fail .InvalidData("failed to write kv sst '${store.path}': ${std.text.show(e)}")
+    }
+
+    let verified = open_sst(store.path, .Full)?
+    try { kv.SstReader.close(move verified)? } catch {
+        e => fail .InvalidData("failed to close verified kv sst '${store.path}': ${std.text.show(e)}")
+    }
+    store.pending.clear()
+    store.has_disk_sst = true
+}

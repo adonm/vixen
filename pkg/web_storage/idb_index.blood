@@ -1,0 +1,1217 @@
+namespace web_storage
+
+// =========================================================================
+// WHATWG IndexedDB Key Ordering, KeyRange, Secondary ObjectStoreIndex,
+// Origin-Scoped StorageQuotaManager, and BroadcastChannelHub
+// =========================================================================
+
+/// Maximum nesting depth permitted for IndexedDB array keys.
+pub const MAX_IDB_KEY_DEPTH: u64 = 64
+
+/// Typed error for IndexedDB key/index, storage quota, and BroadcastChannel operations.
+@derive(Eq, Show)
+pub enum IdbError {
+    InvalidKey(str)
+    InvalidRange(str)
+    ConstraintError(str)
+    QuotaExceeded { origin: str, requested: u64, quota: u64 }
+    ChannelClosed(u64)
+    ChannelNotFound(u64)
+    CloneFailed(CloneError)
+}
+
+pub fn IdbError.message(e: IdbError) -> str {
+    match e {
+        .InvalidKey(msg) => "IndexedDB DataError (invalid key): $msg"
+        .InvalidRange(msg) => "IndexedDB DataError (invalid key range): $msg"
+        .ConstraintError(msg) => "IndexedDB ConstraintError: $msg"
+        .QuotaExceeded { origin, requested, quota } =>
+            "QuotaExceededError for '$origin': requested $requested bytes exceeds quota $quota"
+        .ChannelClosed(id) => "BroadcastChannel #$id is closed"
+        .ChannelNotFound(id) => "BroadcastChannel #$id not found"
+        .CloneFailed(ce) => ce.message()
+    }
+}
+
+// =========================================================================
+// 1. WHATWG IndexedDB Keys & Total Ordering
+//    Precedence: Number < Date < String < Binary < Array
+// =========================================================================
+
+/// IndexedDB key value following W3C IndexedDB 3.0 §2.1.
+@derive(Eq, Show)
+pub enum IdbKey {
+    Number(f64)
+    Date(f64)
+    String(str)
+    Binary(Vec<u8>)
+    Array(Vec<IdbKey>)
+}
+
+priv fn idb_key_type_rank(k: IdbKey) -> u8 {
+    match k {
+        .Number(_) => 0u8
+        .Date(_) => 1u8
+        .String(_) => 2u8
+        .Binary(_) => 3u8
+        .Array(_) => 4u8
+    }
+}
+
+priv fn validate_key_rec(k: IdbKey, depth: u64) fails { IdbError } {
+    if depth > MAX_IDB_KEY_DEPTH {
+        fail .InvalidKey("array key nesting exceeds $MAX_IDB_KEY_DEPTH")
+    }
+    match k {
+        .Number(v) => {
+            if std.f64.is_nan(v) { fail .InvalidKey("NaN is not a valid numeric key") }
+        }
+        .Date(ms) => {
+            if std.f64.is_nan(ms) { fail .InvalidKey("Invalid Date (NaN) is not a valid key") }
+        }
+        .String(_) => ()
+        .Binary(_) => ()
+        .Array(items) => {
+            for i in 0..items.len() {
+                validate_key_rec(items[i], depth + 1)?
+            }
+        }
+    }
+}
+
+/// Validate that `k` is a legal IndexedDB key (no NaN numbers/dates, bounded nesting).
+pub fn IdbKey.validate(k: IdbKey) fails { IdbError } {
+    validate_key_rec(k, 0)?
+}
+
+/// Return true if `k` is a valid IndexedDB key.
+pub fn IdbKey.is_valid(k: IdbKey) -> bool {
+    (try k.validate()).is_ok()
+}
+
+/// Deep-clone an `IdbKey` into an owned value.
+pub fn IdbKey.clone_key(k: IdbKey) -> IdbKey {
+    match k {
+        .Number(v) => .Number(v)
+        .Date(ms) => .Date(ms)
+        .String(s) => .String(s.clone())
+        .Binary(raw) => {
+            let out = Vec.with_capacity<u8>(raw.len())
+            for b in raw { out.push(b) }
+            .Binary(move out)
+        }
+        .Array(items) => {
+            let out: Vec<IdbKey> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(items[i].clone_key())
+            }
+            .Array(move out)
+        }
+    }
+}
+
+priv fn cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Compare two UTF-8 strings by their UTF-16 code unit sequence per W3C IndexedDB 3.0.
+///
+/// Fast path compares ASCII prefix byte-by-byte without allocation; non-ASCII scalars
+/// above `U+FFFF` are expanded into UTF-16 surrogate pairs (`0xD800..0xDFFF`) so that
+/// supplementary code points sort before `U+E000..U+FFFF` identically to ECMAScript strings.
+pub fn cmp_utf16_code_units(a: str, b: str) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let ia: u64 = 0
+    let ib: u64 = 0
+
+    // Fast ASCII prefix scan.
+    while ia < alen && ib < blen {
+        let ba = a.byte(ia)
+        let bb = b.byte(ib)
+        if ba >= 0x80u8 || bb >= 0x80u8 { break }
+        if ba != bb {
+            return if ba < bb { .Less } else { .Greater }
+        }
+        ia += 1
+        ib += 1
+    }
+
+    let pend_a: u16 = 0u16
+    let has_a = false
+    let pend_b: u16 = 0u16
+    let has_b = false
+
+    loop {
+        let ua: u16 = 0u16
+        let got_a = false
+        if has_a {
+            ua = pend_a
+            has_a = false
+            got_a = true
+        } else if ia < alen {
+            let dec = std.text.decode_char(a, ia)
+            ia += dec.len
+            let cp = dec.c
+            if cp <= 0xFFFFu32 {
+                ua = cp.to_u16()
+            } else {
+                let adj = cp - 0x10000u32
+                ua = (0xD800u32 + (adj >> 10u32)).to_u16()
+                pend_a = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                has_a = true
+            }
+            got_a = true
+        }
+
+        let ub: u16 = 0u16
+        let got_b = false
+        if has_b {
+            ub = pend_b
+            has_b = false
+            got_b = true
+        } else if ib < blen {
+            let dec = std.text.decode_char(b, ib)
+            ib += dec.len
+            let cp = dec.c
+            if cp <= 0xFFFFu32 {
+                ub = cp.to_u16()
+            } else {
+                let adj = cp - 0x10000u32
+                ub = (0xD800u32 + (adj >> 10u32)).to_u16()
+                pend_b = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                has_b = true
+            }
+            got_b = true
+        }
+
+        if !got_a && !got_b { return .Equal }
+        if !got_a { return .Less }
+        if !got_b { return .Greater }
+        let ord = cmp_u16(ua, ub)
+        if !(ord is .Equal) { return ord }
+    }
+}
+
+/// Compare two valid IndexedDB keys according to W3C IndexedDB 3.0 total order:
+/// `Number < Date < String < Binary < Array`.
+pub fn idb_key_cmp(a: IdbKey, b: IdbKey) -> Ordering {
+    let ra = idb_key_type_rank(a)
+    let rb = idb_key_type_rank(b)
+    if ra != rb {
+        return if ra < rb { .Less } else { .Greater }
+    }
+    match (a, b) {
+        (.Number(x), .Number(y)) => {
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        (.Date(x), .Date(y)) => {
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        (.String(x), .String(y)) => cmp_utf16_code_units(x, y)
+        (.Binary(x), .Binary(y)) => std.bytes.cmp(x.view_of(), y.view_of())
+        (.Array(xs), .Array(ys)) => {
+            let n = std.num.min(xs.len(), ys.len())
+            for i in 0..n {
+                let ord = idb_key_cmp(xs[i], ys[i])
+                if !(ord is .Equal) { return ord }
+            }
+            cmp_u64(xs.len(), ys.len())
+        }
+        _ => .Equal
+    }
+}
+
+pub fn idb_key_eq(a: IdbKey, b: IdbKey) -> bool {
+    idb_key_cmp(a, b) is .Equal
+}
+
+// =========================================================================
+// 2. W3C IDBKeyRange
+// =========================================================================
+
+/// Endpoint inclusivity for `IdbKeyRange` bounds (`Closed` includes endpoint, `Open` excludes it).
+@derive(Copy, Eq, Show)
+pub enum BoundKind {
+    Closed
+    Open
+}
+
+/// Continuous interval over the IndexedDB key space (`IDBKeyRange`).
+@derive(Eq, Show)
+pub struct IdbKeyRange {
+    pub lower: Option<IdbKey>
+    pub upper: Option<IdbKey>
+    pub lower_open: bool
+    pub upper_open: bool
+}
+
+/// Unbounded key range matching every valid key.
+pub fn IdbKeyRange.all() -> IdbKeyRange {
+    IdbKeyRange { lower: .None, upper: .None, lower_open: false, upper_open: false }
+}
+
+/// Key range containing only `value`.
+pub fn IdbKeyRange.only(value: IdbKey) -> IdbKeyRange fails { IdbError } {
+    value.validate()?
+    IdbKeyRange {
+        lower: .Some(value.clone_key())
+        upper: .Some(value.clone_key())
+        lower_open: false
+        upper_open: false
+    }
+}
+
+/// Key range with a lower bound (`>= lower` if `.Closed`, `> lower` if `.Open`).
+pub fn IdbKeyRange.lower_bound(lower: IdbKey, kind: BoundKind) -> IdbKeyRange fails { IdbError } {
+    lower.validate()?
+    IdbKeyRange {
+        lower: .Some(lower.clone_key())
+        upper: .None
+        lower_open: kind is .Open
+        upper_open: false
+    }
+}
+
+/// Key range with an upper bound (`<= upper` if `.Closed`, `< upper` if `.Open`).
+pub fn IdbKeyRange.upper_bound(upper: IdbKey, kind: BoundKind) -> IdbKeyRange fails { IdbError } {
+    upper.validate()?
+    IdbKeyRange {
+        lower: .None
+        upper: .Some(upper.clone_key())
+        lower_open: false
+        upper_open: kind is .Open
+    }
+}
+
+/// Key range with both lower and upper bounds, enforcing W3C `DataError` invariants.
+pub fn IdbKeyRange.bound(
+    lower: IdbKey,
+    upper: IdbKey,
+    lower_kind: BoundKind,
+    upper_kind: BoundKind,
+) -> IdbKeyRange fails { IdbError } {
+    lower.validate()?
+    upper.validate()?
+    let lower_open = lower_kind is .Open
+    let upper_open = upper_kind is .Open
+    match idb_key_cmp(lower, upper) {
+        .Greater => fail .InvalidRange("lower bound is greater than upper bound")
+        .Equal => {
+            if lower_open || upper_open {
+                fail .InvalidRange("equal bounds cannot be open")
+            }
+        }
+        .Less => ()
+    }
+    IdbKeyRange {
+        lower: .Some(lower.clone_key())
+        upper: .Some(upper.clone_key())
+        lower_open
+        upper_open
+    }
+}
+
+/// Test whether `key` falls inside `range` (per `IDBKeyRange.prototype.includes`).
+pub fn IdbKeyRange.includes(range: IdbKeyRange, key: IdbKey) -> bool fails { IdbError } {
+    key.validate()?
+    if range.lower is .Some(lo) {
+        match idb_key_cmp(key, lo) {
+            .Less => return false
+            .Equal => if range.lower_open { return false }
+            .Greater => ()
+        }
+    }
+    if range.upper is .Some(hi) {
+        match idb_key_cmp(key, hi) {
+            .Greater => return false
+            .Equal => if range.upper_open { return false }
+            .Less => ()
+        }
+    }
+    true
+}
+
+// =========================================================================
+// 3. Secondary ObjectStoreIndex & Cursor Iteration
+// =========================================================================
+
+/// W3C IndexedDB cursor iteration direction.
+@derive(Copy, Eq, Show)
+pub enum CursorDirection {
+    Next
+    NextUnique
+    Prev
+    PrevUnique
+}
+
+/// One entry stored inside a secondary `ObjectStoreIndex`.
+@derive(Eq, Show)
+pub struct IndexEntry {
+    pub index_key: IdbKey
+    pub primary_key: IdbKey
+    pub value: Vec<u8>
+}
+
+pub fn IndexEntry.clone_entry(e: IndexEntry) -> IndexEntry {
+    let v = Vec.with_capacity<u8>(e.value.len())
+    for b in e.value { v.push(b) }
+    IndexEntry {
+        index_key: e.index_key.clone_key()
+        primary_key: e.primary_key.clone_key()
+        value: move v
+    }
+}
+
+priv fn entry_cmp(a: IndexEntry, b: IndexEntry) -> Ordering {
+    let k = idb_key_cmp(a.index_key, b.index_key)
+    if !(k is .Equal) { return k }
+    idb_key_cmp(a.primary_key, b.primary_key)
+}
+
+/// Configuration options for creating a secondary `ObjectStoreIndex` (mirrors W3C `IDBIndexParameters`).
+@derive(Copy, Eq, Show)
+pub struct IndexOptions {
+    pub unique: bool = false
+    pub multi_entry: bool = false
+}
+
+/// Sorted secondary index over an IndexedDB object store supporting `unique`
+/// constraints, `multi_entry` array key expansion, O(log N) range queries, and
+/// `next` / `nextunique` / `prev` / `prevunique` cursors.
+@derive(Eq, Show)
+pub struct ObjectStoreIndex {
+    pub name: str
+    pub key_path: str
+    pub unique: bool
+    pub multi_entry: bool
+    priv entries: Vec<IndexEntry>
+}
+
+pub fn ObjectStoreIndex.new(
+    name: str,
+    key_path: str,
+    options: IndexOptions,
+) -> ObjectStoreIndex {
+    ObjectStoreIndex {
+        name: name.clone()
+        key_path: key_path.clone()
+        unique: options.unique
+        multi_entry: options.multi_entry
+        entries: []
+    }
+}
+
+pub fn ObjectStoreIndex.len(idx: ObjectStoreIndex) -> u64 {
+    idx.entries.len()
+}
+
+pub fn ObjectStoreIndex.is_empty(idx: ObjectStoreIndex) -> bool {
+    idx.entries.is_empty()
+}
+
+pub fn ObjectStoreIndex.clear(mut idx: ObjectStoreIndex) {
+    idx.entries.clear()
+}
+
+/// Binary search: first entry index with `entry.index_key >= key` (or `> key` if `strict`).
+priv fn bisect_index_key(entries: Vec<IndexEntry>, key: IdbKey, strict: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cmp = idb_key_cmp(entries[mid].index_key, key)
+        let go_right = match cmp {
+            .Less => true
+            .Equal => strict
+            .Greater => false
+        }
+        if go_right {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Binary search: insertion index for `(index_key, primary_key)` in sorted `entries`.
+priv fn bisect_entry_pos(
+    entries: Vec<IndexEntry>,
+    index_key: IdbKey,
+    primary_key: IdbKey,
+) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let kc = idb_key_cmp(entries[mid].index_key, index_key)
+        let go_right = match kc {
+            .Less => true
+            .Greater => false
+            .Equal => idb_key_cmp(entries[mid].primary_key, primary_key) is .Less
+        }
+        if go_right {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn insert_sorted_entry(mut entries: Vec<IndexEntry>, move entry: IndexEntry) {
+    let pos = bisect_entry_pos(entries, entry.index_key, entry.primary_key)
+    let n = entries.len()
+    entries.push(move entry)
+    let i = n
+    while i > pos {
+        entries.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Compute half-open slice `[lo, hi)` of `idx.entries` matching `range` in O(log N).
+priv fn range_bounds(idx: ObjectStoreIndex, range: IdbKeyRange) -> (u64, u64) {
+    let lo = match range.lower {
+        .Some(k) => bisect_index_key(idx.entries, k, range.lower_open)
+        .None => 0
+    }
+    let hi = match range.upper {
+        .Some(k) => bisect_index_key(idx.entries, k, !range.upper_open)
+        .None => idx.entries.len()
+    }
+    if lo > hi { (hi, hi) } else { (lo, hi) }
+}
+
+/// Extract index keys to insert for a record (expanding & deduplicating valid subkeys
+/// when `multi_entry` is enabled and `raw_index_key` is an `IdbKey.Array`).
+priv fn extract_index_keys(
+    multi_entry: bool,
+    raw_index_key: IdbKey,
+) -> Vec<IdbKey> fails { IdbError } {
+    if multi_entry {
+        if raw_index_key is .Array(items) {
+            let deduped: Vec<IdbKey> = []
+            for i in 0..items.len() {
+                if !items[i].is_valid() { continue }
+                let dup = for j in 0..deduped.len() {
+                    if idb_key_eq(deduped[j], items[i]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    deduped.push(items[i].clone_key())
+                }
+            }
+            return deduped
+        }
+    }
+    raw_index_key.validate()?
+    [raw_index_key.clone_key()]
+}
+
+/// Insert or replace all index entries associated with `primary_key`.
+///
+/// Atomically enforces `unique` constraints across other primary keys before mutating.
+pub fn ObjectStoreIndex.insert_record(
+    mut idx: ObjectStoreIndex,
+    primary_key: IdbKey,
+    raw_index_key: IdbKey,
+    value: [u8],
+) fails { IdbError } {
+    primary_key.validate()?
+    let keys = extract_index_keys(idx.multi_entry, raw_index_key)?
+
+    // Check unique constraint BEFORE mutating so failures leave the index intact.
+    if idx.unique {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let start = bisect_index_key(idx.entries, k, false)
+            let p = start
+            while p < idx.entries.len() && idb_key_eq(idx.entries[p].index_key, k) {
+                if !idb_key_eq(idx.entries[p].primary_key, primary_key) {
+                    fail .ConstraintError("unique index '${idx.name}' already contains key")
+                }
+                p += 1
+            }
+        }
+    }
+
+    // Remove previous entries belonging to `primary_key` (upsert semantics).
+    let _ = idx.delete_primary_key(primary_key)
+
+    for i in 0..keys.len() {
+        let val_copy = Vec.with_capacity<u8>(value.len())
+        for b in value { val_copy.push(b) }
+        let entry = IndexEntry {
+            index_key: keys[i].clone_key()
+            primary_key: primary_key.clone_key()
+            value: move val_copy
+        }
+        insert_sorted_entry(mut idx.entries, move entry)
+    }
+}
+
+/// Remove all index entries belonging to `primary_key`, returning how many were deleted.
+pub fn ObjectStoreIndex.delete_primary_key(
+    mut idx: ObjectStoreIndex,
+    primary_key: IdbKey,
+) -> u64 {
+    let removed: u64 = 0
+    let kept: Vec<IndexEntry> = Vec.with_capacity(idx.entries.len())
+    let prev = std.mem.replace(mut idx.entries, [])
+    for e in move prev {
+        if idb_key_eq(e.primary_key, primary_key) {
+            removed += 1
+        } else {
+            kept.push(move e)
+        }
+    }
+    idx.entries = move kept
+    removed
+}
+
+/// Return the first matching value payload in `range` (lowest index key, then lowest primary key).
+pub fn ObjectStoreIndex.get(
+    idx: ObjectStoreIndex,
+    range: IdbKeyRange,
+) -> Option<Vec<u8>> {
+    let (lo, hi) = range_bounds(idx, range)
+    if lo >= hi { return .None }
+    let src = idx.entries[lo].value
+    let out = Vec.with_capacity<u8>(src.len())
+    for b in src { out.push(b) }
+    .Some(move out)
+}
+
+/// Return the first matching primary key in `range`.
+pub fn ObjectStoreIndex.get_key(
+    idx: ObjectStoreIndex,
+    range: IdbKeyRange,
+) -> Option<IdbKey> {
+    let (lo, hi) = range_bounds(idx, range)
+    if lo >= hi { return .None }
+    .Some(idx.entries[lo].primary_key.clone_key())
+}
+
+/// Return up to `limit` matching entries in ascending `(index_key, primary_key)` order.
+/// Pass `.None` for `limit` to retrieve all matches in `range`.
+pub fn ObjectStoreIndex.get_all(
+    idx: ObjectStoreIndex,
+    range: IdbKeyRange,
+    limit: Option<u64>,
+) -> Vec<IndexEntry> {
+    let (lo, hi) = range_bounds(idx, range)
+    let avail = hi - lo
+    let take = match limit {
+        .Some(cap) => std.num.min(avail, cap)
+        .None => avail
+    }
+    let out: Vec<IndexEntry> = Vec.with_capacity(take)
+    for i in lo..(lo + take) {
+        out.push(idx.entries[i].clone_entry())
+    }
+    out
+}
+
+/// Count entries matching `range` in O(log N) time.
+pub fn ObjectStoreIndex.count(idx: ObjectStoreIndex, range: IdbKeyRange) -> u64 {
+    let (lo, hi) = range_bounds(idx, range)
+    hi - lo
+}
+
+/// Materialized IndexedDB cursor supporting `Next`, `NextUnique`, `Prev`, and `PrevUnique`.
+@derive(Eq, Show)
+pub struct IndexCursor {
+    pub direction: CursorDirection
+    priv items: Vec<IndexEntry>
+    priv pos: u64
+}
+
+/// Open a cursor over `idx` restricted to `range` in `direction`.
+///
+/// Follows W3C IndexedDB 3.0 §5.7:
+/// - `Next`: ascending `(index_key, primary_key)`
+/// - `NextUnique`: ascending distinct `index_key` (lowest `primary_key` per key)
+/// - `Prev`: descending `(index_key, primary_key)`
+/// - `PrevUnique`: descending distinct `index_key` (lowest `primary_key` per key!)
+pub fn ObjectStoreIndex.open_cursor(
+    idx: ObjectStoreIndex,
+    range: IdbKeyRange,
+    direction: CursorDirection,
+) -> IndexCursor {
+    let (lo, hi) = range_bounds(idx, range)
+    let items: Vec<IndexEntry> = []
+    match direction {
+        .Next => {
+            for i in lo..hi {
+                items.push(idx.entries[i].clone_entry())
+            }
+        }
+        .NextUnique => {
+            let i = lo
+            while i < hi {
+                items.push(idx.entries[i].clone_entry())
+                let cur_key = idx.entries[i].index_key
+                i += 1
+                while i < hi && idb_key_eq(idx.entries[i].index_key, cur_key) {
+                    i += 1
+                }
+            }
+        }
+        .Prev => {
+            let i = hi
+            while i > lo {
+                i -= 1
+                items.push(idx.entries[i].clone_entry())
+            }
+        }
+        .PrevUnique => {
+            // Walk backwards by distinct key groups, picking the FIRST (lowest primary_key)
+            // record of each group per W3C IndexedDB 3.0 §5.7.
+            let i = hi
+            while i > lo {
+                let group_end = i - 1
+                let group_start = group_end
+                while group_start > lo
+                    && idb_key_eq(idx.entries[group_start - 1].index_key, idx.entries[group_end].index_key)
+                {
+                    group_start -= 1
+                }
+                items.push(idx.entries[group_start].clone_entry())
+                i = group_start
+            }
+        }
+    }
+    IndexCursor { direction, items: move items, pos: 0 }
+}
+
+pub fn IndexCursor.is_done(c: IndexCursor) -> bool {
+    c.pos >= c.items.len()
+}
+
+pub fn IndexCursor.remaining(c: IndexCursor) -> u64 {
+    if c.pos >= c.items.len() { 0 } else { c.items.len() - c.pos }
+}
+
+pub fn IndexCursor.current(c: IndexCursor) -> Option<IndexEntry> {
+    if c.pos >= c.items.len() { return .None }
+    .Some(c.items[c.pos].clone_entry())
+}
+
+pub fn IndexCursor.key(c: IndexCursor) -> Option<IdbKey> {
+    if c.pos >= c.items.len() { return .None }
+    .Some(c.items[c.pos].index_key.clone_key())
+}
+
+pub fn IndexCursor.primary_key(c: IndexCursor) -> Option<IdbKey> {
+    if c.pos >= c.items.len() { return .None }
+    .Some(c.items[c.pos].primary_key.clone_key())
+}
+
+/// Step cursor forward by 1 record; returns true if still pointing at a valid entry.
+pub fn IndexCursor.continue_cursor(mut c: IndexCursor) -> bool {
+    if c.pos < c.items.len() {
+        c.pos += 1
+    }
+    c.pos < c.items.len()
+}
+
+/// Advance cursor by `count` records; returns true if still pointing at a valid entry.
+pub fn IndexCursor.advance(mut c: IndexCursor, count: u64) -> bool {
+    if count == 0 { return c.pos < c.items.len() }
+    let rem = c.remaining()
+    if count >= rem {
+        c.pos = c.items.len()
+        return false
+    }
+    c.pos += count
+    true
+}
+
+/// Advance cursor to the next entry matching `target` according to cursor direction
+/// (`>= target` for `Next`/`NextUnique`, `<= target` for `Prev`/`PrevUnique`).
+pub fn IndexCursor.continue_to(mut c: IndexCursor, target: IdbKey) -> bool fails { IdbError } {
+    target.validate()?
+    let is_rev = match c.direction {
+        .Prev | .PrevUnique => true
+        .Next | .NextUnique => false
+    }
+    if c.pos < c.items.len() {
+        c.pos += 1
+    }
+    while c.pos < c.items.len() {
+        let ord = idb_key_cmp(c.items[c.pos].index_key, target)
+        let reached = if is_rev {
+            !(ord is .Greater)
+        } else {
+            !(ord is .Less)
+        }
+        if reached { return true }
+        c.pos += 1
+    }
+    false
+}
+
+/// Drain all remaining entries from `c` in cursor order.
+pub fn IndexCursor.collect_remaining(mut c: IndexCursor) -> Vec<IndexEntry> {
+    let out: Vec<IndexEntry> = Vec.with_capacity(c.remaining())
+    while c.pos < c.items.len() {
+        out.push(c.items[c.pos].clone_entry())
+        c.pos += 1
+    }
+    out
+}
+
+// =========================================================================
+// 4. Origin-Scoped StorageQuotaManager (estimate() + LRU Eviction)
+// =========================================================================
+
+/// Result of `navigator.storage.estimate()`.
+@derive(Copy, Eq, Show)
+pub struct StorageEstimate {
+    pub usage: u64
+    pub quota: u64
+}
+
+/// Storage bucket categories tracked per origin.
+@derive(Copy, Eq, Show)
+pub enum StorageBucketKind {
+    LocalStorage
+    IndexedDb
+    CacheApi
+}
+
+/// Per-origin storage accounting record.
+@derive(Eq, Show)
+pub struct OriginStorageUsage {
+    pub origin: str
+    pub local_storage_bytes: u64
+    pub indexed_db_bytes: u64
+    pub cache_api_bytes: u64
+    pub last_access_ms: u64
+    pub persisted: bool
+}
+
+pub fn OriginStorageUsage.total_bytes(u: OriginStorageUsage) -> u64 {
+    u.local_storage_bytes + u.indexed_db_bytes + u.cache_api_bytes
+}
+
+/// Origin-scoped storage quota manager implementing WHATWG Storage Standard
+/// `estimate()`, persisted origin protection, and deterministic LRU eviction.
+@derive(Eq, Show)
+pub struct StorageQuotaManager {
+    pub global_quota: u64
+    pub per_origin_quota: u64
+    priv origins: Vec<OriginStorageUsage>
+}
+
+pub fn StorageQuotaManager.new(global_quota: u64, per_origin_quota: u64) -> StorageQuotaManager {
+    let capped = std.num.min(global_quota, per_origin_quota)
+    StorageQuotaManager {
+        global_quota
+        per_origin_quota: capped
+        origins: []
+    }
+}
+
+priv fn find_origin_idx(mgr: StorageQuotaManager, origin: str) -> Option<u64> {
+    for i in 0..mgr.origins.len() {
+        if mgr.origins[i].origin == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_origin_idx(mut mgr: StorageQuotaManager, origin: str, now_ms: u64) -> u64 {
+    if find_origin_idx(mgr, origin) is .Some(i) {
+        return i
+    }
+    let idx = mgr.origins.len()
+    mgr.origins.push(OriginStorageUsage {
+        origin: origin.clone()
+        local_storage_bytes: 0
+        indexed_db_bytes: 0
+        cache_api_bytes: 0
+        last_access_ms: now_ms
+        persisted: false
+    })
+    idx
+}
+
+/// Total storage bytes currently allocated across all origins.
+pub fn StorageQuotaManager.total_usage(mgr: StorageQuotaManager) -> u64 {
+    let sum: u64 = 0
+    for i in 0..mgr.origins.len() {
+        sum += mgr.origins[i].total_bytes()
+    }
+    sum
+}
+
+/// Current storage usage for a specific `origin`.
+pub fn StorageQuotaManager.origin_usage(mgr: StorageQuotaManager, origin: str) -> u64 {
+    match find_origin_idx(mgr, origin) {
+        .Some(i) => mgr.origins[i].total_bytes()
+        .None => 0
+    }
+}
+
+/// Current storage usage for one bucket within `origin`.
+pub fn StorageQuotaManager.bucket_usage(
+    mgr: StorageQuotaManager,
+    origin: str,
+    bucket: StorageBucketKind,
+) -> u64 {
+    let .Some(i) = find_origin_idx(mgr, origin) else { return 0 }
+    match bucket {
+        .LocalStorage => mgr.origins[i].local_storage_bytes
+        .IndexedDb => mgr.origins[i].indexed_db_bytes
+        .CacheApi => mgr.origins[i].cache_api_bytes
+    }
+}
+
+/// Compute WHATWG `StorageEstimate` (`{ usage, quota }`) for `origin`.
+pub fn StorageQuotaManager.estimate(mgr: StorageQuotaManager, origin: str) -> StorageEstimate {
+    let usage = mgr.origin_usage(origin)
+    StorageEstimate {
+        usage
+        quota: mgr.per_origin_quota
+    }
+}
+
+/// Mark an origin as persisted (protected from automatic LRU eviction) or best-effort.
+pub fn StorageQuotaManager.set_persisted(
+    mut mgr: StorageQuotaManager,
+    origin: str,
+    persisted: bool,
+    now_ms: u64,
+) {
+    let i = ensure_origin_idx(mut mgr, origin, now_ms)
+    mgr.origins[i].persisted = persisted
+    mgr.origins[i].last_access_ms = now_ms
+}
+
+pub fn StorageQuotaManager.is_persisted(mgr: StorageQuotaManager, origin: str) -> bool {
+    match find_origin_idx(mgr, origin) {
+        .Some(i) => mgr.origins[i].persisted
+        .None => false
+    }
+}
+
+/// Record access to `origin` at `now_ms` for LRU tracking.
+pub fn StorageQuotaManager.touch(mut mgr: StorageQuotaManager, origin: str, now_ms: u64) {
+    if find_origin_idx(mgr, origin) is .Some(i) {
+        if now_ms >= mgr.origins[i].last_access_ms {
+            mgr.origins[i].last_access_ms = now_ms
+        }
+    }
+}
+
+/// Immediately evict all storage for `origin`, returning freed bytes.
+pub fn StorageQuotaManager.evict_origin(mut mgr: StorageQuotaManager, origin: str) -> u64 {
+    let .Some(idx) = find_origin_idx(mgr, origin) else { return 0 }
+    let freed = mgr.origins[idx].total_bytes()
+    let kept: Vec<OriginStorageUsage> = Vec.with_capacity(mgr.origins.len() - 1)
+    let prev = std.mem.replace(mut mgr.origins, [])
+    for rec in move prev {
+        if rec.origin != origin {
+            kept.push(move rec)
+        }
+    }
+    mgr.origins = move kept
+    freed
+}
+
+/// Allocate `delta_bytes` in `bucket` for `origin` at `now_ms`.
+///
+/// Enforces `per_origin_quota` strictly. If `global_quota` would be exceeded,
+/// deterministically evicts least-recently-used non-persisted origins (oldest
+/// `last_access_ms`, breaking ties lexicographically by origin) until sufficient
+/// global headroom exists, returning the list of evicted origins.
+///
+/// Atomic on error: if eviction cannot free enough bytes, fails `QuotaExceeded`
+/// without evicting any origin or modifying usage.
+pub fn StorageQuotaManager.allocate(
+    mut mgr: StorageQuotaManager,
+    origin: str,
+    bucket: StorageBucketKind,
+    delta_bytes: u64,
+    now_ms: u64,
+) -> Vec<str> fails { IdbError } {
+    let cur_origin_usage = mgr.origin_usage(origin)
+    if delta_bytes > mgr.per_origin_quota || cur_origin_usage > mgr.per_origin_quota - delta_bytes {
+        fail .QuotaExceeded {
+            origin: origin.clone()
+            requested: delta_bytes
+            quota: mgr.per_origin_quota
+        }
+    }
+
+    let total = mgr.total_usage()
+    let evicted: Vec<str> = []
+
+    if delta_bytes > mgr.global_quota || total > mgr.global_quota - delta_bytes {
+        let deficit = (total + delta_bytes) - mgr.global_quota
+        // Select candidate non-persisted, non-target origins sorted by (last_access_ms ASC, origin ASC).
+        let candidates: Vec<u64> = []
+        for i in 0..mgr.origins.len() {
+            let rec = mgr.origins[i]
+            if rec.origin != origin && !rec.persisted && rec.total_bytes() > 0 {
+                candidates.push(i)
+            }
+        }
+        // Deterministic insertion sort over candidate indices.
+        for i in 1..candidates.len() {
+            let j = i
+            while j > 0 {
+                let a = mgr.origins[candidates[j - 1]]
+                let b = mgr.origins[candidates[j]]
+                let swap_needed = if a.last_access_ms != b.last_access_ms {
+                    b.last_access_ms < a.last_access_ms
+                } else {
+                    std.bytes.cmp(b.origin, a.origin) is .Less
+                }
+                if !swap_needed { break }
+                candidates.swap(j - 1, j)
+                j -= 1
+            }
+        }
+
+        // Verify sufficient reclaimable bytes exist BEFORE performing any eviction.
+        let planned_freed: u64 = 0
+        let evict_count: u64 = 0
+        for ci in 0..candidates.len() {
+            if planned_freed >= deficit { break }
+            planned_freed += mgr.origins[candidates[ci]].total_bytes()
+            evict_count += 1
+        }
+        if planned_freed < deficit {
+            fail .QuotaExceeded {
+                origin: origin.clone()
+                requested: delta_bytes
+                quota: mgr.global_quota
+            }
+        }
+
+        let to_evict: Vec<str> = Vec.with_capacity(evict_count)
+        for ci in 0..evict_count {
+            to_evict.push(mgr.origins[candidates[ci]].origin.clone())
+        }
+        for name in move to_evict {
+            let _ = mgr.evict_origin(name)
+            evicted.push(move name)
+        }
+    }
+
+    let idx = ensure_origin_idx(mut mgr, origin, now_ms)
+    match bucket {
+        .LocalStorage => mgr.origins[idx].local_storage_bytes += delta_bytes
+        .IndexedDb => mgr.origins[idx].indexed_db_bytes += delta_bytes
+        .CacheApi => mgr.origins[idx].cache_api_bytes += delta_bytes
+    }
+    if now_ms >= mgr.origins[idx].last_access_ms {
+        mgr.origins[idx].last_access_ms = now_ms
+    }
+    evicted
+}
+
+/// Release up to `delta_bytes` from `bucket` for `origin` (saturating at 0).
+pub fn StorageQuotaManager.release(
+    mut mgr: StorageQuotaManager,
+    origin: str,
+    bucket: StorageBucketKind,
+    delta_bytes: u64,
+) {
+    let .Some(i) = find_origin_idx(mgr, origin) else { return }
+    match bucket {
+        .LocalStorage => {
+            mgr.origins[i].local_storage_bytes = if delta_bytes >= mgr.origins[i].local_storage_bytes {
+                0
+            } else {
+                mgr.origins[i].local_storage_bytes - delta_bytes
+            }
+        }
+        .IndexedDb => {
+            mgr.origins[i].indexed_db_bytes = if delta_bytes >= mgr.origins[i].indexed_db_bytes {
+                0
+            } else {
+                mgr.origins[i].indexed_db_bytes - delta_bytes
+            }
+        }
+        .CacheApi => {
+            mgr.origins[i].cache_api_bytes = if delta_bytes >= mgr.origins[i].cache_api_bytes {
+                0
+            } else {
+                mgr.origins[i].cache_api_bytes - delta_bytes
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 5. WHATWG BroadcastChannelHub (Origin-Scoped Structured-Clone Pub/Sub)
+// =========================================================================
+
+priv struct BroadcastChannelSlot {
+    id: u64
+    origin: str
+    name: str
+    open: bool
+    inbox: Vec<Vec<u8>>
+    read_head: u64
+}
+
+/// Origin-isolated `BroadcastChannel` message broker delivering independent
+/// structured-clone payloads to all peer open channels matching `(origin, name)`.
+pub struct BroadcastChannelHub {
+    priv next_id: u64
+    priv channels: Vec<BroadcastChannelSlot>
+}
+
+pub fn BroadcastChannelHub.new() -> BroadcastChannelHub {
+    BroadcastChannelHub { next_id: 1, channels: [] }
+}
+
+priv fn find_channel_idx(hub: BroadcastChannelHub, channel_id: u64) -> Option<u64> {
+    for i in 0..hub.channels.len() {
+        if hub.channels[i].id == channel_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Open a new channel bound to `(origin, name)` and return its unique handle ID.
+pub fn BroadcastChannelHub.open(
+    mut hub: BroadcastChannelHub,
+    origin: str,
+    name: str,
+) -> u64 {
+    let id = hub.next_id
+    hub.next_id += 1
+    hub.channels.push(BroadcastChannelSlot {
+        id
+        origin: origin.clone()
+        name: name.clone()
+        open: true
+        inbox: []
+        read_head: 0
+    })
+    id
+}
+
+/// Close a channel so it can neither send nor receive subsequent messages.
+pub fn BroadcastChannelHub.close(mut hub: BroadcastChannelHub, channel_id: u64) {
+    if find_channel_idx(hub, channel_id) is .Some(i) {
+        hub.channels[i].open = false
+    }
+}
+
+pub fn BroadcastChannelHub.is_open(hub: BroadcastChannelHub, channel_id: u64) -> bool {
+    match find_channel_idx(hub, channel_id) {
+        .Some(i) => hub.channels[i].open
+        .None => false
+    }
+}
+
+pub fn BroadcastChannelHub.active_channel_count(hub: BroadcastChannelHub) -> u64 {
+    let n: u64 = 0
+    for i in 0..hub.channels.len() {
+        if hub.channels[i].open { n += 1 }
+    }
+    n
+}
+
+pub fn BroadcastChannelHub.pending_count(hub: BroadcastChannelHub, channel_id: u64) -> u64 {
+    let .Some(i) = find_channel_idx(hub, channel_id) else { return 0 }
+    if hub.channels[i].read_head >= hub.channels[i].inbox.len() {
+        0
+    } else {
+        hub.channels[i].inbox.len() - hub.channels[i].read_head
+    }
+}
+
+/// Broadcast pre-serialized bytes from `sender_id` to every other open channel
+/// sharing the exact same `(origin, name)`. Returns the number of recipients.
+pub fn BroadcastChannelHub.post_raw(
+    mut hub: BroadcastChannelHub,
+    sender_id: u64,
+    payload: [u8],
+) -> u64 fails { IdbError } {
+    let .Some(sidx) = find_channel_idx(hub, sender_id) else {
+        fail .ChannelNotFound(sender_id)
+    }
+    if !hub.channels[sidx].open {
+        fail .ChannelClosed(sender_id)
+    }
+    let origin = hub.channels[sidx].origin.clone()
+    let name = hub.channels[sidx].name.clone()
+    let delivered: u64 = 0
+    for i in 0..hub.channels.len() {
+        if i == sidx { continue }
+        if !hub.channels[i].open { continue }
+        if hub.channels[i].origin == origin && hub.channels[i].name == name {
+            let copy = Vec.with_capacity<u8>(payload.len())
+            for b in payload { copy.push(b) }
+            hub.channels[i].inbox.push(move copy)
+            delivered += 1
+        }
+    }
+    delivered
+}
+
+/// Structured-clone `graph` and broadcast it to all peer channels matching
+/// `(origin, name)`. Returns the number of recipients.
+pub fn BroadcastChannelHub.post_message(
+    mut hub: BroadcastChannelHub,
+    sender_id: u64,
+    graph: CloneGraph,
+) -> u64 fails { IdbError } {
+    let encoded = try { structured_clone_encode(graph)? } catch {
+        e => fail .CloneFailed(e)
+    }
+    hub.post_raw(sender_id, encoded.view_of())?
+}
+
+/// Pop and decode the next structured-clone message queued for `channel_id`.
+pub fn BroadcastChannelHub.receive_clone(
+    mut hub: BroadcastChannelHub,
+    channel_id: u64,
+) -> Option<CloneGraph> fails { IdbError } {
+    let .Some(i) = find_channel_idx(hub, channel_id) else { return .None }
+    let head = hub.channels[i].read_head
+    if head >= hub.channels[i].inbox.len() { return .None }
+    let raw = std.mem.replace(mut hub.channels[i].inbox[head], [])
+    hub.channels[i].read_head = head + 1
+    if hub.channels[i].read_head >= hub.channels[i].inbox.len() {
+        hub.channels[i].inbox.clear()
+        hub.channels[i].read_head = 0
+    }
+    let graph = try { structured_clone_decode(raw.view_of())? } catch {
+        e => fail .CloneFailed(e)
+    }
+    .Some(move graph)
+}
+
+/// Drain all queued raw message payloads for `channel_id` in FIFO order.
+pub fn BroadcastChannelHub.drain_messages(
+    mut hub: BroadcastChannelHub,
+    channel_id: u64,
+) -> Vec<Vec<u8>> {
+    let .Some(i) = find_channel_idx(hub, channel_id) else { return [] }
+    let head = hub.channels[i].read_head
+    let total = hub.channels[i].inbox.len()
+    if head >= total { return [] }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(total - head)
+    for k in head..total {
+        let msg = std.mem.replace(mut hub.channels[i].inbox[k], [])
+        out.push(move msg)
+    }
+    hub.channels[i].inbox.clear()
+    hub.channels[i].read_head = 0
+    out
+}

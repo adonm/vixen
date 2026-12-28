@@ -1,0 +1,561 @@
+namespace web_html
+
+/// Kind of `<script>` element yielded by `ParseSession`.
+@derive(Copy, Eq, Show)
+pub enum ScriptKind {
+    Classic
+    Svg
+}
+
+/// Fragment parsing context for `ParseSession.new_fragment`.
+@derive(Eq, Show)
+pub struct FragmentContext {
+    pub tag: str
+    pub ns: ElementNamespace = .Html
+    pub element: Option<NodeId> = .None
+    pub allow_scripting: bool = true
+}
+
+/// Configuration for a resumable `ParseSession`.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    pub scripting: bool = true
+    pub allow_declarative_shadow: bool = true
+    pub yield_custom_elements: bool = true
+    pub yield_scripts: bool = true
+    pub track_effects: bool = true
+    pub form_pointer: Option<NodeId> = .None
+    pub max_steps: u64 = 0
+    pub source_line: u32 = 1
+}
+
+/// Request yielded by `ParseSession.step` when the HTML tree builder encounters
+/// a start tag that may match a custom element definition (autonomous custom element
+/// name or `is` attribute in the HTML namespace).
+@derive(Eq, Show)
+pub struct CreateElementRequest {
+    pub intended_parent: NodeId
+    pub ns: ElementNamespace
+    pub local_name: str
+    pub attrs: Vec<Attr>
+    pub is_value: Option<str>
+    pub keep_registry_null: bool
+    pub parsing_template_contents: bool
+    pub fragment_context_present: bool
+    pub form_pointer: Option<NodeId>
+    pub scripting_disabled: bool
+    pub is_script: bool
+    pub script_kind: Option<ScriptKind>
+    pub source_line: u32
+    pub will_execute_script_eligible: bool
+}
+
+/// Host response passed to `ParseSession.resolve_element` after handling `NeedElement`.
+@derive(Copy, Eq, Show)
+pub enum ElementCreation {
+    /// No matching custom element definition; parser creates an ordinary element with token attrs.
+    Uncustomized
+    /// Host already performed DOM "create an element for a token" (including constructor/upgrade,
+    /// token attribute delivery or fallback `HTMLUnknownElement`). Parser does NOT re-append attrs
+    /// and inserts `node` at the freshly recomputed adjusted insertion location if still unparented.
+    Handled { node: NodeId, will_execute_script: bool, ce_state: u8 }
+    /// Host dropped the element; parser skips insertion and stack push.
+    Dropped
+}
+
+/// Request yielded by `ParseSession.step` at a `</script>` (or self-closing SVG `<script/>`) boundary.
+@derive(Copy, Eq, Show)
+pub struct ScriptRequest {
+    pub script_node: NodeId
+    pub kind: ScriptKind
+    pub in_template_contents: bool
+    pub from_document_write: bool
+    pub source_line: u32
+}
+
+/// Pull-based step result returned by `ParseSession.step` / `ParseSession.step_inserted`.
+@derive(Eq, Show)
+pub enum ParseStep {
+    NeedElement(CreateElementRequest)
+    RunScript(ScriptRequest)
+    NeedMoreInput
+    StepBudgetReached
+    Done
+    Aborted
+}
+
+/// Pure-data DOM mutation tape recorded during `ParseSession` execution so the host runtime
+/// can replay MutationObserver records, owner-document metadata, live collections, shadow root
+/// registrations, and script parser-state without diffing the `Arena`.
+@derive(Eq, Show)
+pub enum ParseEffect {
+    NodeCreated {
+        node: NodeId
+        parent: Option<NodeId>
+        prev: Option<NodeId>
+        next: Option<NodeId>
+    }
+    TextInserted {
+        node: NodeId
+        parent: NodeId
+        prev: Option<NodeId>
+        next: Option<NodeId>
+        data: str
+        merged: bool
+    }
+    NodeRemoved {
+        parent: NodeId
+        node: NodeId
+        prev: Option<NodeId>
+        next: Option<NodeId>
+    }
+    AttrAppended {
+        element: NodeId
+        name: str
+        value: str
+        r#namespace: str
+    }
+    DeclarativeShadowAttached {
+        host: NodeId
+        shadow: NodeId
+        template: NodeId
+        open: bool
+        delegates_focus: bool
+        clonable: bool
+        serializable: bool
+        slot_manual: bool
+        registry_null: bool
+        reference_target: Option<str>
+    }
+    ScriptState {
+        node: NodeId
+        parser_document: NodeId
+        intended_document: Option<NodeId>
+        already_started: bool
+        force_async: bool
+    }
+    QuirksMode {
+        quirks: bool
+    }
+}
+
+priv struct InputFrame {
+    buf: std.bytes.Bytes
+    utf8_pending: Vec<u8>
+    pending_cr: bool = false
+    eof: bool = false
+    is_inserted: bool = false
+}
+
+priv fn InputFrame.new(cap: u64, is_inserted: bool) -> InputFrame {
+    InputFrame {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        utf8_pending: [],
+        is_inserted,
+    }
+}
+
+@overflow(wrap)
+priv fn InputFrame.append_normalized(mut f: InputFrame, raw: [u8]) {
+    let n = raw.len
+    if n == 0 { return }
+    let start: u64 = 0
+    if f.pending_cr {
+        f.pending_cr = false
+        if raw[0] == '\n' {
+            start = 1
+        }
+    }
+    if start >= n { return }
+    let first_cr = find_byte_simd(raw, start, n, '\r')
+    if first_cr >= n {
+        f.buf.push_bytes(raw[start..n])
+        return
+    }
+    let i = start
+    while i < n {
+        let next_cr = find_byte_simd(raw, i, n, '\r')
+        if next_cr > i {
+            f.buf.push_bytes(raw[i..next_cr])
+        }
+        if next_cr >= n { break }
+        f.buf.push_byte('\n')
+        if next_cr + 1 < n {
+            if raw[next_cr + 1] == '\n' {
+                i = next_cr + 2
+            } else {
+                i = next_cr + 1
+            }
+        } else {
+            f.pending_cr = true
+            break
+        }
+    }
+}
+
+priv fn InputFrame.prepend_bytes(mut f: InputFrame, prefix: [u8]) {
+    if prefix.len == 0 { return }
+    let merged = std.bytes.Bytes.with_capacity(prefix.len + f.buf.len())
+    merged.push_bytes(prefix)
+    merged.push_bytes(f.buf.view_of())
+    f.buf = move merged
+}
+
+@overflow(wrap)
+priv fn count_newlines_simd(b: [u8], end: u64) -> u32 {
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < end {
+        let nl = find_byte_simd(b, i, end, '\n')
+        if nl >= end { break }
+        count += 1
+        i = nl + 1
+    }
+    count
+}
+
+/// Resumable pull-based WHATWG HTML5 parser session operating over a caller-owned `Arena`.
+///
+/// Pure safe Blood (`caps: []`, zero `unsafe`, zero external dependencies).
+/// Supports parser-time custom element construction (`NeedElement`), synchronous script
+/// boundaries (`RunScript`), start-tag Declarative Shadow DOM attachment, re-entrant
+/// `document.write(...)` insertion-point injection, `currentScript` tracking, and a
+/// structured `ParseEffect` tape for live DOM observers.
+pub struct ParseSession {
+    priv parser: Parser
+    priv frames: Vec<InputFrame>
+    priv active_scripts: Vec<NodeId> = []
+    priv pending_fragment_ctx: Option<FragmentContext> = .None
+    priv awaiting_element: Option<CreateElementRequest> = .None
+    priv max_steps: u64 = 0
+    priv paused: bool = false
+    priv finished: bool = false
+    priv aborted: bool = false
+}
+
+/// Create a resumable document `ParseSession` targeting `doc_node` in the caller's `Arena`.
+pub fn ParseSession.new_document(doc_node: NodeId, options: ParseOptions) -> ParseSession {
+    let p = parser_new_session(doc_node, false, options)
+    ParseSession {
+        parser: move p,
+        frames: [InputFrame.new(4096, false)],
+        max_steps: options.max_steps,
+    }
+}
+
+/// Create a resumable fragment `ParseSession` targeting `target` in the caller's `Arena`.
+pub fn ParseSession.new_fragment(
+    target: NodeId,
+    ctx: FragmentContext,
+    options: ParseOptions,
+) -> ParseSession {
+    let eff_opts = ParseOptions {
+        scripting: options.scripting && ctx.allow_scripting,
+        allow_declarative_shadow: options.allow_declarative_shadow,
+        yield_custom_elements: options.yield_custom_elements,
+        yield_scripts: options.yield_scripts,
+        track_effects: options.track_effects,
+        form_pointer: options.form_pointer,
+        max_steps: options.max_steps,
+        source_line: options.source_line,
+    }
+    let p = parser_new_session(target, true, eff_opts)
+    ParseSession {
+        parser: move p,
+        frames: [InputFrame.new(1024, false)],
+        pending_fragment_ctx: .Some(ctx.clone()),
+        max_steps: options.max_steps,
+    }
+}
+
+/// Append a UTF-8 HTML chunk to the main input stream.
+pub fn ParseSession.feed(mut s: ParseSession, chunk: str) {
+    if s.aborted || s.finished || chunk.is_empty() { return }
+    if !s.frames[0].utf8_pending.is_empty() {
+        s.frames[0].utf8_pending.clear()
+        s.frames[0].buf.push_str("\u{FFFD}")
+    }
+    let raw: [u8] = chunk
+    s.frames[0].append_normalized(raw)
+}
+
+/// Append a raw byte chunk (supporting mid-UTF-8 codepoint splits) to the main input stream.
+pub fn ParseSession.feed_bytes(mut s: ParseSession, raw: [u8]) {
+    if s.aborted || s.finished || raw.len == 0 { return }
+    if s.frames[0].utf8_pending.is_empty() && is_valid_utf8_bytes(raw) {
+        s.frames[0].append_normalized(raw)
+        return
+    }
+    let decoded = std.bytes.Bytes.with_capacity(raw.len + 4)
+    decode_utf8_stream(mut s.frames[0].utf8_pending, raw, mut decoded)
+    if !decoded.is_empty() {
+        s.frames[0].append_normalized(decoded.view_of())
+    }
+}
+
+/// Inject `text` at the live HTML parser insertion point (for `document.write` / `document.writeln`).
+pub fn ParseSession.feed_at_insertion_point(mut s: ParseSession, text: str) {
+    if s.aborted || s.finished || text.is_empty() { return }
+    let top_idx = s.frames.len() - 1
+    if !s.frames[top_idx].is_inserted {
+        s.frames.push(InputFrame.new(text.len() + 16, true))
+    }
+    let ins_idx = s.frames.len() - 1
+    let raw: [u8] = text
+    s.frames[ins_idx].append_normalized(raw)
+}
+
+/// Mark the main input stream as having reached EOF.
+pub fn ParseSession.finish_input(mut s: ParseSession) {
+    if s.aborted { return }
+    if !s.frames[0].utf8_pending.is_empty() {
+        s.frames[0].utf8_pending.clear()
+        s.frames[0].buf.push_str("\u{FFFD}")
+    }
+    s.frames[0].eof = true
+}
+
+/// Abort the parse session permanently. Subsequent `step` calls return `ParseStep.Aborted`.
+pub fn ParseSession.abort(mut s: ParseSession) {
+    s.aborted = true
+    s.awaiting_element = .None
+    s.parser.pending_token = .None
+    s.parser.pending_yield = .None
+    s.parser.resolved_element = .None
+}
+
+/// Supply the host's answer to a `ParseStep.NeedElement` yield before calling `step` again.
+pub fn ParseSession.resolve_element(mut s: ParseSession, result: ElementCreation) {
+    s.awaiting_element = .None
+    s.parser.pending_yield = .None
+    s.parser.resolved_element = .Some(result)
+}
+
+/// Drain all `ParseEffect` records accumulated since the previous call.
+pub fn ParseSession.take_effects(mut s: ParseSession) -> Vec<ParseEffect> {
+    std.mem.replace(mut s.parser.effects, [])
+}
+
+/// Enter execution of a parser-inserted `<script>`: pushes `script_node` onto the
+/// `currentScript` stack and opens a dedicated `document.write` insertion-point frame.
+pub fn ParseSession.enter_script(mut s: ParseSession, script_node: NodeId) {
+    s.active_scripts.push(script_node)
+    s.frames.push(InputFrame.new(256, true))
+}
+
+/// Exit the innermost executing `<script>`: pops `currentScript`, merges any unconsumed
+/// partial-token bytes from the script's insertion frame onto the front of the parent frame,
+/// and clears the pause flag when script nesting returns to zero.
+pub fn ParseSession.exit_script(mut s: ParseSession) -> Option<NodeId> {
+    if s.active_scripts.is_empty() { return .None }
+    let last = s.active_scripts.len() - 1
+    let popped = s.active_scripts[last]
+    s.active_scripts.truncate(last)
+    if s.frames.len() > 1 {
+        s.pop_and_merge_top_frame()
+    }
+    if s.active_scripts.is_empty() {
+        s.paused = false
+    }
+    .Some(popped)
+}
+
+/// Return the currently executing `<script>` node, if any (`document.currentScript` stack top).
+pub fn ParseSession.current_script(s: ParseSession) -> Option<NodeId> {
+    if s.active_scripts.is_empty() { return .None }
+    .Some(s.active_scripts[s.active_scripts.len() - 1])
+}
+
+/// Return the current parser script nesting level.
+pub fn ParseSession.script_nesting_level(s: ParseSession) -> u32 {
+    s.active_scripts.len().to_u32()
+}
+
+/// Return true if a live `document.write` insertion point is currently open.
+pub fn ParseSession.has_insertion_point(s: ParseSession) -> bool {
+    !s.active_scripts.is_empty() || s.frames.len() > 1
+}
+
+/// Record whether preparing a script left a pending parsing-blocking script.
+pub fn ParseSession.note_script_prepared(mut s: ParseSession, pending_blocking: bool) {
+    s.paused = pending_blocking
+}
+
+pub fn ParseSession.is_paused(s: ParseSession) -> bool {
+    s.paused
+}
+
+pub fn ParseSession.set_paused(mut s: ParseSession, paused: bool) {
+    s.paused = paused
+}
+
+pub fn ParseSession.is_finished(s: ParseSession) -> bool {
+    s.finished || s.aborted
+}
+
+pub fn ParseSession.form_pointer(s: ParseSession) -> Option<NodeId> {
+    s.parser.form_el
+}
+
+pub fn ParseSession.doc_node(s: ParseSession) -> NodeId {
+    s.parser.doc_root
+}
+
+pub fn ParseSession.source_line(s: ParseSession) -> u32 {
+    s.parser.source_line
+}
+
+priv fn ParseSession.pop_and_merge_top_frame(mut s: ParseSession) {
+    if s.frames.len() <= 1 { return }
+    let top_idx = s.frames.len() - 1
+    let tail_len = s.frames[top_idx].buf.len()
+    if tail_len > 0 {
+        let tail = s.frames[top_idx].buf.to_str() ?? ""
+        let tb: [u8] = tail
+        s.frames[top_idx - 1].prepend_bytes(tb)
+    }
+    if s.frames[top_idx].pending_cr {
+        s.frames[top_idx - 1].pending_cr = true
+    }
+    s.frames.truncate(top_idx)
+}
+
+priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> ParseStep {
+    if s.aborted { return .Aborted }
+    if s.finished { return .Done }
+    if s.paused { return .NeedMoreInput }
+    if s.awaiting_element is .Some(req) {
+        return .NeedElement(req.clone())
+    }
+
+    if s.pending_fragment_ctx is .Some(ctx) {
+        let taken = std.mem.replace(mut s.pending_fragment_ctx, .None)
+        if taken is .Some(fctx) {
+            parser_init_fragment_in_arena(mut s.parser, fctx)
+        }
+    }
+
+    // Resume a token that paused on `NeedElement` once `resolve_element` has been called.
+    if s.parser.pending_token.is_some() {
+        let ptok_opt = std.mem.replace(mut s.parser.pending_token, .None)
+        if ptok_opt is .Some(ptok) {
+            let foreign = parser_in_foreign(s.parser)
+            let done = parser_ingest_token(mut s.parser, move ptok, foreign)
+            if s.parser.pending_yield.is_some() {
+                let y = std.mem.replace(mut s.parser.pending_yield, .None)
+                if y is .Some(step) {
+                    if step is .NeedElement(req) {
+                        s.awaiting_element = .Some(req.clone())
+                    }
+                    return step
+                }
+            }
+            if done {
+                s.finished = true
+                return .Done
+            }
+        }
+    }
+
+    let steps: u64 = 0
+    while true {
+        let top_idx = s.frames.len() - 1
+        let is_ins = s.frames[top_idx].is_inserted
+        if inserted_only && !is_ins {
+            return .NeedMoreInput
+        }
+        let frame_eof = !is_ins && s.frames[top_idx].eof
+
+        if s.frames[top_idx].buf.is_empty() {
+            if is_ins {
+                if inserted_only || !s.active_scripts.is_empty() {
+                    return .NeedMoreInput
+                }
+                s.pop_and_merge_top_frame()
+                continue
+            }
+            if !frame_eof {
+                return .NeedMoreInput
+            }
+            if !s.frames[0].utf8_pending.is_empty() {
+                s.frames[0].utf8_pending.clear()
+                s.frames[0].buf.push_str("\u{FFFD}")
+                continue
+            }
+            s.parser.in_inserted_input = false
+            let foreign = parser_in_foreign(s.parser)
+            let _ = parser_ingest_token(mut s.parser, .Eof, foreign)
+            s.finished = true
+            return .Done
+        }
+
+        let input = s.frames[top_idx].buf.to_str() ?? ""
+        let b: [u8] = input
+        s.parser.tok.pos = 0
+        s.parser.in_inserted_input = is_ins
+        let foreign = parser_in_foreign(s.parser)
+        match next_token_stream(mut s.parser.tok, input, b, foreign, frame_eof) {
+            .NeedMore => {
+                if is_ins {
+                    if inserted_only || !s.active_scripts.is_empty() {
+                        return .NeedMoreInput
+                    }
+                    s.pop_and_merge_top_frame()
+                    continue
+                }
+                return .NeedMoreInput
+            }
+            .Ready(tok) => {
+                let consumed = s.parser.tok.pos
+                if !is_ins && consumed > 0 {
+                    s.parser.source_line += count_newlines_simd(b, consumed)
+                }
+                if consumed >= b.len {
+                    s.frames[top_idx].buf.clear()
+                } else if consumed > 0 {
+                    s.frames[top_idx].buf.clear()
+                    s.frames[top_idx].buf.push_bytes(b[consumed..b.len])
+                }
+                s.parser.tok.pos = 0
+
+                let done = parser_ingest_token(mut s.parser, move tok, foreign)
+                if s.parser.pending_yield.is_some() {
+                    let y = std.mem.replace(mut s.parser.pending_yield, .None)
+                    if y is .Some(step) {
+                        if step is .NeedElement(req) {
+                            s.awaiting_element = .Some(req.clone())
+                        }
+                        return step
+                    }
+                }
+                if done {
+                    s.finished = true
+                    return .Done
+                }
+                steps += 1
+                if s.max_steps > 0 && steps >= s.max_steps {
+                    return .StepBudgetReached
+                }
+            }
+        }
+    }
+    .Done
+}
+
+/// Advance the parser over the caller-owned `dom` until the next host yield (`NeedElement`,
+/// `RunScript`), `NeedMoreInput`, `StepBudgetReached`, `Done`, or `Aborted`.
+pub fn ParseSession.step(mut s: ParseSession, mut dom: Arena) -> ParseStep {
+    s.parser.arena = std.mem.replace(mut dom, Arena { nodes: [] })
+    let res = s.step_inner(false)
+    dom = std.mem.replace(mut s.parser.arena, Arena { nodes: [] })
+    res
+}
+
+/// Advance only the active `document.write` insertion-point frame over `dom`, stopping with
+/// `ParseStep.NeedMoreInput` at the insertion barrier without consuming outer document input.
+pub fn ParseSession.step_inserted(mut s: ParseSession, mut dom: Arena) -> ParseStep {
+    s.parser.arena = std.mem.replace(mut dom, Arena { nodes: [] })
+    let res = s.step_inner(true)
+    dom = std.mem.replace(mut s.parser.arena, Arena { nodes: [] })
+    res
+}

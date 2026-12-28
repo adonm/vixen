@@ -1,0 +1,2021 @@
+namespace web_cap
+
+// ============================================================================
+// WHATWG `URLPattern` Engine (100% Pure Safe Blood, caps: [], zero unsafe)
+// ============================================================================
+
+/// Error returned when compiling a `UrlPattern` fails.
+@derive(Eq, Show)
+pub enum UrlPatternError {
+    InvalidSyntax(str)
+    InvalidBaseUrl(str)
+    InvalidRegex(str)
+    DuplicateGroupName(str)
+}
+
+pub fn UrlPatternError.message(e: UrlPatternError) -> str {
+    match e {
+        .InvalidSyntax(msg) => "invalid URLPattern syntax: $msg"
+        .InvalidBaseUrl(msg) => "invalid URLPattern base URL: $msg"
+        .InvalidRegex(msg) => "invalid URLPattern regex: $msg"
+        .DuplicateGroupName(name) => "duplicate URLPattern group name: $name"
+    }
+}
+
+/// Structured initialization options for `UrlPattern.from_init_struct`.
+@derive(Eq, Show)
+pub struct UrlPatternInit {
+    pub protocol: Option<str> = .None
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub hostname: Option<str> = .None
+    pub port: Option<str> = .None
+    pub pathname: Option<str> = .None
+    pub search: Option<str> = .None
+    pub hash: Option<str> = .None
+    pub base_url: Option<str> = .None
+}
+
+/// Match result for a single URL component (`input` string + captured named/indexed `groups`).
+@derive(Eq, Show)
+pub struct UrlPatternComponentResult {
+    pub input: str
+    pub groups: Map<str, str>
+}
+
+/// Full match result returned by `UrlPattern.exec`.
+@derive(Eq, Show)
+pub struct UrlPatternResult {
+    pub inputs: Vec<str>
+    pub protocol: UrlPatternComponentResult
+    pub username: UrlPatternComponentResult
+    pub password: UrlPatternComponentResult
+    pub hostname: UrlPatternComponentResult
+    pub port: UrlPatternComponentResult
+    pub pathname: UrlPatternComponentResult
+    pub search: UrlPatternComponentResult
+    pub hash: UrlPatternComponentResult
+}
+
+// ----------------------------------------------------------------------------
+// Pure-Blood MiniRegex AST + Parser + Bounded Backtracking Matcher
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum CharClassItem {
+    Single(u8)
+    Range(u8, u8)
+    Digit
+    NonDigit
+    Word
+    NonWord
+    Space
+    NonSpace
+}
+
+@derive(Eq, Show)
+priv enum RxNode {
+    Empty
+    Literal(u8)
+    AnyChar
+    Class { negated: bool, items: Vec<CharClassItem> }
+    Seq(Vec<u64>)
+    Alt(Vec<u64>)
+    Repeat { child: u64, min: u64, max: Option<u64>, lazy: bool }
+    AnchorStart
+    AnchorEnd
+}
+
+@derive(Eq, Show)
+priv struct MiniRegex {
+    nodes: Vec<RxNode>
+    root: u64
+    ignore_case: bool
+}
+
+priv fn rx_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn rx_is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn rx_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8 || b == 0x0Bu8
+}
+
+priv fn rx_byte_eq(a: u8, b: u8, ignore_case: bool) -> bool {
+    if ignore_case {
+        ascii_lower_byte(a) == ascii_lower_byte(b)
+    } else {
+        a == b
+    }
+}
+
+priv fn rx_match_class_item(item: CharClassItem, ch: u8, ignore_case: bool) -> bool {
+    match item {
+        .Single(c) => rx_byte_eq(ch, c, ignore_case)
+        .Range(lo, hi) => {
+            if ignore_case {
+                let lc = ascii_lower_byte(ch)
+                let llo = ascii_lower_byte(lo)
+                let lhi = ascii_lower_byte(hi)
+                (ch >= lo && ch <= hi) || (lc >= llo && lc <= lhi)
+            } else {
+                ch >= lo && ch <= hi
+            }
+        }
+        .Digit => rx_is_digit(ch)
+        .NonDigit => !rx_is_digit(ch)
+        .Word => rx_is_word(ch)
+        .NonWord => !rx_is_word(ch)
+        .Space => rx_is_space(ch)
+        .NonSpace => !rx_is_space(ch)
+    }
+}
+
+priv struct RxParser {
+    src: Vec<u8>
+    pos: u64
+    nodes: Vec<RxNode>
+}
+
+priv fn RxParser.push(mut p: RxParser, node: RxNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(node.clone())
+    id
+}
+
+priv fn RxParser.peek(p: RxParser) -> Option<u8> {
+    if p.pos < p.src.len() {
+        .Some(p.src[p.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn RxParser.parse_escape_item(mut p: RxParser) -> CharClassItem fails { UrlPatternError } {
+    if p.pos >= p.src.len() {
+        fail .InvalidRegex("trailing backslash in regex")
+    }
+    let ch = p.src[p.pos]
+    p.pos += 1u64
+    if ch == 'd' { return .Digit }
+    if ch == 'D' { return .NonDigit }
+    if ch == 'w' { return .Word }
+    if ch == 'W' { return .NonWord }
+    if ch == 's' { return .Space }
+    if ch == 'S' { return .NonSpace }
+    if ch == 'n' { return .Single('\n') }
+    if ch == 'r' { return .Single('\r') }
+    if ch == 't' { return .Single('\t') }
+    .Single(ch)
+}
+
+priv fn RxParser.parse_char_class(mut p: RxParser) -> u64 fails { UrlPatternError } {
+    // Consumes '[' already verified by caller.
+    p.pos += 1u64
+    let negated = false
+    if p.peek() == .Some('^') {
+        negated = true
+        p.pos += 1u64
+    }
+    let items: Vec<CharClassItem> = []
+    let first = true
+    while p.pos < p.src.len() {
+        let ch = p.src[p.pos]
+        if ch == ']' && !first {
+            p.pos += 1u64
+            return p.push(.Class { negated, items: move items })
+        }
+        first = false
+        let item: CharClassItem = if ch == '\\' {
+            p.pos += 1u64
+            p.parse_escape_item()?
+        } else {
+            p.pos += 1u64
+            .Single(ch)
+        }
+        // Check for range `a-z`.
+        if item is .Single(lo)
+            && p.pos + 1u64 < p.src.len()
+            && p.src[p.pos] == '-'
+            && p.src[p.pos + 1u64] != ']'
+        {
+            p.pos += 1u64
+            let hi = if p.src[p.pos] == '\\' {
+                p.pos += 1u64
+                if p.pos >= p.src.len() {
+                    fail .InvalidRegex("incomplete escape in character range")
+                }
+                let e = p.src[p.pos]
+                p.pos += 1u64
+                e
+            } else {
+                let c2 = p.src[p.pos]
+                p.pos += 1u64
+                c2
+            }
+            if lo > hi {
+                fail .InvalidRegex("character class range out of order")
+            }
+            items.push(.Range(lo, hi))
+        } else {
+            items.push(move item)
+        }
+    }
+    fail .InvalidRegex("unterminated character class '['")
+}
+
+priv fn RxParser.parse_uint(mut p: RxParser) -> Option<u64> {
+    let start = p.pos
+    let val: u64 = 0u64
+    while p.pos < p.src.len() && rx_is_digit(p.src[p.pos]) {
+        val = val * 10u64 + (p.src[p.pos] - '0').to_u64()
+        p.pos += 1u64
+    }
+    if p.pos == start { .None } else { .Some(val) }
+}
+
+priv fn RxParser.parse_atom(mut p: RxParser) -> u64 fails { UrlPatternError } {
+    let .Some(ch) = p.peek() else {
+        return p.push(.Empty)
+    }
+    if ch == '(' {
+        p.pos += 1u64
+        // Support non-capturing `(?:...)` and plain `(...)`.
+        if p.pos + 1u64 < p.src.len() && p.src[p.pos] == '?' && p.src[p.pos + 1u64] == ':' {
+            p.pos += 2u64
+        }
+        let inner = p.parse_alt()?
+        if p.peek() != .Some(')') {
+            fail .InvalidRegex("unterminated group '('")
+        }
+        p.pos += 1u64
+        return inner
+    }
+    if ch == '[' {
+        return p.parse_char_class()?
+    }
+    if ch == '.' {
+        p.pos += 1u64
+        return p.push(.AnyChar)
+    }
+    if ch == '^' {
+        p.pos += 1u64
+        return p.push(.AnchorStart)
+    }
+    if ch == '$' {
+        p.pos += 1u64
+        return p.push(.AnchorEnd)
+    }
+    if ch == '\\' {
+        p.pos += 1u64
+        let item = p.parse_escape_item()?
+        return match item {
+            .Single(c) => p.push(.Literal(c))
+            other => p.push(.Class { negated: false, items: [other] })
+        }
+    }
+    if ch == '*' || ch == '+' || ch == '?' {
+        fail .InvalidRegex("nothing to repeat")
+    }
+    p.pos += 1u64
+    p.push(.Literal(ch))
+}
+
+priv fn RxParser.parse_quantified(mut p: RxParser) -> u64 fails { UrlPatternError } {
+    let atom = p.parse_atom()?
+    if p.pos >= p.src.len() { return atom }
+    let ch = p.src[p.pos]
+    if ch == '*' || ch == '+' || ch == '?' {
+        p.pos += 1u64
+        let lazy = if p.peek() == .Some('?') {
+            p.pos += 1u64
+            true
+        } else {
+            false
+        }
+        let min: u64 = if ch == '+' { 1u64 } else { 0u64 }
+        let max: Option<u64> = if ch == '?' { .Some(1u64) } else { .None }
+        return p.push(.Repeat { child: atom, min, max, lazy })
+    }
+    if ch == '{' {
+        let save = p.pos
+        p.pos += 1u64
+        if p.parse_uint() is .Some(min) {
+            if p.peek() == .Some('}') {
+                p.pos += 1u64
+                let lazy = if p.peek() == .Some('?') { p.pos += 1u64; true } else { false }
+                return p.push(.Repeat { child: atom, min, max: .Some(min), lazy })
+            }
+            if p.peek() == .Some(',') {
+                p.pos += 1u64
+                let max_opt = p.parse_uint()
+                if p.peek() == .Some('}') {
+                    p.pos += 1u64
+                    if max_opt is .Some(mx) && mx < min {
+                        fail .InvalidRegex("quantifier max < min")
+                    }
+                    let lazy = if p.peek() == .Some('?') { p.pos += 1u64; true } else { false }
+                    return p.push(.Repeat { child: atom, min, max: max_opt, lazy })
+                }
+            }
+        }
+        p.pos = save
+    }
+    atom
+}
+
+priv fn RxParser.parse_seq(mut p: RxParser) -> u64 fails { UrlPatternError } {
+    let items: Vec<u64> = []
+    while p.pos < p.src.len() {
+        let ch = p.src[p.pos]
+        if ch == '|' || ch == ')' { break }
+        items.push(p.parse_quantified()?)
+    }
+    if items.is_empty() { return p.push(.Empty) }
+    if items.len() == 1u64 { return items[0u64] }
+    p.push(.Seq(move items))
+}
+
+priv fn RxParser.parse_alt(mut p: RxParser) -> u64 fails { UrlPatternError } {
+    let first = p.parse_seq()?
+    if p.peek() != .Some('|') {
+        return first
+    }
+    let branches: Vec<u64> = [first]
+    while p.peek() == .Some('|') {
+        p.pos += 1u64
+        branches.push(p.parse_seq()?)
+    }
+    p.push(.Alt(move branches))
+}
+
+priv fn MiniRegex.compile(pattern: str, ignore_case: bool) -> MiniRegex fails { UrlPatternError } {
+    let src = std.bytes.of_str(pattern)
+    let parser = RxParser { src: move src, pos: 0u64, nodes: [] }
+    let root = parser.parse_alt()?
+    if parser.pos != parser.src.len() {
+        fail .InvalidRegex("unexpected ')' in regex: $pattern")
+    }
+    MiniRegex {
+        nodes: move parser.nodes
+        root
+        ignore_case
+    }
+}
+
+/// Collect all valid end offsets reachable when matching `node_id` starting at `pos` inside `bs[0..end]`.
+/// Uses deduplicated reachable positions with a bounded step counter to prevent ReDoS.
+priv fn rx_eval_node(
+    rx: MiniRegex,
+    node_id: u64,
+    bs: [u8],
+    pos: u64,
+    end: u64,
+    mut steps: u64,
+) -> Vec<u64> {
+    if steps == 0u64 { return [] }
+    steps -= 1u64
+    match rx.nodes[node_id] {
+        .Empty => [pos]
+        .AnchorStart => if pos == 0u64 { [pos] } else { [] }
+        .AnchorEnd => if pos == end { [pos] } else { [] }
+        .Literal(c) => {
+            if pos < end && rx_byte_eq(bs[pos], c, rx.ignore_case) {
+                [pos + 1u64]
+            } else {
+                []
+            }
+        }
+        .AnyChar => {
+            if pos < end { [pos + 1u64] } else { [] }
+        }
+        .Class { negated, items } => {
+            if pos >= end { return [] }
+            let ch = bs[pos]
+            let matched = for i in 0..items.len() {
+                if rx_match_class_item(items[i], ch, rx.ignore_case) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if matched != negated { [pos + 1u64] } else { [] }
+        }
+        .Seq(children) => {
+            let cur: Vec<u64> = [pos]
+            for ci in 0..children.len() {
+                let next_all: Vec<u64> = []
+                for pi in 0..cur.len() {
+                    let res = rx_eval_node(rx, children[ci], bs, cur[pi], end, mut steps)
+                    for ri in 0..res.len() {
+                        let p2 = res[ri]
+                        if !next_all.contains(p2) {
+                            next_all.push(p2)
+                        }
+                    }
+                }
+                cur = move next_all
+                if cur.is_empty() { return [] }
+            }
+            cur
+        }
+        .Alt(branches) => {
+            let out: Vec<u64> = []
+            for bi in 0..branches.len() {
+                let res = rx_eval_node(rx, branches[bi], bs, pos, end, mut steps)
+                for ri in 0..res.len() {
+                    let p2 = res[ri]
+                    if !out.contains(p2) {
+                        out.push(p2)
+                    }
+                }
+            }
+            out
+        }
+        .Repeat { child, min, max, lazy } => {
+            // Collect end positions at each repetition count k = 0, 1, ...
+            let layers: Vec<Vec<u64>> = [[pos]]
+            let k: u64 = 0u64
+            let limit = match max {
+                .Some(m) => m
+                .None => (end - pos) + 1u64
+            }
+            while k < limit {
+                let prev = layers[k]
+                let next_layer: Vec<u64> = []
+                for pi in 0..prev.len() {
+                    let p0 = prev[pi]
+                    let res = rx_eval_node(rx, child, bs, p0, end, mut steps)
+                    for ri in 0..res.len() {
+                        let p2 = res[ri]
+                        // Guard zero-width infinite loops after reaching min.
+                        if p2 == p0 && k >= min { continue }
+                        if !next_layer.contains(p2) {
+                            next_layer.push(p2)
+                        }
+                    }
+                }
+                if next_layer.is_empty() { break }
+                layers.push(move next_layer)
+                k += 1u64
+            }
+            let out: Vec<u64> = []
+            if lazy {
+                let idx = min
+                while idx < layers.len() {
+                    let layer = layers[idx]
+                    for li in 0..layer.len() {
+                        if !out.contains(layer[li]) {
+                            out.push(layer[li])
+                        }
+                    }
+                    idx += 1u64
+                }
+            } else {
+                // Greedy: longest match first.
+                let idx = layers.len()
+                while idx > min {
+                    idx -= 1u64
+                    let layer = layers[idx]
+                    for li in 0..layer.len() {
+                        if !out.contains(layer[li]) {
+                            out.push(layer[li])
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Component Pattern Parts & Compiler
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum PartModifier {
+    None
+    Optional
+    ZeroOrMore
+    OneOrMore
+}
+
+@derive(Eq, Show)
+priv enum PartKind {
+    FixedText(str)
+    SegmentWildcard
+    FullWildcard
+    Regexp(MiniRegex)
+}
+
+@derive(Eq, Show)
+priv struct PatternPart {
+    kind: PartKind
+    name: str
+    prefix: str
+    suffix: str
+    modifier: PartModifier
+}
+
+@derive(Eq, Show)
+priv struct ComponentPattern {
+    raw: str
+    parts: Vec<PatternPart>
+    delimiter: u8
+    ignore_case: bool
+    is_catch_all: bool
+    exact_literal: Option<str>
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn parse_modifier(bs: [u8], mut pos: u64) -> PartModifier {
+    if pos >= bs.len() { return .None }
+    let b = bs[pos]
+    if b == '?' {
+        pos += 1u64
+        return .Optional
+    }
+    if b == '*' {
+        pos += 1u64
+        return .ZeroOrMore
+    }
+    if b == '+' {
+        pos += 1u64
+        return .OneOrMore
+    }
+    .None
+}
+
+priv fn consume_balanced_parens(bs: [u8], pos: u64) -> (str, u64) fails { UrlPatternError } {
+    // Caller ensures bs[pos] == '('.
+    let n = bs.len()
+    let i = pos + 1u64
+    let depth: u64 = 1u64
+    let out = std.bytes.Bytes.new()
+    while i < n && depth > 0u64 {
+        let ch = bs[i]
+        if ch == '\\' {
+            if i + 1u64 >= n {
+                fail .InvalidSyntax("trailing backslash inside regex group")
+            }
+            out.push_byte(ch)
+            out.push_byte(bs[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if ch == '[' {
+            out.push_byte(ch)
+            i += 1u64
+            while i < n && bs[i] != ']' {
+                if bs[i] == '\\' && i + 1u64 < n {
+                    out.push_byte(bs[i])
+                    out.push_byte(bs[i + 1u64])
+                    i += 2u64
+                } else {
+                    out.push_byte(bs[i])
+                    i += 1u64
+                }
+            }
+            if i < n {
+                out.push_byte(']')
+                i += 1u64
+            }
+            continue
+        }
+        if ch == '(' {
+            depth += 1u64
+            out.push_byte(ch)
+            i += 1u64
+        } else if ch == ')' {
+            depth -= 1u64
+            if depth > 0u64 {
+                out.push_byte(ch)
+            }
+            i += 1u64
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    if depth != 0u64 {
+        fail .InvalidSyntax("unterminated '(' in pattern")
+    }
+    let rx_str = std.bytes.Bytes.into_str(move out) ?? ""
+    (move rx_str, i)
+}
+
+priv fn register_group_name(mut seen: Set<str>, name: str) fails { UrlPatternError } {
+    if name.is_empty() { return }
+    if !seen.insert(name.clone()) {
+        fail .DuplicateGroupName(name.clone())
+    }
+}
+
+priv fn compile_component_pattern(
+    raw: str,
+    delimiter: u8,
+    ignore_case: bool,
+) -> ComponentPattern fails { UrlPatternError } {
+    let bs: [u8] = raw
+    let n = bs.len()
+
+    // Fast path: bare "*" wildcard.
+    if n == 1u64 && bs[0u64] == '*' {
+        return ComponentPattern {
+            raw: raw.clone()
+            parts: [PatternPart {
+                kind: .FullWildcard
+                name: "0"
+                prefix: ""
+                suffix: ""
+                modifier: .None
+            }]
+            delimiter
+            ignore_case
+            is_catch_all: true
+            exact_literal: .None
+        }
+    }
+
+    let parts: Vec<PatternPart> = []
+    let pending_lit = std.bytes.Bytes.new()
+    let seen_names: Set<str> = Set.new()
+    let next_auto_idx: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let ch = bs[i]
+
+        // Escaped literal character.
+        if ch == '\\' {
+            if i + 1u64 >= n {
+                fail .InvalidSyntax("trailing backslash in pattern")
+            }
+            pending_lit.push_byte(bs[i + 1u64])
+            i += 2u64
+            continue
+        }
+
+        // Explicit braced group `{...}` with optional modifier.
+        if ch == '{' {
+            if !pending_lit.is_empty() {
+                let lit_str = std.bytes.Bytes.into_str(move pending_lit) ?? ""
+                pending_lit = std.bytes.Bytes.new()
+                parts.push(PatternPart {
+                    kind: .FixedText(move lit_str)
+                    name: ""
+                    prefix: ""
+                    suffix: ""
+                    modifier: .None
+                })
+            }
+            i += 1u64
+            let grp_prefix = std.bytes.Bytes.new()
+            let grp_suffix = std.bytes.Bytes.new()
+            let has_inner = false
+            let inner_kind: PartKind = .FixedText("")
+            let inner_name = ""
+            while i < n && bs[i] != '}' {
+                let c = bs[i]
+                if c == '\\' {
+                    if i + 1u64 >= n { fail .InvalidSyntax("trailing backslash in brace group") }
+                    if !has_inner { grp_prefix.push_byte(bs[i + 1u64]) } else { grp_suffix.push_byte(bs[i + 1u64]) }
+                    i += 2u64
+                } else if !has_inner && c == ':' {
+                    i += 1u64
+                    let ns = i
+                    if i >= n || !is_ident_start(bs[i]) {
+                        fail .InvalidSyntax("expected group name after ':'")
+                    }
+                    while i < n && is_ident_cont(bs[i]) { i += 1u64 }
+                    inner_name = slice_str_owned(raw, ns, i)
+                    register_group_name(mut seen_names, inner_name)?
+                    if i < n && bs[i] == '(' {
+                        let (rx_s, next_i) = consume_balanced_parens(bs, i)?
+                        i = next_i
+                        let rx = MiniRegex.compile(rx_s, ignore_case)?
+                        inner_kind = .Regexp(move rx)
+                    } else {
+                        inner_kind = .SegmentWildcard
+                    }
+                    has_inner = true
+                } else if !has_inner && c == '(' {
+                    let (rx_s, next_i) = consume_balanced_parens(bs, i)?
+                    i = next_i
+                    inner_name = "$next_auto_idx"
+                    next_auto_idx += 1u64
+                    register_group_name(mut seen_names, inner_name)?
+                    let rx = MiniRegex.compile(rx_s, ignore_case)?
+                    inner_kind = .Regexp(move rx)
+                    has_inner = true
+                } else if !has_inner && c == '*' {
+                    i += 1u64
+                    inner_name = "$next_auto_idx"
+                    next_auto_idx += 1u64
+                    register_group_name(mut seen_names, inner_name)?
+                    inner_kind = .FullWildcard
+                    has_inner = true
+                } else {
+                    if !has_inner { grp_prefix.push_byte(c) } else { grp_suffix.push_byte(c) }
+                    i += 1u64
+                }
+            }
+            if i >= n || bs[i] != '}' {
+                fail .InvalidSyntax("unterminated '{' in pattern")
+            }
+            i += 1u64
+            let mod = parse_modifier(bs, mut i)
+            let pref = std.bytes.Bytes.into_str(move grp_prefix) ?? ""
+            let suff = std.bytes.Bytes.into_str(move grp_suffix) ?? ""
+            if has_inner {
+                parts.push(PatternPart {
+                    kind: move inner_kind
+                    name: move inner_name
+                    prefix: move pref
+                    suffix: move suff
+                    modifier: mod
+                })
+            } else {
+                parts.push(PatternPart {
+                    kind: .FixedText(move pref)
+                    name: ""
+                    prefix: ""
+                    suffix: ""
+                    modifier: mod
+                })
+            }
+            continue
+        }
+
+        // Named group `:name` or `:name(regex)`, anonymous regex `(...)`, or wildcard `*`.
+        if ch == ':' || ch == '(' || ch == '*' {
+            let prefix = ""
+            if !pending_lit.is_empty() {
+                let pb = pending_lit.view_of()
+                let plen = pb.len()
+                if delimiter != 0u8 && pb[plen - 1u64] == delimiter {
+                    // Split off single trailing delimiter as automatic prefix for this part.
+                    if plen > 1u64 {
+                        let lead = std.bytes.Bytes.with_capacity(plen - 1u64)
+                        lead.push_bytes(pb[0u64..(plen - 1u64)])
+                        let lead_s = std.bytes.Bytes.into_str(move lead) ?? ""
+                        parts.push(PatternPart {
+                            kind: .FixedText(move lead_s)
+                            name: ""
+                            prefix: ""
+                            suffix: ""
+                            modifier: .None
+                        })
+                    }
+                    let d_buf = std.bytes.Bytes.with_capacity(1u64)
+                    d_buf.push_byte(delimiter)
+                    prefix = std.bytes.Bytes.into_str(move d_buf) ?? ""
+                    pending_lit = std.bytes.Bytes.new()
+                } else {
+                    let lit_s = std.bytes.Bytes.into_str(move pending_lit) ?? ""
+                    pending_lit = std.bytes.Bytes.new()
+                    parts.push(PatternPart {
+                        kind: .FixedText(move lit_s)
+                        name: ""
+                        prefix: ""
+                        suffix: ""
+                        modifier: .None
+                    })
+                }
+            }
+
+            if ch == ':' {
+                i += 1u64
+                let ns = i
+                if i >= n || !is_ident_start(bs[i]) {
+                    fail .InvalidSyntax("expected identifier after ':'")
+                }
+                while i < n && is_ident_cont(bs[i]) { i += 1u64 }
+                let gname = slice_str_owned(raw, ns, i)
+                register_group_name(mut seen_names, gname)?
+                let pkind = if i < n && bs[i] == '(' {
+                    let (rx_s, next_i) = consume_balanced_parens(bs, i)?
+                    i = next_i
+                    let rx = MiniRegex.compile(rx_s, ignore_case)?
+                    PartKind.Regexp(move rx)
+                } else {
+                    PartKind.SegmentWildcard
+                }
+                let mod = parse_modifier(bs, mut i)
+                parts.push(PatternPart {
+                    kind: move pkind
+                    name: move gname
+                    prefix: move prefix
+                    suffix: ""
+                    modifier: mod
+                })
+            } else if ch == '(' {
+                let (rx_s, next_i) = consume_balanced_parens(bs, i)?
+                i = next_i
+                let gname = "$next_auto_idx"
+                next_auto_idx += 1u64
+                register_group_name(mut seen_names, gname)?
+                let rx = MiniRegex.compile(rx_s, ignore_case)?
+                let mod = parse_modifier(bs, mut i)
+                parts.push(PatternPart {
+                    kind: .Regexp(move rx)
+                    name: move gname
+                    prefix: move prefix
+                    suffix: ""
+                    modifier: mod
+                })
+            } else {
+                // '*'
+                i += 1u64
+                let gname = "$next_auto_idx"
+                next_auto_idx += 1u64
+                register_group_name(mut seen_names, gname)?
+                let mod = parse_modifier(bs, mut i)
+                parts.push(PatternPart {
+                    kind: .FullWildcard
+                    name: move gname
+                    prefix: move prefix
+                    suffix: ""
+                    modifier: mod
+                })
+            }
+            continue
+        }
+
+        if ch == '}' || ch == ')' {
+            fail .InvalidSyntax("unmatched closing delimiter")
+        }
+        if ch == '?' || ch == '+' {
+            // Modifier on preceding single-char or literal if any; otherwise error.
+            if pending_lit.is_empty() {
+                fail .InvalidSyntax("unexpected modifier without preceding token")
+            }
+            let pb = pending_lit.view_of()
+            let plen = pb.len()
+            if plen > 1u64 {
+                let lead = std.bytes.Bytes.with_capacity(plen - 1u64)
+                lead.push_bytes(pb[0u64..(plen - 1u64)])
+                let lead_s = std.bytes.Bytes.into_str(move lead) ?? ""
+                parts.push(PatternPart {
+                    kind: .FixedText(move lead_s)
+                    name: ""
+                    prefix: ""
+                    suffix: ""
+                    modifier: .None
+                })
+            }
+            let last_b = std.bytes.Bytes.with_capacity(1u64)
+            last_b.push_byte(pb[plen - 1u64])
+            let last_s = std.bytes.Bytes.into_str(move last_b) ?? ""
+            pending_lit = std.bytes.Bytes.new()
+            let mod = parse_modifier(bs, mut i)
+            parts.push(PatternPart {
+                kind: .FixedText(move last_s)
+                name: ""
+                prefix: ""
+                suffix: ""
+                modifier: mod
+            })
+            continue
+        }
+
+        pending_lit.push_byte(ch)
+        i += 1u64
+    }
+
+    if !pending_lit.is_empty() {
+        let lit_s = std.bytes.Bytes.into_str(move pending_lit) ?? ""
+        parts.push(PatternPart {
+            kind: .FixedText(move lit_s)
+            name: ""
+            prefix: ""
+            suffix: ""
+            modifier: .None
+        })
+    }
+
+    // Detect single-fixed-literal fast path.
+    let exact_literal: Option<str> = if parts.is_empty() {
+        .Some("")
+    } else if parts.len() == 1u64 {
+        match parts[0u64].kind {
+            .FixedText(s) => {
+                if parts[0u64].modifier == .None
+                    && parts[0u64].prefix.is_empty()
+                    && parts[0u64].suffix.is_empty()
+                {
+                    .Some(s.clone())
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+
+    ComponentPattern {
+        raw: raw.clone()
+        parts: move parts
+        delimiter
+        ignore_case
+        is_catch_all: false
+        exact_literal: move exact_literal
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Component Pattern Matcher (fast-path + recursive backtracking)
+// ----------------------------------------------------------------------------
+
+priv fn bytes_eq_at(bs: [u8], pos: u64, lit: str, ignore_case: bool) -> bool {
+    let lb: [u8] = lit
+    let ln = lb.len()
+    if pos + ln > bs.len() { return false }
+    if ignore_case {
+        std.bytes.eq_ignore_ascii_case(bs, pos, pos + ln, lit)
+    } else {
+        bs[pos..(pos + ln)] == lb
+    }
+}
+
+/// Match a single non-repeated body of `part` starting at `pos` inside `bs[0..n]`.
+/// Returns candidate end positions (longest/greedy first).
+priv fn match_part_single_ends(
+    part: PatternPart,
+    delimiter: u8,
+    ignore_case: bool,
+    bs: [u8],
+    pos: u64,
+    n: u64,
+) -> Vec<u64> {
+    match part.kind {
+        .FixedText(txt) => {
+            if bytes_eq_at(bs, pos, txt, ignore_case) {
+                [pos + txt.len()]
+            } else {
+                []
+            }
+        }
+        .SegmentWildcard => {
+            // Matches 1+ bytes excluding `delimiter`.
+            let end = pos
+            if delimiter != 0u8 {
+                while end < n && bs[end] != delimiter {
+                    end += 1u64
+                }
+            } else {
+                end = n
+            }
+            if end == pos { return [] }
+            let out: Vec<u64> = []
+            let k = end
+            while k > pos {
+                out.push(k)
+                k -= 1u64
+            }
+            out
+        }
+        .FullWildcard => {
+            // Matches 0+ bytes (greedy, longest first).
+            let out: Vec<u64> = []
+            let k = n
+            loop {
+                out.push(k)
+                if k == pos { break }
+                k -= 1u64
+            }
+            out
+        }
+        .Regexp(rx) => {
+            let steps: u64 = 100000u64
+            let sub = bs[pos..n]
+            let rel_ends = rx_eval_node(rx, rx.root, sub, 0u64, sub.len(), mut steps)
+            let out: Vec<u64> = []
+            for ri in 0..rel_ends.len() {
+                out.push(pos + rel_ends[ri])
+            }
+            out
+        }
+    }
+}
+
+/// Match `part` with `+` or `*` repeating modifier (with `prefix` separating repetitions if non-empty,
+/// or `delimiter` when `prefix` is delimiter). Returns list of `(next_pos, captured_value_end)`.
+priv fn match_part_repeating(
+    cp: ComponentPattern,
+    part_idx: u64,
+    input: str,
+    bs: [u8],
+    pos: u64,
+    n: u64,
+    collect: bool,
+    mut groups: Map<str, str>,
+) -> bool {
+    let part = cp.parts[part_idx]
+    let p_len = part.prefix.len()
+    let s_len = part.suffix.len()
+    let has_delim_sep = p_len == 1u64 && cp.delimiter != 0u8 && part.prefix.byte(0u64) == cp.delimiter
+
+    // Zero-allocation fast path for final repeating SegmentWildcard (`/:path+` or `/:path*`).
+    if part_idx + 1u64 >= cp.parts.len() && s_len == 0u64 && has_delim_sep {
+        if part.kind is .SegmentWildcard {
+            if bytes_eq_at(bs, pos, part.prefix, cp.ignore_case) {
+                let cap_start = pos + p_len
+                if cap_start < n && bs[cap_start] != cp.delimiter && bs[n - 1u64] != cp.delimiter {
+                    let valid = true
+                    let k = cap_start
+                    while k + 1u64 < n {
+                        if bs[k] == cp.delimiter && bs[k + 1u64] == cp.delimiter {
+                            valid = false
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if valid {
+                        if collect && !part.name.is_empty() {
+                            groups.insert(part.name.clone(), slice_str_owned(input, cap_start, n))
+                        }
+                        return true
+                    }
+                }
+            }
+            if part.modifier == .ZeroOrMore && pos == n {
+                return true
+            }
+            return false
+        }
+    }
+
+    // For OneOrMore / ZeroOrMore with prefix (e.g. `/:slug+` or `/:slug*`):
+    // First occurrence requires `prefix` then body (then `suffix`).
+    // Subsequent occurrences are separated by `delimiter` (or `prefix` + `suffix`).
+    if bytes_eq_at(bs, pos, part.prefix, cp.ignore_case) {
+        let cap_start = pos + p_len
+        // Build all possible multi-segment end positions via BFS/DFS (greedy longest first).
+        let cand_ends: Vec<u64> = []
+        let first_ends = match_part_single_ends(part, cp.delimiter, cp.ignore_case, bs, cap_start, n)
+        for fi in 0..first_ends.len() {
+            let e1 = first_ends[fi]
+            if !cand_ends.contains(e1) {
+                cand_ends.push(e1)
+            }
+        }
+        // Expand additional repetitions separated by `delimiter` (or directly if no delimiter).
+        let queue_idx: u64 = 0u64
+        while queue_idx < cand_ends.len() && cand_ends.len() < 128u64 {
+            let cur = cand_ends[queue_idx]
+            queue_idx += 1u64
+            let next_start = if has_delim_sep {
+                if cur < n && bs[cur] == cp.delimiter {
+                    cur + 1u64
+                } else {
+                    n + 1u64
+                }
+            } else if s_len > 0u64 || p_len > 0u64 {
+                if bytes_eq_at(bs, cur, part.suffix, cp.ignore_case)
+                    && bytes_eq_at(bs, cur + s_len, part.prefix, cp.ignore_case)
+                {
+                    cur + s_len + p_len
+                } else {
+                    n + 1u64
+                }
+            } else {
+                cur
+            }
+            if next_start <= n {
+                let more = match_part_single_ends(part, cp.delimiter, cp.ignore_case, bs, next_start, n)
+                for mi in 0..more.len() {
+                    let e2 = more[mi]
+                    if e2 > cur && !cand_ends.contains(e2) {
+                        cand_ends.push(e2)
+                    }
+                }
+            }
+        }
+
+        // Try longest matches first (greedy).
+        let ci = cand_ends.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let cap_end = cand_ends[ci]
+            if bytes_eq_at(bs, cap_end, part.suffix, cp.ignore_case) {
+                let next_pos = cap_end + s_len
+                let saved = if collect { groups.clone() } else { Map.new() }
+                if collect && !part.name.is_empty() {
+                    groups.insert(part.name.clone(), slice_str_owned(input, cap_start, cap_end))
+                }
+                if match_parts_from(cp, part_idx + 1u64, input, bs, next_pos, n, collect, mut groups) {
+                    return true
+                }
+                if collect {
+                    groups = move saved
+                }
+            }
+        }
+    }
+
+    // ZeroOrMore also allows matching 0 occurrences.
+    if part.modifier == .ZeroOrMore {
+        return match_parts_from(cp, part_idx + 1u64, input, bs, pos, n, collect, mut groups)
+    }
+    false
+}
+
+priv fn match_parts_from(
+    cp: ComponentPattern,
+    part_idx: u64,
+    input: str,
+    bs: [u8],
+    pos: u64,
+    n: u64,
+    collect: bool,
+    mut groups: Map<str, str>,
+) -> bool {
+    if part_idx >= cp.parts.len() {
+        return pos == n
+    }
+    let part = cp.parts[part_idx]
+    let p_len = part.prefix.len()
+    let s_len = part.suffix.len()
+
+    match part.modifier {
+        .ZeroOrMore | .OneOrMore => {
+            return match_part_repeating(cp, part_idx, input, bs, pos, n, collect, mut groups)
+        }
+        .None => {
+            if !bytes_eq_at(bs, pos, part.prefix, cp.ignore_case) {
+                return false
+            }
+            let body_start = pos + p_len
+            // Zero-allocation fast path for FixedText, delimited SegmentWildcard, and single-class Repeat regexes (`\d+`, `\w+`, `[a-z]+`).
+            match part.kind {
+                .FixedText(txt) => {
+                    if !bytes_eq_at(bs, body_start, txt, cp.ignore_case) {
+                        return false
+                    }
+                    let body_end = body_start + txt.len()
+                    if !bytes_eq_at(bs, body_end, part.suffix, cp.ignore_case) {
+                        return false
+                    }
+                    return match_parts_from(cp, part_idx + 1u64, input, bs, body_end + s_len, n, collect, mut groups)
+                }
+                .SegmentWildcard => {
+                    // When suffix is empty and either this is the last part or the next part starts with delimiter,
+                    // SegmentWildcard MUST consume the entire segment up to `delimiter` with zero backtracking!
+                    let next_starts_delim = if part_idx + 1u64 >= cp.parts.len() {
+                        true
+                    } else if cp.delimiter != 0u8 {
+                        let np = cp.parts[part_idx + 1u64]
+                        if np.prefix.len() > 0u64 && np.prefix.byte(0u64) == cp.delimiter {
+                            true
+                        } else if np.prefix.is_empty() {
+                            match np.kind {
+                                .FixedText(nt) => nt.len() > 0u64 && nt.byte(0u64) == cp.delimiter
+                                _ => false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if s_len == 0u64 && next_starts_delim {
+                        let body_end = if cp.delimiter != 0u8 {
+                            std.bytes.find_byte(bs, body_start, n, cp.delimiter)
+                        } else {
+                            n
+                        }
+                        if body_end == body_start {
+                            return false
+                        }
+                        if collect && !part.name.is_empty() {
+                            groups.insert(part.name.clone(), slice_str_owned(input, body_start, body_end))
+                        }
+                        return match_parts_from(cp, part_idx + 1u64, input, bs, body_end, n, collect, mut groups)
+                    }
+                }
+                .Regexp(rx) => {
+                    // Fast path for single-class `+` / `{min,max}` (e.g. `\d+`, `\d{4}`, `[a-z0-9-]+`)
+                    // when delimited by `cp.delimiter` or end of component — zero heap allocations!
+                    if s_len == 0u64 {
+                        if rx.nodes[rx.root] is .Repeat { child, min, max, lazy } && !lazy {
+                            if rx.nodes[child] is .Class { negated, items } {
+                                let next_is_delim = if part_idx + 1u64 >= cp.parts.len() {
+                                    true
+                                } else if cp.delimiter != 0u8 {
+                                    let np = cp.parts[part_idx + 1u64]
+                                    if np.prefix.len() > 0u64 && np.prefix.byte(0u64) == cp.delimiter {
+                                        true
+                                    } else if np.prefix.is_empty() {
+                                        match np.kind {
+                                            .FixedText(nt) => nt.len() > 0u64 && nt.byte(0u64) == cp.delimiter
+                                            _ => false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                                if next_is_delim {
+                                    let scan = body_start
+                                    let limit_end = match max {
+                                        .Some(mx) => std.num.min(n, body_start + mx)
+                                        .None => n
+                                    }
+                                    while scan < limit_end {
+                                        let ch = bs[scan]
+                                        if cp.delimiter != 0u8 && ch == cp.delimiter { break }
+                                        let hit = for ii in 0..items.len() {
+                                            if rx_match_class_item(items[ii], ch, rx.ignore_case) {
+                                                break true
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                        if hit == negated { break }
+                                        scan += 1u64
+                                    }
+                                    let count = scan - body_start
+                                    if count < min {
+                                        return false
+                                    }
+                                    if part_idx + 1u64 >= cp.parts.len() && scan != n {
+                                        return false
+                                    }
+                                    if collect && !part.name.is_empty() {
+                                        groups.insert(part.name.clone(), slice_str_owned(input, body_start, scan))
+                                    }
+                                    return match_parts_from(cp, part_idx + 1u64, input, bs, scan, n, collect, mut groups)
+                                }
+                            }
+                        }
+                    }
+                }
+                .FullWildcard => {
+                    // Zero-allocation fast path for trailing `*` or `*` followed by final FixedText (e.g. `*.cdn.example.com`).
+                    if s_len == 0u64 && part_idx + 1u64 >= cp.parts.len() {
+                        if collect && !part.name.is_empty() {
+                            groups.insert(part.name.clone(), slice_str_owned(input, body_start, n))
+                        }
+                        return true
+                    }
+                    if s_len == 0u64 && part_idx + 2u64 == cp.parts.len() {
+                        let np = cp.parts[part_idx + 1u64]
+                        if np.modifier == .None && np.prefix.is_empty() && np.suffix.is_empty() {
+                            if np.kind is .FixedText(tail) {
+                                let tlen = tail.len()
+                                if n >= body_start + tlen && bytes_eq_at(bs, n - tlen, tail, cp.ignore_case) {
+                                    if collect && !part.name.is_empty() {
+                                        groups.insert(part.name.clone(), slice_str_owned(input, body_start, n - tlen))
+                                    }
+                                    return true
+                                }
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+            let ends = match_part_single_ends(part, cp.delimiter, cp.ignore_case, bs, body_start, n)
+            for ei in 0..ends.len() {
+                let body_end = ends[ei]
+                if bytes_eq_at(bs, body_end, part.suffix, cp.ignore_case) {
+                    let next_pos = body_end + s_len
+                    let saved = if collect { groups.clone() } else { Map.new() }
+                    if collect && !part.name.is_empty() {
+                        groups.insert(part.name.clone(), slice_str_owned(input, body_start, body_end))
+                    }
+                    if match_parts_from(cp, part_idx + 1u64, input, bs, next_pos, n, collect, mut groups) {
+                        return true
+                    }
+                    if collect {
+                        groups = move saved
+                    }
+                }
+            }
+            false
+        }
+        .Optional => {
+            // Try present first (greedy), then absent.
+            if bytes_eq_at(bs, pos, part.prefix, cp.ignore_case) {
+                let body_start = pos + p_len
+                let ends = match_part_single_ends(part, cp.delimiter, cp.ignore_case, bs, body_start, n)
+                for ei in 0..ends.len() {
+                    let body_end = ends[ei]
+                    if bytes_eq_at(bs, body_end, part.suffix, cp.ignore_case) {
+                        let next_pos = body_end + s_len
+                        let saved = if collect { groups.clone() } else { Map.new() }
+                        if collect && !part.name.is_empty() {
+                            groups.insert(part.name.clone(), slice_str_owned(input, body_start, body_end))
+                        }
+                        if match_parts_from(cp, part_idx + 1u64, input, bs, next_pos, n, collect, mut groups) {
+                            return true
+                        }
+                        if collect {
+                            groups = move saved
+                        }
+                    }
+                }
+            }
+            match_parts_from(cp, part_idx + 1u64, input, bs, pos, n, collect, mut groups)
+        }
+    }
+}
+
+priv fn ComponentPattern.test(cp: ComponentPattern, input: str) -> bool {
+    if cp.is_catch_all {
+        return true
+    }
+    if cp.exact_literal is .Some(lit) {
+        if cp.ignore_case {
+            return eq_ignore_ascii_case(input, lit)
+        }
+        return input == lit
+    }
+    let bs: [u8] = input
+    let empty: Map<str, str> = Map.new()
+    match_parts_from(cp, 0u64, input, bs, 0u64, bs.len(), false, mut empty)
+}
+
+priv fn ComponentPattern.exec(cp: ComponentPattern, input: str) -> Option<UrlPatternComponentResult> {
+    if cp.is_catch_all {
+        let groups: Map<str, str> = Map.new()
+        groups.insert("0", input.clone())
+        return .Some(UrlPatternComponentResult { input: input.clone(), groups: move groups })
+    }
+    if cp.exact_literal is .Some(lit) {
+        let ok = if cp.ignore_case { eq_ignore_ascii_case(input, lit) } else { input == lit }
+        if !ok { return .None }
+        return .Some(UrlPatternComponentResult { input: input.clone(), groups: Map.new() })
+    }
+    let bs: [u8] = input
+    let groups: Map<str, str> = Map.new()
+    if match_parts_from(cp, 0u64, input, bs, 0u64, bs.len(), true, mut groups) {
+        .Some(UrlPatternComponentResult { input: input.clone(), groups: move groups })
+    } else {
+        .None
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WHATWG `UrlPattern` Public Struct, Constructor String Parser & API
+// ----------------------------------------------------------------------------
+
+/// Compiled WHATWG `URLPattern` matching all 8 URL components (`protocol`, `username`, `password`,
+/// `hostname`, `port`, `pathname`, `search`, `hash`).
+@derive(Eq, Show)
+pub struct UrlPattern {
+    priv protocol_cp: ComponentPattern
+    priv username_cp: ComponentPattern
+    priv password_cp: ComponentPattern
+    priv hostname_cp: ComponentPattern
+    priv port_cp: ComponentPattern
+    priv pathname_cp: ComponentPattern
+    priv search_cp: ComponentPattern
+    priv hash_cp: ComponentPattern
+}
+
+priv fn strip_leading_char(s: str, ch: u8) -> str {
+    let bs: [u8] = s
+    if bs.len() > 0u64 && bs[0u64] == ch {
+        slice_str_owned(s, 1u64, bs.len())
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_trailing_char(s: str, ch: u8) -> str {
+    let bs: [u8] = s
+    if bs.len() > 0u64 && bs[bs.len() - 1u64] == ch {
+        slice_str_owned(s, 0u64, bs.len() - 1u64)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn normalize_port_pattern(protocol: str, port: str) -> str {
+    let proto_lo = to_ascii_lower(protocol)
+    if default_port_for_scheme(proto_lo) is .Some(dp) {
+        if port == "$dp" {
+            return ""
+        }
+    }
+    port.clone()
+}
+
+/// Escape pattern metacharacters in a literal string derived from a base `Url`.
+priv fn escape_pattern_literal(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bs[i]
+        if b == '+' || b == '*' || b == '?' || b == ':' || b == '{' || b == '}' || b == '(' || b == ')' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Resolve a relative pathname pattern against a base URL pathname.
+priv fn resolve_relative_pathname_pattern(base_path: str, rel: str) -> str {
+    let bb: [u8] = base_path
+    let dir_end = bb.len()
+    while dir_end > 0u64 && bb[dir_end - 1u64] != '/' {
+        dir_end -= 1u64
+    }
+    let prefix = if dir_end == 0u64 {
+        "/"
+    } else {
+        escape_pattern_literal(slice_str_owned(base_path, 0u64, dir_end))
+    }
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + rel.len())
+    out.push_str(prefix)
+    out.push_str(rel)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Split a `UrlPattern` constructor string into raw component strings per WHATWG URLPattern §2.2,
+/// respecting `{...}` braces, `(...)` regex groups, `\` escapes, and pattern `?` modifiers.
+priv fn parse_constructor_string(input: str, base: Option<str>) -> UrlPatternInit fails { UrlPatternError } {
+    let bs: [u8] = input
+    let n = bs.len()
+
+    // Scan for top-level protocol delimiter ':' before '/', '?', '#'.
+    let proto_colon: Option<u64> = .None
+    let depth_brace: u64 = 0u64
+    let depth_paren: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch = bs[i]
+        if ch == '\\' {
+            i += 2u64
+            continue
+        }
+        if ch == '{' { depth_brace += 1u64; i += 1u64; continue }
+        if ch == '}' { if depth_brace > 0u64 { depth_brace -= 1u64 }; i += 1u64; continue }
+        if ch == '(' { depth_paren += 1u64; i += 1u64; continue }
+        if ch == ')' { if depth_paren > 0u64 { depth_paren -= 1u64 }; i += 1u64; continue }
+        if depth_brace == 0u64 && depth_paren == 0u64 {
+            if ch == '/' || ch == '?' || ch == '#' {
+                break
+            }
+            if ch == ':' {
+                // Only treat ':' as protocol delimiter if at least 1 char precedes it and it isn't a named group at index 0.
+                if i > 0u64 {
+                    proto_colon = .Some(i)
+                }
+                break
+            }
+        }
+        i += 1u64
+    }
+
+    let proto: Option<str> = .None
+    let user: Option<str> = .None
+    let pass: Option<str> = .None
+    let host: Option<str> = .None
+    let port: Option<str> = .None
+    let path: Option<str> = .None
+    let search: Option<str> = .None
+    let hash: Option<str> = .None
+
+    let pos: u64 = 0u64
+    let has_protocol = false
+    let is_special = false
+
+    if proto_colon is .Some(pc) {
+        let p_str = slice_str_owned(input, 0u64, pc)
+        let p_lo = to_ascii_lower(p_str)
+        is_special = is_special_scheme_str(p_lo)
+        proto = .Some(move p_str)
+        has_protocol = true
+        pos = pc + 1u64
+    }
+
+    // Parse optional authority (`//...`).
+    let has_authority = false
+    if pos + 1u64 < n && bs[pos] == '/' && bs[pos + 1u64] == '/' {
+        has_authority = true
+        pos += 2u64
+        let auth_start = pos
+        let db: u64 = 0u64
+        let dp: u64 = 0u64
+        let in_brack = false
+        let last_at: Option<u64> = .None
+        while pos < n {
+            let ch = bs[pos]
+            if ch == '\\' { pos += 2u64; continue }
+            if ch == '{' { db += 1u64; pos += 1u64; continue }
+            if ch == '}' { if db > 0u64 { db -= 1u64 }; pos += 1u64; continue }
+            if ch == '(' { dp += 1u64; pos += 1u64; continue }
+            if ch == ')' { if dp > 0u64 { dp -= 1u64 }; pos += 1u64; continue }
+            if db == 0u64 && dp == 0u64 {
+                if ch == '[' { in_brack = true }
+                else if ch == ']' { in_brack = false }
+                else if !in_brack && (ch == '/' || ch == '?' || ch == '#') { break }
+                else if ch == '@' { last_at = .Some(pos) }
+            }
+            pos += 1u64
+        }
+        let auth_end = pos
+        let host_start = auth_start
+        if last_at is .Some(at_pos) {
+            // Parse username[:password] before '@'.
+            let ui_colon: Option<u64> = .None
+            let udb: u64 = 0u64
+            let udp: u64 = 0u64
+            let ui = auth_start
+            while ui < at_pos {
+                let c = bs[ui]
+                if c == '\\' { ui += 2u64; continue }
+                if c == '{' { udb += 1u64; ui += 1u64; continue }
+                if c == '}' { if udb > 0u64 { udb -= 1u64 }; ui += 1u64; continue }
+                if c == '(' { udp += 1u64; ui += 1u64; continue }
+                if c == ')' { if udp > 0u64 { udp -= 1u64 }; ui += 1u64; continue }
+                if udb == 0u64 && udp == 0u64 && c == ':' && ui > auth_start {
+                    ui_colon = .Some(ui)
+                    break
+                }
+                ui += 1u64
+            }
+            if ui_colon is .Some(uc) {
+                user = .Some(slice_str_owned(input, auth_start, uc))
+                pass = .Some(slice_str_owned(input, uc + 1u64, at_pos))
+            } else {
+                user = .Some(slice_str_owned(input, auth_start, at_pos))
+            }
+            host_start = at_pos + 1u64
+        }
+
+        // Split host_start..auth_end into hostname and optional :port (respecting IPv6 [...] and :named groups).
+        let port_colon: Option<u64> = .None
+        let hdb: u64 = 0u64
+        let hdp: u64 = 0u64
+        let hbr = false
+        let hi = host_start
+        while hi < auth_end {
+            let c = bs[hi]
+            if c == '\\' { hi += 2u64; continue }
+            if c == '{' { hdb += 1u64; hi += 1u64; continue }
+            if c == '}' { if hdb > 0u64 { hdb -= 1u64 }; hi += 1u64; continue }
+            if c == '(' { hdp += 1u64; hi += 1u64; continue }
+            if c == ')' { if hdp > 0u64 { hdp -= 1u64 }; hi += 1u64; continue }
+            if hdb == 0u64 && hdp == 0u64 {
+                if c == '[' { hbr = true }
+                else if c == ']' { hbr = false }
+                else if !hbr && c == ':' && hi > host_start {
+                    // Check if what follows is digits / empty / wildcard / group for port vs a host :group after '.'.
+                    if bs[hi - 1u64] != '.' {
+                        port_colon = .Some(hi)
+                    }
+                }
+            }
+            hi += 1u64
+        }
+        if port_colon is .Some(pc2) {
+            host = .Some(slice_str_owned(input, host_start, pc2))
+            port = .Some(slice_str_owned(input, pc2 + 1u64, auth_end))
+        } else {
+            host = .Some(slice_str_owned(input, host_start, auth_end))
+            if is_special {
+                port = .Some("")
+            }
+        }
+    }
+
+    // Parse remaining pathname, optional ?search, optional #hash.
+    // Track `last_modifiable` so `?` immediately after `:name`, `(...)`, `{...}`, or `*` is treated
+    // as a pattern modifier rather than the search delimiter!
+    let path_start = pos
+    let search_start: Option<u64> = .None
+    let hash_start: Option<u64> = .None
+    let pdb: u64 = 0u64
+    let pdp: u64 = 0u64
+    let last_modifiable = false
+    let in_group_name = false
+
+    let scan = pos
+    while scan < n {
+        let ch = bs[scan]
+        if ch == '\\' {
+            last_modifiable = false
+            in_group_name = false
+            scan += 2u64
+            continue
+        }
+        if ch == '{' {
+            pdb += 1u64
+            in_group_name = false
+            last_modifiable = false
+            scan += 1u64
+            continue
+        }
+        if ch == '}' {
+            if pdb > 0u64 { pdb -= 1u64 }
+            in_group_name = false
+            last_modifiable = (pdb == 0u64 && pdp == 0u64)
+            scan += 1u64
+            continue
+        }
+        if ch == '(' {
+            pdp += 1u64
+            in_group_name = false
+            last_modifiable = false
+            scan += 1u64
+            continue
+        }
+        if ch == ')' {
+            if pdp > 0u64 { pdp -= 1u64 }
+            in_group_name = false
+            last_modifiable = (pdb == 0u64 && pdp == 0u64)
+            scan += 1u64
+            continue
+        }
+        if pdb == 0u64 && pdp == 0u64 {
+            if ch == '#' {
+                hash_start = .Some(scan)
+                break
+            }
+            if ch == '?' && search_start.is_none() {
+                if last_modifiable {
+                    // Consumes `?` as pattern modifier on preceding `:name`, `(...)`, `{...}`, or `*`.
+                    last_modifiable = false
+                    in_group_name = false
+                    scan += 1u64
+                    continue
+                }
+                search_start = .Some(scan)
+                last_modifiable = false
+                in_group_name = false
+                scan += 1u64
+                continue
+            }
+            if ch == ':' {
+                in_group_name = true
+                last_modifiable = false
+                scan += 1u64
+                continue
+            }
+            if ch == '*' {
+                in_group_name = false
+                last_modifiable = true
+                scan += 1u64
+                continue
+            }
+            if in_group_name {
+                if is_ident_cont(ch) {
+                    last_modifiable = true
+                } else {
+                    in_group_name = false
+                    last_modifiable = false
+                }
+            } else {
+                last_modifiable = false
+            }
+        }
+        scan += 1u64
+    }
+
+    let path_end = match search_start {
+        .Some(ss) => ss
+        .None => match hash_start {
+            .Some(hs) => hs
+            .None => n
+        }
+    }
+    if path_end > path_start {
+        path = .Some(slice_str_owned(input, path_start, path_end))
+    } else if has_authority && is_special {
+        path = .Some("/")
+    }
+    if search_start is .Some(ss) {
+        let se = match hash_start {
+            .Some(hs) => hs
+            .None => n
+        }
+        search = .Some(slice_str_owned(input, ss + 1u64, se))
+    }
+    if hash_start is .Some(hs) {
+        hash = .Some(slice_str_owned(input, hs + 1u64, n))
+    }
+
+    // Apply base URL inheritance when input is relative.
+    if !has_protocol {
+        let .Some(base_str) = base else {
+            fail .InvalidBaseUrl("relative URLPattern requires a base URL")
+        }
+        let base_url = try { Url.parse(base_str)? } catch {
+            e => fail .InvalidBaseUrl(e.message())
+        }
+        proto = .Some(escape_pattern_literal(base_url.scheme))
+        if !has_authority {
+            host = .Some(escape_pattern_literal(base_url.host))
+            port = match base_url.port {
+                .Some(p) => .Some("$p")
+                .None => .Some("")
+            }
+            if path is .Some(p_val) {
+                if !p_val.starts_with("/") {
+                    path = .Some(resolve_relative_pathname_pattern(base_url.path, p_val))
+                }
+            } else if search.is_some() || hash.is_some() {
+                path = .Some(escape_pattern_literal(base_url.path))
+                if search.is_none() && hash.is_some() {
+                    search = match base_url.query {
+                        .Some(q) => .Some(escape_pattern_literal(q))
+                        .None => .Some("")
+                    }
+                }
+            } else {
+                path = .Some(escape_pattern_literal(base_url.path))
+                search = match base_url.query {
+                    .Some(q) => .Some(escape_pattern_literal(q))
+                    .None => .Some("")
+                }
+            }
+        } else if is_special_scheme_str(base_url.scheme) {
+            if port.is_none() {
+                port = .Some("")
+            }
+            if path.is_none() {
+                path = .Some("/")
+            }
+        }
+    }
+
+    UrlPatternInit {
+        protocol: move proto
+        username: move user
+        password: move pass
+        hostname: move host
+        port: move port
+        pathname: move path
+        search: move search
+        hash: move hash
+        base_url: .None
+    }
+}
+
+/// Construct a `UrlPattern` from explicit optional component pattern strings.
+/// Any `.None` component defaults to `"*"` (matching any value).
+pub fn UrlPattern.from_init(
+    protocol: Option<str>,
+    username: Option<str>,
+    password: Option<str>,
+    hostname: Option<str>,
+    port: Option<str>,
+    pathname: Option<str>,
+    search: Option<str>,
+    hash: Option<str>,
+) -> UrlPattern fails { UrlPatternError } {
+    UrlPattern.from_init_struct(UrlPatternInit {
+        protocol: protocol.clone()
+        username: username.clone()
+        password: password.clone()
+        hostname: hostname.clone()
+        port: port.clone()
+        pathname: pathname.clone()
+        search: search.clone()
+        hash: hash.clone()
+        base_url: .None
+    })?
+}
+
+/// Construct a `UrlPattern` from a `UrlPatternInit` struct (optionally applying `base_url`).
+pub fn UrlPattern.from_init_struct(init: UrlPatternInit) -> UrlPattern fails { UrlPatternError } {
+    let base_opt: Option<Url> = match init.base_url {
+        .Some(b_str) => {
+            let parsed = try { Url.parse(b_str)? } catch {
+                e => fail .InvalidBaseUrl(e.message())
+            }
+            .Some(move parsed)
+        }
+        .None => .None
+    }
+
+    let raw_proto = match init.protocol {
+        .Some(p) => strip_trailing_char(p, ':')
+        .None => match base_opt {
+            .Some(b) => escape_pattern_literal(b.scheme)
+            .None => "*"
+        }
+    }
+    let raw_user = match init.username {
+        .Some(u) => u.clone()
+        .None => "*"
+    }
+    let raw_pass = match init.password {
+        .Some(p) => p.clone()
+        .None => "*"
+    }
+    let raw_host = match init.hostname {
+        .Some(h) => h.clone()
+        .None => match base_opt {
+            .Some(b) => if init.protocol.is_none() { escape_pattern_literal(b.host) } else { "*" }
+            .None => "*"
+        }
+    }
+    let raw_port = match init.port {
+        .Some(p) => normalize_port_pattern(raw_proto, p)
+        .None => match base_opt {
+            .Some(b) => {
+                if init.protocol.is_none() && init.hostname.is_none() {
+                    match b.port {
+                        .Some(bp) => "$bp"
+                        .None => ""
+                    }
+                } else {
+                    "*"
+                }
+            }
+            .None => "*"
+        }
+    }
+    let raw_path = match init.pathname {
+        .Some(p) => {
+            match base_opt {
+                .Some(b) => {
+                    if !p.starts_with("/") && init.protocol.is_none() && init.hostname.is_none() {
+                        resolve_relative_pathname_pattern(b.path, p)
+                    } else {
+                        p.clone()
+                    }
+                }
+                .None => p.clone()
+            }
+        }
+        .None => match base_opt {
+            .Some(b) => {
+                if init.protocol.is_none() && init.hostname.is_none() && init.port.is_none() {
+                    escape_pattern_literal(b.path)
+                } else {
+                    "*"
+                }
+            }
+            .None => "*"
+        }
+    }
+    let raw_search = match init.search {
+        .Some(s) => strip_leading_char(s, '?')
+        .None => "*"
+    }
+    let raw_hash = match init.hash {
+        .Some(h) => strip_leading_char(h, '#')
+        .None => "*"
+    }
+
+    let protocol_cp = compile_component_pattern(raw_proto, 0u8, true)?
+    let username_cp = compile_component_pattern(raw_user, 0u8, false)?
+    let password_cp = compile_component_pattern(raw_pass, 0u8, false)?
+    let hostname_cp = compile_component_pattern(raw_host, '.', true)?
+    let port_cp = compile_component_pattern(raw_port, 0u8, false)?
+    let pathname_cp = compile_component_pattern(raw_path, '/', false)?
+    let search_cp = compile_component_pattern(raw_search, 0u8, false)?
+    let hash_cp = compile_component_pattern(raw_hash, 0u8, false)?
+
+    UrlPattern {
+        protocol_cp: move protocol_cp
+        username_cp: move username_cp
+        password_cp: move password_cp
+        hostname_cp: move hostname_cp
+        port_cp: move port_cp
+        pathname_cp: move pathname_cp
+        search_cp: move search_cp
+        hash_cp: move hash_cp
+    }
+}
+
+/// Parse a WHATWG `URLPattern` constructor string with an optional `base` URL string.
+pub fn UrlPattern.parse(input: str, base: Option<str>) -> UrlPattern fails { UrlPatternError } {
+    let init = parse_constructor_string(input, base)?
+    UrlPattern.from_init_struct(init)?
+}
+
+pub fn UrlPattern.protocol(p: UrlPattern) -> str { p.protocol_cp.raw.clone() }
+pub fn UrlPattern.username(p: UrlPattern) -> str { p.username_cp.raw.clone() }
+pub fn UrlPattern.password(p: UrlPattern) -> str { p.password_cp.raw.clone() }
+pub fn UrlPattern.hostname(p: UrlPattern) -> str { p.hostname_cp.raw.clone() }
+pub fn UrlPattern.port(p: UrlPattern) -> str { p.port_cp.raw.clone() }
+pub fn UrlPattern.pathname(p: UrlPattern) -> str { p.pathname_cp.raw.clone() }
+pub fn UrlPattern.search(p: UrlPattern) -> str { p.search_cp.raw.clone() }
+pub fn UrlPattern.hash(p: UrlPattern) -> str { p.hash_cp.raw.clone() }
+
+priv fn url_port_str(u: Url) -> str {
+    match u.port {
+        .Some(p) => "$p"
+        .None => ""
+    }
+}
+
+/// Test whether a parsed `Url` matches this `UrlPattern` (zero-allocation fast path).
+pub fn UrlPattern.test_url(p: UrlPattern, u: Url) -> bool {
+    if !p.protocol_cp.test(u.scheme) { return false }
+    if !p.hostname_cp.test(u.host) { return false }
+    if !p.pathname_cp.test(u.path) { return false }
+    if !p.port_cp.is_catch_all && !p.port_cp.test(url_port_str(u)) { return false }
+    if !p.username_cp.is_catch_all && !p.username_cp.test(u.username) { return false }
+    if !p.password_cp.is_catch_all && !p.password_cp.test(u.password) { return false }
+    if !p.search_cp.is_catch_all {
+        let q = u.query ?? ""
+        if !p.search_cp.test(q) { return false }
+    }
+    if !p.hash_cp.is_catch_all {
+        let h = u.fragment ?? ""
+        if !p.hash_cp.test(h) { return false }
+    }
+    true
+}
+
+/// Test whether a URL string matches this `UrlPattern`.
+pub fn UrlPattern.test(p: UrlPattern, url: str) -> bool {
+    let .Some(parsed) = (try Url.parse(url)).ok() else { return false }
+    p.test_url(parsed)
+}
+
+/// Test whether a URL string (resolved against an optional `base`) matches this `UrlPattern`.
+pub fn UrlPattern.test_with_base(p: UrlPattern, url: str, base: Option<str>) -> bool {
+    let parsed = match base {
+        .Some(b_str) => {
+            let .Some(b) = (try Url.parse(b_str)).ok() else { return false }
+            let .Some(u) = (try b.resolve(url)).ok() else { return false }
+            u
+        }
+        .None => {
+            let .Some(u) = (try Url.parse(url)).ok() else { return false }
+            u
+        }
+    }
+    p.test_url(parsed)
+}
+
+/// Match a parsed `Url` against this `UrlPattern`, returning per-component captures and group maps.
+pub fn UrlPattern.exec_url(p: UrlPattern, u: Url) -> Option<UrlPatternResult> {
+    let .Some(protocol_res) = p.protocol_cp.exec(u.scheme) else { return .None }
+    let .Some(hostname_res) = p.hostname_cp.exec(u.host) else { return .None }
+    let .Some(pathname_res) = p.pathname_cp.exec(u.path) else { return .None }
+    let .Some(port_res) = p.port_cp.exec(url_port_str(u)) else { return .None }
+    let .Some(username_res) = p.username_cp.exec(u.username) else { return .None }
+    let .Some(password_res) = p.password_cp.exec(u.password) else { return .None }
+    let q = u.query ?? ""
+    let .Some(search_res) = p.search_cp.exec(q) else { return .None }
+    let h = u.fragment ?? ""
+    let .Some(hash_res) = p.hash_cp.exec(h) else { return .None }
+
+    .Some(UrlPatternResult {
+        inputs: [u.to_string()]
+        protocol: move protocol_res
+        username: move username_res
+        password: move password_res
+        hostname: move hostname_res
+        port: move port_res
+        pathname: move pathname_res
+        search: move search_res
+        hash: move hash_res
+    })
+}
+
+/// Match a URL string against this `UrlPattern`, returning per-component captures and group maps.
+pub fn UrlPattern.exec(p: UrlPattern, url: str) -> Option<UrlPatternResult> {
+    let .Some(parsed) = (try Url.parse(url)).ok() else { return .None }
+    let .Some(res) = p.exec_url(parsed) else { return .None }
+    res.inputs = [url.clone()]
+    .Some(move res)
+}
+
+/// Match a URL string (resolved against an optional `base`) against this `UrlPattern`.
+pub fn UrlPattern.exec_with_base(p: UrlPattern, url: str, base: Option<str>) -> Option<UrlPatternResult> {
+    let parsed = match base {
+        .Some(b_str) => {
+            let .Some(b) = (try Url.parse(b_str)).ok() else { return .None }
+            let .Some(u) = (try b.resolve(url)).ok() else { return .None }
+            u
+        }
+        .None => {
+            let .Some(u) = (try Url.parse(url)).ok() else { return .None }
+            u
+        }
+    }
+    let .Some(res) = p.exec_url(parsed) else { return .None }
+    res.inputs = match base {
+        .Some(b_str) => [url.clone(), b_str.clone()]
+        .None => [url.clone()]
+    }
+    .Some(move res)
+}

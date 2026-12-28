@@ -1,0 +1,301 @@
+namespace dev
+
+// ---------------------------------------------------------------------------
+// Isolated Swarm Worktree & Btrfs-Reflink Warm Blood K2 Cache Lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn validate_worktree_name(name: str) -> bool {
+    if name.is_empty() || name.contains("..") {
+        return false
+    }
+    let raw: [u8] = name
+    for i in 0..raw.len {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '/'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn worktree_safe_db_name(name: str) -> str {
+    name.replace("/", "__")
+}
+
+priv fn resolve_main_root(root: str, env_list: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let out = run_capture("git", ["rev-parse", "--git-common-dir"], root, env_list).ok() ?? return .None
+    if exit_to_u8(out.status) != 0u8 { return .None }
+    let common_raw = out.stdout.trim()
+    if common_raw.is_empty() { return .None }
+    let common_abs = if common_raw.starts_with("/") {
+        common_raw
+    } else {
+        std.path.join(root, common_raw)
+    }
+    let parent_path = std.path.join(common_abs, "..")
+    let resolved = (try std.sys.Fs.resolve(parent_path)).ok() ?? std.path.normalize(parent_path)
+    .Some(resolved)
+}
+
+priv fn resolve_worktree_base(main_root: str) -> str {
+    let parent = (try std.path.parent(main_root)).ok() ?? main_root.clone()
+    std.path.join(parent, ".vixen-wt")
+}
+
+pub fn find_parent_blood_db_in_cache(cache_root: str, main_root: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_dir_or_link_dir(cache_root) { return .None }
+    let main_real = (try std.sys.Fs.resolve(main_root)).ok() ?? main_root.clone()
+    let ws_entries = (try std.sys.Fs.list(cache_root)).ok() ?? return .None
+
+    let best: Option<str> = .None
+    let best_mtime: i64 = -1
+    let have_best = false
+
+    for ws in ws_entries {
+        let ws_path = std.path.join(cache_root, ws.name)
+        let origin_path = std.path.join(ws_path, "origin")
+        if !is_file(origin_path) { continue }
+        let origin_text = read_text_lossy(origin_path) ?? continue
+        let parsed = (try std.json.Value.parse(origin_text)).ok() ?? continue
+        let phys_val = parsed.get_view("physical_path") ?? continue
+        let phys_str = phys_val.as_str() ?? continue
+        if phys_str.is_empty() { continue }
+        let phys_real = (try std.sys.Fs.resolve(phys_str)).ok() ?? phys_str.clone()
+        if phys_real != main_real { continue }
+
+        let sub_entries = (try std.sys.Fs.list(ws_path)).ok() ?? continue
+        for sub in sub_entries {
+            if sub.kind != .Dir { continue }
+            let sub_path = std.path.join(ws_path, sub.name)
+            let k2_path = std.path.join(sub_path, "k2")
+            if !is_dir(k2_path) { continue }
+            let st = (try std.sys.Fs.stat(k2_path)).ok() ?? continue
+            if !have_best || st.modified.ns > best_mtime {
+                best_mtime = st.modified.ns
+                best = .Some(sub_path)
+                have_best = true
+            }
+        }
+    }
+    best
+}
+
+priv fn find_parent_blood_db(
+    main_root: str,
+    env_map: Map<str, str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let env_db = env_map.lookup("BLOOD_DB") ?? ""
+    if !env_db.is_empty() && is_dir_or_link_dir(std.path.join(env_db, "k2")) {
+        return .Some(env_db)
+    }
+
+    let local_db = std.path.join(main_root, ".tmp/blood-db")
+    if is_dir_or_link_dir(std.path.join(local_db, "k2")) {
+        return .Some(local_db)
+    }
+
+    let seed_file = std.path.join(main_root, ".tmp/blood-db.path")
+    if is_file(seed_file) {
+        if read_text_lossy(seed_file) is .Some(raw) {
+            let p = raw.trim()
+            if !p.is_empty() && is_dir_or_link_dir(std.path.join(p, "k2")) {
+                return .Some(p)
+            }
+        }
+    }
+
+    let xdg = env_map.lookup("XDG_CACHE_HOME") ?? ""
+    let cache_base = if !xdg.is_empty() {
+        xdg
+    } else {
+        let home = env_map.lookup("HOME") ?? ""
+        if home.is_empty() { return .None }
+        std.path.join(home, ".cache")
+    }
+    let cache_root = std.path.join(cache_base, "blood/v1/ws")
+    find_parent_blood_db_in_cache(cache_root, main_root)
+}
+
+priv fn clean_cloned_db_locks(db_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = (try std.sys.Fs.list(db_dir)).ok() ?? return
+    for ent in entries {
+        if ent.name.ends_with(".lock")
+            || ent.name.ends_with(".sock")
+            || ent.name.starts_with("daemon.")
+        {
+            let full = std.path.join(db_dir, ent.name)
+            try { std.sys.Fs.remove(full)? } catch {
+                std.sys.IoError { .. } => write_err("worktree: warning: could not remove lock file $full")
+            }
+        }
+    }
+}
+
+priv fn cmd_worktree(
+    root: str,
+    env_map: Map<str, str>,
+    env_list: Vec<str>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = if args.len() > 0u64 { args[0].clone() } else { "" }
+    let base_ref = if args.len() > 1u64 { args[1].clone() } else { "main" }
+
+    if name.is_empty() || name == "-h" || name == "--help" {
+        write_err("Usage: dev worktree <name> [base_ref]")
+        return if name.is_empty() { 2u8 } else { 0u8 }
+    }
+    if !validate_worktree_name(name) {
+        write_err("worktree: invalid name '$name'")
+        return 2u8
+    }
+
+    let main_root = resolve_main_root(root, env_list) ?? {
+        write_err("worktree: failed to resolve git common directory")
+        return 1u8
+    }
+    let wt_base = resolve_worktree_base(main_root)
+    let wt_dir = std.path.join(wt_base, name)
+
+    try { std.sys.Fs.make_dir_all(wt_base)? } catch {
+        std.sys.IoError { .. } => {
+            write_err("worktree: failed to create $wt_base")
+            return 1u8
+        }
+    }
+
+    let rc = run_inherit(
+        "git",
+        ["worktree", "add", "-b", name.clone(), wt_dir.clone(), base_ref.clone()],
+        root,
+        env_list,
+    )
+    if rc != 0u8 { return rc }
+
+    try { std.sys.Fs.make_dir_all(std.path.join(wt_dir, ".tmp"))? } catch {
+        std.sys.IoError { .. } => {
+            write_err("worktree: failed to create $wt_dir/.tmp")
+            return 1u8
+        }
+    }
+
+    let safe_name = worktree_safe_db_name(name)
+    let db_base = std.path.join(wt_base, ".blood-db")
+    let db_dir = std.path.join(db_base, safe_name)
+    let seeded_note = "cold (no parent cache found)"
+
+    if find_parent_blood_db(main_root, env_map) is .Some(parent_db) {
+        if is_dir_or_link_dir(parent_db) {
+            try { std.sys.Fs.make_dir_all(db_base)? } catch {
+                std.sys.IoError { .. } => {
+                    write_err("worktree: failed to create $db_base")
+                    return 1u8
+                }
+            }
+            try { std.sys.Fs.remove_tree(db_dir)? } catch {
+                std.sys.IoError { .. } => write_err("worktree: warning: could not clear $db_dir")
+            }
+            let cp_rc = run_inherit(
+                "cp",
+                ["-a", "--reflink=auto", parent_db.clone(), db_dir.clone()],
+                root,
+                env_list,
+            )
+            if cp_rc != 0u8 { return cp_rc }
+            clean_cloned_db_locks(db_dir)
+            try { std.sys.write_text(std.path.join(wt_dir, ".tmp/blood-db.path"), "$db_dir\n")? } catch {
+                std.sys.IoError { .. } => {
+                    write_err("worktree: failed to write .tmp/blood-db.path")
+                    return 1u8
+                }
+            }
+            seeded_note = "warm (reflink-seeded $db_dir from $parent_db)"
+        }
+    }
+
+    write_out("[worktree] ready: $wt_dir (branch: $name from $base_ref)\n")
+    write_out("[worktree] cache: $seeded_note\n")
+    write_out("Next steps:\n")
+    write_out("  cd \"$wt_dir\"\n")
+    write_out("  thorn run -- blood run dev.main -- wpt --dev --smoke\n")
+    write_out("  thorn run -- blood run dev.main -- lint-changed \"$base_ref\"\n")
+    write_out("  thorn run -- blood run dev.main -- worktree-clean \"$name\"\n")
+    0u8
+}
+
+priv fn cmd_worktree_clean(
+    root: str,
+    env_list: Vec<str>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = ""
+    let force = false
+    for a in args {
+        if a == "--force" || a == "-f" {
+            force = true
+        } else if a == "-h" || a == "--help" {
+            write_out("Usage: dev worktree-clean <name> [--force]\n")
+            return 0u8
+        } else if name.is_empty() {
+            name = a.clone()
+        } else {
+            write_err("worktree-clean: unexpected argument: $a")
+            return 2u8
+        }
+    }
+
+    if name.is_empty() {
+        write_err("Usage: dev worktree-clean <name> [--force]")
+        return 2u8
+    }
+
+    let main_root = resolve_main_root(root, env_list) ?? {
+        write_err("worktree-clean: failed to resolve git common directory")
+        return 1u8
+    }
+    let wt_base = resolve_worktree_base(main_root)
+    let wt_dir = std.path.join(wt_base, name)
+    let safe_name = worktree_safe_db_name(name)
+    let db_dir = std.path.join(std.path.join(wt_base, ".blood-db"), safe_name)
+
+    let root_real = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+    let wt_real = (try std.sys.Fs.resolve(wt_dir)).ok() ?? wt_dir.clone()
+    if wt_real == root_real {
+        write_err("worktree-clean: refusing to remove active worktree '$wt_dir'")
+        return 2u8
+    }
+
+    let wt_exists = (try std.sys.Fs.exists(wt_dir)).ok() ?? false
+    if wt_exists {
+        let rm_args: Vec<str> = if force {
+            ["worktree", "remove", "--force", wt_dir.clone()]
+        } else {
+            ["worktree", "remove", wt_dir.clone()]
+        }
+        let rc = run_inherit("git", rm_args, root, env_list)
+        if rc != 0u8 { return rc }
+    } else {
+        let _ = run_inherit("git", ["worktree", "prune"], root, env_list)
+    }
+
+    try { std.sys.Fs.remove_tree(db_dir)? } catch {
+        std.sys.IoError { .. } => write_err("worktree-clean: warning: could not remove $db_dir")
+    }
+
+    let has_branch = match run_capture("git", ["show-ref", "--verify", "--quiet", "refs/heads/$name"], root, env_list) {
+        .Ok(r) => exit_to_u8(r.status) == 0u8
+        .Err(_) => false
+    }
+    if has_branch {
+        let flag = if force { "-D" } else { "-d" }
+        let b_rc = run_inherit("git", ["branch", flag, name.clone()], root, env_list)
+        if b_rc != 0u8 { return b_rc }
+    }
+
+    write_out("[worktree-clean] removed $wt_dir and branch $name\n")
+    0u8
+}

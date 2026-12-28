@@ -1,0 +1,3430 @@
+namespace web_runtime
+
+// Custom Elements v1, Scoped CustomElementRegistry, Upgrades/Reactions, ElementInternals & CustomStateSet
+
+priv fn is_valid_custom_element_name(name: str) -> bool {
+    if name.len() < 2 { return false }
+    let b0 = name.byte(0)
+    if b0 < 'a' || b0 > 'z' { return false }
+    if !name.contains("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' { return false }
+        if b == 0 || b == ' ' || b == '\t' || b == '\n' || b == 12 || b == '\r' || b == '/' || b == '>' { return false }
+    }
+    if name == "annotation-xml" || name == "color-profile" || name == "font-face"
+        || name == "font-face-src" || name == "font-face-uri" || name == "font-face-format"
+        || name == "font-face-name" || name == "missing-glyph"
+    {
+        return false
+    }
+    true
+}
+
+priv fn dom_is_shadow_connected(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    let cur = nid
+    let steps: u32 = 0
+    while steps < 256 && cur.index() < dom.nodes.len() {
+        if cur == web_html.ROOT_NODE || dom_is_document_node(vm, web, dom, cur) { return true }
+        if dom.nodes[cur.index()].parent is .Some(p) {
+            cur = p
+            steps += 1
+            continue
+        }
+        if dom_is_shadow_root_in(vm, web, dom, cur) {
+            if dom_shadow_host_of(vm, web, dom, cur) is .Some(hnid) {
+                cur = hnid
+                steps += 1
+                continue
+            }
+        }
+        break
+    }
+    false
+}
+
+priv fn ce_lookup_ctor(vm: js.Vm, web: WebState, name: str) -> Option<js.FnId> {
+    if vm.heap.get_own_prop(vm.global_obj, "\0ce_registry") is .Some(.Object(reg_oid)) {
+        if vm.heap.get_own_prop(reg_oid, name) is .Some(.Function(fid)) {
+            return .Some(fid)
+        }
+    }
+    .None
+}
+
+priv fn ce_ensure_extra_props(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId) -> js.ObjId {
+    match vm.node_extra_props.lookup(nid.raw) {
+        .Some(existing) => existing
+        .None => {
+            let fresh = vm.heap.alloc_object_with_proto(.None)
+            vm.node_extra_props.insert(nid.raw, fresh)
+            fresh
+        }
+    }
+}
+
+// =========================================================================
+// WHATWG Custom Element Reactions Queue & Form-Associated Lifecycle
+// =========================================================================
+
+priv fn ce_el_state(dom: web_html.Arena, nid: web_html.NodeId) -> u8 {
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
+        return el.ce_state
+    }
+    0
+}
+
+priv fn ce_rq_stack_arr(mut vm: js.Vm, mut web: WebState) -> js.ArrId {
+    match vm.heap.get_own_prop(vm.global_obj, "\0ce_rq_stack") {
+        .Some(.Array(a)) => a
+        _ => {
+            let a = vm.heap.alloc_array()
+            vm.heap.set_prop(vm.global_obj, "\0ce_rq_stack", .Array(a))
+            a
+        }
+    }
+}
+
+priv fn ce_rq_push_element_queue(mut vm: js.Vm, mut web: WebState) -> js.ArrId {
+    let stk = ce_rq_stack_arr(mut vm, mut web)
+    let q = vm.heap.alloc_array()
+    vm.heap.array_push(stk, .Array(q))
+    q
+}
+
+priv fn ce_rq_pop_element_queue(mut vm: js.Vm, mut web: WebState) -> Option<js.ArrId> {
+    let stk = ce_rq_stack_arr(mut vm, mut web)
+    if vm.heap.array_len(stk) == 0 { return .None }
+    match vm.heap.array_pop(stk) {
+        .Array(q) => .Some(q)
+        _ => .None
+    }
+}
+
+priv fn ce_rq_add_element_to_current_queue(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId) {
+    let stk = ce_rq_stack_arr(mut vm, mut web)
+    let slen = vm.heap.array_len(stk)
+    if slen > 0 {
+        if vm.heap.array_get(stk, slen - 1) is .Array(q) {
+            let _ = vm.heap.array_push(q, .Number(nid.raw.to_f64()))
+        }
+    }
+}
+
+priv fn ce_rq_push_reaction(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId, rx_oid: js.ObjId, add_to_queue: bool) {
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let rq = match vm.heap.get_own_prop(ep, "\0ce_rq") {
+        .Some(.Array(a)) => a
+        _ => {
+            let a = vm.heap.alloc_array()
+            vm.heap.set_prop(ep, "\0ce_rq", .Array(a))
+            vm.heap.set_prop(ep, "\0ce_rq_head", .Number(0.0))
+            a
+        }
+    }
+    vm.heap.array_push(rq, .Object(rx_oid))
+    if add_to_queue {
+        ce_rq_add_element_to_current_queue(mut vm, mut web, nid)
+    }
+}
+
+priv fn ce_rq_clear_element(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId) {
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        vm.heap.set_prop(ep, "\0ce_rq", .Array(vm.heap.alloc_array()))
+        vm.heap.set_prop(ep, "\0ce_rq_head", .Number(0.0))
+    }
+}
+
+priv fn ce_rq_shift_reaction(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId) -> Option<js.ObjId> {
+    let .Some(ep) = vm.node_extra_props.lookup(nid.raw) else { return .None }
+    let .Some(.Array(rq)) = vm.heap.get_own_prop(ep, "\0ce_rq") else { return .None }
+    let head = match vm.heap.get_own_prop(ep, "\0ce_rq_head") {
+        .Some(.Number(n)) if n >= 0.0 => n.to_u64()
+        _ => 0
+    }
+    let rlen = vm.heap.array_len(rq)
+    if head >= rlen {
+        if rlen > 0 {
+            vm.heap.set_prop(ep, "\0ce_rq", .Array(vm.heap.alloc_array()))
+            vm.heap.set_prop(ep, "\0ce_rq_head", .Number(0.0))
+        }
+        return .None
+    }
+    let item = vm.heap.array_get(rq, head)
+    let next_head = head + 1
+    if next_head >= rlen {
+        vm.heap.set_prop(ep, "\0ce_rq", .Array(vm.heap.alloc_array()))
+        vm.heap.set_prop(ep, "\0ce_rq_head", .Number(0.0))
+    } else {
+        vm.heap.set_prop(ep, "\0ce_rq_head", .Number(next_head.to_f64()))
+    }
+    match item {
+        .Object(oid) => .Some(oid)
+        _ => .None
+    }
+}
+
+priv fn ce_rq_enqueue_cb(
+    mut vm: js.Vm, mut web: WebState,
+    nid: web_html.NodeId,
+    cb_v: js.Value,
+    args: Vec<js.Value>,
+    add_to_queue: bool,
+    dmi_doc: Option<js.ObjId>,
+) {
+    let rx = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(rx, "kind", .Str(vm.heap.alloc_str("cb")))
+    vm.heap.set_prop(rx, "cb", cb_v)
+    let aa = vm.heap.alloc_array_with(args.clone())
+    vm.heap.set_prop(rx, "args", .Array(aa))
+    if dmi_doc is .Some(dd) {
+        vm.heap.set_prop(rx, "dmi_doc", .Object(dd))
+    }
+    ce_rq_push_reaction(mut vm, mut web, nid, rx, add_to_queue)
+}
+
+priv fn ce_rq_ensure_scope(mut vm: js.Vm, mut web: WebState, mut q_opt: Option<js.ArrId>) -> js.ArrId {
+    match q_opt {
+        .Some(q) => q
+        .None => {
+            let q = ce_rq_push_element_queue(mut vm, mut web)
+            q_opt = .Some(q)
+            q
+        }
+    }
+}
+
+priv fn ce_rq_enqueue_cb_in(
+    mut vm: js.Vm, mut web: WebState,
+    mut q_opt: Option<js.ArrId>,
+    nid: web_html.NodeId,
+    cb_v: js.Value,
+    args: Vec<js.Value>,
+    add_to_queue: bool,
+    dmi_doc: Option<js.ObjId>,
+) {
+    if add_to_queue {
+        let _ = ce_rq_ensure_scope(mut vm, mut web, mut q_opt)
+    }
+    ce_rq_enqueue_cb(mut vm, mut web, nid, cb_v, args, add_to_queue, dmi_doc)
+}
+
+priv fn ce_rq_enqueue_upgrade_in(
+    mut vm: js.Vm, mut web: WebState,
+    mut q_opt: Option<js.ArrId>,
+    nid: web_html.NodeId,
+    def_oid: js.ObjId,
+) {
+    let _ = ce_rq_ensure_scope(mut vm, mut web, mut q_opt)
+    let rx = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(rx, "kind", .Str(vm.heap.alloc_str("upgrade")))
+    vm.heap.set_prop(rx, "def_oid", .Object(def_oid))
+    ce_rq_push_reaction(mut vm, mut web, nid, rx, true)
+}
+
+priv fn ce_lookup_cb_on_def(vm: js.Vm, web: WebState, def_oid: js.ObjId, cb_name: str) -> Option<js.Value> {
+    match vm.heap.get_own_prop(def_oid, cb_name) {
+        .Some(v) if v is .Function(_) || js.is_callable_proxy(vm, v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn ce_matching_def_for_upgrade(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<js.ObjId> {
+    let st = ce_el_state(dom, nid)
+    if st == 2 || st == 3 || st == 4 { return .None }
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_upgraded") is .Some(.Bool(true)) { return .None }
+    }
+    let .Some(ce_name) = s12_ce_tag_for_node(vm, web, dom, nid) else { return .None }
+    let cer_opt = s12_ce_registry_obj_for_node(vm, web, dom, nid)
+    let .Some(def_oid) = s12_ce_def_obj_in_cer(vm, web, cer_opt, ce_name) else { return .None }
+    let has_ext = vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(_))
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
+        let tag_lw = std.text.ascii_lower_str(el.tag)
+        if has_ext {
+            if vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(es)) && vm.heap.get_str(es) != tag_lw {
+                return .None
+            }
+        } else if tag_lw != ce_name {
+            return .None
+        }
+    }
+    .Some(def_oid)
+}
+
+priv fn ce_saved_or_current_def(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<js.ObjId> {
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_def_oid") is .Some(.Object(d)) {
+            return .Some(d)
+        }
+    }
+    if s12_ce_tag_for_node(vm, web, dom, nid) is .Some(ce_name) {
+        return s12_ce_def_obj_for_node(vm, web, dom, nid, ce_name)
+    }
+    .None
+}
+
+priv fn ce_face_reset_form_owner_in(
+    mut vm: js.Vm, mut web: WebState,
+    mut q_opt: Option<js.ArrId>,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    is_upgrade: bool,
+    add_to_queue: bool,
+) {
+    if !is_upgrade && ce_el_state(dom, nid) != 2 { return }
+    if !s12_ei_is_form_associated(vm, web, dom, nid) { return }
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let old_owner: Option<u32> = match vm.heap.get_own_prop(ep, "\0ce_form_owner") {
+        .Some(.Number(n)) => .Some(n.to_u32())
+        _ => .None
+    }
+    let new_owner_nid = s13_find_form_owner(vm, web, dom, nid)
+    let new_owner: Option<u32> = match new_owner_nid {
+        .Some(fnid) => .Some(fnid.raw)
+        .None => .None
+    }
+    let changed = if is_upgrade { new_owner.is_some() } else { old_owner != new_owner }
+    match new_owner {
+        .Some(raw) => vm.heap.set_prop(ep, "\0ce_form_owner", .Number(raw.to_f64()))
+        .None => vm.heap.set_prop(ep, "\0ce_form_owner", .Null)
+    }
+    if changed {
+        if old_owner is .Some(oraw) {
+            let onid = web_html.NodeId { raw: oraw }
+            if onid.index() < dom.nodes.len() {
+                let _ = s13_form_or_fieldset_elements(mut vm, mut web, dom, onid)
+            }
+        }
+        if new_owner_nid is .Some(fnid) {
+            let _ = s13_form_or_fieldset_elements(mut vm, mut web, dom, fnid)
+        }
+        if ce_saved_or_current_def(vm, web, dom, nid) is .Some(def_oid) {
+            if ce_lookup_cb_on_def(vm, web, def_oid, "formAssociatedCallback") is .Some(cb_v) {
+                let arg_v: js.Value = match new_owner_nid {
+                    .Some(fnid) => .DomNode(node_to_host(fnid))
+                    .None => .Null
+                }
+                ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, nid, cb_v, [arg_v], add_to_queue, .None)
+            }
+        }
+    }
+}
+
+priv fn ce_face_update_disabled_in(
+    mut vm: js.Vm, mut web: WebState,
+    mut q_opt: Option<js.ArrId>,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    is_upgrade: bool,
+    add_to_queue: bool,
+) {
+    if !is_upgrade && ce_el_state(dom, nid) != 2 { return }
+    if !s12_ei_is_form_associated(vm, web, dom, nid) { return }
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let old_dis = match vm.heap.get_own_prop(ep, "\0ce_form_disabled") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+    let new_dis = s13_is_disabled_form_control(dom, nid)
+    let changed = if is_upgrade { new_dis } else { old_dis != new_dis }
+    vm.heap.set_prop(ep, "\0ce_form_disabled", .Bool(new_dis))
+    if changed {
+        if ce_saved_or_current_def(vm, web, dom, nid) is .Some(def_oid) {
+            if ce_lookup_cb_on_def(vm, web, def_oid, "formDisabledCallback") is .Some(cb_v) {
+                ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, nid, cb_v, [.Bool(new_dis)], add_to_queue, .None)
+            }
+        }
+    }
+}
+
+priv fn ce_face_refresh_fieldset_disabled_in(
+    mut vm: js.Vm, mut web: WebState,
+    mut q_opt: Option<js.ArrId>,
+    dom: web_html.Arena,
+    fs_nid: web_html.NodeId,
+) {
+    let stack: Vec<web_html.NodeId> = []
+    let kids = dom.children_ids(fs_nid)
+    let ki = kids.len()
+    while ki > 0 {
+        ki -= 1
+        stack.push(kids[ki])
+    }
+    let fg: u32 = 0
+    while !stack.is_empty() && fg < 16384 {
+        fg += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if ce_el_state(dom, cur) == 2 && s12_ei_is_form_associated(vm, web, dom, cur) {
+            ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+        }
+        let ckids = dom.children_ids(cur)
+        let cki = ckids.len()
+        while cki > 0 {
+            cki -= 1
+            stack.push(ckids[cki])
+        }
+    }
+}
+
+priv fn ce_face_refresh_fieldset_disabled(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    fs_nid: web_html.NodeId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let q_opt: Option<js.ArrId> = .None
+    ce_face_refresh_fieldset_disabled_in(mut vm, mut web, mut q_opt, dom, fs_nid)
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+priv fn ce_face_refresh_by_form_ids_in(
+    mut vm: js.Vm, mut web: WebState,
+    mut q_opt: Option<js.ArrId>,
+    dom: web_html.Arena,
+    search_root: web_html.NodeId,
+    ids: Vec<str>,
+    include_shadows: bool,
+) {
+    if ids.is_empty() || search_root.index() >= dom.nodes.len() { return }
+    let stack: Vec<web_html.NodeId> = [search_root]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 16384 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if ce_el_state(dom, cur) == 2 && s12_ei_is_form_associated(vm, web, dom, cur) {
+            if s14_get_null_ns_attr(vm, web, dom, cur, "form") is .Some(fattr) && !fattr.is_empty() {
+                if ids.contains(fattr) {
+                    ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                }
+            }
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push(kids[ki])
+        }
+        if include_shadows {
+            if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr_nid) {
+                stack.push(sr_nid)
+            }
+        }
+    }
+}
+
+priv fn ce_rq_invoke_element_queue(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    q: js.ArrId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let qlen = vm.heap.array_len(q)
+    for qi in 0..qlen {
+        let .Number(nf) = vm.heap.array_get(q, qi) else { continue }
+        let nid = web_html.NodeId { raw: nf.to_u32() }
+        ce_rq_drain_element(mut vm, mut web, mut dom, nid)?
+    }
+}
+
+priv fn ce_rq_drain_element(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let guard: u32 = 0
+    while guard < 4096 {
+        guard += 1
+        let .Some(rx) = ce_rq_shift_reaction(mut vm, mut web, nid) else { break }
+        let kind = match vm.heap.get_own_prop(rx, "kind") {
+            .Some(.Str(s)) => vm.heap.get_str(s).clone()
+            _ => ""
+        }
+        if kind == "upgrade" {
+            let queued_def: Option<js.ObjId> = match vm.heap.get_own_prop(rx, "def_oid") {
+                .Some(.Object(d)) => .Some(d)
+                _ => .None
+            }
+            let up_res = try s12_ce_run_upgrade_inner(mut vm, mut web, mut dom, nid, queued_def)
+            match move up_res {
+                .Ok(_) => {}
+                .Err(.JsThrow(thrown)) => {
+                    let err_def: Option<js.ObjId> = match queued_def {
+                        .Some(d) => .Some(d)
+                        .None => match s12_ce_tag_for_node(vm, web, dom, nid) {
+                            .Some(cn) => s12_ce_def_obj_for_node(vm, web, dom, nid, cn)
+                            .None => .None
+                        }
+                    }
+                    let err_realm = match err_def {
+                        .Some(doid) => match vm.heap.get_own_prop(doid, "ctor") {
+                            .Some(cv) => s14_value_realm_global(vm, web, cv)
+                            .None => vm.global_obj
+                        }
+                        .None => vm.global_obj
+                    }
+                    report_uncaught_error_in_realm(mut vm, mut web, err_realm, thrown, mut dom, true)
+                    if nid.index() < dom.nodes.len() {
+                        s13_set_el_ce_state(mut dom, nid, 4)
+                    }
+                }
+                .Err(.VmError(e)) => fail js.ExecError.VmError(e)
+            }
+        } else if kind == "cb" {
+            let .Some(cb_v) = vm.heap.get_own_prop(rx, "cb") else { continue }
+            let call_args: Vec<js.Value> = []
+            if vm.heap.get_own_prop(rx, "args") is .Some(.Array(aa)) {
+                let alen = vm.heap.array_len(aa)
+                for ai in 0..alen {
+                    call_args.push(vm.heap.array_get(aa, ai))
+                }
+            }
+            let dmi_doc_opt: Option<js.ObjId> = match vm.heap.get_own_prop(rx, "dmi_doc") {
+                .Some(.Object(dd)) => .Some(dd)
+                _ => .None
+            }
+            let prev_dmi: f64 = match dmi_doc_opt {
+                .Some(dd) => {
+                    let pv = (vm.heap.get_own_prop(dd, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
+                    vm.heap.set_prop(dd, "\0throw_dmi_counter", .Number(pv + 1.0))
+                    pv
+                }
+                .None => 0.0
+            }
+            let cb_res = try dom_invoke_value(mut vm, mut web, mut dom, cb_v, .DomNode(node_to_host(nid)), call_args)
+            if dmi_doc_opt is .Some(dd) {
+                vm.heap.set_prop(dd, "\0throw_dmi_counter", .Number(prev_dmi))
+            }
+            match move cb_res {
+                .Ok(_) => {}
+                .Err(.JsThrow(thrown)) => {
+                    report_uncaught_error_in_realm(mut vm, mut web, s14_value_realm_global(vm, web, cb_v), thrown, mut dom, true)
+                }
+                .Err(.VmError(e)) => fail js.ExecError.VmError(e)
+            }
+        }
+    }
+}
+
+priv fn ce_rq_pop_and_invoke(mut vm: js.Vm, mut web: WebState, mut dom: web_html.Arena) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if ce_rq_pop_element_queue(mut vm, mut web) is .Some(q) {
+        ce_rq_invoke_element_queue(mut vm, mut web, mut dom, q)?
+    }
+}
+
+priv fn ce_upgrade_node(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    fire_connected: bool,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    s12_ce_upgrade_node(mut vm, mut web, mut dom, nid, fire_connected)?
+}
+
+priv fn ce_upgrade_subtree(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    root: web_html.NodeId,
+    fire_connected: bool,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    ce_upgrade_subtrees(mut vm, mut web, mut dom, [root], fire_connected)?
+}
+
+priv fn ce_upgrade_subtrees(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    roots: Vec<web_html.NodeId>,
+    fire_connected: bool,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if roots.is_empty() { return }
+    let q_opt: Option<js.ArrId> = .None
+    let inserted_form_ids: Vec<str> = []
+    let stack: Vec<web_html.NodeId> = []
+    let ri = roots.len()
+    while ri > 0 {
+        ri -= 1
+        stack.push(roots[ri])
+    }
+    let root = roots[0]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 16384 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.nodes[cur.index()].kind is .Element(_) {
+            let st = ce_el_state(dom, cur)
+            if st == 2 {
+                if fire_connected && dom_is_shadow_connected(vm, web, dom, cur) {
+                    let ep = ce_ensure_extra_props(mut vm, mut web, cur)
+                    let already_conn = vm.heap.get_own_prop(ep, "\0ce_connected") is .Some(.Bool(true))
+                    if !already_conn {
+                        vm.heap.set_prop(ep, "\0ce_connected", .Bool(true))
+                        if ce_saved_or_current_def(vm, web, dom, cur) is .Some(def_oid) {
+                            if ce_lookup_cb_on_def(vm, web, def_oid, "connectedCallback") is .Some(cb_v) {
+                                ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, cur, cb_v, [], true, .None)
+                            }
+                        }
+                    }
+                }
+                if s12_ei_is_form_associated(vm, web, dom, cur) {
+                    ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                    ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                }
+            } else if ce_matching_def_for_upgrade(vm, web, dom, cur) is .Some(def_oid) {
+                ce_rq_enqueue_upgrade_in(mut vm, mut web, mut q_opt, cur, def_oid)
+            }
+            if fire_connected && dom_is_shadow_connected(vm, web, dom, cur) {
+                let ctag = std.text.ascii_lower_str(dom.tag_of(cur) ?? "")
+                if ctag == "iframe" {
+                    s12_schedule_iframe_load(mut vm, mut web, mut dom, cur, false)
+                } else if ctag == "link" || ctag == "style" {
+                    s13_load_and_schedule_link_or_style(mut vm, mut web, dom, cur, false)
+                } else if ctag == "form" {
+                    if s14_get_null_ns_attr(vm, web, dom, cur, "id") is .Some(fid) && !fid.is_empty() {
+                        if !inserted_form_ids.contains(fid) {
+                            inserted_form_ids.push(fid)
+                        }
+                    }
+                } else if ctag == "legend" {
+                    if dom.nodes[cur.index()].parent is .Some(fs_p)
+                        && dom.tag_of(fs_p) == .Some("fieldset")
+                        && dom.get_element_attr(fs_p, "disabled").is_some()
+                    {
+                        ce_face_refresh_fieldset_disabled_in(mut vm, mut web, mut q_opt, dom, fs_p)
+                    }
+                }
+            }
+        }
+        if cur.index() < dom.nodes.len() {
+            let kids = dom.children_ids(cur)
+            let ki = kids.len()
+            while ki > 0 {
+                ki -= 1
+                stack.push(kids[ki])
+            }
+            // Push shadow root LAST onto LIFO stack so shadow tree upgrades BEFORE light children
+            if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr_nid) {
+                stack.push(sr_nid)
+            }
+        }
+    }
+    if !inserted_form_ids.is_empty() && root.index() < dom.nodes.len() {
+        let tree_root = dom_get_root_node(vm, web, dom, root, false)
+        ce_face_refresh_by_form_ids_in(mut vm, mut web, mut q_opt, dom, tree_root, inserted_form_ids, false)
+    }
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+priv fn ce_notify_attr_changed(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    attr_name: str,
+    old_val: Option<str>,
+    new_val: Option<str>,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, attr_name, old_val, new_val, .None)?
+}
+
+// =========================================================================
+// Wave 3 Implementations: Custom Elements v1, ElementInternals, CustomStateSet,
+// ARIA Reflection, XML/Doctype Name Validation, Node NS Lookups,
+// ParentNode.moveBefore, ProcessingInstruction Pseudo-Attributes
+// =========================================================================
+
+priv fn s12_collect_iterable_strings(
+    mut vm: js.Vm, mut web: WebState,
+    val: js.Value,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> Vec<str> needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let out: Vec<str> = []
+    if val is .Array(aid) {
+        let n = vm.heap.array_len(aid)
+        for i in 0..n {
+            out.push(dom_to_string_vm(mut vm, mut web, mut dom, vm.heap.array_get(aid, i))?)
+        }
+        return out
+    }
+    if val is .Undefined || val is .Null {
+        return out
+    }
+    // Generic [Symbol.iterator] protocol
+    let iter_fn: js.Value = if vm.heap.env_get(vm.global_env, "Symbol") is .Some(.Function(sym_fn)) {
+        let sp = vm.heap.ensure_fn_props(sym_fn)
+        if vm.heap.get_own_prop(sp, "iterator") is .Some(.Symbol(sym_iter)) {
+            dom_get_member(mut vm, mut web, mut dom, val, "\0sym:${sym_iter.raw}")?
+        } else {
+            .Undefined
+        }
+    } else {
+        .Undefined
+    }
+    let .Function(ifid) = iter_fn else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Value is not iterable"))
+    }
+    let iter_obj = dom_call_fn(mut vm, mut web, mut dom, ifid, val, [])?
+    let next_val = dom_get_member(mut vm, mut web, mut dom, iter_obj, "next")?
+    let .Function(nfid) = next_val else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Iterator has no next() method"))
+    }
+    let guard: u32 = 0
+    while guard < 1024 {
+        guard += 1
+        let step = dom_call_fn(mut vm, mut web, mut dom, nfid, iter_obj, [])?
+        let done = dom_get_member(mut vm, mut web, mut dom, step, "done")?.is_truthy(vm.heap)
+        if done { break }
+        let item = dom_get_member(mut vm, mut web, mut dom, step, "value")?
+        out.push(dom_to_string_vm(mut vm, mut web, mut dom, item)?)
+    }
+    out
+}
+
+priv fn s12_main_ce_registry_obj(vm: js.Vm, web: WebState) -> Option<js.ObjId> {
+    if vm.heap.get_own_prop(vm.global_obj, "\0main_ce_registry") is .Some(.Object(o)) {
+        return .Some(o)
+    }
+    match vm.heap.get_own_prop(vm.global_obj, "customElements") {
+        .Some(.Object(o)) => .Some(o)
+        _ => .None
+    }
+}
+
+priv fn s12_ce_registry_obj_for_receiver(vm: js.Vm, web: WebState, receiver: js.Value) -> Option<js.ObjId> {
+    if receiver is .Object(o) {
+        if vm.heap.get_own_prop(o, "\0ce_registry").is_some() {
+            return .Some(o)
+        }
+    }
+    s12_main_ce_registry_obj(vm, web)
+}
+
+priv fn s12_ce_reg_map_for_receiver(vm: js.Vm, web: WebState, receiver: js.Value) -> Option<js.ObjId> {
+    if s12_ce_registry_obj_for_receiver(vm, web, receiver) is .Some(cer) {
+        if vm.heap.get_own_prop(cer, "\0ce_registry") is .Some(.Object(m)) {
+            return .Some(m)
+        }
+    }
+    match vm.heap.get_own_prop(vm.global_obj, "\0ce_registry") {
+        .Some(.Object(o)) => .Some(o)
+        _ => .None
+    }
+}
+
+priv fn s12_ce_registry_obj_for_doc(vm: js.Vm, web: WebState, doc_oid: js.ObjId) -> Option<js.ObjId> {
+    if vm.heap.get_own_prop(doc_oid, "customElementRegistry") is .Some(.Object(cer)) {
+        return .Some(cer)
+    }
+    if vm.heap.get_own_prop(doc_oid, "\0default_view") is .Some(.Object(win_oid)) {
+        if vm.heap.get_own_prop(win_oid, "customElements") is .Some(.Object(cer)) {
+            return .Some(cer)
+        }
+    }
+    if doc_oid.raw == web.document_obj.raw {
+        return s12_main_ce_registry_obj(vm, web)
+    }
+    .None
+}
+
+priv fn s12_ce_registry_obj_for_node(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<js.ObjId> {
+    s13_node_effective_cer(vm, web, dom, nid)
+}
+
+priv fn s12_alloc_iframe_ce_registry(mut vm: js.Vm, mut web: WebState, doc_oid: js.ObjId, doc_nid: web_html.NodeId) -> js.ObjId {
+    let cer = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "CustomElementRegistry"))
+    vm.heap.set_prop(cer, "\0ce_registry", .Object(vm.heap.alloc_object_with_proto(.None)))
+    vm.heap.set_prop(cer, "\0ce_defs", .Object(vm.heap.alloc_object_with_proto(.None)))
+    vm.heap.set_prop(cer, "\0ce_promises", .Object(vm.heap.alloc_object_with_proto(.None)))
+    vm.heap.set_prop(cer, "\0ce_doc_oid", .Object(doc_oid))
+    vm.heap.set_prop(cer, "\0ce_doc_nid", .Number(doc_nid.raw.to_f64()))
+    vm.heap.set_prop(doc_oid, "customElementRegistry", .Object(cer))
+    cer
+}
+
+priv fn s12_ce_lookup_ctor_in_cer(vm: js.Vm, web: WebState, cer_opt: Option<js.ObjId>, name: str) -> Option<js.FnId> {
+    let .Some(cer) = cer_opt else { return .None }
+    if vm.heap.get_own_prop(cer, "\0ce_registry") is .Some(.Object(reg_oid)) {
+        if vm.heap.get_own_prop(reg_oid, name) is .Some(.Function(fid)) {
+            return .Some(fid)
+        }
+    }
+    .None
+}
+
+priv fn s12_ce_def_obj_in_cer(vm: js.Vm, web: WebState, cer_opt: Option<js.ObjId>, name: str) -> Option<js.ObjId> {
+    let .Some(cer) = cer_opt else { return .None }
+    if vm.heap.get_own_prop(cer, "\0ce_defs") is .Some(.Object(defs_oid)) {
+        if vm.heap.get_own_prop(defs_oid, name) is .Some(.Object(def_oid)) {
+            return .Some(def_oid)
+        }
+    }
+    .None
+}
+
+priv fn s12_ce_lookup_ctor_in_doc(vm: js.Vm, web: WebState, doc_oid: js.ObjId, name: str) -> Option<js.FnId> {
+    s12_ce_lookup_ctor_in_cer(vm, web, s12_ce_registry_obj_for_doc(vm, web, doc_oid), name)
+}
+
+priv fn s12_ce_tag_for_node(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<str> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return .None }
+    if !el.r#namespace.is_empty() && el.r#namespace != "http://www.w3.org/1999/xhtml" {
+        return .None
+    }
+    let tag_lw = std.text.ascii_lower_str(el.tag)
+    if tag_lw.contains("-") {
+        return .Some(tag_lw)
+    }
+    // Check customized built-in element (`is` slot or attribute)
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_is") is .Some(.Str(is_sid)) {
+            let is_name = vm.heap.get_str(is_sid).clone()
+            if is_name.contains("-") { return .Some(is_name) }
+        }
+    }
+    if el.attr("is") is .Some(is_val) {
+        let is_lw = std.text.ascii_lower_str(is_val)
+        if is_lw.contains("-") {
+            let cer_opt = s12_ce_registry_obj_for_node(vm, web, dom, nid)
+            if s12_ce_def_obj_in_cer(vm, web, cer_opt, is_lw) is .Some(def_oid) {
+                if vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(ext_sid)) {
+                    if vm.heap.get_str(ext_sid) == tag_lw {
+                        return .Some(is_lw)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn s12_ce_def_obj(vm: js.Vm, web: WebState, name: str) -> Option<js.ObjId> {
+    s12_ce_def_obj_in_cer(vm, web, s12_main_ce_registry_obj(vm, web), name)
+}
+
+priv fn s12_ce_def_obj_for_node(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, name: str) -> Option<js.ObjId> {
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_def_oid") is .Some(.Object(def_o)) {
+            return .Some(def_o)
+        }
+    }
+    s12_ce_def_obj_in_cer(vm, web, s12_ce_registry_obj_for_node(vm, web, dom, nid), name)
+}
+
+priv fn s12_construct_custom_element_via_super(
+    mut vm: js.Vm, mut web: WebState,
+    nt_fid: js.FnId,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> Option<js.Value> {
+    if !has_dom { return .None }
+    // Check upgrade-in-progress stack first (supports nested construction before super())
+    if vm.heap.get_own_prop(vm.global_obj, "\0ce_constructing_stack") is .Some(.Array(cstk)) {
+        let slen = vm.heap.array_len(cstk)
+        if slen > 0 {
+            let top_v = vm.heap.array_get(cstk, slen - 1)
+            if top_v is .Number(nid_num) {
+                vm.heap.array_set(cstk, slen - 1, .Undefined)
+                let ce_nid = web_html.NodeId { raw: nid_num.to_u32() }
+                let nt_props = vm.heap.ensure_fn_props(nt_fid)
+                if vm.heap.get_own_prop(nt_props, "prototype") is .Some(.Object(poid)) {
+                    web.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+                }
+                let ep = ce_ensure_extra_props(mut vm, mut web, ce_nid)
+                vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+                s13_set_el_ce_state(mut dom, ce_nid, 3)
+                return .Some(.DomNode(node_to_host(ce_nid)))
+            }
+        }
+    }
+    if web.ce_constructing_nid is .Some(raw_nid) {
+        web.ce_constructing_nid = .None
+        let ce_nid = web_html.NodeId { raw: raw_nid }
+        let nt_props = vm.heap.ensure_fn_props(nt_fid)
+        if vm.heap.get_own_prop(nt_props, "prototype") is .Some(.Object(poid)) {
+            web.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+        }
+        let ep = ce_ensure_extra_props(mut vm, mut web, ce_nid)
+        vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+        s13_set_el_ce_state(mut dom, ce_nid, 3)
+        return .Some(.DomNode(node_to_host(ce_nid)))
+    }
+    // Search main window customElements registry and all iframe registries
+    let candidate_cers: Vec<js.ObjId> = []
+    if s12_main_ce_registry_obj(vm, web) is .Some(mcer) {
+        candidate_cers.push(mcer)
+    }
+    for if_raw in web.iframe_wins.keys_view() {
+        if web.iframe_wins.lookup(if_raw) is .Some(w_oid) {
+            if vm.heap.get_own_prop(w_oid, "customElements") is .Some(.Object(icer)) {
+                candidate_cers.push(icer)
+            }
+        }
+    }
+    let found_tag: Option<str> = .None
+    let found_cer: Option<js.ObjId> = .None
+    for cer in candidate_cers {
+        if vm.heap.get_own_prop(cer, "\0ce_registry") is .Some(.Object(reg_oid)) {
+            for rk in vm.heap.object_keys(reg_oid) {
+                if vm.heap.get_own_prop(reg_oid, rk) is .Some(.Function(rfid)) && rfid.raw == nt_fid.raw {
+                    found_tag = .Some(rk.clone())
+                    found_cer = .Some(cer)
+                    break
+                }
+            }
+        }
+        if found_tag.is_some() { break }
+    }
+    let .Some(ce_name) = found_tag else { return .None }
+    let local_tag = ce_name.clone()
+    let is_builtin_ext = false
+    if s12_ce_def_obj_in_cer(vm, web, found_cer, ce_name) is .Some(def_oid) {
+        if vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(ext_sid)) {
+            local_tag = vm.heap.get_str(ext_sid).clone()
+            is_builtin_ext = true
+        }
+    }
+    let owner_doc = match found_cer {
+        .Some(cer) => match vm.heap.get_own_prop(cer, "\0ce_doc_oid") {
+            .Some(.Object(d)) => d
+            _ => web.document_obj
+        }
+        .None => web.document_obj
+    }
+    let ce_nid = dom.alloc(.Element(web_html.ElementData { tag: move local_tag, r#namespace: "http://www.w3.org/1999/xhtml" }))
+    web.node_owner_doc.insert(ce_nid.raw, owner_doc)
+    let nt_props = vm.heap.ensure_fn_props(nt_fid)
+    if vm.heap.get_own_prop(nt_props, "prototype") is .Some(.Object(poid)) {
+        web.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+    }
+    let ep = ce_ensure_extra_props(mut vm, mut web, ce_nid)
+    vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+    s13_set_el_ce_state(mut dom, ce_nid, 2)
+    if found_cer is .Some(fcer) {
+        s13_set_node_cer(mut vm, mut web, ce_nid, .Some(fcer))
+    }
+    if s12_ce_def_obj_in_cer(vm, web, found_cer, ce_name) is .Some(def_oid) {
+        vm.heap.set_prop(ep, "\0ce_def_oid", .Object(def_oid))
+    }
+    if is_builtin_ext {
+        vm.heap.set_prop(ep, "\0ce_is", .Str(vm.heap.alloc_str(ce_name)))
+        web.ce_any_is_used = true
+    }
+    .Some(.DomNode(node_to_host(ce_nid)))
+}
+
+priv fn s12_ce_get(
+    mut vm: js.Vm, mut web: WebState,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if args.is_empty() { return .Undefined }
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    match s12_ce_lookup_ctor_in_cer(vm, web, s12_ce_registry_obj_for_receiver(vm, web, receiver), name) {
+        .Some(ce_fid) => .Function(ce_fid)
+        .None => .Undefined
+    }
+}
+
+priv fn s12_ce_when_defined(
+    mut vm: js.Vm, mut web: WebState,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let name = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? }
+    if !is_valid_custom_element_name(name) {
+        let rej = make_dom_exception(mut vm, mut web, "SyntaxError", "'$name' is not a valid custom element name")
+        let p = vm.heap.alloc_promise()
+        js.reject_promise(mut vm, p, rej)
+        return .Promise(p)
+    }
+    let cer_opt = s12_ce_registry_obj_for_receiver(vm, web, receiver)
+    if s12_ce_lookup_ctor_in_cer(vm, web, cer_opt, name) is .Some(ce_fid) {
+        let p = vm.heap.alloc_promise()
+        js.resolve_promise(mut vm, p, .Function(ce_fid))
+        return .Promise(p)
+    }
+    let target_obj = cer_opt ?? vm.global_obj
+    let pm_oid = match vm.heap.get_own_prop(target_obj, "\0ce_promises") {
+        .Some(.Object(o)) => o
+        _ => {
+            let o = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(target_obj, "\0ce_promises", .Object(o))
+            o
+        }
+    }
+    if vm.heap.get_own_prop(pm_oid, name) is .Some(.Promise(ep)) {
+        return .Promise(ep)
+    }
+    let p = vm.heap.alloc_promise()
+    vm.heap.set_prop(pm_oid, name, .Promise(p))
+    .Promise(p)
+}
+
+priv fn s12_ce_define(
+    mut vm: js.Vm, mut web: WebState,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if args.len() < 2 {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "customElements.define requires 2 arguments"))
+    }
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let ctor_v = args[1]
+    if !js.is_constructor_value(vm, ctor_v) {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "customElements.define constructor must be a constructor"))
+    }
+    if !is_valid_custom_element_name(name) {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "'$name' is not a valid custom element name"))
+    }
+    let cer_obj = s12_ce_registry_obj_for_receiver(vm, web, receiver) ?? vm.global_obj
+    let reg_oid = match vm.heap.get_own_prop(cer_obj, "\0ce_registry") {
+        .Some(.Object(o)) => o
+        _ => {
+            let o = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(cer_obj, "\0ce_registry", .Object(o))
+            o
+        }
+    }
+    if vm.heap.get_own_prop(reg_oid, name).is_some() {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element '$name' has already been defined"))
+    }
+    for rk in vm.heap.object_keys(reg_oid) {
+        if vm.heap.get_own_prop(reg_oid, rk) is .Some(existing_v) && existing_v.strict_eq(ctor_v, vm.heap) {
+            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Constructor has already been used to define a custom element"))
+        }
+    }
+    let extends_opt: Option<str> = .None
+    if args.len() >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null) {
+        let ext_v = dom_get_member(mut vm, mut web, mut dom, args[2], "extends")?
+        if !(ext_v is .Undefined) {
+            if s13_cer_is_scoped(vm, web, cer_obj) {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Customized built-in elements are not supported in a scoped CustomElementRegistry"))
+            }
+            let ext_s = dom_to_string_vm(mut vm, mut web, mut dom, ext_v)?
+            let ext_lw = std.text.ascii_lower_str(ext_s)
+            if is_valid_custom_element_name(ext_s) || ext_s.contains("-") || !s14_is_known_html_tag_for_extends(ext_lw) {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "'$ext_s' is not a valid built-in element to extend"))
+            }
+            extends_opt = .Some(ext_lw)
+        }
+    }
+    if vm.heap.get_own_prop(cer_obj, "\0ce_defining") is .Some(.Bool(true)) {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element definition is already running"))
+    }
+    vm.heap.set_prop(cer_obj, "\0ce_defining", .Bool(true))
+    let build_res: Result<js.ObjId, js.ExecError> = try {
+        // Validate prototype is an Object (including Function/Proxy per ECMA-262)
+        let proto_v = dom_get_member(mut vm, mut web, mut dom, ctor_v, "prototype")?
+        if !(proto_v is .Object(_)) && !(proto_v is .Function(_)) && !(proto_v is .Proxy(_)) {
+            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Custom element constructor prototype must be an object"))
+        }
+        let def_oid = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(def_oid, "ctor", ctor_v)
+        vm.heap.set_prop(def_oid, "prototype", proto_v)
+        if extends_opt is .Some(ext_s) {
+            vm.heap.set_prop(def_oid, "extends", .Str(vm.heap.alloc_str(ext_s)))
+        }
+        // Cache lifecycle callbacks from prototype (spec step 14 exact order)
+        for cb_name in [
+            "connectedCallback", "disconnectedCallback", "connectedMoveCallback",
+            "adoptedCallback", "attributeChangedCallback",
+        ] {
+            let cb_v = dom_get_member(mut vm, mut web, mut dom, proto_v, cb_name)?
+            if !(cb_v is .Undefined) {
+                if !(cb_v is .Function(_)) && !js.is_callable_proxy(vm, cb_v) {
+                    fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Lifecycle callback '$cb_name' must be a function"))
+                }
+                vm.heap.set_prop(def_oid, cb_name, cb_v)
+            }
+        }
+        // Cache observedAttributes if attributeChangedCallback is present
+        let has_acc = vm.heap.get_own_prop(def_oid, "attributeChangedCallback").is_some()
+        if has_acc {
+            let obs_val = dom_get_member(mut vm, mut web, mut dom, ctor_v, "observedAttributes")?
+            if !(obs_val is .Undefined) {
+                let obs_strs = s12_collect_iterable_strings(mut vm, mut web, obs_val, mut dom, has_dom)?
+                let oa_aid = vm.heap.alloc_array()
+                for s in obs_strs {
+                    vm.heap.array_push(oa_aid, .Str(vm.heap.alloc_str(s)))
+                }
+                vm.heap.set_prop(def_oid, "observedAttributes", .Array(oa_aid))
+            }
+        }
+        // Cache disabledFeatures
+        let df_val = dom_get_member(mut vm, mut web, mut dom, ctor_v, "disabledFeatures")?
+        if !(df_val is .Undefined) {
+            let df_strs = s12_collect_iterable_strings(mut vm, mut web, df_val, mut dom, has_dom)?
+            let df_aid = vm.heap.alloc_array()
+            for s in df_strs {
+                vm.heap.array_push(df_aid, .Str(vm.heap.alloc_str(s)))
+            }
+            vm.heap.set_prop(def_oid, "disabledFeatures", .Array(df_aid))
+        }
+        if vm.heap.get_own_prop(web.document_obj, "currentScript") is .Some(.DomNode(cs_nid)) {
+            vm.heap.set_prop(def_oid, "\0def_script_raw", .Number(cs_nid.raw.to_f64()))
+        }
+        // Cache formAssociated + form callbacks
+        let fa_val = dom_get_member(mut vm, mut web, mut dom, ctor_v, "formAssociated")?
+        let form_assoc = fa_val.is_truthy(vm.heap)
+        vm.heap.set_prop(def_oid, "formAssociated", .Bool(form_assoc))
+        if form_assoc {
+            for fcb in ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"] {
+                let fv = dom_get_member(mut vm, mut web, mut dom, proto_v, fcb)?
+                if !(fv is .Undefined) {
+                    if !(fv is .Function(_)) && !js.is_callable_proxy(vm, fv) {
+                        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Form callback '$fcb' must be a function"))
+                    }
+                    vm.heap.set_prop(def_oid, fcb, fv)
+                }
+            }
+        }
+        def_oid
+    }
+    // Always unset element definition is running flag BEFORE upgrading!
+    vm.heap.set_prop(cer_obj, "\0ce_defining", .Bool(false))
+    let def_oid = match move build_res {
+        .Ok(d) => d
+        .Err(e) => fail e
+    }
+    // Register in registry maps
+    let defs_oid = match vm.heap.get_own_prop(cer_obj, "\0ce_defs") {
+        .Some(.Object(o)) => o
+        _ => {
+            let o = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(cer_obj, "\0ce_defs", .Object(o))
+            o
+        }
+    }
+    vm.heap.set_prop(defs_oid, name, .Object(def_oid))
+    vm.heap.set_prop(reg_oid, name, ctor_v)
+    // Resolve pending whenDefined(name) promise if any
+    if vm.heap.get_own_prop(cer_obj, "\0ce_promises") is .Some(.Object(pm_oid)) {
+        if vm.heap.get_own_prop(pm_oid, name) is .Some(.Promise(p)) {
+            js.resolve_promise(mut vm, p, ctor_v)
+        }
+    }
+    if has_dom {
+        s13_cer_upgrade_matching_trees(mut vm, mut web, mut dom, cer_obj, name)?
+    }
+    .Undefined
+}
+
+priv fn s12_ce_run_upgrade_inner(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    queued_def_opt: Option<js.ObjId>,
+) -> () needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if nid.index() >= dom.nodes.len() { return }
+    let st0 = ce_el_state(dom, nid)
+    if st0 == 2 || st0 == 3 || st0 == 4 { return }
+    let .Some(ce_name) = s12_ce_tag_for_node(vm, web, dom, nid) else { return }
+    let cer_opt = s12_ce_registry_obj_for_node(vm, web, dom, nid)
+    let saved_def_opt: Option<js.ObjId> = match queued_def_opt {
+        .Some(d) => .Some(d)
+        .None => match vm.node_extra_props.lookup(nid.raw) {
+            .Some(ep0) => match vm.heap.get_own_prop(ep0, "\0ce_def_oid") {
+                .Some(.Object(d)) => .Some(d)
+                _ => .None
+            }
+            .None => .None
+        }
+    }
+    let def_opt: Option<js.ObjId> = match saved_def_opt {
+        .Some(d) => .Some(d)
+        .None => s12_ce_def_obj_in_cer(vm, web, cer_opt, ce_name)
+    }
+    let ctor_v_opt: Option<js.Value> = match def_opt {
+        .Some(def_oid) => match vm.heap.get_own_prop(def_oid, "ctor") {
+            .Some(v) if v is .Function(_) || js.is_callable_proxy(vm, v) => .Some(v)
+            _ => match s12_ce_lookup_ctor_in_cer(vm, web, cer_opt, ce_name) {
+                .Some(f) => .Some(.Function(f))
+                .None => .None
+            }
+        }
+        .None => match s12_ce_lookup_ctor_in_cer(vm, web, cer_opt, ce_name) {
+            .Some(f) => .Some(.Function(f))
+            .None => .None
+        }
+    }
+    let .Some(ctor_v) = ctor_v_opt else { return }
+    // Verify autonomous vs customized built-in match
+    if def_opt is .Some(def_oid) {
+        let has_ext = vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(_))
+        if dom.nodes[nid.index()].kind is .Element(el) {
+            let tag_lw = std.text.ascii_lower_str(el.tag)
+            if has_ext {
+                if vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(es)) && vm.heap.get_str(es) != tag_lw {
+                    return
+                }
+            } else if tag_lw != ce_name {
+                return
+            }
+        }
+    }
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    if vm.heap.get_own_prop(ep, "\0ce_upgraded") is .Some(.Bool(true)) {
+        return
+    }
+    // WHATWG HTML upgrade an element: if definition disables shadow and element already has a shadow root, fail upgrade!
+    // Exception: if a parser-attached declarative shadow root was created ahead-of-time for an element appearing AFTER
+    // the `<script>` that defined this custom element, per HTML spec the declarative shadow attach must fail and leave
+    // the `<template shadowrootmode="...">` child in place while upgrading the host element.
+    if def_opt is .Some(def_oid) && dom_shadow_root_of_host(vm, web, dom, nid) is .Some(sr_nid) {
+        if vm.heap.get_own_prop(def_oid, "disabledFeatures") is .Some(.Array(df_aid)) {
+            let df_n = vm.heap.array_len(df_aid)
+            let shadow_dis = for di in 0..df_n {
+                if vm.heap.array_get(df_aid, di).to_display(vm.heap) == "shadow" {
+                    break true
+                }
+            } else { false }
+            if shadow_dis {
+                let is_preparsed_after_def = !web.shadow_roots.contains(nid.raw)
+                    && sr_nid.index() < dom.nodes.len()
+                    && dom.nodes[sr_nid.index()].shadow_declarative
+                    && match vm.heap.get_own_prop(def_oid, "\0def_script_raw") {
+                        .Some(.Number(sraw)) => sraw.to_u32() < nid.raw
+                        _ => false
+                    }
+                if is_preparsed_after_def {
+                    let srm_s = if dom.nodes[sr_nid.index()].shadow_open { "open" } else { "closed" }
+                    dom.nodes[nid.index()].shadow_root = .None
+                    dom.nodes[sr_nid.index()].shadow_host = .None
+                    dom.nodes[sr_nid.index()].shadow_declarative = false
+                    let tpl_nid = dom.alloc(.Element(web_html.ElementData {
+                        tag: "template"
+                        attrs: [web_html.Attr { name: "shadowrootmode", value: srm_s }]
+                        r#namespace: "http://www.w3.org/1999/xhtml"
+                    }))
+                    dom.nodes[tpl_nid.index()].template_content = .Some(sr_nid)
+                    let host_first = dom.nodes[nid.index()].first_child
+                    dom_insert_before(mut dom, nid, tpl_nid, host_first)
+                    web.dom_mutation_epoch += 1
+                } else {
+                    s13_set_el_ce_state(mut dom, nid, 4)
+                    fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element definition disables shadow, but element already has a shadow root"))
+                }
+            }
+        }
+    }
+
+    // Check if parsed during cross-document document.write (guards node document's throw-on-dynamic-markup-insertion counter)
+    let cross_dmi_doc: Option<js.ObjId> = match vm.heap.get_own_prop(ep, "\0ce_parser_doc") {
+        .Some(.Object(pdoc)) => {
+            let pcnt = (vm.heap.get_own_prop(pdoc, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
+            if pcnt > 0.0 {
+                let ndoc = dom_owner_doc_oid(vm, web, nid)
+                if ndoc.raw != pdoc.raw { .Some(ndoc) } else { .None }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+
+    // WHATWG HTML "upgrade an element" steps 5-6:
+    // Enqueue attributeChangedCallback for existing observed attributes and connectedCallback (if connected)
+    // onto element's reaction queue BEFORE running constructor!
+    if def_opt is .Some(def_oid) {
+        if vm.heap.get_own_prop(def_oid, "observedAttributes") is .Some(.Array(oa_aid)) {
+            if ce_lookup_cb_on_def(vm, web, def_oid, "attributeChangedCallback") is .Some(acc_v) {
+                let obs_names: Vec<str> = []
+                let oa_len = vm.heap.array_len(oa_aid)
+                for oi in 0..oa_len {
+                    obs_names.push(vm.heap.array_get(oa_aid, oi).to_display(vm.heap))
+                }
+                if !obs_names.is_empty() && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el2) {
+                    let init_attrs: Vec<(str, str)> = []
+                    for a in el2.attrs {
+                        if obs_names.contains(a.name) {
+                            init_attrs.push((a.name.clone(), a.value.clone()))
+                        }
+                    }
+                    for (an, av) in init_attrs {
+                        ce_rq_enqueue_cb(
+                            mut vm, mut web,
+                            nid,
+                            acc_v,
+                            [.Str(vm.heap.alloc_str(an)), .Null, .Str(vm.heap.alloc_str(av)), .Null],
+                            false,
+                            cross_dmi_doc,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    let was_connected_before_ctor = dom_is_shadow_connected(vm, web, dom, nid)
+    if was_connected_before_ctor {
+        vm.heap.set_prop(ep, "\0ce_connected", .Bool(true))
+        if def_opt is .Some(def_oid) {
+            if ce_lookup_cb_on_def(vm, web, def_oid, "connectedCallback") is .Some(cc_v) {
+                ce_rq_enqueue_cb(mut vm, mut web, nid, cc_v, [], false, .None)
+            }
+        }
+    }
+
+    vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+    if def_opt is .Some(def_oid) {
+        vm.heap.set_prop(ep, "\0ce_def_oid", .Object(def_oid))
+    }
+    let cstk = match vm.heap.get_own_prop(vm.global_obj, "\0ce_constructing_stack") {
+        .Some(.Array(a)) => a
+        _ => {
+            let a = vm.heap.alloc_array()
+            vm.heap.set_prop(vm.global_obj, "\0ce_constructing_stack", .Array(a))
+            a
+        }
+    }
+    let prev_dmi: f64 = match cross_dmi_doc {
+        .Some(ndoc) => {
+            let pv = (vm.heap.get_own_prop(ndoc, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
+            vm.heap.set_prop(ndoc, "\0throw_dmi_counter", .Number(pv + 1.0))
+            pv
+        }
+        .None => 0.0
+    }
+    vm.heap.array_push(cstk, .Number(nid.raw.to_f64()))
+    let res = try dom_construct_value(mut vm, mut web, mut dom, ctor_v, [])
+    let _ = vm.heap.array_pop(cstk)
+    if cross_dmi_doc is .Some(ndoc) {
+        vm.heap.set_prop(ndoc, "\0throw_dmi_counter", .Number(prev_dmi))
+    }
+    match move res {
+        .Ok(ret_val) => {
+            let same_el = match js_value_to_dom_node(vm, web, ret_val) {
+                .Some(rnid) => rnid == nid
+                .None => false
+            }
+            if !same_el {
+                ce_rq_clear_element(mut vm, mut web, nid)
+                s13_set_el_ce_state(mut dom, nid, 4)
+                vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(false))
+                vm.heap.set_prop(ep, "\0ce_connected", .Bool(false))
+                let _ = vm.heap.delete_prop(ep, "\0ce_def_oid")
+                fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Custom element constructor must return the upgraded element"))
+            }
+            // WHATWG HTML upgrade step 11: form-associated reactions enqueued AFTER constructor
+            s13_set_el_ce_state(mut dom, nid, 2)
+            web.dom_mutation_epoch += 1
+            if !dom_is_shadow_connected(vm, web, dom, nid) {
+                vm.heap.set_prop(ep, "\0ce_connected", .Bool(false))
+            }
+            if s12_ei_is_form_associated(vm, web, dom, nid) {
+                let no_q: Option<js.ArrId> = .None
+                ce_face_reset_form_owner_in(mut vm, mut web, mut no_q, dom, nid, true, false)
+                ce_face_update_disabled_in(mut vm, mut web, mut no_q, dom, nid, true, false)
+                let fwalk = dom.nodes[nid.index()].parent
+                let fg: u32 = 0
+                while fwalk is .Some(fp) && fg < 64 {
+                    fg += 1
+                    if fp.index() < dom.nodes.len() && dom.tag_of(fp) == .Some("fieldset") {
+                        let _ = s13_form_or_fieldset_elements(mut vm, mut web, dom, fp)
+                    }
+                    fwalk = if fp.index() < dom.nodes.len() { dom.nodes[fp.index()].parent } else { .None }
+                }
+            }
+        }
+        .Err(e) => {
+            ce_rq_clear_element(mut vm, mut web, nid)
+            s13_set_el_ce_state(mut dom, nid, 4)
+            vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(false))
+            vm.heap.set_prop(ep, "\0ce_connected", .Bool(false))
+            let _ = vm.heap.delete_prop(ep, "\0ce_def_oid")
+            fail e
+        }
+    }
+}
+
+priv fn s12_ce_upgrade_node(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    fire_connected: bool,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if nid.index() >= dom.nodes.len() { return }
+    let st = ce_el_state(dom, nid)
+    if st == 4 { return }
+    if st == 2 {
+        if fire_connected && dom_is_shadow_connected(vm, web, dom, nid) {
+            let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+            if !(vm.heap.get_own_prop(ep, "\0ce_connected") is .Some(.Bool(true))) {
+                let q_opt: Option<js.ArrId> = .None
+                vm.heap.set_prop(ep, "\0ce_connected", .Bool(true))
+                if ce_saved_or_current_def(vm, web, dom, nid) is .Some(def_oid) {
+                    if ce_lookup_cb_on_def(vm, web, def_oid, "connectedCallback") is .Some(cc_v) {
+                        ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, nid, cc_v, [], true, .None)
+                    }
+                }
+                if s12_ei_is_form_associated(vm, web, dom, nid) {
+                    ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, nid, false, true)
+                    ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, nid, false, true)
+                }
+                if q_opt.is_some() {
+                    ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+                }
+            }
+        }
+        return
+    }
+    s12_ce_run_upgrade_inner(mut vm, mut web, mut dom, nid, .None)?
+    ce_rq_drain_element(mut vm, mut web, mut dom, nid)?
+}
+
+priv fn s12_ce_notify_attr_changed(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    attr_name: str,
+    old_val: Option<str>,
+    new_val: Option<str>,
+    ns_opt: Option<str>,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if ns_opt.is_none() {
+        s12_evh_on_attr_mutated(mut vm, mut web, dom, nid, attr_name, new_val)
+        s13_on_link_attr_changed(mut vm, mut web, dom, nid, attr_name, new_val)
+    }
+    let eff_attr = if ns_opt.is_none() { std.text.ascii_lower_str(attr_name) } else { attr_name.clone() }
+    let is_non_cereactions = ns_opt.is_none() && eff_attr == "open"
+        && nid.index() < dom.nodes.len() && dom.tag_of(nid) == .Some("details")
+        && (for k in dom.children_ids(nid) {
+            if dom.tag_of(k) == .Some("summary") {
+                if vm.node_extra_props.lookup(k.raw) is .Some(sep) {
+                    if vm.heap.get_own_prop(sep, "\0click_in_progress") is .Some(.Bool(true)) {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        })
+
+    let q_opt: Option<js.ArrId> = .None
+
+    // Form/fieldset attribute mutations that affect form-associated custom elements
+    if ns_opt.is_none() && nid.index() < dom.nodes.len() {
+        let tag_opt = dom.tag_of(nid)
+        if eff_attr == "id" && tag_opt == .Some("form") {
+            let ids: Vec<str> = []
+            if old_val is .Some(ov) && !ov.is_empty() { ids.push(ov.clone()) }
+            if new_val is .Some(nv) && !nv.is_empty() && !ids.contains(nv) { ids.push(nv.clone()) }
+            if !ids.is_empty() {
+                let root = dom_get_root_node(vm, web, dom, nid, false)
+                ce_face_refresh_by_form_ids_in(mut vm, mut web, mut q_opt, dom, root, ids, false)
+            }
+        } else if eff_attr == "disabled" && tag_opt == .Some("fieldset") {
+            let stack: Vec<web_html.NodeId> = []
+            let kids = dom.children_ids(nid)
+            let ki = kids.len()
+            while ki > 0 {
+                ki -= 1
+                stack.push(kids[ki])
+            }
+            let fg: u32 = 0
+            while !stack.is_empty() && fg < 16384 {
+                fg += 1
+                let last = stack.len() - 1
+                let cur = stack[last]
+                stack.truncate(last)
+                if cur.index() >= dom.nodes.len() { continue }
+                if ce_el_state(dom, cur) == 2 && s12_ei_is_form_associated(vm, web, dom, cur) {
+                    ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                }
+                let ckids = dom.children_ids(cur)
+                let cki = ckids.len()
+                while cki > 0 {
+                    cki -= 1
+                    stack.push(ckids[cki])
+                }
+            }
+        }
+    }
+
+    // Only fully customized elements (ce_state == 2) enqueue attributeChangedCallback / FACE attr reactions!
+    if ce_el_state(dom, nid) == 2 {
+        if ce_saved_or_current_def(vm, web, dom, nid) is .Some(def_oid) {
+            if vm.heap.get_own_prop(def_oid, "observedAttributes") is .Some(.Array(oa_aid)) {
+                let oa_len = vm.heap.array_len(oa_aid)
+                let observed = for oi in 0..oa_len {
+                    if vm.heap.array_get(oa_aid, oi).to_display(vm.heap) == eff_attr {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if observed {
+                    if ce_lookup_cb_on_def(vm, web, def_oid, "attributeChangedCallback") is .Some(acc_v) {
+                        let ov: js.Value = match old_val { .Some(s) => .Str(vm.heap.alloc_str(s)), .None => .Null }
+                        let nv: js.Value = match new_val { .Some(s) => .Str(vm.heap.alloc_str(s)), .None => .Null }
+                        let nsv: js.Value = match ns_opt {
+                            .Some(s) if !s.is_empty() => .Str(vm.heap.alloc_str(s))
+                            _ => .Null
+                        }
+                        ce_rq_enqueue_cb_in(
+                            mut vm, mut web,
+                            mut q_opt,
+                            nid,
+                            acc_v,
+                            [.Str(vm.heap.alloc_str(eff_attr)), ov, nv, nsv],
+                            !is_non_cereactions,
+                            .None,
+                        )
+                    }
+                }
+            }
+        }
+        if ns_opt.is_none() && s12_ei_is_form_associated(vm, web, dom, nid) {
+            if eff_attr == "form" {
+                ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, nid, false, !is_non_cereactions)
+            } else if eff_attr == "disabled" {
+                ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, nid, false, !is_non_cereactions)
+            }
+        }
+    }
+
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+priv fn s12_ce_notify_disconnected_subtree(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    root: web_html.NodeId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let q_opt: Option<js.ArrId> = .None
+    let removed_form_ids: Vec<str> = []
+    let stack: Vec<web_html.NodeId> = [root]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 16384 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        let tag_opt = dom.tag_of(cur)
+        if tag_opt == .Some("iframe") {
+            if vm.node_extra_props.lookup(cur.raw) is .Some(ep) {
+                vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
+            }
+            s14_fire_navigateerror_for_iframe(mut vm, mut web, mut dom, cur)?
+        } else if tag_opt == .Some("frame") {
+            s14_fire_navigateerror_for_iframe(mut vm, mut web, mut dom, cur)?
+        } else if tag_opt == .Some("style") || tag_opt == .Some("link") {
+            let sh_k = "\0el_sheet_${cur.raw}"
+            if vm.heap.get_own_prop(vm.global_obj, sh_k) is .Some(.Object(sh_oid)) {
+                vm.heap.set_prop(sh_oid, "\0sheet_owner_node", .Null)
+                vm.heap.set_prop(sh_oid, "\0sheet_parent_sheet", .Null)
+                vm.heap.set_prop(sh_oid, "\0sheet_owner_rule", .Null)
+                let _ = vm.heap.delete_prop(vm.global_obj, sh_k)
+            }
+            // Restore original fetched @import CSS so disconnected stylesheet mutations don't leak to future <style> imports
+            if vm.heap.get_own_prop(vm.global_obj, "\0import_css_cache") is .Some(.Object(ic_oid)) {
+                if vm.heap.get_own_prop(vm.global_obj, "\0import_css_orig") is .Some(.Object(orig_oid)) {
+                    let restored_any = false
+                    for ik in vm.heap.object_keys(orig_oid) {
+                        if vm.heap.get_own_prop(orig_oid, ik) is .Some(ov) {
+                            vm.heap.set_prop(ic_oid, ik, ov)
+                            restored_any = true
+                        }
+                    }
+                    if restored_any {
+                        let next_ime = (vm.heap.get_own_prop(vm.global_obj, "\0import_mut_epoch") ?? .Number(0.0)).to_number(vm.heap) + 1.0
+                        vm.heap.set_prop(vm.global_obj, "\0import_mut_epoch", .Number(next_ime))
+                    }
+                }
+            }
+        } else if tag_opt == .Some("form") {
+            if s14_get_null_ns_attr(vm, web, dom, cur, "id") is .Some(fid) && !fid.is_empty() {
+                if !removed_form_ids.contains(fid) {
+                    removed_form_ids.push(fid)
+                }
+            }
+        }
+        if ce_el_state(dom, cur) == 2 {
+            if vm.node_extra_props.lookup(cur.raw) is .Some(ep) {
+                if vm.heap.get_own_prop(ep, "\0ce_connected") is .Some(.Bool(true)) {
+                    vm.heap.set_prop(ep, "\0ce_connected", .Bool(false))
+                    if ce_saved_or_current_def(vm, web, dom, cur) is .Some(def_oid) {
+                        if ce_lookup_cb_on_def(vm, web, def_oid, "disconnectedCallback") is .Some(dc_v) {
+                            ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, cur, dc_v, [], true, .None)
+                        }
+                    }
+                }
+            }
+            if s12_ei_is_form_associated(vm, web, dom, cur) {
+                ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+            }
+        }
+        if cur.index() < dom.nodes.len() {
+            let kids = dom.children_ids(cur)
+            let ki = kids.len()
+            while ki > 0 {
+                ki -= 1
+                stack.push(kids[ki])
+            }
+            if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr_nid) {
+                stack.push(sr_nid)
+            }
+        }
+    }
+    if !removed_form_ids.is_empty() && root.index() < dom.nodes.len() {
+        let doc_oid = dom_owner_doc_oid(vm, web, root)
+        let doc_nid = is_js_document_obj(vm, web, doc_oid) ?? web_html.ROOT_NODE
+        ce_face_refresh_by_form_ids_in(mut vm, mut web, mut q_opt, dom, doc_nid, removed_form_ids, true)
+    }
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+priv fn s12_ce_notify_adopted_subtree(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    root: web_html.NodeId,
+    old_doc: js.ObjId,
+    new_doc: js.ObjId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if old_doc.raw == new_doc.raw { return }
+    let q_opt: Option<js.ArrId> = .None
+    let is_conn = dom_is_shadow_connected(vm, web, dom, root)
+    let stack: Vec<web_html.NodeId> = [root]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 16384 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if ce_el_state(dom, cur) == 2 {
+            let def_opt: Option<js.ObjId> = match ce_saved_or_current_def(vm, web, dom, cur) {
+                .Some(d) => .Some(d)
+                .None => match s12_ce_tag_for_node(vm, web, dom, cur) {
+                    .Some(ce_name) => s12_ce_def_obj_in_cer(vm, web, s12_ce_registry_obj_for_doc(vm, web, old_doc), ce_name)
+                    .None => .None
+                }
+            }
+            if def_opt is .Some(def_oid) {
+                if ce_lookup_cb_on_def(vm, web, def_oid, "adoptedCallback") is .Some(ac_v) {
+                    ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, cur, ac_v, [.Object(old_doc), .Object(new_doc)], true, .None)
+                }
+                if is_conn {
+                    let ep = ce_ensure_extra_props(mut vm, mut web, cur)
+                    if !(vm.heap.get_own_prop(ep, "\0ce_connected") is .Some(.Bool(true))) {
+                        vm.heap.set_prop(ep, "\0ce_connected", .Bool(true))
+                        if ce_lookup_cb_on_def(vm, web, def_oid, "connectedCallback") is .Some(cc_v) {
+                            ce_rq_enqueue_cb_in(mut vm, mut web, mut q_opt, cur, cc_v, [], true, .None)
+                        }
+                    }
+                    if s12_ei_is_form_associated(vm, web, dom, cur) {
+                        ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                        ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, cur, false, true)
+                    }
+                }
+            }
+        }
+        if cur.index() < dom.nodes.len() {
+            let kids = dom.children_ids(cur)
+            let ki = kids.len()
+            while ki > 0 {
+                ki -= 1
+                stack.push(kids[ki])
+            }
+            if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr_nid) {
+                stack.push(sr_nid)
+            }
+        }
+    }
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+priv fn s12_schedule_iframe_load(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    iframe_nid: web_html.NodeId,
+    force: bool,
+) {
+    if iframe_nid.index() >= dom.nodes.len() { return }
+    if dom.tag_of(iframe_nid) != .Some("iframe") { return }
+    if !dom_is_shadow_connected(vm, web, dom, iframe_nid) { return }
+    let root = dom_get_root_node(vm, web, dom, iframe_nid, true)
+    if !dom_is_document_node(vm, web, dom, root) { return }
+    let ep = ce_ensure_extra_props(mut vm, mut web, iframe_nid)
+    if !force && vm.heap.get_own_prop(ep, "\0iframe_load_scheduled") is .Some(.Bool(true)) {
+        return
+    }
+    vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(true))
+    if force {
+        vm.heap.set_prop(ep, "\0iframe_load_fired", .Bool(false))
+    }
+    let next_gen = (vm.heap.get_own_prop(ep, "\0iframe_load_gen") ?? .Number(0.0)).to_number(vm.heap) + 1.0
+    vm.heap.set_prop(ep, "\0iframe_load_gen", .Number(next_gen))
+    let has_srcdoc = dom.get_element_attr(iframe_nid, "srcdoc").is_some()
+        || vm.heap.get_own_prop(ep, "srcdoc").is_some()
+    let raw_src = (dom.get_element_attr(iframe_nid, "src") ?? "").trim()
+    let need_fetch_src = false
+    if !force && !raw_src.is_empty() && !has_srcdoc {
+        if iframe_maybe_load_data_url(mut vm, mut web, mut dom, iframe_nid, raw_src) {
+            return
+        }
+        let lw_src = std.text.ascii_lower_str(raw_src)
+        if lw_src != "about:blank" {
+            let clean_src = match (try raw_src.find("#")).ok() {
+                .Some(hi) => { let v: view str = raw_src[0..hi]; v.to_owned() }
+                .None => raw_src.clone()
+            }
+            let clean_src2 = match (try clean_src.find("?")).ok() {
+                .Some(qi) => { let v: view str = clean_src[0..qi]; v.to_owned() }
+                .None => clean_src.clone()
+            }
+            let in_fixtures = if vm.heap.env_get(vm.global_env, "__WPT_LOCAL_FIXTURES") is .Some(.Object(fx_oid)) {
+                vm.heap.get_own_prop(fx_oid, raw_src).is_some()
+                    || vm.heap.get_own_prop(fx_oid, clean_src).is_some()
+                    || vm.heap.get_own_prop(fx_oid, clean_src2).is_some()
+            } else { false }
+            if in_fixtures {
+                vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
+                return
+            }
+            if !web.load_dispatched {
+                // Defer Fetch fallback until after window load / WPT lifecycle script runs so
+                // fixtures loaded by lifecycle never fire onload twice, while dynamic src iframes still load!
+                vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
+                let def_arr = match vm.heap.get_own_prop(vm.global_obj, "\0deferred_fetch_iframes") {
+                    .Some(.Array(a)) => a
+                    _ => {
+                        let a = vm.heap.alloc_array()
+                        vm.heap.set_prop(vm.global_obj, "\0deferred_fetch_iframes", .Array(a))
+                        a
+                    }
+                }
+                vm.heap.array_push(def_arr, .Number(iframe_nid.raw.to_f64()))
+                return
+            }
+            need_fetch_src = true
+        }
+    }
+    if force && has_srcdoc {
+        if web.iframe_docs.lookup(iframe_nid.raw) is .Some(doc_oid) {
+            if is_js_document_obj(vm, web, doc_oid) is .Some(doc_nid) {
+                let srcdoc_html = dom.get_element_attr(iframe_nid, "srcdoc") ?? ""
+                let old_kids = dom.children_ids(doc_nid)
+                for ok in old_kids { let _ = dom.remove_child(doc_nid, ok) }
+                let parsed = web_html.parse_html(srcdoc_html)
+                dom_import_arena_into(mut vm, mut web, mut dom, parsed, doc_nid, doc_oid)
+                if dom_find_first_tag_in(dom, doc_nid, "html").is_none() {
+                    let html_nid = dom.alloc(.Element(web_html.ElementData { tag: "html", r#namespace: "http://www.w3.org/1999/xhtml" }))
+                    let body_nid = dom.alloc(.Element(web_html.ElementData { tag: "body", r#namespace: "http://www.w3.org/1999/xhtml" }))
+                    web.node_owner_doc.insert(html_nid.raw, doc_oid)
+                    web.node_owner_doc.insert(body_nid.raw, doc_oid)
+                    dom.append_child(doc_nid, html_nid)
+                    dom.append_child(html_nid, body_nid)
+                }
+                let srcdoc_cer = s13_doc_effective_cer(vm, web, doc_oid)
+                s13_mark_parsed_registries(mut vm, mut web, dom, doc_nid, srcdoc_cer, srcdoc_cer.is_none())
+                vm.heap.set_prop(doc_oid, "\0iframe_exec_scripts", .Object(vm.heap.alloc_object_with_proto(.None)))
+                web.dom_mutation_epoch += 1
+            }
+        } else {
+            if dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, iframe_nid) is .Some((doc_oid, _)) {
+                if is_js_document_obj(vm, web, doc_oid) is .Some(doc_nid) {
+                    let srcdoc_cer = s13_doc_effective_cer(vm, web, doc_oid)
+                    s13_mark_parsed_registries(mut vm, mut web, dom, doc_nid, srcdoc_cer, srcdoc_cer.is_none())
+                }
+            }
+        }
+    } else {
+        if dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, iframe_nid) is .Some((doc_oid, _)) {
+            if has_srcdoc {
+                if is_js_document_obj(vm, web, doc_oid) is .Some(doc_nid) {
+                    let srcdoc_cer = s13_doc_effective_cer(vm, web, doc_oid)
+                    s13_mark_parsed_registries(mut vm, mut web, dom, doc_nid, srcdoc_cer, srcdoc_cer.is_none())
+                }
+            }
+        }
+    }
+    let holder = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(holder, "\0nid", .Number(iframe_nid.raw.to_f64()))
+    vm.heap.set_prop(holder, "\0load_gen", .Number(next_gen))
+    if need_fetch_src {
+        vm.heap.set_prop(holder, "\0fetch_src", .Bool(true))
+    }
+    let cb_fid = vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder)))
+    let tid = web.next_timer_id
+    web.next_timer_id += 1
+    let order = web.timer_seq
+    web.timer_seq += 1
+    web.timers.push(TimerTask {
+        id: tid
+        delay_ms: 0
+        order
+        callback: .Function(cb_fid)
+        interval_ms: .None
+        fire_at_ms: vm.now_ms
+    })
+}
+
+priv fn s12_schedule_iframes_in_subtree(mut vm: js.Vm, mut web: WebState, mut dom: web_html.Arena, root: web_html.NodeId) {
+    let stack: Vec<web_html.NodeId> = [root]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 4096 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.tag_of(cur) == .Some("iframe") {
+            s12_schedule_iframe_load(mut vm, mut web, mut dom, cur, false)
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push(kids[ki])
+        }
+    }
+}
+
+// ARIA IDL property -> HTML attribute name reflection (ARIAMixin on Element)
+priv fn s12_aria_idl_to_attr(prop: str) -> Option<str> {
+    if prop == "role" { return .Some("role") }
+    if !prop.starts_with("aria") { return .None }
+    match prop {
+        "ariaAtomic" => .Some("aria-atomic")
+        "ariaAutoComplete" => .Some("aria-autocomplete")
+        "ariaBrailleLabel" => .Some("aria-braillelabel")
+        "ariaBrailleRoleDescription" => .Some("aria-brailleroledescription")
+        "ariaBusy" => .Some("aria-busy")
+        "ariaChecked" => .Some("aria-checked")
+        "ariaColCount" => .Some("aria-colcount")
+        "ariaColIndex" => .Some("aria-colindex")
+        "ariaColIndexText" => .Some("aria-colindextext")
+        "ariaColSpan" => .Some("aria-colspan")
+        "ariaCurrent" => .Some("aria-current")
+        "ariaDescription" => .Some("aria-description")
+        "ariaDisabled" => .Some("aria-disabled")
+        "ariaExpanded" => .Some("aria-expanded")
+        "ariaHasPopup" => .Some("aria-haspopup")
+        "ariaHidden" => .Some("aria-hidden")
+        "ariaInvalid" => .Some("aria-invalid")
+        "ariaKeyShortcuts" => .Some("aria-keyshortcuts")
+        "ariaLabel" => .Some("aria-label")
+        "ariaLevel" => .Some("aria-level")
+        "ariaLive" => .Some("aria-live")
+        "ariaModal" => .Some("aria-modal")
+        "ariaMultiLine" => .Some("aria-multiline")
+        "ariaMultiSelectable" => .Some("aria-multiselectable")
+        "ariaOrientation" => .Some("aria-orientation")
+        "ariaPlaceholder" => .Some("aria-placeholder")
+        "ariaPosInSet" => .Some("aria-posinset")
+        "ariaPressed" => .Some("aria-pressed")
+        "ariaReadOnly" => .Some("aria-readonly")
+        "ariaRelevant" => .Some("aria-relevant")
+        "ariaRequired" => .Some("aria-required")
+        "ariaRoleDescription" => .Some("aria-roledescription")
+        "ariaRowCount" => .Some("aria-rowcount")
+        "ariaRowIndex" => .Some("aria-rowindex")
+        "ariaRowIndexText" => .Some("aria-rowindextext")
+        "ariaRowSpan" => .Some("aria-rowspan")
+        "ariaSelected" => .Some("aria-selected")
+        "ariaSetSize" => .Some("aria-setsize")
+        "ariaSort" => .Some("aria-sort")
+        "ariaValueMax" => .Some("aria-valuemax")
+        "ariaValueMin" => .Some("aria-valuemin")
+        "ariaValueNow" => .Some("aria-valuenow")
+        "ariaValueText" => .Some("aria-valuetext")
+        _ => .None
+    }
+}
+
+priv fn s12_attach_internals(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    args: Vec<js.Value>,
+    has_dom: bool,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if nid.index() >= dom.nodes.len() {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "attachInternals requires a DOM element"))
+    }
+    let is_custom_or_pre = match dom.nodes[nid.index()].kind {
+        .Element(el) => el.ce_state == 2 || el.ce_state == 3
+        _ => false
+    }
+    if !is_custom_or_pre {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "attachInternals cannot be called before custom element is upgraded"))
+    }
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    if vm.heap.get_own_prop(ep, "\0ce_internals_attached") is .Some(.Bool(true)) {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "ElementInternals for the specified element was already attached."))
+    }
+    let def_opt: Option<js.ObjId> = match vm.heap.get_own_prop(ep, "\0ce_def_oid") {
+        .Some(.Object(d)) => .Some(d)
+        _ => match s12_ce_tag_for_node(vm, web, dom, nid) {
+            .Some(ce_name) => s12_ce_def_obj_for_node(vm, web, dom, nid, ce_name)
+            .None => .None
+        }
+    }
+    let .Some(def_oid) = def_opt else {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "attachInternals requires a defined custom element"))
+    }
+    if vm.heap.get_own_prop(def_oid, "extends").is_some() {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "attachInternals is not supported on customized built-in elements"))
+    }
+    if vm.heap.get_own_prop(def_oid, "disabledFeatures") is .Some(.Array(df_aid)) {
+        let n = vm.heap.array_len(df_aid)
+        for i in 0..n {
+            if vm.heap.array_get(df_aid, i).to_display(vm.heap) == "internals" {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "attachInternals is disabled for this custom element"))
+            }
+        }
+    }
+    // Parse optional ElementInternalsOptions { behaviors }
+    let beh_vals: Vec<js.Value> = []
+    let submit_beh_opt: Option<js.ObjId> = .None
+    if !args.is_empty() && args[0] is .Object(opts_oid) {
+        let bv = vm.heap.get_prop(opts_oid, "behaviors")
+        if !(bv is .Undefined) {
+            let items = dom_iterable_to_values_v2(mut vm, mut web, mut dom, bv)?
+            for item in items {
+                if item is .Object(boid) && vm.heap.get_own_prop(boid, "\0is_submit_behavior") == .Some(.Bool(true)) {
+                    if submit_beh_opt.is_some() {
+                        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Duplicate behavior type in ElementInternals options"))
+                    }
+                    if vm.heap.get_own_prop(boid, "\0sb_host").is_some() {
+                        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Behavior is already attached to an element"))
+                    }
+                    submit_beh_opt = .Some(boid)
+                    beh_vals.push(item)
+                } else {
+                    fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Invalid behavior in ElementInternals options"))
+                }
+            }
+        }
+    }
+    vm.heap.set_prop(ep, "\0ce_internals_attached", .Bool(true))
+    let eoid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "ElementInternals"))
+    vm.heap.set_prop(eoid, "\0ei_host", .Number(nid.raw.to_f64()))
+    let beh_aid = vm.heap.alloc_array_with(move beh_vals)
+    // Per WebIDL FrozenArray: create behaviors array in the element's realm (matching its window's Array.prototype)
+    let owner_doc_b = dom_owner_doc_oid(vm, web, nid)
+    if vm.heap.get_own_prop(owner_doc_b, "\0default_view") is .Some(.Object(win_b)) && win_b != vm.global_obj {
+        if vm.heap.get_own_prop(win_b, "Array") is .Some(.Function(arr_fn_b)) {
+            let arr_fp_b = vm.heap.ensure_fn_props(arr_fn_b)
+            if vm.heap.get_own_prop(arr_fp_b, "prototype") is .Some(.Object(arr_proto_b)) {
+                vm.heap.arrays[beh_aid.raw.to_u64()].custom_proto = .Some(arr_proto_b)
+            }
+        }
+    }
+    s13_freeze_array(mut vm, mut web, beh_aid)
+    vm.heap.set_prop(eoid, "behaviors", .Array(beh_aid))
+    if submit_beh_opt is .Some(sboid) {
+        vm.heap.set_prop(ep, "\0ce_submit_behavior", .Object(sboid))
+        vm.heap.set_prop(sboid, "\0sb_host", .Number(nid.raw.to_f64()))
+        web.dom_mutation_epoch += 1
+    }
+    vm.heap.set_prop(ep, "\0ei_obj", .Object(eoid))
+    .Object(eoid)
+}
+
+priv fn s12_ei_is_form_associated(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if s12_ce_tag_for_node(vm, web, dom, nid) is .Some(ce_name) {
+        if s12_ce_def_obj_for_node(vm, web, dom, nid, ce_name) is .Some(def_oid) {
+            return vm.heap.get_own_prop(def_oid, "formAssociated") is .Some(.Bool(true))
+        }
+    }
+    false
+}
+
+priv fn s12_call_element_internals(
+    mut vm: js.Vm, mut web: WebState,
+    native_id: u32,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let .Object(eoid) = receiver else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+    }
+    let .Some(.Number(hnum)) = vm.heap.get_own_prop(eoid, "\0ei_host") else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+    }
+    let host = web_html.NodeId { raw: hnum.to_u32() }
+    if native_id == NAT_S12_EI_SHADOW_ROOT_GET {
+        if !has_dom { return .Null }
+        if dom_shadow_root_of_host(vm, web, dom, host) is .Some(sr) {
+            if vm.node_extra_props.lookup(sr.raw) is .Some(srep) {
+                if vm.heap.get_own_prop(srep, "\0sr_ei_hidden") is .Some(.Bool(true)) {
+                    return .Null
+                }
+            }
+            return .DomNode(node_to_host(sr))
+        }
+        return .Null
+    }
+    if native_id == NAT_S12_EI_STATES_GET {
+        if vm.heap.get_own_prop(eoid, "\0ei_states") is .Some(sv) {
+            return sv
+        }
+        let states_oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "CustomStateSet"))
+        let states_arr = vm.heap.alloc_array()
+        vm.heap.set_prop(states_oid, "\0css_items", .Array(states_arr))
+        vm.heap.set_prop(states_oid, "\0css_host", .Number(host.raw.to_f64()))
+        vm.heap.set_prop(eoid, "\0ei_states", .Object(states_oid))
+        return .Object(states_oid)
+    }
+    let fa = has_dom && s12_ei_is_form_associated(vm, web, dom, host)
+    if !fa {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "The target element is not a form-associated custom element."))
+    }
+    if native_id == NAT_S12_EI_FORM_GET {
+        return match s13_find_form_owner(vm, web, dom, host) {
+            .Some(f) => .DomNode(node_to_host(f))
+            .None => .Null
+        }
+    }
+    if native_id == NAT_S12_EI_LABELS_GET {
+        return s13_el_labels(mut vm, mut web, dom, host)
+    }
+    if native_id == NAT_S12_EI_WILL_VALIDATE_GET {
+        if dom.get_element_attr(host, "disabled").is_some()
+            || dom.get_element_attr(host, "readonly").is_some()
+            || s13_is_disabled_form_control(dom, host)
+        {
+            return .Bool(false)
+        }
+        // Elements with a <datalist> ancestor are barred from constraint validation
+        let dl_cur = dom.nodes[host.index()].parent
+        let dg: u32 = 0
+        while dl_cur is .Some(dn) && dg < 64 {
+            dg += 1
+            if dn.index() < dom.nodes.len() && dom.tag_of(dn) == .Some("datalist") {
+                return .Bool(false)
+            }
+            dl_cur = if dn.index() < dom.nodes.len() { dom.nodes[dn.index()].parent } else { .None }
+        }
+        return .Bool(true)
+    }
+    if native_id == NAT_S12_EI_VALIDITY_GET {
+        if vm.heap.get_own_prop(eoid, "\0ei_validity") is .Some(vv) {
+            return vv
+        }
+        let val_oid = vm.heap.alloc_object_with_proto(.None)
+        for k in ["badInput", "customError", "patternMismatch", "rangeOverflow", "rangeUnderflow", "stepMismatch", "tooLong", "tooShort", "typeMismatch", "valueMissing"] {
+            vm.heap.set_prop(val_oid, k, .Bool(false))
+        }
+        vm.heap.set_prop(val_oid, "valid", .Bool(true))
+        vm.heap.set_prop(eoid, "\0ei_validity", .Object(val_oid))
+        return .Object(val_oid)
+    }
+    if native_id == NAT_S12_EI_VALIDATION_MSG_GET {
+        return vm.heap.get_own_prop(eoid, "\0ei_vmsg") ?? .Str(vm.heap.alloc_str(""))
+    }
+    if native_id == NAT_S12_EI_SET_FORM_VALUE {
+        let v: js.Value = if args.is_empty() { .Null } else { args[0] }
+        vm.heap.set_prop(eoid, "\0ei_form_val", v)
+        if args.len() >= 2 { vm.heap.set_prop(eoid, "\0ei_form_state", args[1]) }
+        return .Undefined
+    }
+    if native_id == NAT_S12_EI_SET_VALIDITY {
+        let val_oid = match vm.heap.get_own_prop(eoid, "\0ei_validity") {
+            .Some(.Object(vo)) => vo
+            _ => {
+                let vo = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.set_prop(eoid, "\0ei_validity", .Object(vo))
+                vo
+            }
+        }
+        let any_invalid = false
+        for k in ["badInput", "customError", "patternMismatch", "rangeOverflow", "rangeUnderflow", "stepMismatch", "tooLong", "tooShort", "typeMismatch", "valueMissing"] {
+            let fv = if !args.is_empty() && (args[0] is .Object(_) || args[0] is .Proxy(_)) {
+                dom_get_member(mut vm, mut web, mut dom, args[0], k)?.is_truthy(vm.heap)
+            } else {
+                false
+            }
+            if fv { any_invalid = true }
+            vm.heap.set_prop(val_oid, k, .Bool(fv))
+        }
+        let msg = if args.len() >= 2 && !(args[1] is .Undefined) {
+            dom_to_string_vm(mut vm, mut web, mut dom, args[1])?
+        } else {
+            ""
+        }
+        if any_invalid && msg.is_empty() {
+            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "The second argument should not be empty if one or more flags in the first argument are true."))
+        }
+        if args.len() >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null) {
+            let .Some(anchor_nid) = js_value_to_dom_node(vm, web, args[2]) else {
+                fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "anchor must be an HTMLElement"))
+            }
+            let is_html_el = anchor_nid.index() < dom.nodes.len()
+                && dom.nodes[anchor_nid.index()].kind is .Element(ael)
+                && ael.is_html_namespace()
+            if !is_html_el {
+                fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "anchor must be an HTMLElement"))
+            }
+            if anchor_nid != host && !s12_is_shadow_including_ancestor(vm, web, dom, host, anchor_nid) {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotFoundError", "anchor must be a shadow-including descendant of the target element"))
+            }
+        }
+        let norm_msg = if any_invalid {
+            let mb = std.bytes.Bytes.new()
+            let mi: u64 = 0
+            while mi < msg.len() {
+                let b = msg.byte(mi)
+                if b == '\r' {
+                    mb.push_byte('\n')
+                    if mi + 1 < msg.len() && msg.byte(mi + 1) == '\n' { mi += 2 } else { mi += 1 }
+                } else {
+                    mb.push_byte(b)
+                    mi += 1
+                }
+            }
+            mb.to_str() ?? msg
+        } else {
+            ""
+        }
+        vm.heap.set_prop(val_oid, "valid", .Bool(!any_invalid))
+        vm.heap.set_prop(eoid, "\0ei_vmsg", .Str(vm.heap.alloc_str(norm_msg)))
+        return .Undefined
+    }
+    if native_id == NAT_S12_EI_CHECK_VALIDITY || native_id == NAT_S12_EI_REPORT_VALIDITY {
+        let will_val = !(dom.get_element_attr(host, "disabled").is_some()
+            || dom.get_element_attr(host, "readonly").is_some()
+            || s13_is_disabled_form_control(dom, host))
+        if !will_val { return .Bool(true) }
+        let dl_cur = dom.nodes[host.index()].parent
+        let dg: u32 = 0
+        while dl_cur is .Some(dn) && dg < 64 {
+            dg += 1
+            if dn.index() < dom.nodes.len() && dom.tag_of(dn) == .Some("datalist") {
+                return .Bool(true)
+            }
+            dl_cur = if dn.index() < dom.nodes.len() { dom.nodes[dn.index()].parent } else { .None }
+        }
+        let is_valid = match vm.heap.get_own_prop(eoid, "\0ei_validity") {
+            .Some(.Object(vo)) => vm.heap.get_own_prop(vo, "valid") is .Some(.Bool(true))
+            _ => true
+        }
+        if !is_valid {
+            let inv_ev = make_event_object(mut vm, mut web, "invalid", false, true, false, false, .Undefined, true)
+            let _ = dom_dispatch_event(mut vm, mut web, host, [.Object(inv_ev)], mut dom, has_dom)?
+        }
+        return .Bool(is_valid)
+    }
+    .Undefined
+}
+
+priv fn s12_call_custom_state_set(
+    mut vm: js.Vm, mut web: WebState,
+    native_id: u32,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let .Object(soid) = receiver else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+    }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(soid, "\0css_items") else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+    }
+    let n = vm.heap.array_len(aid)
+    if native_id == NAT_S12_CSS_SIZE_GET {
+        return .Number(n.to_f64())
+    }
+    if native_id == NAT_S12_CSS_CLEAR {
+        let aidx = aid.raw.to_u64()
+        if aidx < vm.heap.arrays.len() {
+            vm.heap.arrays[aidx].items.clear()
+        }
+        if vm.heap.get_own_prop(soid, "\0css_iters") is .Some(.Array(iters_aid)) {
+            let in_len = vm.heap.array_len(iters_aid)
+            for ii in 0..in_len {
+                if vm.heap.array_get(iters_aid, ii) is .Object(ioid) {
+                    vm.heap.set_prop(ioid, "\0iter_idx", .Number(0.0))
+                }
+            }
+        }
+        if has_dom { s13_sync_css_set_to_dom(vm, web, mut dom, soid) }
+        web.style_epoch += 1
+        return .Undefined
+    }
+    if native_id == NAT_S12_CSS_ADD {
+        if args.is_empty() {
+            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "CustomStateSet.add requires 1 argument"))
+        }
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        let exists = for i in 0..n {
+            if vm.heap.array_get(aid, i).to_display(vm.heap) == s { break true }
+        } else { false }
+        if !exists {
+            vm.heap.array_push(aid, .Str(vm.heap.alloc_str(s)))
+            if has_dom { s13_sync_css_set_to_dom(vm, web, mut dom, soid) }
+            web.style_epoch += 1
+        }
+        return receiver
+    }
+    if native_id == NAT_S12_CSS_HAS {
+        if args.is_empty() { return .Bool(false) }
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        for i in 0..n {
+            if vm.heap.array_get(aid, i).to_display(vm.heap) == s { return .Bool(true) }
+        }
+        return .Bool(false)
+    }
+    if native_id == NAT_S12_CSS_DELETE {
+        if args.is_empty() { return .Bool(false) }
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        let aidx = aid.raw.to_u64()
+        let removed = false
+        if aidx < vm.heap.arrays.len() {
+            for i in 0..vm.heap.arrays[aidx].items.len() {
+                if vm.heap.arrays[aidx].items[i].to_value().to_display(vm.heap) == s {
+                    let _ = vm.heap.arrays[aidx].items.try_remove(i)
+                    removed = true
+                    if vm.heap.get_own_prop(soid, "\0css_iters") is .Some(.Array(iters_aid)) {
+                        let in_len = vm.heap.array_len(iters_aid)
+                        for ii in 0..in_len {
+                            if vm.heap.array_get(iters_aid, ii) is .Object(ioid) {
+                                let cur_idx = (vm.heap.get_own_prop(ioid, "\0iter_idx") ?? .Number(0.0)).to_number(vm.heap)
+                                if cur_idx > i.to_f64() {
+                                    vm.heap.set_prop(ioid, "\0iter_idx", .Number(cur_idx - 1.0))
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        if removed && has_dom {
+            s13_sync_css_set_to_dom(vm, web, mut dom, soid)
+            web.style_epoch += 1
+        }
+        return .Bool(removed)
+    }
+    if native_id == NAT_S12_CSS_FOREACH {
+        let cb_v: js.Value = if args.is_empty() { .Undefined } else { args[0] }
+        let .Function(cb_fid) = cb_v else {
+            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "forEach callback must be a function"))
+        }
+        let this_arg: js.Value = if args.len() >= 2 { args[1] } else { .Undefined }
+        for i in 0..n {
+            let v = vm.heap.array_get(aid, i)
+            let _ = dom_call_fn(mut vm, mut web, mut dom, cb_fid, this_arg, [v, v, receiver])?
+        }
+        return .Undefined
+    }
+    if native_id == NAT_S12_CSS_VALUES || native_id == NAT_S12_CSS_KEYS {
+        let iter_v = js.new_array_iterator(mut vm, .Array(aid), 1)
+        let iters_aid = match vm.heap.get_own_prop(soid, "\0css_iters") {
+            .Some(.Array(ia)) => ia
+            _ => {
+                let ia = vm.heap.alloc_array()
+                vm.heap.set_prop(soid, "\0css_iters", .Array(ia))
+                ia
+            }
+        }
+        vm.heap.array_push(iters_aid, iter_v)
+        return iter_v
+    }
+    if native_id == NAT_S12_CSS_ENTRIES {
+        let pairs = vm.heap.alloc_array()
+        for i in 0..n {
+            let v = vm.heap.array_get(aid, i)
+            let p = vm.heap.alloc_array()
+            vm.heap.array_push(p, v)
+            vm.heap.array_push(p, v)
+            vm.heap.array_push(pairs, .Array(p))
+        }
+        return js.new_array_iterator(mut vm, .Array(pairs), 1)
+    }
+    .Undefined
+}
+
+// =========================================================================
+// ElementData CE state & CustomStateSet sync helpers
+// =========================================================================
+
+priv fn s13_set_el_ce_state(mut dom: web_html.Arena, nid: web_html.NodeId, state: u8) {
+    if nid.index() >= dom.nodes.len() { return }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        let updated = el.clone()
+        updated.ce_state = state
+        dom.nodes[nid.index()].kind = .Element(move updated)
+    }
+}
+
+priv fn s13_sync_el_custom_states(mut dom: web_html.Arena, nid: web_html.NodeId, move states: Vec<str>) {
+    if nid.index() >= dom.nodes.len() { return }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        let updated = el.clone()
+        updated.custom_states = move states
+        dom.nodes[nid.index()].kind = .Element(move updated)
+    }
+}
+
+priv fn s13_sync_css_set_to_dom(vm: js.Vm, web: WebState, mut dom: web_html.Arena, soid: js.ObjId) {
+    let .Some(.Number(host_n)) = vm.heap.get_own_prop(soid, "\0css_host") else { return }
+    let nid = web_html.NodeId { raw: host_n.to_u32() }
+    let items: Vec<str> = []
+    if vm.heap.get_own_prop(soid, "\0css_items") is .Some(.Array(aid)) {
+        let n = vm.heap.array_len(aid)
+        for i in 0..n {
+            items.push(vm.heap.array_get(aid, i).to_display(vm.heap))
+        }
+    }
+    s13_sync_el_custom_states(mut dom, nid, move items)
+}
+
+// =========================================================================
+// Scoped CustomElementRegistry core model
+// =========================================================================
+
+priv fn s13_is_ce_registry_obj(vm: js.Vm, web: WebState, val: js.Value) -> Option<js.ObjId> {
+    if val is .Object(o) {
+        if vm.heap.get_own_prop(o, "\0ce_registry").is_some() {
+            return .Some(o)
+        }
+    }
+    .None
+}
+
+priv fn s13_cer_is_scoped(vm: js.Vm, web: WebState, cer: js.ObjId) -> bool {
+    match vm.heap.get_own_prop(cer, "\0ce_is_scoped") {
+        .Some(.Bool(true)) => true
+        _ => false
+    }
+}
+
+priv fn s13_cer_track_root(mut vm: js.Vm, mut web: WebState, cer: js.ObjId, root_nid: web_html.NodeId) {
+    let owner_doc = dom_owner_doc_oid(vm, web, root_nid)
+    if is_js_document_obj(vm, web, owner_doc) is .Some(doc_nid) {
+        s13_cer_track_doc(mut vm, mut web, cer, doc_nid)
+    }
+    let arr_id = match vm.heap.get_own_prop(cer, "\0ce_roots") {
+        .Some(.Array(a)) => a
+        _ => {
+            let a = vm.heap.alloc_array()
+            vm.heap.set_prop(cer, "\0ce_roots", .Array(a))
+            a
+        }
+    }
+    let n = vm.heap.array_len(arr_id)
+    for i in 0..n {
+        if vm.heap.array_get(arr_id, i) is .Number(v) && v.to_u32() == root_nid.raw {
+            return
+        }
+    }
+    let _ = vm.heap.array_push(arr_id, .Number(root_nid.raw.to_f64()))
+}
+
+priv fn s13_doc_effective_cer(vm: js.Vm, web: WebState, doc_oid: js.ObjId) -> Option<js.ObjId> {
+    if vm.heap.get_own_prop(doc_oid, "\0ce_reg_state") is .Some(v) {
+        return match v {
+            .Object(cer) => .Some(cer)
+            _ => .None
+        }
+    }
+    if vm.heap.get_own_prop(doc_oid, "customElementRegistry") is .Some(.Object(cer)) {
+        return .Some(cer)
+    }
+    if vm.heap.get_own_prop(doc_oid, "\0default_view") is .Some(.Object(win_oid)) {
+        if vm.heap.get_own_prop(win_oid, "customElements") is .Some(.Object(cer)) {
+            return .Some(cer)
+        }
+    }
+    if doc_oid.raw == web.document_obj.raw {
+        return s12_main_ce_registry_obj(vm, web)
+    }
+    .None
+}
+
+priv fn s13_node_effective_cer(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<js.ObjId> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_reg_state") is .Some(v) {
+            return match v {
+                .Object(cer) => .Some(cer)
+                _ => .None
+            }
+        }
+    }
+    if dom.is_shadow_root(nid) || dom_is_shadow_root(vm, web, nid) {
+        if dom.nodes[nid.index()].shadow_custom_element_registry_null {
+            return .None
+        }
+        return s13_doc_effective_cer(vm, web, dom_owner_doc_oid(vm, web, nid))
+    }
+    if dom_is_document_node(vm, web, dom, nid) {
+        return s13_doc_effective_cer(vm, web, dom_owner_doc_oid(vm, web, nid))
+    }
+    if dom.nodes[nid.index()].parsed_ce_registry_null {
+        return .None
+    }
+    // Check if inside a shadow root whose registry is null or scoped
+    let root = dom_get_root_node(vm, web, dom, nid, false)
+    if root != nid && (dom.is_shadow_root(root) || dom_is_shadow_root(vm, web, root)) {
+        return s13_node_effective_cer(vm, web, dom, root)
+    }
+    // Check if an HTML ancestor in parsed DOM had `customelementregistry` attribute?
+    // That is marked eagerly on parsed nodes by s13_mark_parsed_registries.
+    // Otherwise fall back to owner document's registry.
+    s13_doc_effective_cer(vm, web, dom_owner_doc_oid(vm, web, nid))
+}
+
+priv fn s13_set_node_cer_force(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId, cer_opt: Option<js.ObjId>) {
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let _ = vm.heap.delete_prop(ep, "\0ce_import_preserve")
+    match cer_opt {
+        .Some(cer) => {
+            vm.heap.set_prop(ep, "\0ce_reg_state", .Object(cer))
+            vm.heap.set_prop(ep, "\0ce_keep_null", .Bool(false))
+        }
+        .None => {
+            vm.heap.set_prop(ep, "\0ce_reg_state", .Null)
+        }
+    }
+}
+
+priv fn s13_set_node_cer(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId, cer_opt: Option<js.ObjId>) {
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_import_preserve") is .Some(.Bool(true)) {
+            let _ = vm.heap.delete_prop(ep, "\0ce_import_preserve")
+            return
+        }
+    }
+    s13_set_node_cer_force(mut vm, mut web, nid, cer_opt)
+}
+
+priv fn s13_set_node_keep_null(mut vm: js.Vm, mut web: WebState, nid: web_html.NodeId) {
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    vm.heap.set_prop(ep, "\0ce_reg_state", .Null)
+    vm.heap.set_prop(ep, "\0ce_keep_null", .Bool(true))
+}
+
+priv fn s13_node_keeps_null(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0ce_keep_null") is .Some(.Bool(b)) {
+            return b
+        }
+    }
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parsed_ce_registry_null {
+        // Per WHATWG HTML "create an element for a token", only an HTML element that actually
+        // had the `customelementregistry` attribute gets keep-custom-element-registry-null = true;
+        // descendants merely inherit its null registry without setting keep-null on themselves.
+        if dom.nodes[nid.index()].kind is .Element(el)
+            && el.is_html_namespace()
+            && el.attr("customelementregistry").is_some()
+        {
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Mark parsed DOM nodes (including declarative shadow roots and HTML elements
+/// with `customelementregistry` attribute) with their initial registry state.
+priv fn s13_mark_parsed_registries(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    inherited_cer: Option<js.ObjId>,
+    inherited_null: bool,
+) {
+    if root.index() >= dom.nodes.len() { return }
+    let stack: Vec<(web_html.NodeId, Option<js.ObjId>, bool, bool)> = [(root, inherited_cer, inherited_null, false)]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 32768 {
+        guard += 1
+        let last = stack.len() - 1
+        let (cur, cur_cer, cur_null, cur_keep_null) = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+
+        let next_cer = cur_cer
+        let next_null = cur_null
+        let next_keep_null = cur_keep_null
+        if dom.is_shadow_root(cur) || dom_is_shadow_root(vm, web, cur) {
+            if dom.nodes[cur.index()].shadow_custom_element_registry_null {
+                s13_set_node_cer_force(mut vm, mut web, cur, .None)
+                next_cer = .None
+                next_null = true
+                next_keep_null = false
+            } else {
+                let ep = ce_ensure_extra_props(mut vm, mut web, cur)
+                vm.heap.set_prop(ep, "\0sr_tracks_global", .Bool(true))
+                let sr_doc_cer = s13_doc_effective_cer(vm, web, dom_owner_doc_oid(vm, web, cur))
+                let sr_doc_eff: Option<js.ObjId> = match sr_doc_cer {
+                    .Some(dc) if !s13_cer_is_scoped(vm, web, dc) => .Some(dc)
+                    _ => .None
+                }
+                s13_set_node_cer_force(mut vm, mut web, cur, sr_doc_eff)
+                if sr_doc_eff is .Some(cer) {
+                    s13_cer_track_root(mut vm, mut web, cer, cur)
+                }
+                next_cer = sr_doc_eff
+                next_null = sr_doc_eff.is_none()
+                next_keep_null = false
+            }
+        } else if dom.nodes[cur.index()].kind is .Element(el) {
+            let pdoc = dom_owner_doc_oid(vm, web, cur)
+            let pcnt = (vm.heap.get_own_prop(pdoc, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
+            if pcnt > 0.0 {
+                let cep = ce_ensure_extra_props(mut vm, mut web, cur)
+                vm.heap.set_prop(cep, "\0ce_parser_doc", .Object(pdoc))
+            }
+            let is_html = el.is_html_namespace()
+            if is_html && el.attr("customelementregistry").is_some() {
+                s13_set_node_keep_null(mut vm, mut web, cur)
+                next_cer = .None
+                next_null = true
+                next_keep_null = false
+            } else if cur_keep_null || cur_null {
+                s13_set_node_cer_force(mut vm, mut web, cur, .None)
+            } else if cur_cer is .Some(cer) {
+                s13_set_node_cer_force(mut vm, mut web, cur, .Some(cer))
+            }
+        }
+
+        // Recurse into shadow root attached to `cur`
+        if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr_nid) {
+            if dom.nodes[sr_nid.index()].shadow_custom_element_registry_null {
+                stack.push((sr_nid, .None, true, false))
+            } else {
+                let sr_doc_cer = s13_doc_effective_cer(vm, web, dom_owner_doc_oid(vm, web, sr_nid))
+                stack.push((sr_nid, sr_doc_cer, sr_doc_cer.is_none(), false))
+            }
+        }
+        // Recurse into <template> content with null registry (inert template-contents doc, NOT keep-null!)
+        if dom.template_content_id(cur) is .Some(tc_nid) {
+            stack.push((tc_nid, .None, true, false))
+        }
+        // Recurse into children
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push((kids[ki], next_cer, next_null, next_keep_null))
+        }
+    }
+}
+
+/// Adopt registry on `dom_adopt_subtree` when moving nodes to a different document.
+priv fn s13_adopt_node_cer(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, target_doc: js.ObjId) {
+    if nid.index() >= dom.nodes.len() { return }
+    let is_sr = dom.is_shadow_root(nid) || dom_is_shadow_root(vm, web, nid)
+    if !is_sr && !(dom.nodes[nid.index()].kind is .Element(_)) { return }
+    let ep_self = ce_ensure_extra_props(mut vm, mut web, nid)
+    vm.heap.set_prop(ep_self, "\0adopted_epoch", .Number(web.dom_mutation_epoch.to_f64()))
+    vm.heap.set_prop(ep_self, "\0adopted_target", .Number(target_doc.raw.to_f64()))
+    if !is_sr && s13_node_keeps_null(vm, web, dom, nid) { return }
+    let cur_cer = s13_node_effective_cer(vm, web, dom, nid)
+    let doc_cer = s13_doc_effective_cer(vm, web, target_doc)
+    let doc_eff_global: Option<js.ObjId> = match doc_cer {
+        .Some(dc) if !s13_cer_is_scoped(vm, web, dc) => .Some(dc)
+        _ => .None
+    }
+    if is_sr {
+        match cur_cer {
+            .Some(c) => {
+                if !s13_cer_is_scoped(vm, web, c) {
+                    vm.heap.set_prop(ep_self, "\0sr_tracks_global", .Bool(true))
+                    s13_set_node_cer_force(mut vm, mut web, nid, doc_eff_global)
+                }
+            }
+            .None => {
+                if !dom.nodes[nid.index()].shadow_custom_element_registry_null {
+                    vm.heap.set_prop(ep_self, "\0sr_tracks_global", .Bool(true))
+                    s13_set_node_cer_force(mut vm, mut web, nid, doc_eff_global)
+                }
+            }
+        }
+        return
+    }
+    match cur_cer {
+        .Some(c) => {
+            if !s13_cer_is_scoped(vm, web, c) {
+                s13_set_node_cer_force(mut vm, mut web, nid, doc_eff_global)
+            }
+        }
+        .None => {
+            // Null registry (not keep-null): if parent was also adopted in this same pass,
+            // inherit parent's effective global registry; otherwise inherit target_doc's effective global registry.
+            let target_eff_global: Option<js.ObjId> = match dom.nodes[nid.index()].parent {
+                .Some(p) if p.index() < dom.nodes.len() => {
+                    let p_same_pass = match vm.node_extra_props.lookup(p.raw) {
+                        .Some(pep) => {
+                            let pe = (vm.heap.get_own_prop(pep, "\0adopted_epoch") ?? .Number(-1.0)).to_number(vm.heap)
+                            let pt = (vm.heap.get_own_prop(pep, "\0adopted_target") ?? .Number(-1.0)).to_number(vm.heap)
+                            pe == web.dom_mutation_epoch.to_f64() && pt == target_doc.raw.to_f64()
+                        }
+                        .None => false
+                    }
+                    if p_same_pass && (dom.is_shadow_root(p) || dom_is_shadow_root(vm, web, p) || dom.nodes[p.index()].kind is .Element(_)) {
+                        match s13_node_effective_cer(vm, web, dom, p) {
+                            .Some(pc) if !s13_cer_is_scoped(vm, web, pc) => .Some(pc)
+                            _ => .None
+                        }
+                    } else {
+                        doc_eff_global
+                    }
+                }
+                _ => doc_eff_global
+            }
+            s13_set_node_cer_force(mut vm, mut web, nid, target_eff_global)
+        }
+    }
+}
+
+priv fn s13_ce_initialize(
+    mut vm: js.Vm, mut web: WebState,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let .Some(cer_obj) = s13_is_ce_registry_obj(vm, web, receiver) else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on CustomElementRegistry"))
+    }
+    if args.is_empty() {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "CustomElementRegistry.initialize requires 1 argument"))
+    }
+    let is_scoped = s13_cer_is_scoped(vm, web, cer_obj)
+
+    // Check if argument is a Document object
+    if args[0] is .Object(doc_oid) {
+        if is_js_document_obj(vm, web, doc_oid) is .Some(doc_nid) {
+            if !is_scoped {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Global CustomElementRegistry cannot initialize a Document."))
+            }
+            if s13_doc_effective_cer(vm, web, doc_oid).is_none() {
+                vm.heap.set_prop(doc_oid, "\0ce_reg_state", .Object(cer_obj))
+                vm.heap.set_prop(doc_oid, "customElementRegistry", .Object(cer_obj))
+            }
+            if has_dom {
+                s13_cer_track_root(mut vm, mut web, cer_obj, doc_nid)
+                s13_initialize_tree_nodes(mut vm, mut web, mut dom, doc_nid, cer_obj)?
+            }
+            return .Undefined
+        }
+    }
+
+    let .Some(root_nid) = js_value_to_dom_node(vm, web, args[0]) else {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Node'"))
+    }
+    if !has_dom || root_nid.index() >= dom.nodes.len() {
+        return .Undefined
+    }
+    if !is_scoped {
+        s14_validate_cer_for_doc(mut vm, mut web, cer_obj, dom_owner_doc_oid(vm, web, root_nid))?
+    }
+    if dom_is_document_node(vm, web, dom, root_nid) {
+        if !is_scoped {
+            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Global CustomElementRegistry cannot initialize a Document."))
+        }
+        let doc_oid = dom_owner_doc_oid(vm, web, root_nid)
+        if s13_doc_effective_cer(vm, web, doc_oid).is_none() {
+            vm.heap.set_prop(doc_oid, "\0ce_reg_state", .Object(cer_obj))
+            vm.heap.set_prop(doc_oid, "customElementRegistry", .Object(cer_obj))
+        }
+    }
+    s13_cer_track_root(mut vm, mut web, cer_obj, root_nid)
+    s13_initialize_tree_nodes(mut vm, mut web, mut dom, root_nid, cer_obj)?
+    .Undefined
+}
+
+priv fn s13_initialize_tree_nodes(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    root_nid: web_html.NodeId,
+    cer_obj: js.ObjId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    // Walk shadow-excluding inclusive descendants in tree order.
+    let to_upgrade: Vec<web_html.NodeId> = []
+    let stack: Vec<web_html.NodeId> = [root_nid]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 32768 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+
+        if dom.is_shadow_root(cur) || dom_is_shadow_root(vm, web, cur) {
+            if s13_node_effective_cer(vm, web, dom, cur).is_none() {
+                dom.nodes[cur.index()].shadow_custom_element_registry_null = false
+                dom.nodes[cur.index()].parsed_ce_registry_null = false
+                s13_set_node_cer_force(mut vm, mut web, cur, .Some(cer_obj))
+            }
+        } else if dom.nodes[cur.index()].kind is .Element(_) {
+            let cur_cer = s13_node_effective_cer(vm, web, dom, cur)
+            if cur_cer.is_none() {
+                dom.nodes[cur.index()].parsed_ce_registry_null = false
+                s13_set_node_cer_force(mut vm, mut web, cur, .Some(cer_obj))
+                to_upgrade.push(cur)
+            } else if cur_cer is .Some(existing) && existing.raw == cer_obj.raw {
+                dom.nodes[cur.index()].parsed_ce_registry_null = false
+                to_upgrade.push(cur)
+            }
+        }
+        // Do NOT cross into nested shadow roots!
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push(kids[ki])
+        }
+    }
+    let q_opt: Option<js.ArrId> = .None
+    for el_nid in to_upgrade {
+        if ce_matching_def_for_upgrade(vm, web, dom, el_nid) is .Some(def_oid) {
+            ce_rq_enqueue_upgrade_in(mut vm, mut web, mut q_opt, el_nid, def_oid)
+        }
+    }
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+/// Upgrade nodes belonging to `cer_obj` across its tracked roots (used by `cer.define()`).
+priv fn s13_cer_upgrade_matching_trees(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    cer_obj: js.ObjId,
+    ce_name: str,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if !s13_cer_is_scoped(vm, web, cer_obj) {
+        if vm.heap.get_own_prop(cer_obj, "\0ce_doc_oid") is .Some(.Object(doc_oid)) {
+            if doc_oid.raw != web.document_obj.raw && !s14_is_doc_fully_active(vm, web, doc_oid) {
+                return
+            }
+        }
+        let upgrade_root = match vm.heap.get_own_prop(cer_obj, "\0ce_doc_nid") {
+            .Some(.Number(nf)) => web_html.NodeId { raw: nf.to_u32() }
+            _ => web_html.ROOT_NODE
+        }
+        s13_upgrade_subtree_for_cer(mut vm, mut web, mut dom, upgrade_root, cer_obj, .Some(ce_name.clone()), true)?
+        return
+    }
+    let doc_roots: Vec<web_html.NodeId> = []
+    if vm.heap.get_own_prop(cer_obj, "\0ce_docs") is .Some(.Array(daid)) {
+        let dn = vm.heap.array_len(daid)
+        for i in 0..dn {
+            if vm.heap.array_get(daid, i) is .Number(nf) {
+                doc_roots.push(web_html.NodeId { raw: nf.to_u32() })
+            }
+        }
+    }
+    if vm.heap.get_own_prop(cer_obj, "\0ce_roots") is .Some(.Array(aid)) {
+        let n = vm.heap.array_len(aid)
+        for i in 0..n {
+            if vm.heap.array_get(aid, i) is .Number(nf) {
+                let r = web_html.NodeId { raw: nf.to_u32() }
+                if r.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, r) {
+                    let dr = dom_get_root_node(vm, web, dom, r, true)
+                    if !doc_roots.contains(dr) {
+                        doc_roots.push(dr)
+                    }
+                }
+            }
+        }
+    }
+    for dr in doc_roots {
+        if dr.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, dr) {
+            s13_upgrade_subtree_for_cer(mut vm, mut web, mut dom, dr, cer_obj, .Some(ce_name.clone()), true)?
+        }
+    }
+}
+
+priv fn s13_upgrade_subtree_for_cer(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    root: web_html.NodeId,
+    target_cer: js.ObjId,
+    only_name: Option<str>,
+    _fire_connected: bool,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let q_opt: Option<js.ArrId> = .None
+    let stack: Vec<web_html.NodeId> = [root]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 32768 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.nodes[cur.index()].kind is .Element(_) {
+            if s13_node_effective_cer(vm, web, dom, cur) is .Some(node_cer) && node_cer.raw == target_cer.raw {
+                let name_ok = match only_name {
+                    .None => true
+                    .Some(want) => s12_ce_tag_for_node(vm, web, dom, cur) == .Some(want.clone())
+                }
+                if name_ok {
+                    if ce_matching_def_for_upgrade(vm, web, dom, cur) is .Some(def_oid) {
+                        ce_rq_enqueue_upgrade_in(mut vm, mut web, mut q_opt, cur, def_oid)
+                    }
+                }
+            }
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push(kids[ki])
+        }
+        // Push shadow root LAST onto LIFO stack so shadow tree upgrades BEFORE light DOM children (shadow-including tree order!)
+        if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr_nid) {
+            stack.push(sr_nid)
+        }
+    }
+    if q_opt.is_some() {
+        ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+    }
+}
+
+priv fn s13_is_vertical_writing_mode(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<CssRawRule>) -> bool {
+    let wm = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "writing-mode", rules, 0))
+    wm == "vertical-lr" || wm == "vertical-rl" || wm == "sideways-lr" || wm == "sideways-rl"
+}
+
+priv fn s13_clone_el_cer(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    src_nid: web_html.NodeId,
+    dst_nid: web_html.NodeId,
+    target_doc: js.ObjId,
+) {
+    if src_nid.index() >= dom.nodes.len() || !(dom.nodes[src_nid.index()].kind is .Element(_)) {
+        return
+    }
+    if s13_node_keeps_null(vm, web, dom, src_nid) {
+        s13_set_node_keep_null(mut vm, mut web, dst_nid)
+        if web.in_import_node {
+            let dep = ce_ensure_extra_props(mut vm, mut web, dst_nid)
+            vm.heap.set_prop(dep, "\0ce_import_preserve", .Bool(true))
+        }
+        return
+    }
+    let src_cer = s13_node_effective_cer(vm, web, dom, src_nid)
+    let td_cer = s13_doc_effective_cer(vm, web, target_doc)
+    match src_cer {
+        .Some(c) => {
+            if s13_cer_is_scoped(vm, web, c) {
+                s13_set_node_cer_force(mut vm, mut web, dst_nid, .Some(c))
+            } else {
+                // Global registry: if target_doc has a scoped registry or null, cloned element gets null!
+                let td_is_global = match td_cer {
+                    .Some(tc) => !s13_cer_is_scoped(vm, web, tc)
+                    .None => false
+                }
+                if td_is_global {
+                    s13_set_node_cer_force(mut vm, mut web, dst_nid, td_cer)
+                } else {
+                    s13_set_node_cer_force(mut vm, mut web, dst_nid, .None)
+                }
+            }
+            if web.in_import_node {
+                let dep = ce_ensure_extra_props(mut vm, mut web, dst_nid)
+                vm.heap.set_prop(dep, "\0ce_import_preserve", .Bool(true))
+            }
+        }
+        .None => {
+            if web.in_import_node {
+                // If src_nid is inside an intentionally-null (<el customelementregistry>) ancestor
+                // in the same tree, preserve its null registry across importNode.
+                let in_keep_null_subtree = false
+                let anc_opt = dom.nodes[src_nid.index()].parent
+                let ag: u32 = 0
+                while anc_opt is .Some(anc) && ag < 128 {
+                    ag += 1
+                    if anc.index() >= dom.nodes.len() { break }
+                    if s13_node_keeps_null(vm, web, dom, anc) {
+                        in_keep_null_subtree = true
+                        break
+                    }
+                    anc_opt = dom.nodes[anc.index()].parent
+                }
+                if in_keep_null_subtree {
+                    s13_set_node_cer_force(mut vm, mut web, dst_nid, .None)
+                    let dep = ce_ensure_extra_props(mut vm, mut web, dst_nid)
+                    vm.heap.set_prop(dep, "\0ce_import_preserve", .Bool(true))
+                } else {
+                    s13_set_node_cer_force(mut vm, mut web, dst_nid, td_cer)
+                }
+            } else if dom_owner_doc_oid(vm, web, src_nid).raw != target_doc.raw {
+                s13_set_node_cer_force(mut vm, mut web, dst_nid, td_cer)
+            } else {
+                s13_set_node_cer_force(mut vm, mut web, dst_nid, .None)
+            }
+        }
+    }
+}
+
+priv fn s13_is_non_replaced_inline(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<CssRawRule>) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return false }
+    if el.effective_namespace_uri() != web_html.HTML_NS { return false }
+    let disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0)
+    if disp != "inline" { return false }
+    let t = std.text.ascii_lower_str(el.tag)
+    !(t == "img" || t == "input" || t == "textarea" || t == "select" || t == "button"
+        || t == "canvas" || t == "video" || t == "audio" || t == "iframe" || t == "embed"
+        || t == "object" || t == "meter" || t == "progress")
+}
+
+// =========================================================================
+// Sprint 14B Wave 2: Custom Elements (extends validation, global CER checks,
+// HTMLConstructor with Proxy new.target, sync createElement CE validation)
+// =========================================================================
+
+priv fn s14_is_known_html_tag_for_extends(tag: str) -> bool {
+    match tag {
+        "a" | "abbr" | "address" | "area" | "article" | "aside" | "audio"
+        | "b" | "base" | "bdi" | "bdo" | "blockquote" | "body" | "br" | "button"
+        | "canvas" | "caption" | "cite" | "code" | "col" | "colgroup"
+        | "data" | "datalist" | "dd" | "del" | "details" | "dfn" | "dialog" | "dir" | "div" | "dl" | "dt"
+        | "em" | "embed"
+        | "fieldset" | "figcaption" | "figure" | "font" | "footer" | "form" | "frame" | "frameset"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html"
+        | "i" | "iframe" | "img" | "input" | "ins"
+        | "kbd"
+        | "label" | "legend" | "li" | "link"
+        | "main" | "map" | "mark" | "marquee" | "menu" | "meta" | "meter"
+        | "nav" | "noscript"
+        | "object" | "ol" | "optgroup" | "option" | "output"
+        | "p" | "param" | "picture" | "pre" | "progress"
+        | "q"
+        | "rp" | "rt" | "ruby"
+        | "s" | "samp" | "script" | "search" | "section" | "select" | "slot" | "small" | "source" | "span" | "strong" | "style" | "sub" | "summary" | "sup"
+        | "table" | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th" | "thead" | "time" | "title" | "tr" | "track"
+        | "u" | "ul"
+        | "var" | "video"
+        | "wbr"
+        | "acronym" | "applet" | "basefont" | "big" | "center" | "listing" | "nobr" | "noembed" | "noframes" | "plaintext" | "rb" | "rtc" | "strike" | "tt" | "xmp" => true
+        _ => false
+    }
+}
+
+priv fn s14_validate_cer_for_doc(mut vm: js.Vm, mut web: WebState, cer_obj: js.ObjId, target_doc: js.ObjId) -> () fails { js.ExecError } {
+    if s13_cer_is_scoped(vm, web, cer_obj) { return }
+    let owner_doc_raw: u32 = match vm.heap.get_own_prop(cer_obj, "\0ce_doc_oid") {
+        .Some(.Object(d)) => d.raw
+        _ => web.document_obj.raw
+    }
+    if owner_doc_raw != target_doc.raw {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Global CustomElementRegistry belongs to a different document"))
+    }
+}
+
+priv fn s14_expected_ctor_name_for_tag(tag: str) -> str {
+    match tag {
+        "a" => "HTMLAnchorElement"
+        "area" => "HTMLAreaElement"
+        "audio" => "HTMLAudioElement"
+        "base" => "HTMLBaseElement"
+        "blockquote" | "q" => "HTMLQuoteElement"
+        "body" => "HTMLBodyElement"
+        "br" => "HTMLBRElement"
+        "button" => "HTMLButtonElement"
+        "canvas" => "HTMLCanvasElement"
+        "caption" => "HTMLTableCaptionElement"
+        "col" | "colgroup" => "HTMLTableColElement"
+        "data" => "HTMLDataElement"
+        "datalist" => "HTMLDataListElement"
+        "del" | "ins" => "HTMLModElement"
+        "details" => "HTMLDetailsElement"
+        "dialog" => "HTMLDialogElement"
+        "dir" => "HTMLDirectoryElement"
+        "div" => "HTMLDivElement"
+        "dl" => "HTMLDListElement"
+        "embed" => "HTMLEmbedElement"
+        "fieldset" => "HTMLFieldSetElement"
+        "font" => "HTMLFontElement"
+        "form" => "HTMLFormElement"
+        "frame" => "HTMLFrameElement"
+        "frameset" => "HTMLFrameSetElement"
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "HTMLHeadingElement"
+        "head" => "HTMLHeadElement"
+        "hr" => "HTMLHRElement"
+        "html" => "HTMLHtmlElement"
+        "iframe" => "HTMLIFrameElement"
+        "img" => "HTMLImageElement"
+        "input" => "HTMLInputElement"
+        "label" => "HTMLLabelElement"
+        "legend" => "HTMLLegendElement"
+        "li" => "HTMLLIElement"
+        "link" => "HTMLLinkElement"
+        "listing" => "HTMLPreElement"
+        "map" => "HTMLMapElement"
+        "marquee" => "HTMLMarqueeElement"
+        "menu" => "HTMLMenuElement"
+        "meta" => "HTMLMetaElement"
+        "meter" => "HTMLMeterElement"
+        "object" => "HTMLObjectElement"
+        "ol" => "HTMLOListElement"
+        "optgroup" => "HTMLOptGroupElement"
+        "option" => "HTMLOptionElement"
+        "output" => "HTMLOutputElement"
+        "p" => "HTMLParagraphElement"
+        "param" => "HTMLParamElement"
+        "picture" => "HTMLPictureElement"
+        "pre" | "xmp" => "HTMLPreElement"
+        "progress" => "HTMLProgressElement"
+        "script" => "HTMLScriptElement"
+        "select" => "HTMLSelectElement"
+        "slot" => "HTMLSlotElement"
+        "source" => "HTMLSourceElement"
+        "span" => "HTMLSpanElement"
+        "style" => "HTMLStyleElement"
+        "table" => "HTMLTableElement"
+        "tbody" | "tfoot" | "thead" => "HTMLTableSectionElement"
+        "td" | "th" => "HTMLTableCellElement"
+        "template" => "HTMLTemplateElement"
+        "textarea" => "HTMLTextAreaElement"
+        "time" => "HTMLTimeElement"
+        "title" => "HTMLTitleElement"
+        "tr" => "HTMLTableRowElement"
+        "track" => "HTMLTrackElement"
+        "ul" => "HTMLUListElement"
+        "video" => "HTMLVideoElement"
+        _ => "HTMLElement"
+    }
+}
+
+priv fn s14_html_constructor(
+    mut vm: js.Vm, mut web: WebState,
+    active_fid: js.FnId,
+    new_target: js.Value,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if !has_dom {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
+    }
+    let active_fprops = vm.heap.ensure_fn_props(active_fid)
+    if vm.heap.get_own_prop(active_fprops, "\0is_submit_behavior_ctor") == .Some(.Bool(true)) {
+        if !new_target.strict_eq(.Function(active_fid), vm.heap) {
+            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "HTMLSubmitButtonBehavior cannot be subclassed"))
+        }
+        let sb_proto = s12_proto_of(vm, web, "HTMLSubmitButtonBehavior")
+        let boid = vm.heap.alloc_object_with_proto(sb_proto)
+        vm.heap.set_prop(boid, "\0is_submit_behavior", .Bool(true))
+        vm.heap.set_prop(boid, "disabled", .Bool(false))
+        vm.heap.set_prop(boid, "formAction", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "formEnctype", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "formMethod", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "formNoValidate", .Bool(false))
+        vm.heap.set_prop(boid, "formTarget", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "name", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "value", .Str(vm.heap.alloc_str("")))
+        return .Object(boid)
+    }
+    if new_target.strict_eq(.Function(active_fid), vm.heap) {
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
+    }
+    let active_name = vm.heap.functions[active_fid.raw.to_u64()].name.clone()
+
+    // Check upgrade-in-progress stack first (supports upgrading & createElement)
+    // Only pop the top upgrading_nid if its definition's constructor matches new_target;
+    // otherwise leave it on the stack so re-entrant `new OtherCtor()` before `super()` works!
+    let upgrading_nid: Option<web_html.NodeId> = if vm.heap.get_own_prop(vm.global_obj, "\0ce_constructing_stack") is .Some(.Array(cstk)) {
+        let slen = vm.heap.array_len(cstk)
+        if slen > 0 {
+            match vm.heap.array_get(cstk, slen - 1) {
+                .Number(nid_num) => {
+                    let cand_nid = web_html.NodeId { raw: nid_num.to_u32() }
+                    let matches_cand = match s12_ce_tag_for_node(vm, web, dom, cand_nid) {
+                        .Some(cname) => {
+                            let ccer = s12_ce_registry_obj_for_node(vm, web, dom, cand_nid)
+                            match s12_ce_def_obj_in_cer(vm, web, ccer, cname) {
+                                .Some(doid) => match vm.heap.get_own_prop(doid, "ctor") {
+                                    .Some(cv) => cv.strict_eq(new_target, vm.heap)
+                                    .None => true
+                                }
+                                .None => true
+                            }
+                        }
+                        .None => true
+                    }
+                    if matches_cand {
+                        let marker = vm.heap.alloc_object_with_proto(.None)
+                        vm.heap.set_prop(marker, "\0already_constructed", .Bool(true))
+                        vm.heap.set_prop(marker, "\0ctor", new_target)
+                        vm.heap.array_set(cstk, slen - 1, .Object(marker))
+                        .Some(cand_nid)
+                    } else {
+                        .None
+                    }
+                }
+                .Object(m_oid) => {
+                    if (vm.heap.get_own_prop(m_oid, "\0already_constructed") ?? .Bool(false)).is_truthy(vm.heap) {
+                        if vm.heap.get_own_prop(m_oid, "\0ctor") is .Some(mc) && mc.strict_eq(new_target, vm.heap) {
+                            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Custom element was already constructed"))
+                        }
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        } else { .None }
+    } else { .None }
+
+    // 1. Search registries for a definition whose constructor === new_target
+    // Per spec:
+    // - During createElement with an explicit CER, match top of \0s14_create_el_stack ONLY if its ctor === new_target.
+    // - During upgrade of `upgrading_nid`, check `upgrading_nid`'s effective CER first.
+    // - During direct `new Ctor()`, ONLY check active_fid's own realm's global registry!
+    let create_cer_opt: Option<js.ObjId> = .None
+    let create_doc_opt: Option<js.ObjId> = .None
+    let create_tag_opt: Option<str> = .None
+    let create_def_opt: Option<js.ObjId> = .None
+    if upgrading_nid.is_none() {
+        if vm.heap.get_own_prop(vm.global_obj, "\0s14_create_el_stack") is .Some(.Array(cestk)) {
+            let clen = vm.heap.array_len(cestk)
+            if clen > 0 {
+                if vm.heap.array_get(cestk, clen - 1) is .Object(entry_o) {
+                    if vm.heap.get_own_prop(entry_o, "ctor") is .Some(ec) && ec.strict_eq(new_target, vm.heap) {
+                        if vm.heap.get_own_prop(entry_o, "cer") is .Some(.Object(ccer)) {
+                            create_cer_opt = .Some(ccer)
+                        }
+                        if vm.heap.get_own_prop(entry_o, "doc") is .Some(.Object(cdoc)) {
+                            create_doc_opt = .Some(cdoc)
+                        }
+                        if vm.heap.get_own_prop(entry_o, "tag") is .Some(.Str(ctag)) {
+                            create_tag_opt = .Some(vm.heap.get_str(ctag).clone())
+                        }
+                        if vm.heap.get_own_prop(entry_o, "def") is .Some(.Object(cdef)) {
+                            create_def_opt = .Some(cdef)
+                        }
+                        vm.heap.array_set(cestk, clen - 1, .Undefined)
+                    }
+                }
+            }
+        }
+    }
+    let found_tag: Option<str> = .None
+    let found_cer: Option<js.ObjId> = .None
+    let found_def: Option<js.ObjId> = .None
+    if create_tag_opt is .Some(ctag) && create_def_opt is .Some(cdef) {
+        found_tag = .Some(ctag)
+        found_cer = create_cer_opt
+        found_def = .Some(cdef)
+    } else {
+        // Own realm global registry of active_fid (HTMLElement constructor's window)
+        let ctor_realm_cer: Option<js.ObjId> = match vm.heap.get_own_prop(vm.heap.ensure_fn_props(active_fid), "\0ctor_realm") {
+            .Some(.Object(rwin)) => match vm.heap.get_own_prop(rwin, "customElements") {
+                .Some(.Object(rcer)) => .Some(rcer)
+                _ => s12_main_ce_registry_obj(vm, web)
+            }
+            _ => s12_main_ce_registry_obj(vm, web)
+        }
+        let candidate_cers: Vec<js.ObjId> = []
+        if create_cer_opt is .Some(ccer) {
+            candidate_cers.push(ccer)
+        } else if upgrading_nid is .Some(unid) {
+            if s13_node_effective_cer(vm, web, dom, unid) is .Some(ucer) {
+                candidate_cers.push(ucer)
+            } else if ctor_realm_cer is .Some(rcer) {
+                candidate_cers.push(rcer)
+            }
+        } else if ctor_realm_cer is .Some(rcer) {
+            candidate_cers.push(rcer)
+        }
+        for cer in candidate_cers {
+            if vm.heap.get_own_prop(cer, "\0ce_registry") is .Some(.Object(reg_oid)) {
+                for rk in vm.heap.object_keys(reg_oid) {
+                    if vm.heap.get_own_prop(reg_oid, rk) is .Some(rv) && rv.strict_eq(new_target, vm.heap) {
+                        found_tag = .Some(rk.clone())
+                        found_cer = .Some(cer)
+                        found_def = s12_ce_def_obj_in_cer(vm, web, .Some(cer), rk)
+                        break
+                    }
+                }
+            }
+            if found_tag.is_some() { break }
+        }
+    }
+
+    if found_tag.is_none() {
+        // Fallback: check legacy ce_constructing_nid
+        if upgrading_nid.is_none() {
+            if web.ce_constructing_nid is .Some(nf) {
+                web.ce_constructing_nid = .None
+                let ce_nid = web_html.NodeId { raw: nf }
+                let pv = dom_get_member(mut vm, mut web, mut dom, new_target, "prototype")?
+                if pv is .Object(poid) {
+                    web.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+                }
+                return .DomNode(node_to_host(ce_nid))
+            }
+        }
+        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
+    }
+
+    // 2. Validate active_fid interface matches definition's localName BEFORE accessing newTarget.prototype!
+    let local_tag = found_tag.clone() ?? ""
+    let is_builtin_ext = false
+    if found_def is .Some(def_oid) {
+        if vm.heap.get_own_prop(def_oid, "extends") is .Some(.Str(ext_sid)) {
+            local_tag = vm.heap.get_str(ext_sid).clone()
+            is_builtin_ext = true
+        }
+    }
+    if found_tag.is_some() {
+        let expected_iface = if is_builtin_ext { s14_expected_ctor_name_for_tag(local_tag) } else { "HTMLElement" }
+        if !active_name.is_empty() && active_name != expected_iface {
+            fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Illegal constructor: expected $expected_iface, got $active_name"))
+        }
+    }
+
+    // 3. Get prototype from newTarget (invokes Proxy trap / getter per HTMLConstructor step 8!)
+    let proto_v = dom_get_member(mut vm, mut web, mut dom, new_target, "prototype")?
+    let resolved_proto: Option<js.ObjId> = match proto_v {
+        .Object(poid) => .Some(poid)
+        _ => {
+            // ES GetFunctionRealm(NewTarget): unwrap Proxy targets to get NewTarget's realm
+            let nt_unwrapped = new_target
+            let nt_g: u32 = 0
+            while nt_unwrapped is .Proxy(pid) && nt_g < 16 {
+                nt_g += 1
+                let pidx = pid.raw.to_u64()
+                if pidx >= vm.heap.proxies.len() || vm.heap.proxies[pidx].revoked {
+                    fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Cannot perform operation on a revoked Proxy"))
+                }
+                nt_unwrapped = vm.heap.proxies[pidx].target
+            }
+            let nt_realm = s14_value_realm_global(vm, web, nt_unwrapped)
+            let iface_lookup = if !active_name.is_empty() { active_name.clone() } else { "HTMLElement" }
+            let realm_ctor_v: Option<js.Value> = if nt_realm == vm.global_obj {
+                vm.heap.env_get(vm.global_env, iface_lookup)
+            } else {
+                vm.heap.get_own_prop(nt_realm, iface_lookup)
+            }
+            let nt_fallback: Option<js.ObjId> = match realm_ctor_v {
+                .Some(.Function(rf)) => match vm.heap.get_own_prop(vm.heap.ensure_fn_props(rf), "prototype") {
+                    .Some(.Object(rp)) => .Some(rp)
+                    _ => .None
+                }
+                _ => .None
+            }
+            match nt_fallback {
+                .Some(rp) => .Some(rp)
+                .None => match vm.heap.get_own_prop(vm.heap.ensure_fn_props(active_fid), "prototype") {
+                    .Some(.Object(p)) => .Some(p)
+                    _ => .Some(web.html_element_proto)
+                }
+            }
+        }
+    }
+
+    if upgrading_nid is .Some(ce_nid) {
+        if resolved_proto is .Some(poid) {
+            web.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+        }
+        let ep = ce_ensure_extra_props(mut vm, mut web, ce_nid)
+        vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+        s13_set_el_ce_state(mut dom, ce_nid, 3)
+        return .DomNode(node_to_host(ce_nid))
+    }
+
+    let ce_name = found_tag ?? ""
+    let owner_doc = match create_doc_opt {
+        .Some(d) => d
+        .None => match found_cer {
+            .Some(cer) => match vm.heap.get_own_prop(cer, "\0ce_doc_oid") {
+                .Some(.Object(d)) => d
+                _ => web.document_obj
+            }
+            .None => web.document_obj
+        }
+    }
+    let ce_nid = dom.alloc(.Element(web_html.ElementData { tag: local_tag.clone(), r#namespace: "http://www.w3.org/1999/xhtml" }))
+    web.node_owner_doc.insert(ce_nid.raw, owner_doc)
+    if resolved_proto is .Some(poid) {
+        web.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+    }
+    let ep = ce_ensure_extra_props(mut vm, mut web, ce_nid)
+    if found_cer is .Some(fcer) {
+        vm.heap.set_prop(ep, "\0ce_reg_state", .Object(fcer))
+    }
+    vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+    if found_def is .Some(def_oid) {
+        vm.heap.set_prop(ep, "\0ce_def_oid", .Object(def_oid))
+    }
+    if is_builtin_ext {
+        vm.heap.set_prop(ep, "\0ce_is", .Str(vm.heap.alloc_str(ce_name)))
+        web.ce_any_is_used = true
+    }
+    s13_set_el_ce_state(mut dom, ce_nid, 2)
+    .DomNode(node_to_host(ce_nid))
+}
+
+priv fn s14_ce_create_element_sync(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    doc_oid: js.ObjId,
+    eff_cer: Option<js.ObjId>,
+    expected_tag: str,
+    is_opt: Option<str>,
+    drain_microtasks_after_ctor: bool,
+) -> web_html.NodeId needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let is_customized_builtin = !is_valid_custom_element_name(expected_tag) && is_opt.is_some()
+    let ce_name = if is_customized_builtin { is_opt ?? expected_tag.clone() } else { expected_tag.clone() }
+    let def_opt = s12_ce_def_obj_in_cer(vm, web, eff_cer, ce_name)
+    let ctor_v_opt: Option<js.Value> = match def_opt {
+        .Some(def_oid) => vm.heap.get_own_prop(def_oid, "ctor")
+        .None => match s12_ce_lookup_ctor_in_cer(vm, web, eff_cer, ce_name) {
+            .Some(f) => .Some(.Function(f))
+            .None => .None
+        }
+    }
+    let .Some(ctor_v) = ctor_v_opt else { return nid }
+    // Verify autonomous vs customized built-in match
+    if def_opt is .Some(def_oid) {
+        let ext_opt: Option<str> = match vm.heap.get_own_prop(def_oid, "extends") {
+            .Some(.Str(es)) => .Some(vm.heap.get_str(es).clone())
+            _ => .None
+        }
+        if is_customized_builtin {
+            if ext_opt != .Some(expected_tag.clone()) { return nid }
+        } else {
+            if ext_opt.is_some() { return nid }
+        }
+    }
+
+    if is_customized_builtin {
+        // Customized built-in upgrades the created element in place; catch & report exceptions per spec
+        let up_res = try ce_upgrade_node(mut vm, mut web, mut dom, nid, false)
+        match move up_res {
+            .Ok(_) => return nid
+            .Err(.JsThrow(thrown)) => {
+                report_uncaught_error_in_realm(mut vm, mut web, s14_value_realm_global(vm, web, ctor_v), thrown, mut dom, true)
+                s13_set_el_ce_state(mut dom, nid, 4)
+                return nid
+            }
+            .Err(.VmError(e)) => fail js.ExecError.VmError(e)
+        }
+    }
+
+    // Autonomous custom element: construct via `new Ctor()` and validate per WHATWG DOM "create an element"
+    let cestk = match vm.heap.get_own_prop(vm.global_obj, "\0s14_create_el_stack") {
+        .Some(.Array(a)) => a
+        _ => {
+            let a = vm.heap.alloc_array()
+            vm.heap.set_prop(vm.global_obj, "\0s14_create_el_stack", .Array(a))
+            a
+        }
+    }
+    let entry_o = if vm.heap.array_len(cestk) == 0 {
+        match vm.heap.get_own_prop(vm.global_obj, "\0s14_create_el_entry0") {
+            .Some(.Object(eo)) => eo
+            _ => {
+                let eo = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.set_prop(vm.global_obj, "\0s14_create_el_entry0", .Object(eo))
+                eo
+            }
+        }
+    } else {
+        vm.heap.alloc_object_with_proto(.None)
+    }
+    vm.heap.set_prop(entry_o, "ctor", ctor_v)
+    vm.heap.set_prop(entry_o, "doc", .Object(doc_oid))
+    vm.heap.set_prop(entry_o, "tag", .Str(vm.heap.alloc_str(ce_name)))
+    match def_opt {
+        .Some(d_oid) => vm.heap.set_prop(entry_o, "def", .Object(d_oid))
+        .None => vm.heap.set_prop(entry_o, "def", .Undefined)
+    }
+    match eff_cer {
+        .Some(cer_o) => vm.heap.set_prop(entry_o, "cer", .Object(cer_o))
+        .None => vm.heap.set_prop(entry_o, "cer", .Undefined)
+    }
+    let _ = vm.heap.array_push(cestk, .Object(entry_o))
+    let c_res = try dom_construct_value(mut vm, mut web, mut dom, ctor_v, [])
+    let _ = vm.heap.array_pop(cestk)
+    if drain_microtasks_after_ctor && vm.has_pending_microtasks() {
+        let mr = try dom_drain_microtasks(mut vm, mut web, mut dom)
+        if mr is .Err(e) {
+            fail js.ExecError.VmError(e)
+        }
+    }
+    let bad_err: Option<js.Value> = match move c_res {
+        .Err(.VmError(e)) => fail js.ExecError.VmError(e)
+        .Err(.JsThrow(thrown)) => .Some(thrown)
+        .Ok(val) => {
+            match js_value_to_dom_node(vm, web, val) {
+                .None => .Some(js.new_js_error(mut vm.heap, "TypeError", "Custom element constructor did not return an Element"))
+                .Some(rnid) => {
+                    if rnid.index() >= dom.nodes.len() {
+                        .Some(js.new_js_error(mut vm.heap, "TypeError", "Custom element constructor did not return an Element"))
+                    } else if dom.nodes[rnid.index()].kind is .Element(rel) {
+                        if !rel.attrs.is_empty() || (web.node_attrs.lookup(rnid.raw) is .Some(na) && !na.is_empty()) {
+                            .Some(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element must not have attributes during construction"))
+                        } else if dom.nodes[rnid.index()].first_child.is_some() {
+                            .Some(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element must not have children during construction"))
+                        } else if dom.nodes[rnid.index()].parent.is_some() {
+                            .Some(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element must not have a parent during construction"))
+                        } else if dom_owner_doc_oid(vm, web, rnid).raw != doc_oid.raw {
+                            .Some(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element ownerDocument mismatch"))
+                        } else if !rel.is_html_namespace() {
+                            .Some(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element must be in HTML namespace"))
+                        } else if std.text.ascii_lower_str(rel.tag) != expected_tag {
+                            .Some(make_dom_exception(mut vm, mut web, "NotSupportedError", "Custom element localName mismatch"))
+                        } else {
+                            if eff_cer is .Some(cer_o) && s13_cer_is_scoped(vm, web, cer_o) {
+                                s13_set_node_cer(mut vm, mut web, rnid, .Some(cer_o))
+                            }
+                            return rnid
+                        }
+                    } else {
+                        .Some(js.new_js_error(mut vm.heap, "TypeError", "Custom element constructor did not return an Element"))
+                    }
+                }
+            }
+        }
+    }
+    if bad_err is .Some(err_v) {
+        report_uncaught_error_in_realm(mut vm, mut web, s14_value_realm_global(vm, web, ctor_v), err_v, mut dom, true)
+    }
+    // Failed: return HTMLUnknownElement with ce_state = Failed (4)
+    s13_set_el_ce_state(mut dom, nid, 4)
+    let unk_proto_opt: Option<js.ObjId> = match dom_doc_realm_win(vm, web, dom_owner_doc_oid(vm, web, nid)) {
+        .Some(rw) if rw.raw != vm.global_obj.raw => match vm.heap.get_own_prop(rw, "HTMLUnknownElement") {
+            .Some(.Function(rf)) => match vm.heap.get_own_prop(vm.heap.ensure_fn_props(rf), "prototype") {
+                .Some(.Object(rp)) => .Some(rp)
+                _ => web.html_elem_protos.lookup("HTMLUnknownElement")
+            }
+            _ => web.html_elem_protos.lookup("HTMLUnknownElement")
+        }
+        _ => web.html_elem_protos.lookup("HTMLUnknownElement")
+    }
+    if unk_proto_opt is .Some(unk_p) {
+        web.node_custom_protos.insert(nid.raw, .Some(unk_p))
+    }
+    nid
+}
+

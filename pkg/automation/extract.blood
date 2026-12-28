@@ -1,0 +1,1480 @@
+namespace automation
+
+/// Bounding box geometry from `FragmentTree` (in CSS pixels).
+@derive(Copy, Eq, Show)
+pub struct A11yBox {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+/// Compact accessibility tree entry with stable AI-agent ref ID (`@e1`, `@e2`, ...).
+@derive(Eq, Show)
+pub struct A11yNode {
+    pub ref_id: str
+    pub node_id: web_html.NodeId
+    pub role: str
+    pub name: str
+    pub value: str = ""
+    pub level: u32 = 0
+    pub href: str = ""
+    pub tag: str = ""
+    pub bbox: Option<A11yBox> = .None
+    pub children: Vec<u64> = []
+    pub disabled: bool = false
+}
+
+/// Monotonic, never-reused `@eN` ref registry persisted per `PageSession`.
+/// Maps live DOM `NodeId` and stable `(role, tag, id, name, path)` signatures to
+/// their assigned `@eN` ref while strictly increasing `next_ref_id` so a deleted
+/// element's ref is never reassigned to a newly created element.
+pub struct RefRegistry {
+    pub next_ref_id: u64 = 1
+    pub dom_to_ref: Map<u32, str> = Map.new()
+    pub dom_to_role: Map<u32, str> = Map.new()
+    pub sig_to_ref: Map<str, str> = Map.new()
+}
+
+/// Snapshot of a page's interactive accessibility tree plus its `@eN -> NodeId` ref table.
+pub struct A11ySnapshot {
+    pub title: str
+    pub url: str
+    pub nodes: Vec<A11yNode> = []
+    pub root_indices: Vec<u64> = []
+    pub ref_to_node: Map<str, web_html.NodeId> = Map.new()
+}
+
+/// Serialize an `A11ySnapshot` into compact AI-agent JSON with bounding boxes.
+pub fn A11ySnapshot.to_json(snap: A11ySnapshot) -> str {
+    let w = std.json.Writer.with_capacity(snap.nodes.len() * 128 + 128)
+    w.begin_object()
+    w.field_str("title", snap.title)
+    w.field_str("url", snap.url)
+    w.key("nodes")
+    w.begin_array()
+    for root_i in snap.root_indices {
+        write_a11y_node_json(mut w, snap.nodes, root_i)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_a11y_node_json(mut w: std.json.Writer, nodes: Vec<A11yNode>, idx: u64) {
+    if idx >= nodes.len() { return }
+    let n = nodes[idx]
+    w.begin_object()
+    w.field_str("ref", n.ref_id)
+    w.field_u64("nodeId", n.node_id.raw.to_u64())
+    w.field_str("role", n.role)
+    if !n.name.is_empty() {
+        w.field_str("name", n.name)
+    }
+    if !n.value.is_empty() {
+        w.field_str("value", n.value)
+    }
+    if n.level > 0 {
+        w.field_u64("level", n.level.to_u64())
+    }
+    if !n.href.is_empty() {
+        w.field_str("href", n.href)
+    }
+    if n.disabled {
+        w.field_bool("disabled", true)
+    }
+    if n.bbox is .Some(b) {
+        w.key("box")
+        w.begin_object()
+        w.field_f32("x", b.x)
+        w.field_f32("y", b.y)
+        w.field_f32("width", b.width)
+        w.field_f32("height", b.height)
+        w.end_object()
+    }
+    if !n.children.is_empty() {
+        w.key("children")
+        w.begin_array()
+        for child_i in n.children {
+            write_a11y_node_json(mut w, nodes, child_i)
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+// ---------------------------------------------------------------------------
+// Visibility & HTML Tag Helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b <= ' ' && (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8)
+}
+
+/// Normalize ASCII whitespace runs into single spaces and trim edges.
+pub fn normalize_ws(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws = true
+    for i in 0..n {
+        let b = bs[i]
+        if is_ascii_ws(b) {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+priv fn is_non_content_tag(tag: str) -> bool {
+    tag == "script"
+        || tag == "style"
+        || tag == "noscript"
+        || tag == "template"
+        || tag == "head"
+        || tag == "meta"
+        || tag == "link"
+        || tag == "title"
+        || tag == "svg"
+}
+
+/// Returns true if the entire subtree rooted at `nid` must be skipped for visible extraction
+/// (`display: none`, `<script>`, `<style>`, `<noscript>`, `[hidden]`, `aria-hidden="true"`).
+pub fn is_subtree_skipped(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId) -> bool {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return true }
+    match doc.nodes[idx].kind {
+        .Element(el) => {
+            if is_non_content_tag(el.tag) {
+                return true
+            }
+            if el.attr("hidden").is_some() {
+                return true
+            }
+            if el.attr("aria-hidden") is .Some(ah) {
+                if web_cap.eq_ignore_ascii_case(ah.trim(), "true") {
+                    return true
+                }
+            }
+            if idx < styles.styles.len() {
+                if styles.styles[idx].display == .None {
+                    return true
+                }
+            }
+            false
+        }
+        .Comment(_) => true
+        .Document => false
+        .Text(_) => false
+    }
+}
+
+/// Returns true if this node itself is visually hidden (`visibility: hidden` or `visibility: collapse`).
+pub fn is_self_hidden(styles: css.Tree, nid: web_html.NodeId) -> bool {
+    let idx = nid.index()
+    if idx >= styles.styles.len() { return false }
+    let st = styles.styles[idx]
+    st.display == .None || st.visibility_hidden || st.visibility_collapse
+}
+
+/// Returns true if `nid` is hidden either by subtree skip or `visibility: hidden`.
+pub fn is_node_hidden(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId) -> bool {
+    is_subtree_skipped(doc, styles, nid) || is_self_hidden(styles, nid)
+}
+
+priv fn heading_level(tag: str) -> u32 {
+    match tag {
+        "h1" => 1
+        "h2" => 2
+        "h3" => 3
+        "h4" => 4
+        "h5" => 5
+        "h6" => 6
+        _ => 0
+    }
+}
+
+/// Extract normalized visible text inside `root`, respecting CSS visibility and skipped tags.
+pub fn visible_text_styled(doc: web_html.Arena, styles: css.Tree, root: web_html.NodeId) -> str {
+    let buf = std.bytes.Bytes.new()
+    collect_visible_text(doc, styles, root, mut buf)
+    normalize_ws(buf.to_str() ?? "")
+}
+
+priv fn collect_visible_text(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    mut buf: std.bytes.Bytes,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return }
+    if is_subtree_skipped(doc, styles, nid) { return }
+    match doc.nodes[idx].kind {
+        .Text(t) => {
+            if !is_self_hidden(styles, nid) {
+                let p_hidden = match doc.nodes[idx].parent {
+                    .Some(pid) => is_self_hidden(styles, pid)
+                    .None => false
+                }
+                if !p_hidden {
+                    buf.push_str(t)
+                    buf.push_byte(' ')
+                }
+            }
+        }
+        .Element(el) => {
+            if el.tag == "img" && !is_self_hidden(styles, nid) {
+                if el.attr("alt") is .Some(alt) {
+                    if !alt.trim().is_empty() {
+                        buf.push_str(alt)
+                        buf.push_byte(' ')
+                    }
+                }
+                return
+            }
+            let ccur = doc.nodes[idx].first_child
+            while ccur is .Some(cid) {
+                collect_visible_text(doc, styles, cid, mut buf)
+                ccur = doc.nodes[cid.index()].next_sibling
+            }
+        }
+        .Document => {
+            let ccur = doc.nodes[idx].first_child
+            while ccur is .Some(cid) {
+                collect_visible_text(doc, styles, cid, mut buf)
+                ccur = doc.nodes[cid.index()].next_sibling
+            }
+        }
+        .Comment(_) => ()
+    }
+}
+
+priv fn raw_text_preserving_ws(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId, mut buf: std.bytes.Bytes) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return }
+    if is_subtree_skipped(doc, styles, nid) { return }
+    match doc.nodes[idx].kind {
+        .Text(t) => {
+            if !is_self_hidden(styles, nid) {
+                buf.push_str(t)
+            }
+        }
+        .Element(_) => {
+            let ccur = doc.nodes[idx].first_child
+            while ccur is .Some(cid) {
+                raw_text_preserving_ws(doc, styles, cid, mut buf)
+                ccur = doc.nodes[cid.index()].next_sibling
+            }
+        }
+        .Document => {
+            let ccur = doc.nodes[idx].first_child
+            while ccur is .Some(cid) {
+                raw_text_preserving_ws(doc, styles, cid, mut buf)
+                ccur = doc.nodes[cid.index()].next_sibling
+            }
+        }
+        .Comment(_) => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Clean GitHub-Flavored Markdown Extraction
+// ---------------------------------------------------------------------------
+
+priv struct MdState {
+    out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    list_depth: u64 = 0
+    quote_depth: u64 = 0
+    in_inline: bool = false
+}
+
+priv fn md_ensure_blank_line(mut st: MdState) {
+    let n = st.out.len()
+    if n == 0 { return }
+    let v = st.out.view_of()
+    let trailing_nl: u64 = 0
+    let i = n
+    while i > 0 {
+        let b = v[i - 1]
+        if b == '\n' {
+            trailing_nl += 1
+            i -= 1
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            i -= 1
+        } else {
+            break
+        }
+    }
+    if trailing_nl == 0 {
+        st.out.push_str("\n\n")
+    } else if trailing_nl == 1 {
+        st.out.push_byte('\n')
+    }
+}
+
+priv fn md_ensure_newline(mut st: MdState) {
+    let n = st.out.len()
+    if n == 0 { return }
+    let v = st.out.view_of()
+    if v[n - 1] != '\n' {
+        st.out.push_byte('\n')
+    }
+}
+
+priv fn md_push_quote_prefix(mut st: MdState) {
+    for _ in 0..st.quote_depth {
+        st.out.push_str("> ")
+    }
+}
+
+priv fn md_push_indent(mut st: MdState, depth: u64) {
+    for _ in 0..depth {
+        st.out.push_str("  ")
+    }
+}
+
+priv fn md_escape_cell(s: str) -> str {
+    let clean = normalize_ws(s)
+    clean.replace("|", "\\|")
+}
+
+/// Extract clean GitHub-Flavored Markdown from a parsed HTML DOM and resolved CSS tree.
+/// Skips `display: none`, `visibility: hidden`, `<script>`, `<style>`, `<noscript>`, and `aria-hidden="true"`.
+pub fn extract_markdown(doc: web_html.Arena, styles: css.Tree) -> str {
+    if doc.nodes.is_empty() { return "" }
+    let root = doc.body_or_root()
+    let st = MdState {}
+    md_walk_block(doc, styles, root, mut st)
+    cleanup_markdown(st.out.to_str() ?? "")
+}
+
+priv fn cleanup_markdown(raw: str) -> str {
+    let lines = raw.lines()
+    let out: Vec<str> = []
+    let blank_run: u64 = 0
+    for line in lines {
+        let trimmed_end = trim_trailing_ascii_ws(line)
+        if trimmed_end.is_empty() {
+            if !out.is_empty() && blank_run == 0 {
+                out.push("")
+                blank_run += 1
+            }
+        } else {
+            out.push(move trimmed_end)
+            blank_run = 0
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn trim_trailing_ascii_ws(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0 && (bs[end - 1] == ' ' || bs[end - 1] == '\t' || bs[end - 1] == '\r') {
+        end -= 1
+    }
+    if end == bs.len { return s.clone() }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn md_collect_inline(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId) -> str {
+    let buf = std.bytes.Bytes.new()
+    md_walk_inline(doc, styles, nid, mut buf)
+    normalize_inline_md(buf.to_str() ?? "")
+}
+
+priv fn normalize_inline_md(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_space = true
+    for i in 0..n {
+        let b = bs[i]
+        if b == '\n' {
+            out.push_byte('\n')
+            prev_space = true
+        } else if is_ascii_ws(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn md_walk_inline(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    mut buf: std.bytes.Bytes,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return }
+    if is_subtree_skipped(doc, styles, nid) { return }
+    match doc.nodes[idx].kind {
+        .Text(t) => {
+            let p_hidden = match doc.nodes[idx].parent {
+                .Some(pid) => is_self_hidden(styles, pid)
+                .None => false
+            }
+            if !is_self_hidden(styles, nid) && !p_hidden {
+                buf.push_str(t)
+            }
+        }
+        .Element(el) => {
+            if is_self_hidden(styles, nid) {
+                let ccur = doc.nodes[idx].first_child
+                while ccur is .Some(cid) {
+                    md_walk_inline(doc, styles, cid, mut buf)
+                    ccur = doc.nodes[cid.index()].next_sibling
+                }
+                return
+            }
+            let tag = el.tag
+            if tag == "br" {
+                buf.push_byte('\n')
+                return
+            }
+            if tag == "img" {
+                let src = el.attr("src") ?? ""
+                let alt = normalize_ws(el.attr("alt") ?? "")
+                if !src.is_empty() {
+                    buf.push_str("![")
+                    buf.push_str(alt)
+                    buf.push_str("](")
+                    buf.push_str(src.trim())
+                    buf.push_byte(')')
+                } else if !alt.is_empty() {
+                    buf.push_str(alt)
+                }
+                return
+            }
+            if tag == "a" {
+                let inner_buf = std.bytes.Bytes.new()
+                let ccur = doc.nodes[idx].first_child
+                while ccur is .Some(cid) {
+                    md_walk_inline(doc, styles, cid, mut inner_buf)
+                    ccur = doc.nodes[cid.index()].next_sibling
+                }
+                let text = normalize_ws(inner_buf.to_str() ?? "")
+                let href = (el.attr("href") ?? "").trim()
+                if !href.is_empty() {
+                    let label = if text.is_empty() { href.clone() } else { text }
+                    buf.push_byte('[')
+                    buf.push_str(label)
+                    buf.push_str("](")
+                    buf.push_str(href)
+                    buf.push_byte(')')
+                } else if !text.is_empty() {
+                    buf.push_str(text)
+                }
+                return
+            }
+            if tag == "code" {
+                let raw_buf = std.bytes.Bytes.new()
+                raw_text_preserving_ws(doc, styles, nid, mut raw_buf)
+                let code = normalize_ws(raw_buf.to_str() ?? "")
+                if !code.is_empty() {
+                    buf.push_byte('`')
+                    buf.push_str(code)
+                    buf.push_byte('`')
+                }
+                return
+            }
+            if tag == "strong" || tag == "b" {
+                let inner_buf = std.bytes.Bytes.new()
+                let ccur = doc.nodes[idx].first_child
+                while ccur is .Some(cid) {
+                    md_walk_inline(doc, styles, cid, mut inner_buf)
+                    ccur = doc.nodes[cid.index()].next_sibling
+                }
+                let text = normalize_ws(inner_buf.to_str() ?? "")
+                if !text.is_empty() {
+                    buf.push_str("**")
+                    buf.push_str(text)
+                    buf.push_str("**")
+                }
+                return
+            }
+            if tag == "em" || tag == "i" {
+                let inner_buf = std.bytes.Bytes.new()
+                let ccur = doc.nodes[idx].first_child
+                while ccur is .Some(cid) {
+                    md_walk_inline(doc, styles, cid, mut inner_buf)
+                    ccur = doc.nodes[cid.index()].next_sibling
+                }
+                let text = normalize_ws(inner_buf.to_str() ?? "")
+                if !text.is_empty() {
+                    buf.push_byte('*')
+                    buf.push_str(text)
+                    buf.push_byte('*')
+                }
+                return
+            }
+            let ccur = doc.nodes[idx].first_child
+            while ccur is .Some(cid) {
+                md_walk_inline(doc, styles, cid, mut buf)
+                ccur = doc.nodes[cid.index()].next_sibling
+            }
+        }
+        .Document => {
+            let ccur = doc.nodes[idx].first_child
+            while ccur is .Some(cid) {
+                md_walk_inline(doc, styles, cid, mut buf)
+                ccur = doc.nodes[cid.index()].next_sibling
+            }
+        }
+        .Comment(_) => ()
+    }
+}
+
+priv fn is_md_block_tag(tag: str) -> bool {
+    tag == "p"
+        || tag == "div"
+        || tag == "section"
+        || tag == "article"
+        || tag == "main"
+        || tag == "header"
+        || tag == "footer"
+        || tag == "nav"
+        || tag == "aside"
+        || tag == "h1"
+        || tag == "h2"
+        || tag == "h3"
+        || tag == "h4"
+        || tag == "h5"
+        || tag == "h6"
+        || tag == "ul"
+        || tag == "ol"
+        || tag == "li"
+        || tag == "pre"
+        || tag == "blockquote"
+        || tag == "table"
+        || tag == "hr"
+        || tag == "form"
+        || tag == "fieldset"
+        || tag == "figure"
+        || tag == "figcaption"
+        || tag == "dl"
+        || tag == "dt"
+        || tag == "dd"
+}
+
+priv fn md_walk_children_mixed(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    parent_id: web_html.NodeId,
+    mut st: MdState,
+) {
+    let inline_buf = std.bytes.Bytes.new()
+    let ccur = doc.nodes[parent_id.index()].first_child
+    while ccur is .Some(cid) {
+        let is_blk = match doc.nodes[cid.index()].kind {
+            .Element(cel) => is_md_block_tag(cel.tag)
+            _ => false
+        }
+        if is_blk {
+            let flushed = normalize_inline_md(inline_buf.to_str() ?? "")
+            inline_buf.clear()
+            if !flushed.is_empty() {
+                md_ensure_blank_line(mut st)
+                md_emit_lines_with_quote(mut st, flushed)
+            }
+            md_walk_block(doc, styles, cid, mut st)
+        } else {
+            md_walk_inline(doc, styles, cid, mut inline_buf)
+        }
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+    let tail = normalize_inline_md(inline_buf.to_str() ?? "")
+    if !tail.is_empty() {
+        md_ensure_blank_line(mut st)
+        md_emit_lines_with_quote(mut st, tail)
+    }
+}
+
+priv fn md_emit_lines_with_quote(mut st: MdState, text: str) {
+    if st.quote_depth == 0 {
+        st.out.push_str(text)
+        return
+    }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if i > 0 {
+            st.out.push_byte('\n')
+        }
+        md_push_quote_prefix(mut st)
+        st.out.push_str(lines[i])
+    }
+}
+
+priv fn md_walk_block(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    mut st: MdState,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return }
+    if is_subtree_skipped(doc, styles, nid) { return }
+    match doc.nodes[idx].kind {
+        .Document => {
+            md_walk_children_mixed(doc, styles, nid, mut st)
+        }
+        .Text(t) => {
+            if !is_self_hidden(styles, nid) {
+                let clean = normalize_ws(t)
+                if !clean.is_empty() {
+                    md_ensure_blank_line(mut st)
+                    md_emit_lines_with_quote(mut st, clean)
+                }
+            }
+        }
+        .Comment(_) => ()
+        .Element(el) => {
+            let tag = el.tag
+            let h_lvl = heading_level(tag)
+            if h_lvl > 0 {
+                if !is_self_hidden(styles, nid) {
+                    let text = md_collect_inline(doc, styles, nid)
+                    if !text.is_empty() {
+                        md_ensure_blank_line(mut st)
+                        md_push_quote_prefix(mut st)
+                        for _ in 0..h_lvl.to_u64() {
+                            st.out.push_byte('#')
+                        }
+                        st.out.push_byte(' ')
+                        st.out.push_str(text)
+                    }
+                }
+                return
+            }
+            if tag == "hr" {
+                if !is_self_hidden(styles, nid) {
+                    md_ensure_blank_line(mut st)
+                    md_push_quote_prefix(mut st)
+                    st.out.push_str("---")
+                }
+                return
+            }
+            if tag == "pre" {
+                if !is_self_hidden(styles, nid) {
+                    let raw_buf = std.bytes.Bytes.new()
+                    raw_text_preserving_ws(doc, styles, nid, mut raw_buf)
+                    let code = trim_outer_newlines(raw_buf.to_str() ?? "")
+                    md_ensure_blank_line(mut st)
+                    md_push_quote_prefix(mut st)
+                    st.out.push_str("```\n")
+                    if !code.is_empty() {
+                        md_emit_lines_with_quote(mut st, code)
+                        st.out.push_byte('\n')
+                    }
+                    md_push_quote_prefix(mut st)
+                    st.out.push_str("```")
+                }
+                return
+            }
+            if tag == "blockquote" {
+                md_ensure_blank_line(mut st)
+                st.quote_depth += 1
+                md_walk_children_mixed(doc, styles, nid, mut st)
+                st.quote_depth -= 1
+                return
+            }
+            if tag == "ul" || tag == "ol" {
+                md_emit_list(doc, styles, nid, tag == "ol", mut st)
+                return
+            }
+            if tag == "table" {
+                if !is_self_hidden(styles, nid) {
+                    md_emit_table(doc, styles, nid, mut st)
+                }
+                return
+            }
+            if tag == "p" {
+                let text = md_collect_inline(doc, styles, nid)
+                if !text.is_empty() {
+                    md_ensure_blank_line(mut st)
+                    md_emit_lines_with_quote(mut st, text)
+                }
+                return
+            }
+            // Generic container (body, div, section, article, main, nav, etc.)
+            md_walk_children_mixed(doc, styles, nid, mut st)
+        }
+    }
+}
+
+priv fn trim_outer_newlines(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0
+    let end = bs.len
+    while start < end && (bs[start] == '\n' || bs[start] == '\r') {
+        start += 1
+    }
+    while end > start && (bs[end - 1] == '\n' || bs[end - 1] == '\r') {
+        end -= 1
+    }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn md_emit_list(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    list_id: web_html.NodeId,
+    ordered: bool,
+    mut st: MdState,
+) {
+    if st.list_depth == 0 {
+        md_ensure_blank_line(mut st)
+    } else {
+        md_ensure_newline(mut st)
+    }
+    let depth = st.list_depth
+    st.list_depth += 1
+    let item_num: u64 = 1
+    let ccur = doc.nodes[list_id.index()].first_child
+    while ccur is .Some(cid) {
+        if !is_subtree_skipped(doc, styles, cid) {
+            if doc.nodes[cid.index()].kind is .Element(cel) {
+                if cel.tag == "li" && !is_self_hidden(styles, cid) {
+                    let item_inline = std.bytes.Bytes.new()
+                    let nested_lists: Vec<web_html.NodeId> = []
+                    let kcur = doc.nodes[cid.index()].first_child
+                    while kcur is .Some(kid) {
+                        let is_sublist = match doc.nodes[kid.index()].kind {
+                            .Element(kel) => kel.tag == "ul" || kel.tag == "ol"
+                            _ => false
+                        }
+                        if is_sublist {
+                            nested_lists.push(kid)
+                        } else {
+                            md_walk_inline(doc, styles, kid, mut item_inline)
+                        }
+                        kcur = doc.nodes[kid.index()].next_sibling
+                    }
+                    let text = normalize_ws(item_inline.to_str() ?? "")
+                    if !text.is_empty() || !nested_lists.is_empty() {
+                        md_ensure_newline(mut st)
+                        md_push_quote_prefix(mut st)
+                        md_push_indent(mut st, depth)
+                        if ordered {
+                            st.out.push_u64(item_num)
+                            st.out.push_str(". ")
+                            item_num += 1
+                        } else {
+                            st.out.push_str("- ")
+                        }
+                        st.out.push_str(text)
+                        for nl in nested_lists {
+                            let is_ord = match doc.nodes[nl.index()].kind {
+                                .Element(nel) => nel.tag == "ol"
+                                _ => false
+                            }
+                            md_emit_list(doc, styles, nl, is_ord, mut st)
+                        }
+                    }
+                }
+            }
+        }
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+    st.list_depth = depth
+}
+
+priv struct ExtractedTable {
+    headers: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+}
+
+priv fn extract_table_data(doc: web_html.Arena, styles: css.Tree, table_id: web_html.NodeId) -> ExtractedTable {
+    let raw_rows: Vec<(bool, Vec<str>)> = []
+    collect_table_rows(doc, styles, table_id, false, mut raw_rows)
+    if raw_rows.is_empty() {
+        return ExtractedTable {}
+    }
+    let headers: Vec<str> = []
+    let body_rows: Vec<Vec<str>> = []
+    let first_is_hdr = raw_rows[0].0
+    if first_is_hdr {
+        headers = raw_rows[0].1.clone()
+        for i in 1..raw_rows.len() {
+            body_rows.push(raw_rows[i].1.clone())
+        }
+    } else {
+        headers = raw_rows[0].1.clone()
+        for i in 1..raw_rows.len() {
+            body_rows.push(raw_rows[i].1.clone())
+        }
+    }
+    ExtractedTable { headers, rows: body_rows }
+}
+
+priv fn collect_table_rows(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    in_thead: bool,
+    mut out: Vec<(bool, Vec<str>)>,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() || is_subtree_skipped(doc, styles, nid) { return }
+    let ccur = doc.nodes[idx].first_child
+    while ccur is .Some(cid) {
+        if !is_subtree_skipped(doc, styles, cid) {
+            if doc.nodes[cid.index()].kind is .Element(el) {
+                if el.tag == "thead" {
+                    collect_table_rows(doc, styles, cid, true, mut out)
+                } else if el.tag == "tbody" || el.tag == "tfoot" {
+                    collect_table_rows(doc, styles, cid, false, mut out)
+                } else if el.tag == "tr" && !is_self_hidden(styles, cid) {
+                    let cells: Vec<str> = []
+                    let all_th = true
+                    let kcur = doc.nodes[cid.index()].first_child
+                    while kcur is .Some(kid) {
+                        if !is_subtree_skipped(doc, styles, kid) && !is_self_hidden(styles, kid) {
+                            if doc.nodes[kid.index()].kind is .Element(kel) {
+                                if kel.tag == "th" || kel.tag == "td" {
+                                    if kel.tag != "th" {
+                                        all_th = false
+                                    }
+                                    cells.push(md_collect_inline(doc, styles, kid))
+                                }
+                            }
+                        }
+                        kcur = doc.nodes[kid.index()].next_sibling
+                    }
+                    if !cells.is_empty() {
+                        out.push((in_thead || all_th, move cells))
+                    }
+                }
+            }
+        }
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+}
+
+priv fn md_emit_table(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    table_id: web_html.NodeId,
+    mut st: MdState,
+) {
+    let tbl = extract_table_data(doc, styles, table_id)
+    if tbl.headers.is_empty() && tbl.rows.is_empty() { return }
+    let cols = tbl.headers.len()
+    for r in tbl.rows {
+        if r.len() > cols {
+            cols = r.len()
+        }
+    }
+    if cols == 0 { return }
+    md_ensure_blank_line(mut st)
+    // Header row
+    md_push_quote_prefix(mut st)
+    st.out.push_str("| ")
+    for c in 0..cols {
+        if c > 0 { st.out.push_str(" | ") }
+        if c < tbl.headers.len() {
+            st.out.push_str(md_escape_cell(tbl.headers[c]))
+        }
+    }
+    st.out.push_str(" |\n")
+    // Separator row
+    md_push_quote_prefix(mut st)
+    st.out.push_str("| ")
+    for c in 0..cols {
+        if c > 0 { st.out.push_str(" | ") }
+        st.out.push_str("---")
+    }
+    st.out.push_str(" |")
+    // Data rows
+    for r in tbl.rows {
+        st.out.push_byte('\n')
+        md_push_quote_prefix(mut st)
+        st.out.push_str("| ")
+        for c in 0..cols {
+            if c > 0 { st.out.push_str(" | ") }
+            if c < r.len() {
+                st.out.push_str(md_escape_cell(r[c]))
+            }
+        }
+        st.out.push_str(" |")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Accessibility-Tree Snapshot Extraction (with @eN Refs & FragmentTree Boxes)
+// ---------------------------------------------------------------------------
+
+priv fn collect_label_map(doc: web_html.Arena, styles: css.Tree) -> Map<str, str> {
+    let labels: Map<str, str> = Map.new()
+    for i in 0..doc.nodes.len() {
+        let nid = web_html.NodeId { raw: i.to_u32() }
+        if is_node_hidden(doc, styles, nid) { continue }
+        if doc.nodes[i].kind is .Element(el) {
+            if el.tag == "label" {
+                if el.attr("for") is .Some(for_id) {
+                    let key = for_id.trim()
+                    if !key.is_empty() {
+                        let txt = visible_text_styled(doc, styles, nid)
+                        if !txt.is_empty() {
+                            labels.insert(key, txt)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    labels
+}
+
+priv fn infer_a11y_role(el: web_html.ElementData) -> Option<str> {
+    if el.attr("role") is .Some(explicit_role) {
+        let r = web_html.ascii_lower(explicit_role.trim())
+        if !r.is_empty() && r != "none" && r != "presentation" {
+            return .Some(r)
+        }
+        if r == "none" || r == "presentation" {
+            return .None
+        }
+    }
+    let tag = el.tag
+    if heading_level(tag) > 0 { return .Some("heading") }
+    if tag == "a" {
+        if el.attr("href").is_some() || el.attr("onclick").is_some() {
+            return .Some("link")
+        }
+        return .None
+    }
+    if tag == "button" { return .Some("button") }
+    if tag == "input" {
+        let kind = web_html.ascii_lower((el.attr("type") ?? "text").trim())
+        if kind == "hidden" { return .None }
+        if kind == "checkbox" { return .Some("checkbox") }
+        if kind == "radio" { return .Some("radio") }
+        if kind == "submit" || kind == "button" || kind == "reset" { return .Some("button") }
+        return .Some("textbox")
+    }
+    if tag == "textarea" { return .Some("textbox") }
+    if tag == "select" { return .Some("combobox") }
+    if tag == "ul" || tag == "ol" { return .Some("list") }
+    if tag == "li" { return .Some("listitem") }
+    if tag == "img" { return .Some("img") }
+    if tag == "nav" { return .Some("navigation") }
+    if tag == "main" { return .Some("main") }
+    if tag == "form" { return .Some("form") }
+    if tag == "table" { return .Some("table") }
+    if tag == "tr" { return .Some("row") }
+    if tag == "th" { return .Some("columnheader") }
+    if tag == "td" { return .Some("cell") }
+    if tag == "p" { return .Some("text") }
+    if tag == "section" || tag == "article" || tag == "aside" || tag == "header" || tag == "footer" {
+        if el.attr("aria-label").is_some() || el.attr("id").is_some() || tag == "section" || tag == "article" || tag == "aside" {
+            return .Some("region")
+        }
+    }
+    if el.attr("onclick").is_some() {
+        return .Some("button")
+    }
+    if el.attr("aria-label").is_some() {
+        return .Some("region")
+    }
+    .None
+}
+
+priv fn compute_accessible_name(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    role: str,
+    labels: Map<str, str>,
+) -> str {
+    if el.attr("aria-label") is .Some(lbl) {
+        let clean = normalize_ws(lbl)
+        if !clean.is_empty() { return clean }
+    }
+    if el.attr("aria-labelledby") is .Some(ref_id) {
+        if doc.get_element_by_id(ref_id.trim()) is .Some(target) {
+            let clean = visible_text_styled(doc, styles, target)
+            if !clean.is_empty() { return clean }
+        }
+    }
+    if el.id() is .Some(id_val) {
+        if labels.get_cloned(id_val) is .Some(lbl) {
+            return lbl
+        }
+    }
+    if el.tag == "img" {
+        let alt = normalize_ws(el.attr("alt") ?? "")
+        if !alt.is_empty() { return alt }
+    }
+    if el.tag == "input" || el.tag == "textarea" || el.tag == "select" {
+        if el.attr("placeholder") is .Some(ph) {
+            let clean = normalize_ws(ph)
+            if !clean.is_empty() { return clean }
+        }
+        if el.tag == "input" {
+            let kind = web_html.ascii_lower((el.attr("type") ?? "text").trim())
+            if kind == "submit" || kind == "button" || kind == "reset" {
+                let val = normalize_ws(el.attr("value") ?? "")
+                if !val.is_empty() { return val }
+            }
+        }
+        if el.attr("name") is .Some(nm) {
+            let clean = normalize_ws(nm)
+            if !clean.is_empty() { return clean }
+        }
+    }
+    if el.attr("title") is .Some(title_attr) {
+        let clean = normalize_ws(title_attr)
+        if !clean.is_empty() { return clean }
+    }
+    // For leaf/semantic roles, use visible text content; avoid dumping huge container subtrees as region names.
+    if role == "heading"
+        || role == "link"
+        || role == "button"
+        || role == "listitem"
+        || role == "checkbox"
+        || role == "radio"
+        || role == "text"
+        || role == "paragraph"
+        || role == "status"
+        || role == "alert"
+        || role == "cell"
+        || role == "columnheader"
+    {
+        return visible_text_styled(doc, styles, nid)
+    }
+    ""
+}
+
+priv fn compute_accessible_value(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId, el: web_html.ElementData) -> str {
+    if el.tag == "input" {
+        let kind = web_html.ascii_lower((el.attr("type") ?? "text").trim())
+        if kind == "checkbox" || kind == "radio" {
+            return if el.attr("checked").is_some() { "checked" } else { "unchecked" }
+        }
+        return el.attr("value") ?? ""
+    }
+    if el.tag == "textarea" {
+        if el.attr("value") is .Some(v) {
+            return v
+        }
+        return visible_text_styled(doc, styles, nid)
+    }
+    if el.tag == "select" {
+        if el.attr("value") is .Some(v) {
+            return v
+        }
+        // Find selected <option> or first <option>
+        let first_opt = ""
+        let ccur = doc.nodes[nid.index()].first_child
+        while ccur is .Some(cid) {
+            if doc.nodes[cid.index()].kind is .Element(oel) {
+                if oel.tag == "option" {
+                    let oval = oel.attr("value") ?? visible_text_styled(doc, styles, cid)
+                    if oel.attr("selected").is_some() {
+                        return oval
+                    }
+                    if first_opt.is_empty() {
+                        first_opt = oval
+                    }
+                }
+            }
+            ccur = doc.nodes[cid.index()].next_sibling
+        }
+        return first_opt
+    }
+    ""
+}
+
+priv fn lookup_node_bbox(tab: browser.TabState, nid: web_html.NodeId) -> Option<A11yBox> {
+    if tab.layout_state.bounding_box(nid) is .Some(r) {
+        return .Some(A11yBox { x: r.x, y: r.y, width: r.width, height: r.height })
+    }
+    if tab.layout_state.cache.element_box_metrics(nid) is .Some(m) {
+        return .Some(A11yBox { x: m.x, y: m.y, width: m.width, height: m.height })
+    }
+    .None
+}
+
+priv fn is_element_disabled_attr(el: web_html.ElementData) -> bool {
+    if el.attr("disabled").is_some() { return true }
+    if el.attr("aria-disabled") is .Some(ad) {
+        if web_cap.eq_ignore_ascii_case(ad.trim(), "true") {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the structured `A11ySnapshot` (with `@e1`, `@e2`, ... ref IDs and `FragmentTree` bounding boxes).
+pub fn build_a11y_snapshot(doc: web_html.Arena, styles: css.Tree, tab: browser.TabState) -> A11ySnapshot {
+    let reg = RefRegistry {}
+    build_a11y_snapshot_monotonic(doc, styles, tab, mut reg)
+}
+
+/// Build an `A11ySnapshot` using a monotonic, never-reused `RefRegistry`.
+/// Unchanged/re-rendered elements retain their `@eN` ref while deleted elements' refs
+/// are retired and newly created elements always receive strictly increasing `@eN` IDs.
+pub fn build_a11y_snapshot_monotonic(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    tab: browser.TabState,
+    mut reg: RefRegistry,
+) -> A11ySnapshot {
+    let title = doc.title() ?? tab.title.clone()
+    let snap = A11ySnapshot {
+        title: normalize_ws(title)
+        url: tab.url.href()
+    }
+    if doc.nodes.is_empty() {
+        reg.dom_to_ref = Map.new()
+        reg.dom_to_role = Map.new()
+        reg.sig_to_ref = Map.new()
+        return snap
+    }
+    let labels = collect_label_map(doc, styles)
+    let used_refs: Map<str, bool> = Map.new()
+    let next_dom_to_ref: Map<u32, str> = Map.new()
+    let next_dom_to_role: Map<u32, str> = Map.new()
+    let next_sig_to_ref: Map<str, str> = Map.new()
+    let root = doc.body_or_root()
+    walk_a11y_monotonic(
+        doc,
+        styles,
+        tab,
+        labels,
+        root,
+        "",
+        .None,
+        mut reg,
+        mut used_refs,
+        mut next_dom_to_ref,
+        mut next_dom_to_role,
+        mut next_sig_to_ref,
+        mut snap,
+    )
+    reg.dom_to_ref = move next_dom_to_ref
+    reg.dom_to_role = move next_dom_to_role
+    reg.sig_to_ref = move next_sig_to_ref
+    snap
+}
+
+priv fn walk_a11y_monotonic(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    tab: browser.TabState,
+    labels: Map<str, str>,
+    nid: web_html.NodeId,
+    path_prefix: str,
+    parent_a11y: Option<u64>,
+    mut reg: RefRegistry,
+    mut used_refs: Map<str, bool>,
+    mut next_dom_to_ref: Map<u32, str>,
+    mut next_dom_to_role: Map<u32, str>,
+    mut next_sig_to_ref: Map<str, str>,
+    mut snap: A11ySnapshot,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return }
+    if is_subtree_skipped(doc, styles, nid) { return }
+
+    let next_parent = parent_a11y
+    let cur_path = path_prefix
+    if doc.nodes[idx].kind is .Element(el) {
+        if !is_self_hidden(styles, nid) {
+            if infer_a11y_role(el) is .Some(role) {
+                let name = compute_accessible_name(doc, styles, nid, el, role, labels)
+                let skip_empty_text = role == "text" && name.is_empty()
+                if !skip_empty_text {
+                    let id_attr = el.id() ?? ""
+                    let sig = "$role|${el.tag}|$id_attr|$name|$cur_path"
+                    let assigned_ref = ""
+
+                    // 1. Prefer live DOM NodeId match (keeps exact @eN even if value/name mutated)
+                    if reg.dom_to_ref.get_cloned(nid.raw) is .Some(prev_ref) {
+                        if reg.dom_to_role.get_cloned(nid.raw) == .Some(role.clone()) {
+                            if !used_refs.contains(prev_ref) {
+                                assigned_ref = prev_ref
+                            }
+                        }
+                    }
+                    // 2. Fallback to stable signature match (preserves @eN across re-renders)
+                    if assigned_ref.is_empty() {
+                        if reg.sig_to_ref.get_cloned(sig) is .Some(prev_ref) {
+                            if !used_refs.contains(prev_ref) {
+                                assigned_ref = prev_ref
+                            }
+                        }
+                    }
+                    // 3. Allocate strictly monotonic never-reused @eN
+                    if assigned_ref.is_empty() {
+                        assigned_ref = "@e${reg.next_ref_id}"
+                        reg.next_ref_id += 1
+                    }
+
+                    used_refs.insert(assigned_ref.clone(), true)
+                    next_dom_to_ref.insert(nid.raw, assigned_ref.clone())
+                    next_dom_to_role.insert(nid.raw, role.clone())
+                    if !next_sig_to_ref.contains(sig) {
+                        next_sig_to_ref.insert(sig, assigned_ref.clone())
+                    }
+
+                    let value = compute_accessible_value(doc, styles, nid, el)
+                    let level = heading_level(el.tag)
+                    let href = if el.tag == "a" { (el.attr("href") ?? "").trim() } else { "" }
+                    let bbox = lookup_node_bbox(tab, nid)
+                    let disabled = is_element_disabled_attr(el)
+                    let my_idx = snap.nodes.len()
+                    snap.ref_to_node.insert(assigned_ref.clone(), nid)
+                    snap.nodes.push(A11yNode {
+                        ref_id: move assigned_ref
+                        node_id: nid
+                        role: move role
+                        name: move name
+                        value: move value
+                        level
+                        href: move href
+                        tag: el.tag.clone()
+                        bbox
+                        children: []
+                        disabled
+                    })
+                    match parent_a11y {
+                        .Some(pi) => snap.nodes[pi].children.push(my_idx)
+                        .None => snap.root_indices.push(my_idx)
+                    }
+                    next_parent = .Some(my_idx)
+                }
+            }
+        }
+    }
+
+    // Track per-tag sibling counts to construct stable structural paths
+    let tag_counts: Map<str, u64> = Map.new()
+    let ccur = doc.nodes[idx].first_child
+    while ccur is .Some(cid) {
+        let child_path = cur_path
+        if doc.nodes[cid.index()].kind is .Element(cel) {
+            let cnt = tag_counts.get_cloned(cel.tag) ?? 0
+            tag_counts.insert(cel.tag.clone(), cnt + 1)
+            child_path = if cur_path.is_empty() {
+                "${cel.tag}[$cnt]"
+            } else {
+                "$cur_path/${cel.tag}[$cnt]"
+            }
+        }
+        walk_a11y_monotonic(
+            doc,
+            styles,
+            tab,
+            labels,
+            cid,
+            child_path,
+            next_parent,
+            mut reg,
+            mut used_refs,
+            mut next_dom_to_ref,
+            mut next_dom_to_role,
+            mut next_sig_to_ref,
+            mut snap,
+        )
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+}
+
+/// Extract a compact interactive accessibility tree JSON with stable ref IDs (`@e1`, `@e2`, ...)
+/// and `FragmentTree` bounding boxes (`x, y, width, height`).
+pub fn extract_a11y_snapshot(doc: web_html.Arena, styles: css.Tree, tab: browser.TabState) -> str {
+    build_a11y_snapshot(doc, styles, tab).to_json()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Structured Page JSON Extraction
+// ---------------------------------------------------------------------------
+
+/// Extract structured page JSON (`title`, `url`, `meta`, `links`, `headings`, `forms`, `tables`, `text`).
+pub fn extract_structured_json(doc: web_html.Arena, styles: css.Tree, tab: browser.TabState) -> str {
+    let title = normalize_ws(doc.title() ?? tab.title.clone())
+    let url = tab.url.href()
+
+    // Collect metadata, visible links, headings, tables
+    let meta_keys: Vec<str> = []
+    let meta_vals: Vec<str> = []
+    let links: Vec<(str, str)> = []
+    let headings: Vec<(u32, str)> = []
+    let tables: Vec<ExtractedTable> = []
+
+    // Scan `<meta>` tags anywhere in the document (including `<head>`)
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].kind is .Element(el) {
+            if el.tag == "meta" {
+                let key = (el.attr("name") ?? (el.attr("property") ?? "")).trim()
+                let content = (el.attr("content") ?? "").trim()
+                if !key.is_empty() {
+                    meta_keys.push(key)
+                    meta_vals.push(content)
+                }
+            }
+        }
+    }
+
+    if !doc.nodes.is_empty() {
+        let root = doc.body_or_root()
+        collect_structured_walk(doc, styles, root, mut links, mut headings, mut tables)
+    }
+
+    let text = if doc.nodes.is_empty() {
+        ""
+    } else {
+        visible_text_styled(doc, styles, doc.body_or_root())
+    }
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("title", title)
+    w.field_str("url", url)
+
+    // meta
+    w.key("meta")
+    w.begin_object()
+    for i in 0..meta_keys.len() {
+        w.field_str(meta_keys[i], meta_vals[i])
+    }
+    w.end_object()
+
+    // links
+    w.key("links")
+    w.begin_array()
+    for lnk in links {
+        w.begin_object()
+        w.field_str("text", lnk.0)
+        w.field_str("href", lnk.1)
+        w.end_object()
+    }
+    w.end_array()
+
+    // headings
+    w.key("headings")
+    w.begin_array()
+    for h in headings {
+        w.begin_object()
+        w.field_u64("level", h.0.to_u64())
+        w.field_str("text", h.1)
+        w.end_object()
+    }
+    w.end_array()
+
+    // forms
+    w.key("forms")
+    w.begin_array()
+    for form in tab.forms {
+        w.begin_object()
+        w.field_str("action", form.action)
+        w.field_str("method", form.method)
+        w.key("fields")
+        w.begin_array()
+        for f in form.fields {
+            w.begin_object()
+            w.field_str("name", f.name)
+            w.field_str("kind", f.kind)
+            w.field_str("value", f.value)
+            w.field_bool("checked", f.checked)
+            w.field_str("placeholder", f.placeholder)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    // tables
+    w.key("tables")
+    w.begin_array()
+    for tbl in tables {
+        w.begin_object()
+        w.key("headers")
+        w.begin_array()
+        for hdr in tbl.headers {
+            w.str(hdr)
+        }
+        w.end_array()
+        w.key("rows")
+        w.begin_array()
+        for row in tbl.rows {
+            w.begin_array()
+            for cell in row {
+                w.str(cell)
+            }
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn collect_structured_walk(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    mut links: Vec<(str, str)>,
+    mut headings: Vec<(u32, str)>,
+    mut tables: Vec<ExtractedTable>,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() || is_subtree_skipped(doc, styles, nid) { return }
+    if doc.nodes[idx].kind is .Element(el) {
+        if !is_self_hidden(styles, nid) {
+            let lvl = heading_level(el.tag)
+            if lvl > 0 {
+                let txt = visible_text_styled(doc, styles, nid)
+                if !txt.is_empty() {
+                    headings.push((lvl, move txt))
+                }
+            } else if el.tag == "a" {
+                if el.attr("href") is .Some(href) {
+                    let h = href.trim()
+                    if !h.is_empty() {
+                        let txt = visible_text_styled(doc, styles, nid)
+                        links.push((move txt, h))
+                    }
+                }
+            } else if el.tag == "table" {
+                let tbl = extract_table_data(doc, styles, nid)
+                if !tbl.headers.is_empty() || !tbl.rows.is_empty() {
+                    tables.push(move tbl)
+                }
+            }
+        }
+    }
+    let ccur = doc.nodes[idx].first_child
+    while ccur is .Some(cid) {
+        collect_structured_walk(doc, styles, cid, mut links, mut headings, mut tables)
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+}

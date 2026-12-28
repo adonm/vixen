@@ -1,0 +1,1170 @@
+namespace layout
+
+/// Indexed anchor element record extracted from a laid-out `FragmentTree` or Box Tree
+/// (CSS Anchor Positioning Level 1 §2).
+@derive(Eq, Show)
+pub struct AnchorRecord {
+    pub name: str
+    pub dom_id: web_html.NodeId
+    pub frag_id: FragId = FragId { raw: 0 }
+    pub rect: Rect = Rect {}
+    pub containing_block: Option<FragId> = .None
+    pub tree_order: u32 = 0
+}
+
+/// Fast index of `anchor-name` elements in tree order with containing-block visibility.
+pub struct AnchorIndex {
+    pub anchors: Vec<AnchorRecord> = []
+    priv by_name: Map<str, u64> = Map.new()
+    priv buckets: Vec<Vec<u64>> = []
+    priv parent_of: Vec<u32> = []
+}
+
+/// Parsed `position-try-fallbacks` flip tactic (CSS Anchor Positioning Level 1 §5.3).
+@derive(Copy, Eq, Show)
+pub struct AnchorTryTactic {
+    pub flip_block: bool = false
+    pub flip_inline: bool = false
+    pub flip_start: bool = false
+}
+
+/// Input specification for resolving an anchor-positioned `absolute`/`fixed` box.
+pub struct AnchorSpec {
+    pub dom_id: web_html.NodeId = web_html.NodeId { raw: 0 }
+    pub query_frag: Option<FragId> = .None
+    pub query_cb: Option<FragId> = .None
+    pub query_order: u32 = 0xFFFF_FFFFu32
+    pub is_fixed: bool = false
+    pub default_anchor: Option<str> = .None
+    pub raw_top: Option<str> = .None
+    pub raw_right: Option<str> = .None
+    pub raw_bottom: Option<str> = .None
+    pub raw_left: Option<str> = .None
+    pub static_top: Option<f32> = .None
+    pub static_right: Option<f32> = .None
+    pub static_bottom: Option<f32> = .None
+    pub static_left: Option<f32> = .None
+    pub raw_width: Option<str> = .None
+    pub raw_height: Option<str> = .None
+    pub raw_min_width: Option<str> = .None
+    pub raw_max_width: Option<str> = .None
+    pub raw_min_height: Option<str> = .None
+    pub raw_max_height: Option<str> = .None
+    pub fallback_width: f32 = 0.0
+    pub fallback_height: f32 = 0.0
+    pub has_explicit_width: bool = false
+    pub has_explicit_height: bool = false
+    pub static_x: f32 = 0.0
+    pub static_y: f32 = 0.0
+    pub margin_top: f32 = 0.0
+    pub margin_right: f32 = 0.0
+    pub margin_bottom: f32 = 0.0
+    pub margin_left: f32 = 0.0
+    pub try_fallbacks: Option<str> = .None
+}
+
+/// Resolved geometry returned by CSS Anchor Positioning Level 1 resolution.
+@derive(Copy, Eq, Show)
+pub struct AnchorResolvedBox {
+    pub rect: Rect = Rect {}
+    pub resolved_width: Option<f32> = .None
+    pub resolved_height: Option<f32> = .None
+    pub used_fallback_index: i32 = -1
+    pub overflowed: bool = false
+    pub anchored: bool = false
+}
+
+pub fn AnchorIndex.new() -> AnchorIndex {
+    AnchorIndex {}
+}
+
+pub fn AnchorIndex.len(idx: AnchorIndex) -> u64 {
+    idx.anchors.len()
+}
+
+/// Insert an `AnchorRecord` into the index (preserving tree order within each name bucket).
+pub fn AnchorIndex.insert(mut idx: AnchorIndex, move rec: AnchorRecord) {
+    let pos = idx.anchors.len()
+    let key = rec.name.clone()
+    idx.anchors.push(move rec)
+    if idx.by_name.lookup(key) is .Some(slot) {
+        idx.buckets[slot].push(pos)
+    } else {
+        let slot = idx.buckets.len()
+        idx.buckets.push([pos])
+        idx.by_name.insert(move key, slot)
+    }
+}
+
+/// Parse a CSS `anchor-name` declaration (`--a` or `--a, --b`) into individual dashed-idents.
+pub fn parse_anchor_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = split_top_level_char(raw, ',')
+    for p in parts {
+        let t = p.trim()
+        if t.starts_with("--") && t.len() > 2 {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Parse `position-try-fallbacks` into an ordered list of `AnchorTryTactic`s.
+pub fn parse_position_try_fallbacks(raw: str) -> Vec<AnchorTryTactic> {
+    let out: Vec<AnchorTryTactic> = []
+    let entries = split_top_level_char(raw, ',')
+    for entry in entries {
+        let toks = split_ws_balanced(web_html.ascii_lower(entry.trim()))
+        let tac = AnchorTryTactic {}
+        let any = false
+        for tk in toks {
+            if tk == "flip-block" {
+                tac.flip_block = true
+                any = true
+            } else if tk == "flip-inline" {
+                tac.flip_inline = true
+                any = true
+            } else if tk == "flip-start" {
+                tac.flip_start = true
+                any = true
+            }
+        }
+        if any {
+            out.push(tac)
+        }
+    }
+    out
+}
+
+/// Find the containing-block `FragId` for a fragment in a `FragmentTree`
+/// (nearest positioned ancestor, or `.None` for the initial containing block).
+priv fn frag_containing_block(tree: FragmentTree, fid: FragId) -> Option<FragId> {
+    let fi = fid.index()
+    if fi >= tree.fragments.len() { return .None }
+    if tree.fragments[fi].position == .Fixed { return .None }
+    let cur = tree.fragments[fi].parent
+    let guard: u32 = 0
+    while cur is .Some(pid) && guard < 256 {
+        let pi = pid.index()
+        if pi >= tree.fragments.len() { return .None }
+        if tree.fragments[pi].position != .Static {
+            return .Some(pid)
+        }
+        cur = tree.fragments[pi].parent
+        guard += 1
+    }
+    .None
+}
+
+/// Returns `true` if `candidate` is equal to `ancestor` or a descendant of `ancestor`
+/// using the flat `parent_of` table (`NO_FRAG` sentinel for roots).
+priv fn parent_table_is_descendant_or_self(
+    parent_of: Vec<u32>,
+    candidate: FragId,
+    ancestor: FragId,
+) -> bool {
+    if candidate == ancestor { return true }
+    let ci = candidate.index()
+    if ci >= parent_of.len() { return false }
+    let cur = parent_of[ci]
+    let guard: u32 = 0
+    while cur != NO_FRAG && guard < 256 {
+        if cur == ancestor.raw { return true }
+        let pi = cur.to_u64()
+        if pi >= parent_of.len() { return false }
+        cur = parent_of[pi]
+        guard += 1
+    }
+    false
+}
+
+/// Index all `anchor-name` elements from an immutable `FragmentTree` in document tree order,
+/// resolving each fragment's lazy shifts and containing block.
+pub fn AnchorIndex.from_fragment_tree(
+    tree: FragmentTree,
+    dom_anchor_names: Vec<(web_html.NodeId, str)>,
+) -> AnchorIndex {
+    let idx = AnchorIndex.new()
+    if dom_anchor_names.is_empty() || tree.fragments.is_empty() {
+        return idx
+    }
+    let fn_cnt = tree.fragments.len()
+    idx.parent_of.reserve(fn_cnt)
+    for fi in 0..fn_cnt {
+        match tree.fragments[fi].parent {
+            .Some(pid) => idx.parent_of.push(pid.raw)
+            .None => idx.parent_of.push(NO_FRAG)
+        }
+    }
+    let name_by_dom: Map<u32, str> = Map.new()
+    for pair in dom_anchor_names {
+        name_by_dom.insert(pair.0.raw, pair.1.clone())
+    }
+    // Traverse `FragmentTree` in exact pre-order tree order using an explicit DFS stack.
+    let stack: Vec<FragId> = []
+    let rlen = tree.root_frags.len()
+    loop (ri: u64 = rlen) {
+        if ri == 0 { break }
+        let k = ri - 1
+        stack.push(tree.root_frags[k])
+        continue(k)
+    }
+    let order: u32 = 0
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let fid = stack[last]
+        stack.truncate(last)
+        let fi = fid.index()
+        if fi >= tree.fragments.len() { continue }
+        let f = tree.fragments[fi]
+        if name_by_dom.lookup(f.dom_id.raw) is .Some(raw_names) {
+            let (dx, dy) = frag_ancestor_shift(tree, fid)
+            let rect = Rect {
+                x: f.rect.x + dx
+                y: f.rect.y + dy
+                width: f.rect.width
+                height: f.rect.height
+            }
+            let cb = frag_containing_block(tree, fid)
+            for nm in parse_anchor_names(raw_names) {
+                idx.insert(move AnchorRecord {
+                    name: nm.clone()
+                    dom_id: f.dom_id
+                    frag_id: fid
+                    rect
+                    containing_block: cb
+                    tree_order: order
+                })
+            }
+        }
+        order += 1
+        let c0 = f.child_start.to_u64()
+        let c1 = c0 + f.child_count.to_u64()
+        let k = c1
+        while k > c0 {
+            k -= 1
+            stack.push(tree.child_ids[k])
+        }
+    }
+    idx
+}
+
+/// Build an `AnchorIndex` directly from `(FragmentTree, web_html.Arena, css.Tree)` by scanning
+/// `anchor-name` declarations from `<style>` rules and inline `style` attributes.
+pub fn build_anchor_index(
+    tree: FragmentTree,
+    dom: web_html.Arena,
+    styles: css.Tree,
+) -> AnchorIndex {
+    let scan = scan_doc_info(dom)
+    let extras = build_layout_extras(
+        dom, styles, tree.viewport_width, tree.viewport_height,
+        scan.html_opt, scan.body_opt, scan.style_ids,
+        false, scan.has_any_shadow_or_slot, scan.has_table, scan.attr_nodes,
+    )
+    let pairs: Vec<(web_html.NodeId, str)> = []
+    if extras.has_any_anchor_props {
+        for ni in 0..extras.by_dom.len() {
+            let slot = extras.by_dom[ni]
+            if slot == 0 { continue }
+            let ex = extras.pool[(slot - 1).to_u64()]
+            if !ex.has_anchor_props || ex.str_slot == 0 { continue }
+            if extras.str_pool[(ex.str_slot - 1).to_u64()].raw_anchor_name is .Some(an) {
+                pairs.push((web_html.NodeId { raw: ni.to_u32() }, an.clone()))
+            }
+        }
+    }
+    AnchorIndex.from_fragment_tree(tree, pairs)
+}
+
+/// CSS Anchor Positioning Level 1 §2.1 acceptable anchor lookup:
+/// selects the LAST anchor in tree order matching `name` that is visible to the query
+/// element's containing block and is not the query element itself (or a descendant of it).
+pub fn AnchorIndex.lookup(
+    idx: AnchorIndex,
+    name: str,
+    query_dom: web_html.NodeId,
+    query_frag: Option<FragId>,
+    query_cb: Option<FragId>,
+    query_order: u32,
+    is_fixed: bool,
+) -> Option<AnchorRecord> {
+    let .Some(slot) = idx.by_name.lookup(name) else { return .None }
+    let bucket = idx.buckets[slot]
+    let has_pt = !idx.parent_of.is_empty()
+    let best: Option<AnchorRecord> = .None
+    for bi in 0..bucket.len() {
+        let rec = idx.anchors[bucket[bi]]
+        if rec.dom_id == query_dom && query_dom.raw != 0 { continue }
+        if query_frag is .Some(qfid) {
+            if rec.frag_id == qfid { continue }
+            if has_pt && parent_table_is_descendant_or_self(idx.parent_of, rec.frag_id, qfid) {
+                continue
+            }
+        }
+        // Containing-block visibility:
+        // - For `position: fixed` or ICB (`query_cb == .None`), all anchors in the document are visible.
+        // - For `position: absolute` with containing block `qcb`, an anchor is acceptable if
+        //   its containing block is `qcb` or a descendant of `qcb` (or the anchor itself is `qcb`).
+        if !is_fixed {
+            if query_cb is .Some(qcb) {
+                let visible = if rec.frag_id == qcb {
+                    true
+                } else if rec.containing_block == .Some(qcb) {
+                    true
+                } else if has_pt {
+                    parent_table_is_descendant_or_self(idx.parent_of, rec.frag_id, qcb)
+                } else {
+                    rec.containing_block.is_none() || rec.containing_block == .Some(qcb)
+                }
+                if !visible { continue }
+            }
+        }
+        // Tree-order rule: for equal/overlapping scope, last acceptable anchor wins.
+        // Prefer anchors with tree_order <= query_order; if none precede query_order,
+        // accept in-flow anchors in the same CB (CSS Anchor §2.1: in-flow is laid out before OOF).
+        if rec.tree_order <= query_order {
+            best = .Some(rec.clone())
+        } else if best.is_none() {
+            best = .Some(rec.clone())
+        }
+    }
+    best
+}
+
+/// Evaluate an `anchor([<anchor-name>]? <anchor-side> [, <fallback>]?)` call's inner arguments
+/// into an inset distance (in px) relative to the containing block `cb_rect`.
+/// `prop_axis`: 0 = top, 1 = right, 2 = bottom, 3 = left.
+priv fn eval_anchor_fn_args(
+    inner: str,
+    prop_axis: u8,
+    tactic: AnchorTryTactic,
+    idx: AnchorIndex,
+    spec: AnchorSpec,
+    cb_rect: Rect,
+    em_font: f32,
+    root_font: f32,
+) -> Option<f32> {
+    let args = split_top_level_char(inner, ',')
+    if args.is_empty() { return .None }
+    let head_toks = split_ws_balanced(args[0].trim())
+    if head_toks.is_empty() { return .None }
+
+    let anchor_name_opt: Option<str> = spec.default_anchor.clone()
+    let side_tok: str = ""
+    for tk in head_toks {
+        if tk.starts_with("--") {
+            anchor_name_opt = .Some(tk.clone())
+        } else {
+            side_tok = web_html.ascii_lower(tk)
+        }
+    }
+
+    let fallback_opt: Option<f32> = if args.len() >= 2 {
+        let fb = args[1].trim()
+        let cb_basis = if prop_axis == 0 || prop_axis == 2 { cb_rect.height } else { cb_rect.width }
+        if parse_hint_pct(fb) is .Some(p) {
+            .Some(cb_basis * p / 100.0)
+        } else {
+            parse_extra_length(fb, em_font, root_font)
+        }
+    } else {
+        .None
+    }
+
+    let .Some(aname) = anchor_name_opt else { return fallback_opt }
+    let .Some(anc) = idx.lookup(
+        aname, spec.dom_id, spec.query_frag, spec.query_cb, spec.query_order, spec.is_fixed,
+    ) else {
+        return fallback_opt
+    }
+
+    let is_vert = prop_axis == 0 || prop_axis == 2
+    // Map <anchor-side> into normalized fraction `t` in [0.0, 1.0] along the anchor's axis
+    // (0.0 = top/left edge, 1.0 = bottom/right edge), applying flip tactics per §5.3!
+    let t_opt: Option<f32> = if side_tok == "center" {
+        .Some(0.5)
+    } else if side_tok == "inside" {
+        if prop_axis == 0 || prop_axis == 3 { .Some(0.0) } else { .Some(1.0) }
+    } else if side_tok == "outside" {
+        if prop_axis == 0 || prop_axis == 3 { .Some(1.0) } else { .Some(0.0) }
+    } else if side_tok == "start" || side_tok == "self-start" {
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 1.0 } else { 0.0 })
+    } else if side_tok == "end" || side_tok == "self-end" {
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 0.0 } else { 1.0 })
+    } else if parse_hint_pct(side_tok) is .Some(p) {
+        let frac = p / 100.0
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 1.0 - frac } else { frac })
+    } else if side_tok == "top" {
+        // Under flip-start, `top` flips to horizontal `left` (0.0); under flip-block, `top` -> `bottom` (1.0).
+        let base_t: f32 = 0.0
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 1.0 - base_t } else { base_t })
+    } else if side_tok == "bottom" {
+        let base_t: f32 = 1.0
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 1.0 - base_t } else { base_t })
+    } else if side_tok == "left" {
+        let base_t: f32 = 0.0
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 1.0 - base_t } else { base_t })
+    } else if side_tok == "right" {
+        let base_t: f32 = 1.0
+        let flipped = (is_vert && tactic.flip_block) || (!is_vert && tactic.flip_inline)
+        .Some(if flipped { 1.0 - base_t } else { base_t })
+    } else {
+        .None
+    }
+
+    let .Some(frac) = t_opt else { return fallback_opt }
+    if prop_axis == 0 {
+        // top: distance from cb_rect.y to anchor's vertical coordinate
+        let edge_y = anc.rect.y + anc.rect.height * frac
+        .Some(edge_y - cb_rect.y)
+    } else if prop_axis == 2 {
+        // bottom: distance from cb_rect bottom edge upward to anchor's vertical coordinate
+        let edge_y = anc.rect.y + anc.rect.height * frac
+        .Some((cb_rect.y + cb_rect.height) - edge_y)
+    } else if prop_axis == 3 {
+        // left: distance from cb_rect.x to anchor's horizontal coordinate
+        let edge_x = anc.rect.x + anc.rect.width * frac
+        .Some(edge_x - cb_rect.x)
+    } else {
+        // right: distance from cb_rect right edge leftward to anchor's horizontal coordinate
+        let edge_x = anc.rect.x + anc.rect.width * frac
+        .Some((cb_rect.x + cb_rect.width) - edge_x)
+    }
+}
+
+/// Evaluate an `anchor-size([<anchor-name>]? [<anchor-size>]? [, <fallback>]?)` call's inner arguments
+/// into a pixel dimension. `is_height_prop`: false for width/min-w/max-w, true for height/min-h/max-h.
+priv fn eval_anchor_size_fn_args(
+    inner: str,
+    is_height_prop: bool,
+    tactic: AnchorTryTactic,
+    idx: AnchorIndex,
+    spec: AnchorSpec,
+    cb_rect: Rect,
+    em_font: f32,
+    root_font: f32,
+) -> Option<f32> {
+    let args = split_top_level_char(inner, ',')
+    let head_toks: Vec<str> = if args.is_empty() { [] } else { split_ws_balanced(args[0].trim()) }
+    let anchor_name_opt: Option<str> = spec.default_anchor.clone()
+    let dim_tok: str = ""
+    for tk in head_toks {
+        if tk.starts_with("--") {
+            anchor_name_opt = .Some(tk.clone())
+        } else {
+            dim_tok = web_html.ascii_lower(tk)
+        }
+    }
+
+    let fallback_opt: Option<f32> = if args.len() >= 2 {
+        let fb = args[1].trim()
+        let cb_basis = if is_height_prop { cb_rect.height } else { cb_rect.width }
+        if parse_hint_pct(fb) is .Some(p) {
+            .Some(cb_basis * p / 100.0)
+        } else {
+            parse_extra_length(fb, em_font, root_font)
+        }
+    } else {
+        .None
+    }
+
+    let .Some(aname) = anchor_name_opt else { return fallback_opt }
+    let .Some(anc) = idx.lookup(
+        aname, spec.dom_id, spec.query_frag, spec.query_cb, spec.query_order, spec.is_fixed,
+    ) else {
+        return fallback_opt
+    }
+
+    let want_height = if dim_tok.is_empty() {
+        is_height_prop
+    } else if dim_tok == "height" || dim_tok == "block" || dim_tok == "self-block" {
+        !tactic.flip_start
+    } else if dim_tok == "width" || dim_tok == "inline" || dim_tok == "self-inline" {
+        tactic.flip_start
+    } else {
+        return fallback_opt
+    }
+    .Some(f32_max(if want_height { anc.rect.height } else { anc.rect.width }, 0.0))
+}
+
+/// Format an `f32` pixel value as a clean decimal `<N>px` literal for `eval_css_math` substitution.
+priv fn push_px_literal(mut out: std.bytes.Bytes, val: f32) {
+    let v = val
+    if v < 0.0 {
+        out.push_byte('-')
+        v = 0.0 - v
+    }
+    let scaled = (v * 1000.0 + 0.5).to_u64()
+    out.push_u64(scaled / 1000)
+    let frac = scaled % 1000
+    if frac > 0 {
+        out.push_byte('.')
+        if frac < 100 { out.push_byte('0') }
+        if frac < 10 { out.push_byte('0') }
+        out.push_u64(frac)
+    }
+    out.push_str("px")
+}
+
+/// Substitute every `anchor(...)` / `anchor-size(...)` expression inside `raw` with its resolved
+/// `<N>px` literal and evaluate either directly or via `eval_css_math` (supporting `calc(...)`,
+/// `min(...)`, `max(...)`, `clamp(...)` wrapping `anchor()` / `anchor-size()`!).
+priv fn eval_anchor_expr(
+    raw: str,
+    is_size_expr: bool,
+    prop_axis: u8,
+    is_height_prop: bool,
+    tactic: AnchorTryTactic,
+    idx: AnchorIndex,
+    spec: AnchorSpec,
+    cb_rect: Rect,
+    vw: f32,
+    vh: f32,
+    em_font: f32,
+    root_font: f32,
+) -> Option<f32> {
+    let t = raw.trim()
+    let lw = web_html.ascii_lower(t)
+    // Fast direct call path: `anchor(...)` or `anchor-size(...)` without outer `calc()`.
+    if !is_size_expr && lw.starts_with("anchor(") && lw.ends_with(")") && t.len() > 8 {
+        let iv: view str = t[7..(t.len() - 1)]
+        let inner = iv.to_owned()
+        if !web_html.ascii_lower(inner).contains("anchor(") {
+            return eval_anchor_fn_args(inner, prop_axis, tactic, idx, spec, cb_rect, em_font, root_font)
+        }
+    }
+    if is_size_expr && lw.starts_with("anchor-size(") && lw.ends_with(")") && t.len() > 13 {
+        let iv: view str = t[12..(t.len() - 1)]
+        let inner = iv.to_owned()
+        if !web_html.ascii_lower(inner).contains("anchor-size(") {
+            return eval_anchor_size_fn_args(inner, is_height_prop, tactic, idx, spec, cb_rect, em_font, root_font)
+        }
+    }
+    // General path: replace every `anchor-size(...)` and `anchor(...)` inside `calc(...)` etc.
+    let out = std.bytes.Bytes.with_capacity(t.len() + 16)
+    let bs: [u8] = t
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let is_as = i + 12 <= n && starts_slice_lower(bs, i, n, "anchor-size(")
+        let is_an = !is_as && i + 7 <= n && starts_slice_lower(bs, i, n, "anchor(")
+        if is_as || is_an {
+            let fn_len: u64 = if is_as { 12 } else { 7 }
+            let start_inner = i + fn_len
+            let depth: u64 = 1
+            let j = start_inner
+            while j < n && depth > 0 {
+                if bs[j] == '(' { depth += 1 }
+                else if bs[j] == ')' { depth -= 1 }
+                j += 1
+            }
+            if depth != 0 { return .None }
+            let iv: view str = t[start_inner..(j - 1)]
+            let resolved_opt = if is_as {
+                eval_anchor_size_fn_args(iv.to_owned(), is_height_prop, tactic, idx, spec, cb_rect, em_font, root_font)
+            } else {
+                eval_anchor_fn_args(iv.to_owned(), prop_axis, tactic, idx, spec, cb_rect, em_font, root_font)
+            }
+            let .Some(rv) = resolved_opt else { return .None }
+            push_px_literal(mut out, rv)
+            i = j
+            continue
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    let rewritten = out.to_str() ?? ""
+    let rw_trim = rewritten.trim()
+    let rw_lw = web_html.ascii_lower(rw_trim)
+    let cb_basis = if is_size_expr {
+        if is_height_prop { cb_rect.height } else { cb_rect.width }
+    } else if prop_axis == 0 || prop_axis == 2 {
+        cb_rect.height
+    } else {
+        cb_rect.width
+    }
+    if is_css_math_expr(rw_lw) {
+        eval_css_math(rw_trim, .Some(cb_basis), em_font, root_font, vw, vh)
+    } else if parse_hint_pct(rw_trim) is .Some(p) {
+        .Some(cb_basis * p / 100.0)
+    } else {
+        parse_extra_length(rw_trim, em_font, root_font)
+    }
+}
+
+/// Evaluate a candidate placement under a specific `AnchorTryTactic` (base or flipped).
+priv fn evaluate_anchor_candidate(
+    idx: AnchorIndex,
+    spec: AnchorSpec,
+    tactic: AnchorTryTactic,
+    cb_rect: Rect,
+    viewport: Rect,
+    em_font: f32,
+    root_font: f32,
+) -> (Rect, Option<f32>, Option<f32>, bool) {
+    // 1. Apply flip-block / flip-inline / flip-start property swaps (CSS Anchor §5.3).
+    let raw_t = spec.raw_top.clone()
+    let raw_r = spec.raw_right.clone()
+    let raw_b = spec.raw_bottom.clone()
+    let raw_l = spec.raw_left.clone()
+    let st_t = spec.static_top
+    let st_r = spec.static_right
+    let st_b = spec.static_bottom
+    let st_l = spec.static_left
+    let mt = spec.margin_top
+    let mr = spec.margin_right
+    let mb = spec.margin_bottom
+    let ml = spec.margin_left
+    let raw_w = spec.raw_width.clone()
+    let raw_h = spec.raw_height.clone()
+    let raw_min_w = spec.raw_min_width.clone()
+    let raw_max_w = spec.raw_max_width.clone()
+    let raw_min_h = spec.raw_min_height.clone()
+    let raw_max_h = spec.raw_max_height.clone()
+    let base_w = spec.fallback_width
+    let base_h = spec.fallback_height
+    let exp_w = spec.has_explicit_width
+    let exp_h = spec.has_explicit_height
+
+    if tactic.flip_block {
+        let tmp_raw = move raw_t
+        raw_t = move raw_b
+        raw_b = move tmp_raw
+        let tmp_st = st_t
+        st_t = st_b
+        st_b = tmp_st
+        let tmp_m = mt
+        mt = mb
+        mb = tmp_m
+    }
+    if tactic.flip_inline {
+        let tmp_raw = move raw_l
+        raw_l = move raw_r
+        raw_r = move tmp_raw
+        let tmp_st = st_l
+        st_l = st_r
+        st_r = tmp_st
+        let tmp_m = ml
+        ml = mr
+        mr = tmp_m
+    }
+    if tactic.flip_start {
+        let tmp_tl = move raw_t
+        raw_t = move raw_l
+        raw_l = move tmp_tl
+        let tmp_br = move raw_b
+        raw_b = move raw_r
+        raw_r = move tmp_br
+        let tmp_stl = st_t
+        st_t = st_l
+        st_l = tmp_stl
+        let tmp_sbr = st_b
+        st_b = st_r
+        st_r = tmp_sbr
+        let tmp_mtl = mt
+        mt = ml
+        ml = tmp_mtl
+        let tmp_mbr = mb
+        mb = mr
+        mr = tmp_mbr
+        let tmp_rw = move raw_w
+        raw_w = move raw_h
+        raw_h = move tmp_rw
+        let tmp_bw = base_w
+        base_w = base_h
+        base_h = tmp_bw
+        let tmp_ew = exp_w
+        exp_w = exp_h
+        exp_h = tmp_ew
+    }
+
+    let vw = viewport.width
+    let vh = viewport.height
+    let any_anchored = false
+
+    // 2. Resolve `anchor-size(...)` dimensions.
+    let res_w_opt: Option<f32> = match raw_w {
+        .Some(rw) => match eval_anchor_expr(rw, true, 3, false, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font) {
+            .Some(v) => {
+                any_anchored = true
+                .Some(f32_max(v, 0.0))
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let res_h_opt: Option<f32> = match raw_h {
+        .Some(rh) => match eval_anchor_expr(rh, true, 0, true, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font) {
+            .Some(v) => {
+                any_anchored = true
+                .Some(f32_max(v, 0.0))
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let min_w_opt: Option<f32> = match raw_min_w {
+        .Some(s) => eval_anchor_expr(s, true, 3, false, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font)
+        .None => .None
+    }
+    let max_w_opt: Option<f32> = match raw_max_w {
+        .Some(s) => eval_anchor_expr(s, true, 3, false, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font)
+        .None => .None
+    }
+    let min_h_opt: Option<f32> = match raw_min_h {
+        .Some(s) => eval_anchor_expr(s, true, 0, true, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font)
+        .None => .None
+    }
+    let max_h_opt: Option<f32> = match raw_max_h {
+        .Some(s) => eval_anchor_expr(s, true, 0, true, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font)
+        .None => .None
+    }
+
+    // 3. Resolve `anchor(...)` insets.
+    let eff_top: Option<f32> = match raw_t {
+        .Some(rt) => match eval_anchor_expr(rt, false, 0, true, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font) {
+            .Some(v) => { any_anchored = true; .Some(v) }
+            .None => st_t
+        }
+        .None => st_t
+    }
+    let eff_right: Option<f32> = match raw_r {
+        .Some(rr) => match eval_anchor_expr(rr, false, 1, false, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font) {
+            .Some(v) => { any_anchored = true; .Some(v) }
+            .None => st_r
+        }
+        .None => st_r
+    }
+    let eff_bottom: Option<f32> = match raw_b {
+        .Some(rb) => match eval_anchor_expr(rb, false, 2, true, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font) {
+            .Some(v) => { any_anchored = true; .Some(v) }
+            .None => st_b
+        }
+        .None => st_b
+    }
+    let eff_left: Option<f32> = match raw_l {
+        .Some(rl) => match eval_anchor_expr(rl, false, 3, false, tactic, idx, spec, cb_rect, vw, vh, em_font, root_font) {
+            .Some(v) => { any_anchored = true; .Some(v) }
+            .None => st_l
+        }
+        .None => st_l
+    }
+
+    // 4. Compute final width & height (stretching between opposite insets when size is auto).
+    let final_w = match res_w_opt {
+        .Some(w) => w
+        .None => if !exp_w && eff_left is .Some(l) && eff_right is .Some(r) {
+            let sw = f32_max(cb_rect.width - l - r - ml - mr, 0.0)
+            res_w_opt = .Some(sw)
+            sw
+        } else {
+            base_w
+        }
+    }
+    if max_w_opt is .Some(mx) && mx >= 0.0 {
+        final_w = f32_min(final_w, mx)
+        res_w_opt = .Some(final_w)
+        any_anchored = true
+    }
+    if min_w_opt is .Some(mn) && mn >= 0.0 {
+        final_w = f32_max(final_w, mn)
+        res_w_opt = .Some(final_w)
+        any_anchored = true
+    }
+
+    let final_h = match res_h_opt {
+        .Some(h) => h
+        .None => if !exp_h && eff_top is .Some(t) && eff_bottom is .Some(b) {
+            let sh = f32_max(cb_rect.height - t - b - mt - mb, 0.0)
+            res_h_opt = .Some(sh)
+            sh
+        } else {
+            base_h
+        }
+    }
+    if max_h_opt is .Some(mx) && mx >= 0.0 {
+        final_h = f32_min(final_h, mx)
+        res_h_opt = .Some(final_h)
+        any_anchored = true
+    }
+    if min_h_opt is .Some(mn) && mn >= 0.0 {
+        final_h = f32_max(final_h, mn)
+        res_h_opt = .Some(final_h)
+        any_anchored = true
+    }
+
+    // 5. Compute final border-box position `(x, y)`.
+    let final_x = if eff_left is .Some(l) {
+        cb_rect.x + l + ml
+    } else if eff_right is .Some(r) {
+        cb_rect.x + cb_rect.width - r - mr - final_w
+    } else {
+        spec.static_x + ml
+    }
+    let final_y = if eff_top is .Some(t) {
+        cb_rect.y + t + mt
+    } else if eff_bottom is .Some(b) {
+        cb_rect.y + cb_rect.height - b - mb - final_h
+    } else {
+        spec.static_y + mt
+    }
+
+    (Rect { x: final_x, y: final_y, width: final_w, height: final_h }, res_w_opt, res_h_opt, any_anchored)
+}
+
+/// Returns `true` if `r` overflows the containing viewport / clipping rect `bounds`.
+@inline
+priv fn rect_overflows_bounds(r: Rect, bounds: Rect) -> bool {
+    let eps: f32 = 0.01
+    r.x < bounds.x - eps
+        || r.y < bounds.y - eps
+        || r.x + r.width > bounds.x + bounds.width + eps
+        || r.y + r.height > bounds.y + bounds.height + eps
+}
+
+/// Resolve an anchor-positioned element against `AnchorIndex`, including automatic
+/// viewport overflow detection and `position-try-fallbacks` (`flip-block`, `flip-inline`, `flip-start`).
+pub fn AnchorIndex.resolve_box(
+    idx: AnchorIndex,
+    spec: AnchorSpec,
+    cb_rect: Rect,
+    viewport: Rect,
+    em_font: f32,
+    root_font: f32,
+) -> AnchorResolvedBox {
+    let base_tac = AnchorTryTactic {}
+    let (base_rect, base_rw, base_rh, anchored) = evaluate_anchor_candidate(
+        idx, spec, base_tac, cb_rect, viewport, em_font, root_font,
+    )
+    if !anchored {
+        return AnchorResolvedBox {
+            rect: base_rect
+            resolved_width: base_rw
+            resolved_height: base_rh
+            used_fallback_index: -1
+            overflowed: false
+            anchored: false
+        }
+    }
+    let overflow_bounds = viewport
+    let base_ov = rect_overflows_bounds(base_rect, overflow_bounds)
+    if !base_ov {
+        return AnchorResolvedBox {
+            rect: base_rect
+            resolved_width: base_rw
+            resolved_height: base_rh
+            used_fallback_index: -1
+            overflowed: false
+            anchored: true
+        }
+    }
+    if spec.try_fallbacks is .Some(raw_tf) {
+        let tactics = parse_position_try_fallbacks(raw_tf)
+        for ti in 0..tactics.len() {
+            let (cand_rect, cand_rw, cand_rh, cand_anc) = evaluate_anchor_candidate(
+                idx, spec, tactics[ti], cb_rect, viewport, em_font, root_font,
+            )
+            if cand_anc && !rect_overflows_bounds(cand_rect, overflow_bounds) {
+                return AnchorResolvedBox {
+                    rect: cand_rect
+                    resolved_width: cand_rw
+                    resolved_height: cand_rh
+                    used_fallback_index: ti.to_i32()
+                    overflowed: false
+                    anchored: true
+                }
+            }
+        }
+    }
+    // No fallback fit completely without overflow -> keep base placement (CSS Anchor §5.2).
+    AnchorResolvedBox {
+        rect: base_rect
+        resolved_width: base_rw
+        resolved_height: base_rh
+        used_fallback_index: -1
+        overflowed: true
+        anchored: true
+    }
+}
+
+/// Build an `AnchorIndex` from the laid-out Box Tree (`blocks` + `root_blocks` + `extras`)
+/// and resolve all anchor-positioned `absolute` / `fixed` elements in-place, updating both
+/// `blocks` and `cache.tree` (when `cache.record_fragments` is active).
+priv fn resolve_anchor_positioned_blocks(
+    mut blocks: Vec<BlockNode>,
+    dom: web_html.Arena,
+    extras: LayoutExtras,
+    root_blocks: Vec<BlockId>,
+    viewport_width: f32,
+    viewport_height: f32,
+    content_height: f32,
+    metrics: FontMetricsSpec,
+    mut cache: Cache,
+) {
+    if !extras.has_any_anchor_props || blocks.is_empty() { return }
+
+    // 1. Compute parent block index for every block so we can resolve containing blocks in O(depth).
+    let bn = blocks.len()
+    let parent_of: Vec<u32> = Vec.with_capacity(bn)
+    for _ in 0..bn { parent_of.push(NO_FRAG) }
+    for bi in 0..bn {
+        match blocks[bi].kind {
+            .Container { children } | .FlexRow { children } => {
+                for c in children {
+                    let ci = c.index()
+                    if ci < bn { parent_of[ci] = bi.to_u32() }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Walk the Box Tree in exact pre-order tree order, indexing `anchor-name` blocks and
+    //    collecting anchor-positioned `absolute`/`fixed` blocks.
+    let idx = AnchorIndex {
+        anchors: []
+        by_name: Map.new()
+        buckets: []
+        parent_of: parent_of.clone()
+    }
+    let targets: Vec<(u64, u32)> = []
+    let stack: Vec<u32> = []
+    let rlen = root_blocks.len()
+    loop (ri: u64 = rlen) {
+        if ri == 0 { break }
+        let k = ri - 1
+        stack.push(root_blocks[k].raw)
+        continue(k)
+    }
+    let order: u32 = 0
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let braw = stack[last]
+        stack.truncate(last)
+        let bi = braw.to_u64()
+        if bi >= bn { continue }
+        let b_dom = blocks[bi].dom_id
+        let ex = get_layout_extra(extras, b_dom)
+        if ex.has_anchor_props && ex.str_slot > 0 {
+            let exs = extras.str_pool[(ex.str_slot - 1).to_u64()]
+            if exs.raw_anchor_name is .Some(raw_names) {
+                // Find containing block for this anchor element.
+                let cb_opt: Option<FragId> = if blocks[bi].style.position == .Fixed {
+                    .None
+                } else {
+                    let cur = parent_of[bi]
+                    let guard: u32 = 0
+                    let found: Option<FragId> = .None
+                    while cur != NO_FRAG && guard < 256 {
+                        if blocks[cur.to_u64()].style.position != .Static {
+                            found = .Some(FragId { raw: cur })
+                            break
+                        }
+                        cur = parent_of[cur.to_u64()]
+                        guard += 1
+                    }
+                    found
+                }
+                for nm in parse_anchor_names(raw_names) {
+                    idx.insert(move AnchorRecord {
+                        name: nm.clone()
+                        dom_id: b_dom
+                        frag_id: FragId { raw: braw }
+                        rect: blocks[bi].rect
+                        containing_block: cb_opt
+                        tree_order: order
+                    })
+                }
+            }
+            let pos = blocks[bi].style.position
+            if (pos == .Absolute || pos == .Fixed)
+                && (exs.raw_anchor_top.is_some()
+                    || exs.raw_anchor_right.is_some()
+                    || exs.raw_anchor_bottom.is_some()
+                    || exs.raw_anchor_left.is_some()
+                    || exs.raw_anchor_width.is_some()
+                    || exs.raw_anchor_height.is_some()
+                    || exs.raw_anchor_min_width.is_some()
+                    || exs.raw_anchor_max_width.is_some()
+                    || exs.raw_anchor_min_height.is_some()
+                    || exs.raw_anchor_max_height.is_some())
+            {
+                targets.push((bi, order))
+            }
+        }
+        order += 1
+        match blocks[bi].kind {
+            .Container { children } | .FlexRow { children } => {
+                let k = children.len()
+                while k > 0 {
+                    k -= 1
+                    stack.push(children[k].raw)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if targets.is_empty() || idx.anchors.is_empty() { return }
+
+    let eff_vh = if viewport_height > 0.0 { viewport_height } else if content_height > 0.0 { content_height } else { 600.0 }
+    let viewport_rect = Rect { x: 0.0, y: 0.0, width: viewport_width, height: eff_vh }
+
+    for pair in targets {
+        let bi = pair.0
+        let q_order = pair.1
+        let st = blocks[bi].style.clone()
+        let b_dom = blocks[bi].dom_id
+        let ex = get_layout_extra(extras, b_dom)
+        let hints = get_inline_hints(extras, b_dom)
+        if ex.str_slot == 0 { continue }
+        let exs = extras.str_pool[(ex.str_slot - 1).to_u64()]
+        let is_fixed = st.position == .Fixed
+
+        // Find containing block rect (padding box of nearest positioned ancestor, or viewport ICB).
+        let cb_frag: Option<FragId> = .None
+        let cb_rect = viewport_rect
+        if !is_fixed {
+            let cur = parent_of[bi]
+            let guard: u32 = 0
+            while cur != NO_FRAG && guard < 256 {
+                let ci = cur.to_u64()
+                if blocks[ci].style.position != .Static {
+                    let cst = blocks[ci].style
+                    let cr = blocks[ci].rect
+                    let bl = style_border_left(cst)
+                    let bt = style_border_top(cst)
+                    let br = style_border_right(cst)
+                    let bb = style_border_bottom(cst)
+                    cb_frag = .Some(FragId { raw: cur })
+                    cb_rect = Rect {
+                        x: cr.x + bl
+                        y: cr.y + bt
+                        width: f32_max(cr.width - bl - br, 0.0)
+                        height: f32_max(cr.height - bt - bb, 0.0)
+                    }
+                    break
+                }
+                cur = parent_of[ci]
+                guard += 1
+            }
+        }
+
+        let static_t: Option<f32> = match st.top {
+            .Some(v) => .Some(v)
+            .None => match opt_or_f32(hints.top_pct, ex.top_pct) {
+                .Some(p) => .Some(cb_rect.height * p / 100.0)
+                .None => .None
+            }
+        }
+        let static_r: Option<f32> = match st.right {
+            .Some(v) => .Some(v)
+            .None => match opt_or_f32(hints.right_pct, ex.right_pct) {
+                .Some(p) => .Some(cb_rect.width * p / 100.0)
+                .None => .None
+            }
+        }
+        let static_b: Option<f32> = match st.bottom {
+            .Some(v) => .Some(v)
+            .None => match opt_or_f32(hints.bottom_pct, ex.bottom_pct) {
+                .Some(p) => .Some(cb_rect.height * p / 100.0)
+                .None => .None
+            }
+        }
+        let static_l: Option<f32> = match st.left {
+            .Some(v) => .Some(v)
+            .None => match opt_or_f32(hints.left_pct, ex.left_pct) {
+                .Some(p) => .Some(cb_rect.width * p / 100.0)
+                .None => .None
+            }
+        }
+
+        let spec = AnchorSpec {
+            dom_id: b_dom
+            query_frag: .Some(FragId { raw: bi.to_u32() })
+            query_cb: cb_frag
+            query_order: q_order
+            is_fixed
+            default_anchor: exs.raw_position_anchor.clone()
+            raw_top: exs.raw_anchor_top.clone()
+            raw_right: exs.raw_anchor_right.clone()
+            raw_bottom: exs.raw_anchor_bottom.clone()
+            raw_left: exs.raw_anchor_left.clone()
+            static_top: static_t
+            static_right: static_r
+            static_bottom: static_b
+            static_left: static_l
+            raw_width: exs.raw_anchor_width.clone()
+            raw_height: exs.raw_anchor_height.clone()
+            raw_min_width: exs.raw_anchor_min_width.clone()
+            raw_max_width: exs.raw_anchor_max_width.clone()
+            raw_min_height: exs.raw_anchor_min_height.clone()
+            raw_max_height: exs.raw_anchor_max_height.clone()
+            fallback_width: blocks[bi].rect.width
+            fallback_height: blocks[bi].rect.height
+            has_explicit_width: st.width.is_some() || st.width_mode != .Auto || hints.width_pct.is_some() || ex.has_width_str
+            has_explicit_height: st.height.is_some() || st.height_mode != .Auto || hints.height_pct.is_some() || ex.has_height_str
+            static_x: blocks[bi].rect.x - st.margin.left
+            static_y: blocks[bi].rect.y - st.margin.top
+            margin_top: st.margin.top
+            margin_right: st.margin.right
+            margin_bottom: st.margin.bottom
+            margin_left: st.margin.left
+            try_fallbacks: exs.raw_position_try_fallbacks.clone()
+        }
+
+        let solved = idx.resolve_box(spec, cb_rect, viewport_rect, st.font_size, extras.root_font)
+        if !solved.anchored { continue }
+
+        let old_r = blocks[bi].rect
+        let size_changed = (solved.rect.width - old_r.width) > 0.01
+            || (solved.rect.width - old_r.width) < -0.01
+            || (solved.rect.height - old_r.height) > 0.01
+            || (solved.rect.height - old_r.height) < -0.01
+        if size_changed {
+            let da: Vec<DeferredPos> = []
+            let df: Vec<DeferredPos> = []
+            let bid = BlockId { raw: bi.to_u32() }
+            let _ = solve_block_at_opts_ex(
+                mut blocks,
+                dom,
+                extras,
+                bid,
+                solved.rect.x - st.margin.left,
+                solved.rect.y,
+                solved.rect.width + st.margin.left + st.margin.right,
+                .Some(solved.rect.width),
+                .Some(solved.rect.height),
+                cb_rect.width,
+                .Some(cb_rect.height),
+                true,
+                metrics,
+                mut cache,
+                mut da,
+                mut df,
+            )
+            // Ensure final position matches `solved.rect` exactly even after internal solve.
+            let dx = solved.rect.x - blocks[bi].rect.x
+            let dy = solved.rect.y - blocks[bi].rect.y
+            if dx != 0.0 || dy != 0.0 {
+                offset_block_subtree(mut blocks, bid, dx, dy)
+            }
+        } else {
+            let dx = solved.rect.x - old_r.x
+            let dy = solved.rect.y - old_r.y
+            if dx != 0.0 || dy != 0.0 {
+                offset_block_subtree(mut blocks, BlockId { raw: bi.to_u32() }, dx, dy)
+            }
+        }
+        if cache.record_fragments {
+            record_oof_fragment(blocks, mut cache, BlockId { raw: bi.to_u32() })
+        }
+    }
+}

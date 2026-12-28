@@ -1,0 +1,708 @@
+namespace web_storage
+
+// ============================================================================
+// Wave 6C-1: Native Blood Property-Based Tests (`--tag pbt`)
+// Pure safe Blood, zero `unsafe`, zero FFI.
+// ============================================================================
+
+priv fn pbt_pick_typed_array_kind(mut t: std.Tape) -> TypedArrayKind {
+    let kinds: [TypedArrayKind; 11] = [
+        .Int8, .Uint8, .Uint8Clamped, .Int16, .Uint16,
+        .Int32, .Uint32, .Float32, .Float64, .BigInt64, .BigUint64,
+    ]
+    kinds[t.pick(11)]
+}
+
+priv fn pbt_gen_tricky_str(mut t: std.Tape) -> str {
+    let pieces: [str; 12] = [
+        "", "a", "Z", "0", "hello", "key", "café", "→",
+        "\u{E000}", "\u{FFFF}", "🦀", "a\0b",
+    ]
+    let n = t.uint_span(0, 3)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for _ in 0..n {
+        out.push_str(pieces[t.pick(12)])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pbt_gen_clone_leaf(mut t: std.Tape, mut g: CloneGraph) -> u32 {
+    match t.pick(10) {
+        0 => g.add_undefined()
+        1 => g.add_null()
+        2 => g.add_bool(t.bool())
+        3 => {
+            let v = match t.pick(5) {
+                0 => 0i64
+                1 => -1i64
+                2 => 9_007_199_254_740_991i64
+                3 => -9_007_199_254_740_991i64
+                _ => t.int_span(-100_000, 100_000)
+            }
+            g.add_int(v)
+        }
+        4 => {
+            let f = match t.pick(6) {
+                0 => -0.0
+                1 => 0.0
+                2 => std.f64.NAN
+                3 => std.f64.INFINITY
+                4 => -std.f64.INFINITY
+                _ => t.int_span(-1000, 1000).to_f64() / 4.0
+            }
+            g.add_float(f)
+        }
+        5 => g.add_str(pbt_gen_tricky_str(mut t))
+        6 => {
+            let b = t.bytes(16)
+            g.add_bytes(b.view_of())
+        }
+        7 => g.add_date(t.int_span(-1_000_000, 1_000_000).to_f64())
+        8 => g.add_regexp(if t.bool() { "^[a-z]+$" } else { "\\d+" }, if t.bool() { "gi" } else { "u" })
+        _ => {
+            let kind = pbt_pick_typed_array_kind(mut t)
+            let elem = kind.element_size()
+            let count = t.uint_span(1, 4)
+            let raw = Vec.with_capacity<u8>(count * elem)
+            for _ in 0..(count * elem) {
+                raw.push(t.pick(256).to_u8())
+            }
+            let ab = g.add_array_buffer(raw.view_of())
+            let off_elems = t.uint_span(0, count)
+            let len_elems = t.uint_span(0, count - off_elems)
+            g.add_typed_array(kind, ab, off_elems * elem, len_elems * elem)
+        }
+    }
+}
+
+// ============================================================================
+// Property 1: Cyclic Binary Structured-Clone Round-Trip
+// Random nested values (primitives, -0.0, NaN, arrays, objects, Maps, Sets,
+// typed arrays, and self-referential cycles!) -> decode(encode(v)) preserves
+// exact structure and cycle identity, and truncated/corrupted bytes ALWAYS
+// return clean Err without panicking.
+// ============================================================================
+
+@tag("pbt")
+test "pbt web_storage cyclic structured clone round-trip preserves structure cycles and rejects corruption" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let g = CloneGraph.with_capacity(24)
+
+    // Always allocate a root container plus 1..=3 extra containers so cycles & sharing occur naturally
+    let root_kind = t.pick(4)
+    let root = match root_kind {
+        0 => g.add_array([])
+        1 => g.add_object([])
+        2 => g.add_map([])
+        _ => g.add_set([])
+    }
+    let containers: Vec<u32> = [root]
+    let extra_c = t.uint_span(1, 3)
+    for _ in 0..extra_c {
+        let cid = match t.pick(4) {
+            0 => g.add_array([])
+            1 => g.add_object([])
+            2 => g.add_map([])
+            _ => g.add_set([])
+        }
+        containers.push(cid)
+    }
+
+    // Add explicit -0.0 and NaN sentinel leaves plus random leaves
+    let nz_id = g.add_float(-0.0)
+    let nan_id = g.add_float(std.f64.NAN)
+    let pool: Vec<u32> = [nz_id, nan_id]
+    for cid in containers {
+        pool.push(cid)
+    }
+    let n_leaves = t.uint_span(2, 8)
+    for _ in 0..n_leaves {
+        pool.push(pbt_gen_clone_leaf(mut t, mut g))
+    }
+
+    // Wire a guaranteed self-referential cycle on `root` plus sentinels so we verify cycle & float bits!
+    match root_kind {
+        0 => {
+            g.array_push(root, root)?
+            g.array_push(root, nz_id)?
+            g.array_push(root, nan_id)?
+        }
+        1 => {
+            g.object_set(root, "self", root)?
+            g.object_set(root, "nz", nz_id)?
+            g.object_set(root, "nan", nan_id)?
+        }
+        2 => {
+            g.map_set(root, root, nz_id)?
+            g.map_set(root, nan_id, root)?
+        }
+        _ => {
+            g.set_add(root, root)?
+            g.set_add(root, nz_id)?
+            g.set_add(root, nan_id)?
+        }
+    }
+
+    // Populate all containers with random references (including mutual cycles & diamond sharing)
+    for cid in containers {
+        let edges = t.uint_span(0, 3)
+        for ei in 0..edges {
+            let target = pool[t.pick(pool.len())]
+            match g.nodes[cid.to_u64()] {
+                .Array(_) => g.array_push(cid, target)?
+                .Object(_) => g.object_set(cid, "p$ei", target)?
+                .Map(_) => {
+                    let k = pool[t.pick(pool.len())]
+                    g.map_set(cid, k, target)?
+                }
+                .Set(_) => g.set_add(cid, target)?
+                _ => ()
+            }
+        }
+    }
+    g.set_root(root)
+
+    let wire1 = structured_clone_encode(g)?
+    t.show("wire_len", wire1.len())
+    let decoded = structured_clone_decode(wire1.view_of())?
+    let wire2 = structured_clone_encode(decoded)?
+    assert wire1 == wire2
+    assert structured_clone_graphs_equal(g, decoded)
+
+    // Directly verify root self-cycle identity, -0.0 sign bit, and NaN survived decoding
+    let dec_root = decoded.root
+    match decoded.nodes[dec_root.to_u64()] {
+        .Array(items) => {
+            assert items.len() >= 3
+            assert items[0] == dec_root
+            let .Float(dnz) = decoded.nodes[items[1].to_u64()] else { assert false; return }
+            let .Float(dnan) = decoded.nodes[items[2].to_u64()] else { assert false; return }
+            assert std.f64.to_bits(dnz) == std.f64.to_bits(-0.0)
+            assert std.f64.is_nan(dnan)
+        }
+        .Object(props) => {
+            assert props.len() >= 3
+            assert props[0].key == "self" && props[0].value == dec_root
+            let .Float(dnz) = decoded.nodes[props[1].value.to_u64()] else { assert false; return }
+            let .Float(dnan) = decoded.nodes[props[2].value.to_u64()] else { assert false; return }
+            assert std.f64.to_bits(dnz) == std.f64.to_bits(-0.0)
+            assert std.f64.is_nan(dnan)
+        }
+        .Map(entries) => {
+            assert entries.len() >= 2
+            assert entries[0].key == dec_root
+            assert entries[1].value == dec_root
+            let .Float(dnz) = decoded.nodes[entries[0].value.to_u64()] else { assert false; return }
+            let .Float(dnan) = decoded.nodes[entries[1].key.to_u64()] else { assert false; return }
+            assert std.f64.to_bits(dnz) == std.f64.to_bits(-0.0)
+            assert std.f64.is_nan(dnan)
+        }
+        .Set(items) => {
+            assert items.len() >= 3
+            assert items[0] == dec_root
+            let .Float(dnz) = decoded.nodes[items[1].to_u64()] else { assert false; return }
+            let .Float(dnan) = decoded.nodes[items[2].to_u64()] else { assert false; return }
+            assert std.f64.to_bits(dnz) == std.f64.to_bits(-0.0)
+            assert std.f64.is_nan(dnan)
+        }
+        _ => assert false
+    }
+
+    // Any strict truncation MUST fail cleanly without panicking
+    let cut = t.pick(wire1.len())
+    assert (try structured_clone_decode(wire1[0..cut])).is_err()
+
+    // Appending trailing garbage MUST fail with TrailingBytes
+    let with_tail = Vec.with_capacity<u8>(wire1.len() + 1)
+    for b in wire1 {
+        with_tail.push(b)
+    }
+    with_tail.push(t.pick(256).to_u8())
+    assert (try structured_clone_decode(with_tail.view_of())) is .Err(.TrailingBytes(1))
+
+    // Arbitrary corrupted bytes (including valid magic prefix) never panic
+    let fuzz = std.bytes.Bytes.with_capacity(96)
+    if t.bool() {
+        fuzz.push_str("BSC1")
+        fuzz.push_byte(1u8)
+        fuzz.push_byte(0u8)
+    }
+    let garbage = t.bytes(64)
+    fuzz.push_bytes(garbage.view_of())
+    let _ = try structured_clone_decode(fuzz.view_of())
+}
+
+// ============================================================================
+// Property 2: IDB IdbKey Total Ordering + ObjectStoreIndex Range Oracle
+// Random keys & IdbKeyRange (only/lower_bound/upper_bound/bound, open/closed)
+// -> idb_key_cmp satisfies strict total order (reflexivity, antisymmetry,
+// transitivity), and ObjectStoreIndex get_all / count / cursor results match a
+// brute-force reference filter 100% identically.
+// ============================================================================
+
+priv fn pbt_gen_idb_key(mut t: std.Tape, depth: u64) -> IdbKey {
+    let kind = if depth >= 2 { t.pick(4) } else { t.pick(5) }
+    match kind {
+        0 => {
+            let v = match t.pick(6) {
+                0 => -0.0
+                1 => 0.0
+                2 => std.f64.INFINITY
+                3 => -std.f64.INFINITY
+                _ => t.int_span(-20, 20).to_f64() / 2.0
+            }
+            .Number(v)
+        }
+        1 => .Date(t.int_span(-10, 10).to_f64() * 1000.0)
+        2 => .String(pbt_gen_tricky_str(mut t))
+        3 => .Binary(t.bytes(6))
+        _ => {
+            let n = t.uint_span(0, 3)
+            let items: Vec<IdbKey> = Vec.with_capacity(n)
+            for _ in 0..n {
+                items.push(pbt_gen_idb_key(mut t, depth + 1))
+            }
+            .Array(move items)
+        }
+    }
+}
+
+priv fn pbt_flip_ord(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater
+        .Equal => .Equal
+        .Greater => .Less
+    }
+}
+
+priv fn pbt_entry_lt(a: IndexEntry, b: IndexEntry) -> bool {
+    match idb_key_cmp(a.index_key, b.index_key) {
+        .Less => true
+        .Greater => false
+        .Equal => idb_key_cmp(a.primary_key, b.primary_key) is .Less
+    }
+}
+
+priv fn pbt_sort_entries(mut entries: Vec<IndexEntry>) {
+    for i in 1..entries.len() {
+        let j = i
+        while j > 0 && pbt_entry_lt(entries[j], entries[j - 1]) {
+            entries.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+priv fn pbt_ref_cursor(sorted: Vec<IndexEntry>, dir: CursorDirection) -> Vec<IndexEntry> {
+    let out: Vec<IndexEntry> = []
+    match dir {
+        .Next => {
+            for e in sorted {
+                out.push(e.clone_entry())
+            }
+        }
+        .NextUnique => {
+            for i in 0..sorted.len() {
+                if i == 0 || !idb_key_eq(sorted[i].index_key, sorted[i - 1].index_key) {
+                    out.push(sorted[i].clone_entry())
+                }
+            }
+        }
+        .Prev => {
+            let i = sorted.len()
+            while i > 0 {
+                i -= 1
+                out.push(sorted[i].clone_entry())
+            }
+        }
+        .PrevUnique => {
+            // Walk groups from back, picking the lowest primary_key (first element) of each group
+            let i = sorted.len()
+            while i > 0 {
+                let g_end = i - 1
+                let g_start = g_end
+                while g_start > 0 && idb_key_eq(sorted[g_start - 1].index_key, sorted[g_end].index_key) {
+                    g_start -= 1
+                }
+                out.push(sorted[g_start].clone_entry())
+                i = g_start
+            }
+        }
+    }
+    out
+}
+
+priv fn pbt_gen_key_range(mut t: std.Tape, pool: Vec<IdbKey>) -> IdbKeyRange fails { IdbError } {
+    let lo_kind = if t.bool() { BoundKind.Closed } else { BoundKind.Open }
+    let hi_kind = if t.bool() { BoundKind.Closed } else { BoundKind.Open }
+    let k1 = if pool.is_empty() || t.pick(4) == 0 {
+        pbt_gen_idb_key(mut t, 0)
+    } else {
+        pool[t.pick(pool.len())].clone_key()
+    }
+    let k2 = if pool.is_empty() || t.pick(4) == 0 {
+        pbt_gen_idb_key(mut t, 0)
+    } else {
+        pool[t.pick(pool.len())].clone_key()
+    }
+    match t.pick(5) {
+        0 => IdbKeyRange.all()
+        1 => IdbKeyRange.only(k1)?
+        2 => IdbKeyRange.lower_bound(k1, lo_kind)?
+        3 => IdbKeyRange.upper_bound(k1, hi_kind)?
+        _ => {
+            match idb_key_cmp(k1, k2) {
+                .Less => IdbKeyRange.bound(k1, k2, lo_kind, hi_kind)?
+                .Greater => IdbKeyRange.bound(k2, k1, lo_kind, hi_kind)?
+                .Equal => IdbKeyRange.bound(k1, k2, .Closed, .Closed)?
+            }
+        }
+    }
+}
+
+@tag("pbt")
+test "pbt web_storage IdbKey strict total order and ObjectStoreIndex range and cursor oracle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+
+    // 1. Strict total order laws on random triples (a, b, c)
+    for _ in 0..4 {
+        let a = pbt_gen_idb_key(mut t, 0)
+        let b = pbt_gen_idb_key(mut t, 0)
+        let c = pbt_gen_idb_key(mut t, 0)
+        assert a.is_valid() && b.is_valid() && c.is_valid()
+
+        // Reflexivity
+        assert idb_key_cmp(a, a) is .Equal
+        assert idb_key_cmp(b, b) is .Equal
+        assert idb_key_cmp(c, c) is .Equal
+
+        // Antisymmetry
+        let ab = idb_key_cmp(a, b)
+        let ba = idb_key_cmp(b, a)
+        assert ba == pbt_flip_ord(ab)
+        let bc = idb_key_cmp(b, c)
+        assert idb_key_cmp(c, b) == pbt_flip_ord(bc)
+        let ac = idb_key_cmp(a, c)
+        assert idb_key_cmp(c, a) == pbt_flip_ord(ac)
+
+        // Transitivity
+        if !(ab is .Greater) && !(bc is .Greater) {
+            assert !(ac is .Greater)
+            if ab is .Less || bc is .Less {
+                assert ac is .Less
+            } else {
+                assert ac is .Equal
+            }
+        }
+    }
+    assert !IdbKey.Number(std.f64.NAN).is_valid()
+    assert !IdbKey.Date(std.f64.NAN).is_valid()
+
+    // 2. ObjectStoreIndex vs brute-force reference oracle
+    let unique = t.bool()
+    let multi_entry = t.bool()
+    let idx = ObjectStoreIndex.new("pbt_idx", "k", IndexOptions { unique, multi_entry })
+    let ref_entries: Vec<IndexEntry> = []
+
+    // Build a small shared key pool so collisions, duplicates, and upserts happen frequently
+    let key_pool: Vec<IdbKey> = []
+    for _ in 0..6 {
+        key_pool.push(pbt_gen_idb_key(mut t, 0))
+    }
+    let pk_pool: Vec<IdbKey> = []
+    for i in 0..8 {
+        pk_pool.push(.Number(i.to_f64()))
+    }
+
+    let ops = t.uint_span(8, 18)
+    for step in 0..ops {
+        let pk = pk_pool[t.pick(pk_pool.len())].clone_key()
+        if t.pick(5) == 0 {
+            // Delete by primary key
+            let removed = idx.delete_primary_key(pk)
+            let ref_removed: u64 = 0
+            let kept: Vec<IndexEntry> = []
+            let prev = std.mem.replace(mut ref_entries, [])
+            for e in move prev {
+                if idb_key_eq(e.primary_key, pk) {
+                    ref_removed += 1
+                } else {
+                    kept.push(move e)
+                }
+            }
+            ref_entries = move kept
+            assert removed == ref_removed
+        } else {
+            let ik = if t.pick(3) == 0 {
+                pbt_gen_idb_key(mut t, 0)
+            } else {
+                key_pool[t.pick(key_pool.len())].clone_key()
+            }
+            let val: Vec<u8> = [step.to_u8(), t.pick(256).to_u8()]
+            let res = try idx.insert_record(pk, ik, val.view_of())
+
+            // Brute-force reference extraction + unique check + upsert
+            let extracted: Vec<IdbKey> = if multi_entry && ik is .Array(items) {
+                let d: Vec<IdbKey> = []
+                for item in items {
+                    if !item.is_valid() {
+                        continue
+                    }
+                    let seen = for existing in d {
+                        if idb_key_eq(existing, item) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !seen {
+                        d.push(item.clone_key())
+                    }
+                }
+                move d
+            } else {
+                [ik.clone_key()]
+            }
+
+            let conflict = if unique {
+                for k in extracted {
+                    let hit = for e in ref_entries {
+                        if idb_key_eq(e.index_key, k) && !idb_key_eq(e.primary_key, pk) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if hit {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+
+            if conflict {
+                assert res is .Err(.ConstraintError(_))
+            } else {
+                assert res.is_ok()
+                let kept: Vec<IndexEntry> = []
+                let prev = std.mem.replace(mut ref_entries, [])
+                for e in move prev {
+                    if !idb_key_eq(e.primary_key, pk) {
+                        kept.push(move e)
+                    }
+                }
+                ref_entries = move kept
+                for k in extracted {
+                    let vc: Vec<u8> = [val[0], val[1]]
+                    ref_entries.push(IndexEntry {
+                        index_key: k.clone_key()
+                        primary_key: pk.clone_key()
+                        value: move vc
+                    })
+                }
+            }
+        }
+        assert idx.len() == ref_entries.len()
+    }
+
+    // Compare range queries and all 4 cursor directions against brute-force reference filter
+    for _ in 0..5 {
+        let range = pbt_gen_key_range(mut t, key_pool)?
+        let ref_matches: Vec<IndexEntry> = []
+        for e in ref_entries {
+            if range.includes(e.index_key)? {
+                ref_matches.push(e.clone_entry())
+            }
+        }
+        pbt_sort_entries(mut ref_matches)
+
+        assert idx.count(range) == ref_matches.len()
+        assert idx.get_all(range, .None) == ref_matches
+
+        let lim = t.uint_span(0, 6)
+        let lim_actual = idx.get_all(range, .Some(lim))
+        let exp_lim = std.num.min(lim, ref_matches.len())
+        assert lim_actual.len() == exp_lim
+        for i in 0..exp_lim {
+            assert lim_actual[i] == ref_matches[i]
+        }
+
+        if ref_matches.is_empty() {
+            assert idx.get(range).is_none()
+            assert idx.get_key(range).is_none()
+        } else {
+            assert idx.get(range) == .Some(ref_matches[0].value.clone())
+            assert idx.get_key(range) == .Some(ref_matches[0].primary_key.clone_key())
+        }
+
+        let dirs: [CursorDirection; 4] = [.Next, .NextUnique, .Prev, .PrevUnique]
+        for dir in dirs {
+            let c = idx.open_cursor(range, dir)
+            let actual_cur = c.collect_remaining()
+            let expected_cur = pbt_ref_cursor(ref_matches, dir)
+            assert actual_cur == expected_cur
+        }
+    }
+}
+
+// ============================================================================
+// Property 3: StorageQuotaManager Accounting Invariant
+// Random sequences of allocates / releases / touches / persistence toggles /
+// manual & LRU evictions across origins -> used_bytes never exceeds quota,
+// persisted origins are never LRU-evicted, failed allocations roll back
+// atomically, and totals match the exact sum of stored entries.
+// ============================================================================
+
+priv struct PbtOriginModel {
+    origin: str
+    ls: u64 = 0
+    idb: u64 = 0
+    cache: u64 = 0
+    last_access_ms: u64 = 0
+    persisted: bool = false
+    present: bool = false
+}
+
+priv fn PbtOriginModel.total(m: PbtOriginModel) -> u64 {
+    m.ls + m.idb + m.cache
+}
+
+@tag("pbt")
+test "pbt web_storage StorageQuotaManager accounting persistence and LRU invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let global_quota = t.uint_span(120, 800)
+    let per_origin_quota = t.uint_span(40, global_quota)
+    let mgr = StorageQuotaManager.new(global_quota, per_origin_quota)
+
+    let origins: [str; 5] = [
+        "https://alpha.test",
+        "https://beta.test",
+        "https://gamma.test",
+        "https://delta.test",
+        "https://epsilon.test",
+    ]
+    let buckets: [StorageBucketKind; 3] = [.LocalStorage, .IndexedDb, .CacheApi]
+
+    let model: Vec<PbtOriginModel> = []
+    for o in origins {
+        model.push(PbtOriginModel { origin: o.clone() })
+    }
+
+    let now_ms: u64 = 100
+    let steps = t.uint_span(15, 35)
+    for _ in 0..steps {
+        now_ms += t.uint_span(0, 25)
+        let oi = t.pick(5)
+        let orig = origins[oi]
+        let b = buckets[t.pick(3)]
+        let op = t.pick(6)
+
+        if op == 0 || op == 1 || op == 2 {
+            // Allocate
+            let delta = t.uint_span(0, per_origin_quota + 30)
+            let pre_total = mgr.total_usage()
+            let pre_origin = mgr.origin_usage(orig)
+            let res = try mgr.allocate(orig, b, delta, now_ms)
+            match res {
+                .Ok(evicted) => {
+                    // Verify none of the evicted origins were persisted and each is now zeroed
+                    for ev in evicted {
+                        for mi in 0..model.len() {
+                            if model[mi].origin == ev {
+                                assert !model[mi].persisted
+                                assert model[mi].origin != orig
+                                assert model[mi].total() > 0
+                                model[mi].ls = 0
+                                model[mi].idb = 0
+                                model[mi].cache = 0
+                                model[mi].persisted = false
+                                model[mi].present = false
+                                model[mi].last_access_ms = 0
+                            }
+                        }
+                        assert mgr.origin_usage(ev) == 0
+                    }
+                    if !model[oi].present {
+                        model[oi].present = true
+                        model[oi].last_access_ms = now_ms
+                    } else if now_ms >= model[oi].last_access_ms {
+                        model[oi].last_access_ms = now_ms
+                    }
+                    match b {
+                        .LocalStorage => model[oi].ls += delta
+                        .IndexedDb => model[oi].idb += delta
+                        .CacheApi => model[oi].cache += delta
+                    }
+                }
+                .Err(.QuotaExceeded { .. }) => {
+                    // Atomic rollback: nothing changed and nothing was evicted!
+                    assert mgr.total_usage() == pre_total
+                    assert mgr.origin_usage(orig) == pre_origin
+                }
+                .Err(_) => assert false
+            }
+        } else if op == 3 {
+            // Release
+            let delta = t.uint_span(0, per_origin_quota)
+            mgr.release(orig, b, delta)
+            if model[oi].present {
+                match b {
+                    .LocalStorage => model[oi].ls = if delta >= model[oi].ls { 0 } else { model[oi].ls - delta }
+                    .IndexedDb => model[oi].idb = if delta >= model[oi].idb { 0 } else { model[oi].idb - delta }
+                    .CacheApi => model[oi].cache = if delta >= model[oi].cache { 0 } else { model[oi].cache - delta }
+                }
+            }
+        } else if op == 4 {
+            // Toggle persistence or touch
+            if t.bool() {
+                let p = t.bool()
+                mgr.set_persisted(orig, p, now_ms)
+                model[oi].present = true
+                model[oi].persisted = p
+                model[oi].last_access_ms = now_ms
+            } else {
+                mgr.touch(orig, now_ms)
+                if model[oi].present && now_ms >= model[oi].last_access_ms {
+                    model[oi].last_access_ms = now_ms
+                }
+            }
+        } else {
+            // Explicit evict_origin
+            let freed = mgr.evict_origin(orig)
+            assert freed == model[oi].total()
+            model[oi].ls = 0
+            model[oi].idb = 0
+            model[oi].cache = 0
+            model[oi].persisted = false
+            model[oi].present = false
+            model[oi].last_access_ms = 0
+        }
+
+        // Verify ALL accounting & quota invariants after every step
+        let sum_all: u64 = 0
+        for mi in 0..model.len() {
+            let mo = model[mi]
+            let actual_ls = mgr.bucket_usage(mo.origin, .LocalStorage)
+            let actual_idb = mgr.bucket_usage(mo.origin, .IndexedDb)
+            let actual_cache = mgr.bucket_usage(mo.origin, .CacheApi)
+            let actual_orig = mgr.origin_usage(mo.origin)
+            let est = mgr.estimate(mo.origin)
+
+            assert actual_ls == mo.ls
+            assert actual_idb == mo.idb
+            assert actual_cache == mo.cache
+            assert actual_orig == mo.total()
+            assert actual_orig == actual_ls + actual_idb + actual_cache
+            assert actual_orig <= mgr.per_origin_quota
+            assert est.usage == actual_orig
+            assert est.quota == mgr.per_origin_quota
+            assert mgr.is_persisted(mo.origin) == mo.persisted
+            sum_all += actual_orig
+        }
+        assert mgr.total_usage() == sum_all
+        assert mgr.total_usage() <= mgr.global_quota
+    }
+}

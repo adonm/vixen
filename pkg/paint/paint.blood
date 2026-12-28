@@ -1,0 +1,3636 @@
+namespace paint
+
+/// 2D canvas drawing command for `Op.CanvasDraw` (decoupled from `pkg/js`).
+@derive(Eq, Show)
+pub enum CanvasDrawCmd {
+    FillRect { rect: layout.Rect, color: css.Rgba }
+    StrokeRect { rect: layout.Rect, color: css.Rgba, line_width: f32 }
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, color: css.Rgba, line_width: f32 }
+    Arc { cx: f32, cy: f32, radius: f32, start_angle: f32, end_angle: f32, color: css.Rgba, fill: bool, line_width: f32 }
+    FillText { text: str, x: f32, y: f32, color: css.Rgba, font_size: f32 }
+    ClearRect { rect: layout.Rect }
+    Save
+    Restore
+    Transform { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+    GlobalAlpha { alpha: f32 }
+}
+
+/// Flat GPU display-list operation (WebRender / Ladybird style).
+@derive(Eq, Show)
+pub enum Op {
+    FillRect { rect: layout.Rect, color: css.Rgba, radius: f32 }
+    BorderRect { rect: layout.Rect, color: css.Rgba, width: f32, radius: f32 }
+    Text { rect: layout.Rect, text: str, color: css.Rgba, font_size: f32, bold: bool, monospace: bool }
+    Rule { rect: layout.Rect, color: css.Rgba }
+    Image { rect: layout.Rect, src: str, alt: str }
+    Svg { rect: layout.Rect, markup: str }
+    LinkOverlay { rect: layout.Rect, href: str }
+    FormControl { rect: layout.Rect, control: layout.FormControlMeta }
+    CanvasDraw { rect: layout.Rect, dom_id: u32, cmds: Vec<CanvasDrawCmd> }
+    HitRegion { rect: layout.Rect, dom_id: u32, tag: str }
+    PushClip { rect: layout.Rect, radius: f32 }
+    PopClip
+    PushScroll { rect: layout.Rect, content_height: f32, dom_id: u32, radius: f32 }
+    PopScroll
+    PushOpacity { alpha: f32 }
+    PopOpacity
+    LinearGradientRect { rect: layout.Rect, angle_deg: f32, stops: Vec<GradientStop>, radius: f32 }
+    RadialGradientRect { rect: layout.Rect, cx_pct: f32, cy_pct: f32, stops: Vec<GradientStop>, radius: f32 }
+    BoxShadow { rect: layout.Rect, offset_x: f32, offset_y: f32, blur_radius: f32, spread_radius: f32, color: css.Rgba, radius: f32, inset: bool }
+    StyledBorderRect { rect: layout.Rect, color: css.Rgba, width: f32, radii: CornerRadii, style: css.BorderStyle }
+    OutlineRect { rect: layout.Rect, color: css.Rgba, width: f32, offset: f32, radius: f32, style: css.BorderStyle }
+    PushTransform { tx: f32, ty: f32, sx: f32, sy: f32 }
+    PopTransform
+}
+
+/// Controls how much display-list work is recorded for a laid-out document (Lightpanda zero-paint pattern).
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Full visual paint: backgrounds, gradients, shadows, borders, text, images, SVGs, canvases, clips, hit regions.
+    Full
+    /// Zero-paint headless mode: skips all raster/gradient/shadow/SVG/text paint ops completely,
+    /// returning only viewport/content metadata (0 ops, 0 heap allocations).
+    HeadlessNoPaint
+    /// Hit-test-only headless mode: skips all visual paint ops while preserving clip/scroll/transform
+    /// scopes, CSS stacking-context order, `HitRegion`, `LinkOverlay`, and canvas hit metadata.
+    HitTestOnly
+}
+
+/// Complete flat display list for a laid-out document.
+pub struct DisplayList {
+    pub viewport_width: f32
+    pub content_height: f32
+    pub background: css.Rgba
+    pub ops: Vec<Op>
+    pub svg_count: u64 = 0
+    pub image_count: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum ScopeKind {
+    Clip
+    Scroll
+    Opacity
+    Transform
+}
+
+@derive(Copy, Eq)
+priv struct LayerEntry {
+    bid: layout.BlockId
+    z_index: i32
+    order: u64
+}
+
+@derive(Copy, Eq)
+priv struct LineTextStyle {
+    color: css.Rgba
+    font_size: f32
+    bold: bool
+    monospace: bool
+}
+
+@derive(Copy, Eq)
+priv struct TransformHitState {
+    qx: f32
+    qy: f32
+    valid: bool
+}
+
+priv const FLAG_DIRECT_POS: u8 = 1
+priv const FLAG_ANY_POS: u8 = 2
+priv const FLAG_ANY_VISIBLE: u8 = 4
+priv const MAX_DASH_SEGMENTS_PER_SIDE: u64 = 64
+
+@inline
+priv fn nonneg_f32(v: f32) -> f32 {
+    if v > 0.0 { v } else { 0.0 }
+}
+
+@inline
+priv fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn clean_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn inset_rect(r: layout.Rect, pad: css.Edges) -> layout.Rect {
+    let pl = nonneg_f32(pad.left)
+    let pt = nonneg_f32(pad.top)
+    let pr = nonneg_f32(pad.right)
+    let pb = nonneg_f32(pad.bottom)
+    layout.Rect {
+        x: r.x + pl
+        y: r.y + pt
+        width: nonneg_f32(r.width - pl - pr)
+        height: nonneg_f32(r.height - pt - pb)
+    }
+}
+
+priv fn is_bold_tag(tag: str) -> bool {
+    let b: [u8] = tag
+    if b.len != 2 { return false }
+    let b0 = b[0]
+    let b1 = b[1]
+    (b0 == 'h' && b1 >= '1' && b1 <= '6') || (b0 == 't' && b1 == 'h')
+}
+
+priv fn all_runs_bold(runs: Vec<layout.TextRun>) -> bool {
+    if runs.is_empty() { return false }
+    for r in runs {
+        if !r.bold { return false }
+    }
+    true
+}
+
+priv fn all_runs_monospace(runs: Vec<layout.TextRun>) -> bool {
+    if runs.is_empty() { return false }
+    for r in runs {
+        if !r.monospace { return false }
+    }
+    true
+}
+
+priv fn resolve_line_style(
+    st: css.ComputedStyle,
+    base_bold: bool,
+    runs: Vec<layout.TextRun>,
+    start: u64,
+    end: u64,
+) -> LineTextStyle {
+    if runs.len() == 1 {
+        let r = runs[0]
+        if r.end > start && r.start < end {
+            let eff_fs = if r.font_size > 0.0 { r.font_size } else { st.font_size }
+            return LineTextStyle {
+                color: r.color
+                font_size: eff_fs
+                bold: base_bold || r.bold
+                monospace: st.monospace || r.monospace
+            }
+        }
+        let fallback_fs = if r.font_size > 0.0 { r.font_size } else { st.font_size }
+        return LineTextStyle {
+            color: r.color
+            font_size: fallback_fs
+            bold: base_bold || r.bold
+            monospace: st.monospace || r.monospace
+        }
+    }
+    let overlap_count: u64 = 0
+    let single_color = st.color
+    let single_fs = st.font_size
+    let all_same_fs = true
+    let all_bold = true
+    let all_mono = true
+    for r in runs {
+        if r.end > start && r.start < end {
+            let eff_fs = if r.font_size > 0.0 { r.font_size } else { st.font_size }
+            if overlap_count == 0 {
+                single_fs = eff_fs
+            } else if eff_fs != single_fs {
+                all_same_fs = false
+            }
+            overlap_count += 1
+            single_color = r.color
+            if !r.bold { all_bold = false }
+            if !r.monospace { all_mono = false }
+        }
+    }
+    if overlap_count == 0 {
+        return LineTextStyle {
+            color: st.color
+            font_size: st.font_size
+            bold: base_bold || all_runs_bold(runs)
+            monospace: st.monospace || all_runs_monospace(runs)
+        }
+    }
+    LineTextStyle {
+        color: if overlap_count == 1 { single_color } else { st.color }
+        font_size: if all_same_fs { single_fs } else { st.font_size }
+        bold: base_bold || all_bold
+        monospace: st.monospace || all_mono
+    }
+}
+
+priv fn line_has_mixed_font_runs(
+    runs: Vec<layout.TextRun>,
+    start: u64,
+    end: u64,
+    base_fs: f32,
+    base_bold: bool,
+    base_mono: bool,
+    has_marker: bool,
+) -> bool {
+    if runs.is_empty() || start >= end { return false }
+    let saw_any = has_marker
+    let first_fs: f32 = base_fs
+    let first_bold = base_bold
+    let first_mono = base_mono
+    let cursor = start
+    for r in runs {
+        if r.end <= cursor { continue }
+        if r.start >= end { break }
+        if r.start > cursor {
+            if !saw_any {
+                saw_any = true
+                first_fs = base_fs
+                first_bold = base_bold
+                first_mono = base_mono
+            } else if first_fs != base_fs || first_bold != base_bold || first_mono != base_mono {
+                return true
+            }
+            cursor = std.num.min(r.start, end)
+        }
+        let seg_end = std.num.min(r.end, end)
+        if seg_end > cursor {
+            let eff_fs = if r.font_size > 0.0 { r.font_size } else { base_fs }
+            let eff_bold = base_bold || r.bold
+            let eff_mono = base_mono || r.monospace
+            if !saw_any {
+                saw_any = true
+                first_fs = eff_fs
+                first_bold = eff_bold
+                first_mono = eff_mono
+            } else if first_fs != eff_fs || first_bold != eff_bold || first_mono != eff_mono {
+                return true
+            }
+            cursor = seg_end
+        }
+    }
+    if cursor < end && saw_any {
+        if first_fs != base_fs || first_bold != base_bold || first_mono != base_mono {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_underline(
+    text_rect: layout.Rect,
+    color: css.Rgba,
+    font_size: f32,
+    mut ops: Vec<Op>,
+) {
+    let w = nonneg_f32(text_rect.width)
+    if w <= 0.0 || color.a == 0 { return }
+    let h = nonneg_f32(text_rect.height)
+    let fs = nonneg_f32(font_size)
+    let band = if h > 0.0 && fs > 0.0 {
+        f32_min(h, fs)
+    } else if h > 0.0 {
+        h
+    } else {
+        fs
+    }
+    ops.push(.FillRect {
+        rect: layout.Rect {
+            x: text_rect.x
+            y: text_rect.y + band * 0.92
+            width: w
+            height: 1.0
+        }
+        color
+        radius: 0.0
+    })
+}
+
+priv fn is_svg_tag(tag: str) -> bool {
+    if tag.len() != 3 { return false }
+    let b0 = tag.byte(0)
+    let b1 = tag.byte(1)
+    let b2 = tag.byte(2)
+    (b0 == 's' || b0 == 'S') && (b1 == 'v' || b1 == 'V') && (b2 == 'g' || b2 == 'G')
+}
+
+/// Parse a CSS Color 4/5 color string for Canvas2D / paint primitives via `css.parse_color`,
+/// returning `fallback` on invalid input.
+pub fn parse_paint_color(raw: str, fallback: css.Rgba) -> css.Rgba {
+    css.parse_color(raw) ?? fallback
+}
+
+priv fn emit_box_shadow(
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+    radius: f32,
+    mut ops: Vec<Op>,
+) {
+    let .Some(sc) = st.shadow_color else { return }
+    if sc.a == 0 { return }
+    let rw = nonneg_f32(rect.width)
+    let rh = nonneg_f32(rect.height)
+    if rw <= 0.0 || rh <= 0.0 { return }
+
+    let blur = nonneg_f32(st.shadow_blur)
+    let spread = blur * 0.5
+    let scaled_a = if blur > 0.0 {
+        (sc.a.to_u64() * 55) / 100
+    } else {
+        (sc.a.to_u64() * 75) / 100
+    }
+    let alpha_u8: u8 = if scaled_a == 0 { 1 } else { std.num.min(scaled_a, 255).to_u8() }
+    let shadow_color = css.Rgba { r: sc.r, g: sc.g, b: sc.b, a: alpha_u8 }
+    let shadow_rect = layout.Rect {
+        x: rect.x - spread
+        y: rect.y + st.shadow_dy
+        width: rw + spread * 2.0
+        height: rh + spread
+    }
+    ops.push(.FillRect {
+        rect: shadow_rect
+        color: shadow_color
+        radius: radius + spread * 0.5
+    })
+}
+
+priv fn emit_outset_shadows(
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+    radius: f32,
+    dec_opt: Option<BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    if dec_opt is .Some(dec) {
+        if !dec.box_shadows.is_empty() {
+            // Paint outset shadows back-to-front (CSS Backgrounds 3 §7.1: last shadow is bottommost).
+            let i = dec.box_shadows.len()
+            while i > 0 {
+                i -= 1
+                let sh = dec.box_shadows[i]
+                if !sh.inset && sh.color.a > 0 {
+                    ops.push(.BoxShadow {
+                        rect
+                        offset_x: sh.offset_x
+                        offset_y: sh.offset_y
+                        blur_radius: sh.blur_radius
+                        spread_radius: sh.spread_radius
+                        color: sh.color
+                        radius
+                        inset: false
+                    })
+                }
+            }
+            return
+        }
+    }
+    emit_box_shadow(rect, st, radius, mut ops)
+}
+
+priv fn emit_inset_shadows(
+    rect: layout.Rect,
+    radius: f32,
+    dec_opt: Option<BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    let .Some(dec) = dec_opt else { return }
+    if dec.box_shadows.is_empty() { return }
+    let i = dec.box_shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = dec.box_shadows[i]
+        if sh.inset && sh.color.a > 0 {
+            ops.push(.BoxShadow {
+                rect
+                offset_x: sh.offset_x
+                offset_y: sh.offset_y
+                blur_radius: sh.blur_radius
+                spread_radius: sh.spread_radius
+                color: sh.color
+                radius
+                inset: true
+            })
+        }
+    }
+}
+
+priv fn emit_box_background(
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+    radius: f32,
+    dec_opt: Option<BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    if st.background is .Some(bg) {
+        ops.push(.FillRect { rect, color: bg, radius })
+    }
+    if dec_opt is .Some(dec) {
+        if dec.linear_gradient is .Some(lg) {
+            if !lg.stops.is_empty() {
+                ops.push(.LinearGradientRect {
+                    rect
+                    angle_deg: lg.angle_deg
+                    stops: lg.stops.clone()
+                    radius
+                })
+            }
+        } else if dec.radial_gradient is .Some(rg) {
+            if !rg.stops.is_empty() {
+                ops.push(.RadialGradientRect {
+                    rect
+                    cx_pct: rg.cx_pct
+                    cy_pct: rg.cy_pct
+                    stops: rg.stops.clone()
+                    radius
+                })
+            }
+        }
+    }
+    emit_inset_shadows(rect, radius, dec_opt, mut ops)
+}
+
+priv fn emit_box_outline(
+    rect: layout.Rect,
+    radius: f32,
+    dec_opt: Option<BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    let .Some(dec) = dec_opt else { return }
+    let .Some(ol) = dec.outline else { return }
+    if ol.width <= 0.0 || ol.style == .None || ol.style == .Hidden || ol.color.a == 0 {
+        return
+    }
+    ops.push(.OutlineRect {
+        rect
+        color: ol.color
+        width: ol.width
+        offset: ol.offset
+        radius
+        style: ol.style
+    })
+}
+
+priv fn emit_strike_through(
+    text_rect: layout.Rect,
+    color: css.Rgba,
+    font_size: f32,
+    mut ops: Vec<Op>,
+) {
+    let w = nonneg_f32(text_rect.width)
+    if w <= 0.0 { return }
+    let h = nonneg_f32(text_rect.height)
+    let fs = nonneg_f32(font_size)
+    let band = if h > 0.0 && fs > 0.0 {
+        f32_min(h, fs)
+    } else if h > 0.0 {
+        h
+    } else {
+        fs
+    }
+    ops.push(.FillRect {
+        rect: layout.Rect {
+            x: text_rect.x
+            y: text_rect.y + band * 0.5
+            width: w
+            height: 1.0
+        }
+        color
+        radius: 0.0
+    })
+}
+
+priv fn has_any_border(st: css.ComputedStyle) -> bool {
+    if st.border_style == .Hidden { return false }
+    st.border_width > 0.0
+        || st.border_top_width > 0.0
+        || st.border_right_width > 0.0
+        || st.border_bottom_width > 0.0
+        || st.border_left_width > 0.0
+}
+
+priv fn emit_dashed_or_dotted_line(
+    x: f32,
+    y: f32,
+    len: f32,
+    thickness: f32,
+    horizontal: bool,
+    dotted: bool,
+    color: css.Rgba,
+    mut ops: Vec<Op>,
+) {
+    if len <= 0.0 || thickness <= 0.0 { return }
+    let seg_len = if dotted { thickness } else { thickness * 3.0 }
+    let step = if dotted { thickness * 2.0 } else { thickness * 5.0 }
+    let min_step = len / MAX_DASH_SEGMENTS_PER_SIDE.to_f32()
+    let eff_step = if step < min_step { min_step } else { step }
+    let eff_seg = if eff_step > step { eff_step * 0.5 } else { seg_len }
+    let pos: f32 = 0.0
+    let emitted: u64 = 0
+    while pos < len && emitted < MAX_DASH_SEGMENTS_PER_SIDE {
+        let piece = f32_min(eff_seg, len - pos)
+        if horizontal {
+            ops.push(.FillRect {
+                rect: layout.Rect { x: x + pos, y, width: piece, height: thickness }
+                color
+                radius: if dotted { thickness * 0.5 } else { 0.0 }
+            })
+        } else {
+            ops.push(.FillRect {
+                rect: layout.Rect { x, y: y + pos, width: thickness, height: piece }
+                color
+                radius: if dotted { thickness * 0.5 } else { 0.0 }
+            })
+        }
+        pos += eff_step
+        emitted += 1
+    }
+}
+
+priv fn is_styled_border(style: css.BorderStyle) -> bool {
+    style == .Dashed || style == .Dotted || style == .Double
+        || style == .Groove || style == .Ridge || style == .Inset || style == .Outset
+}
+
+priv fn emit_border(
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+    radius: f32,
+    radii_opt: Option<CornerRadii>,
+    palette: css.Palette,
+    mut ops: Vec<Op>,
+) {
+    if st.border_style == .Hidden { return }
+
+    let uniform = nonneg_f32(st.border_width)
+    let bt = if st.border_top_width > 0.0 { st.border_top_width } else { uniform }
+    let br = if st.border_right_width > 0.0 { st.border_right_width } else { uniform }
+    let bb = if st.border_bottom_width > 0.0 { st.border_bottom_width } else { uniform }
+    let bl = if st.border_left_width > 0.0 { st.border_left_width } else { uniform }
+
+    if bt <= 0.0 && br <= 0.0 && bb <= 0.0 && bl <= 0.0 {
+        return
+    }
+
+    let is_uniform = bt > 0.0 && bt == br && bt == bb && bt == bl
+    if is_uniform {
+        let color = match st.border_color {
+            .Some(c) => c
+            .None => if st.color != palette.text { st.color } else { palette.border }
+        }
+        let non_uniform_radii = match radii_opt {
+            .Some(cr) => !cr.is_uniform()
+            .None => false
+        }
+        if is_styled_border(st.border_style) || non_uniform_radii {
+            let eff_radii = radii_opt ?? CornerRadii.uniform(radius)
+            let eff_style: css.BorderStyle = if st.border_style == .None { .Solid } else { st.border_style }
+            ops.push(.StyledBorderRect {
+                rect
+                color
+                width: bt
+                radii: eff_radii
+                style: eff_style
+            })
+        } else {
+            ops.push(.BorderRect { rect, color, width: bt, radius })
+        }
+        return
+    }
+
+    let color = match st.border_color {
+        .Some(c) => c
+        .None => if st.color != palette.text {
+            st.color
+        } else if bl > 0.0 && bt <= 0.0 && br <= 0.0 && bb <= 0.0 {
+            palette.accent
+        } else {
+            palette.border
+        }
+    }
+
+    let rw = nonneg_f32(rect.width)
+    let rh = nonneg_f32(rect.height)
+    if rw <= 0.0 || rh <= 0.0 { return }
+
+    let use_pattern = st.border_style == .Dashed || st.border_style == .Dotted
+    let dotted = st.border_style == .Dotted
+
+    if bt > 0.0 {
+        let h = f32_min(bt, rh)
+        if use_pattern {
+            emit_dashed_or_dotted_line(rect.x, rect.y, rw, h, true, dotted, color, mut ops)
+        } else {
+            ops.push(.FillRect {
+                rect: layout.Rect { x: rect.x, y: rect.y, width: rw, height: h }
+                color
+                radius: 0.0
+            })
+        }
+    }
+    if br > 0.0 {
+        let w = f32_min(br, rw)
+        if use_pattern {
+            emit_dashed_or_dotted_line(rect.x + rw - w, rect.y, rh, w, false, dotted, color, mut ops)
+        } else {
+            ops.push(.FillRect {
+                rect: layout.Rect { x: rect.x + rw - w, y: rect.y, width: w, height: rh }
+                color
+                radius: 0.0
+            })
+        }
+    }
+    if bb > 0.0 {
+        let h = f32_min(bb, rh)
+        if use_pattern {
+            emit_dashed_or_dotted_line(rect.x, rect.y + rh - h, rw, h, true, dotted, color, mut ops)
+        } else {
+            ops.push(.FillRect {
+                rect: layout.Rect { x: rect.x, y: rect.y + rh - h, width: rw, height: h }
+                color
+                radius: 0.0
+            })
+        }
+    }
+    if bl > 0.0 {
+        let w = f32_min(bl, rw)
+        if use_pattern {
+            emit_dashed_or_dotted_line(rect.x, rect.y, rh, w, false, dotted, color, mut ops)
+        } else {
+            ops.push(.FillRect {
+                rect: layout.Rect { x: rect.x, y: rect.y, width: w, height: rh }
+                color
+                radius: 0.0
+            })
+        }
+    }
+}
+
+@inline
+priv fn has_style_transform(st: css.ComputedStyle) -> bool {
+    st.translate_x != 0.0 || st.translate_y != 0.0
+        || st.translate_x_pct != 0.0 || st.translate_y_pct != 0.0
+}
+
+@inline
+priv fn is_positioned_block(st: css.ComputedStyle, in_flex_or_grid: bool) -> bool {
+    st.position != .Static || (in_flex_or_grid && st.z_index != 0)
+}
+
+@inline
+priv fn establishes_local_stacking_context(st: css.ComputedStyle, radius: f32) -> bool {
+    st.opacity < 0.999 || radius > 0.0 || st.overflow != .Visible || has_style_transform(st)
+}
+
+priv fn compare_layer_entries(a: LayerEntry, b: LayerEntry) -> Ordering {
+    if a.z_index < b.z_index {
+        .Less
+    } else if a.z_index > b.z_index {
+        .Greater
+    } else if a.order < b.order {
+        .Less
+    } else if a.order > b.order {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Single O(N) pre-pass computing per-block stacking-context and visibility bitflags so
+/// local stacking contexts without positioned descendants and hidden subtrees without
+/// visible descendants skip extra traversals in O(1).
+priv fn compute_block_flags(
+    doc: layout.DisplayDoc,
+    bid: layout.BlockId,
+    in_flex_or_grid: bool,
+    mut flags: Vec<u8>,
+) -> u8 {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return 0 }
+    let node = doc.blocks[idx]
+    let st = node.style
+    if st.opacity <= 0.0 || st.clip_zero {
+        flags[idx] = 0
+        return 0
+    }
+
+    let direct_pos = false
+    let any_pos = is_positioned_block(st, in_flex_or_grid)
+    let any_vis = !st.visibility_hidden
+
+    match node.kind {
+        .Container { children } => {
+            let child_flex_or_grid = st.display == .Flex || st.grid_columns > 0
+            for cid in children {
+                let cidx = cid.index()
+                if cidx >= doc.blocks.len() { continue }
+                let cf = compute_block_flags(doc, cid, child_flex_or_grid, mut flags)
+                let cst = doc.blocks[cidx].style
+                let c_rad = nonneg_f32(cst.border_radius)
+                if is_positioned_block(cst, child_flex_or_grid) {
+                    direct_pos = true
+                    any_pos = true
+                } else if !establishes_local_stacking_context(cst, c_rad) {
+                    if (cf & FLAG_DIRECT_POS) != 0 { direct_pos = true }
+                }
+                if (cf & FLAG_ANY_POS) != 0 { any_pos = true }
+                if (cf & FLAG_ANY_VISIBLE) != 0 { any_vis = true }
+            }
+        }
+        .FlexRow { children } => {
+            for cid in children {
+                let cidx = cid.index()
+                if cidx >= doc.blocks.len() { continue }
+                let cf = compute_block_flags(doc, cid, true, mut flags)
+                let cst = doc.blocks[cidx].style
+                let c_rad = nonneg_f32(cst.border_radius)
+                if is_positioned_block(cst, true) {
+                    direct_pos = true
+                    any_pos = true
+                } else if !establishes_local_stacking_context(cst, c_rad) {
+                    if (cf & FLAG_DIRECT_POS) != 0 { direct_pos = true }
+                }
+                if (cf & FLAG_ANY_POS) != 0 { any_pos = true }
+                if (cf & FLAG_ANY_VISIBLE) != 0 { any_vis = true }
+            }
+        }
+        _ => {}
+    }
+
+    let out: u8 = 0
+    if direct_pos { out = out | FLAG_DIRECT_POS }
+    if any_pos { out = out | FLAG_ANY_POS }
+    if any_vis { out = out | FLAG_ANY_VISIBLE }
+    flags[idx] = out
+    out
+}
+
+priv fn collect_positioned_descendants(
+    doc: layout.DisplayDoc,
+    children: Vec<layout.BlockId>,
+    in_flex_or_grid: bool,
+    flags: Vec<u8>,
+    mut remaining: u64,
+    mut next_order: u64,
+    mut neg: Vec<LayerEntry>,
+    mut pos: Vec<LayerEntry>,
+) {
+    if remaining == 0 { return }
+    let use_flags = !flags.is_empty()
+    for cid in children {
+        if remaining == 0 { break }
+        let idx = cid.index()
+        if idx >= doc.blocks.len() { continue }
+        if use_flags && (flags[idx] & FLAG_ANY_POS) == 0 { continue }
+        let node = doc.blocks[idx]
+        let st = node.style
+        if st.opacity <= 0.0 || st.clip_zero { continue }
+        let radius = nonneg_f32(st.border_radius)
+        if is_positioned_block(st, in_flex_or_grid) {
+            let entry = LayerEntry { bid: cid, z_index: st.z_index, order: next_order }
+            next_order += 1
+            remaining -= 1
+            if st.z_index < 0 {
+                neg.push(entry)
+            } else {
+                pos.push(entry)
+            }
+            continue
+        }
+        if establishes_local_stacking_context(st, radius) {
+            continue
+        }
+        if use_flags && (flags[idx] & FLAG_DIRECT_POS) == 0 {
+            continue
+        }
+        match node.kind {
+            .Container { children: kids } => {
+                let child_flex_or_grid = st.display == .Flex || st.grid_columns > 0
+                collect_positioned_descendants(doc, kids, child_flex_or_grid, flags, mut remaining, mut next_order, mut neg, mut pos)
+            }
+            .FlexRow { children: kids } => {
+                collect_positioned_descendants(doc, kids, true, flags, mut remaining, mut next_order, mut neg, mut pos)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn intersect_rects(a: layout.Rect, b: layout.Rect) -> layout.Rect {
+    let x0 = f32_max(a.x, b.x)
+    let y0 = f32_max(a.y, b.y)
+    let x1 = f32_min(a.x + nonneg_f32(a.width), b.x + nonneg_f32(b.width))
+    let y1 = f32_min(a.y + nonneg_f32(a.height), b.y + nonneg_f32(b.height))
+    layout.Rect {
+        x: x0
+        y: y0
+        width: nonneg_f32(x1 - x0)
+        height: nonneg_f32(y1 - y0)
+    }
+}
+
+priv fn clamp_clip_to_viewport(r: layout.Rect) -> layout.Rect {
+    let x = r.x
+    let y = r.y
+    let w = nonneg_f32(r.width)
+    let h = nonneg_f32(r.height)
+    if x < 0.0 {
+        w = nonneg_f32(w + x)
+        x = 0.0
+    }
+    if y < 0.0 {
+        h = nonneg_f32(h + y)
+        y = 0.0
+    }
+    layout.Rect { x, y, width: w, height: h }
+}
+
+priv fn narrow_clip(parent_clip: Option<layout.Rect>, r: layout.Rect) -> layout.Rect {
+    let clean = clamp_clip_to_viewport(r)
+    match parent_clip {
+        .Some(pc) => intersect_rects(pc, clean)
+        .None => clean
+    }
+}
+
+@inline
+priv fn is_degenerate_clip(c: layout.Rect) -> bool {
+    c.width <= 0.0 || c.height <= 0.0 || (c.width <= 2.0 && c.height <= 2.0)
+}
+
+@inline
+priv fn rect_intersects_clip(r: layout.Rect, clip_opt: Option<layout.Rect>) -> bool {
+    let .Some(c) = clip_opt else { return true }
+    if c.width <= 0.0 || c.height <= 0.0 { return false }
+    let rw = nonneg_f32(r.width)
+    let rh = nonneg_f32(r.height)
+    if rw <= 0.0 || rh <= 0.0 { return false }
+    let ix0 = f32_max(r.x, c.x)
+    let iy0 = f32_max(r.y, c.y)
+    let ix1 = f32_min(r.x + rw, c.x + c.width)
+    let iy1 = f32_min(r.y + rh, c.y + c.height)
+    ix1 > ix0 && iy1 > iy0
+}
+
+@inline
+priv fn is_offscreen_culled(r: layout.Rect, vp_w: f32) -> bool {
+    let rw = nonneg_f32(r.width)
+    let rh = nonneg_f32(r.height)
+    if rw <= 0.0 || rh <= 0.0 { return false }
+    r.x + rw <= 0.0 || r.y + rh <= 0.0 || (vp_w > 0.0 && r.x >= vp_w)
+}
+
+@inline
+priv fn is_visible_in_clip(r: layout.Rect, clip_opt: Option<layout.Rect>, vp_w: f32) -> bool {
+    if is_offscreen_culled(r, vp_w) { return false }
+    rect_intersects_clip(r, clip_opt)
+}
+
+priv fn emit_hit_region(node: layout.BlockNode, rect: layout.Rect, mut ops: Vec<Op>) {
+    if node.interactive && node.dom_id.raw > 0 && rect.width > 0.0 && rect.height > 0.0 {
+        ops.push(.HitRegion {
+            rect
+            dom_id: node.dom_id.raw
+            tag: node.tag.clone()
+        })
+    }
+}
+
+priv fn subtree_max_bottom(doc: layout.DisplayDoc, bid: layout.BlockId) -> f32 {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return 0.0 }
+    let node = doc.blocks[idx]
+    let st = node.style
+    let bottom = node.rect.y + nonneg_f32(node.rect.height)
+    if st.overflow != .Visible {
+        return bottom
+    }
+    match node.kind {
+        .Container { children } | .FlexRow { children } => {
+            let max_b = bottom
+            for c in children {
+                max_b = f32_max(max_b, subtree_max_bottom(doc, c))
+            }
+            max_b
+        }
+        _ => bottom
+    }
+}
+
+priv fn container_content_height(
+    doc: layout.DisplayDoc,
+    children: Vec<layout.BlockId>,
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+) -> f32 {
+    let max_bottom = rect.y
+    for cid in children {
+        max_bottom = f32_max(max_bottom, subtree_max_bottom(doc, cid))
+    }
+    if max_bottom <= rect.y {
+        return nonneg_f32(rect.height)
+    }
+    nonneg_f32(max_bottom + nonneg_f32(st.padding.bottom) - rect.y)
+}
+
+priv fn paragraph_content_height(
+    node: layout.BlockNode,
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+) -> f32 {
+    let max_bottom = rect.y
+    for line in node.lines {
+        max_bottom = f32_max(max_bottom, line.y + nonneg_f32(line.height))
+    }
+    if max_bottom <= rect.y {
+        return nonneg_f32(rect.height)
+    }
+    nonneg_f32(max_bottom + nonneg_f32(st.padding.bottom) - rect.y)
+}
+
+priv fn emit_stacking_children(
+    doc: layout.DisplayDoc,
+    children: Vec<layout.BlockId>,
+    in_flex_or_grid: bool,
+    has_any_positioned: bool,
+    total_positioned: u64,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    decorations: Map<u32, BoxDecorations>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    let fast_no_dec = decorations.is_empty()
+    if !has_any_positioned {
+        if fast_no_dec {
+            for cid in children {
+                let idx = cid.index()
+                if idx >= doc.blocks.len() { continue }
+                emit_block_fast(
+                    doc, cid, false, false, false, flags, active_clip, palette, canvas_cmds,
+                    mut ops, mut svg_count, mut image_count,
+                )
+            }
+        } else {
+            for cid in children {
+                let idx = cid.index()
+                if idx >= doc.blocks.len() { continue }
+                emit_block(
+                    doc, cid, false, false, false, flags, active_clip, palette, canvas_cmds, decorations,
+                    mut ops, mut svg_count, mut image_count,
+                )
+            }
+        }
+        return
+    }
+
+    let neg: Vec<LayerEntry> = []
+    let pos: Vec<LayerEntry> = []
+    let remaining = if total_positioned > 0 { total_positioned } else { std.u64.MAX }
+    let next_order: u64 = 0
+    collect_positioned_descendants(doc, children, in_flex_or_grid, flags, mut remaining, mut next_order, mut neg, mut pos)
+
+    // Pigeonhole principle: if this stacking root collected all positioned blocks in the doc,
+    // no local stacking context or positioned child has any positioned descendants!
+    let local_sc_has_pos = if total_positioned > 0 {
+        neg.len() + pos.len() < total_positioned
+    } else {
+        true
+    }
+
+    if neg.len() > 1 {
+        neg.sort_by { a, b => compare_layer_entries(a, b) }
+    }
+    for entry in neg {
+        if fast_no_dec {
+            emit_block_fast(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, palette, canvas_cmds, mut ops, mut svg_count, mut image_count)
+        } else {
+            emit_block(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, palette, canvas_cmds, decorations, mut ops, mut svg_count, mut image_count)
+        }
+    }
+
+    for cid in children {
+        let idx = cid.index()
+        if idx >= doc.blocks.len() { continue }
+        if is_positioned_block(doc.blocks[idx].style, in_flex_or_grid) { continue }
+        if fast_no_dec {
+            emit_block_fast(doc, cid, false, true, local_sc_has_pos, flags, active_clip, palette, canvas_cmds, mut ops, mut svg_count, mut image_count)
+        } else {
+            emit_block(doc, cid, false, true, local_sc_has_pos, flags, active_clip, palette, canvas_cmds, decorations, mut ops, mut svg_count, mut image_count)
+        }
+    }
+
+    if pos.len() > 1 {
+        pos.sort_by { a, b => compare_layer_entries(a, b) }
+    }
+    for entry in pos {
+        if fast_no_dec {
+            emit_block_fast(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, palette, canvas_cmds, mut ops, mut svg_count, mut image_count)
+        } else {
+            emit_block(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, palette, canvas_cmds, decorations, mut ops, mut svg_count, mut image_count)
+        }
+    }
+}
+
+@inline
+priv fn first_line_text_color(
+    st: css.ComputedStyle,
+    line_idx: u64,
+    normal_color: css.Rgba,
+) -> css.Rgba {
+    if line_idx == 0 {
+        if st.first_line_color is .Some(flc) {
+            return flc
+        }
+    }
+    normal_color
+}
+
+@inline
+priv fn first_line_bg_color(
+    st: css.ComputedStyle,
+    line_idx: u64,
+    bg: css.Rgba,
+) -> css.Rgba {
+    if line_idx == 0 {
+        if st.first_line_color is .Some(flc) {
+            if bg == st.color {
+                return flc
+            }
+        }
+    }
+    bg
+}
+
+@inline
+priv fn measure_span_fast(
+    text: str,
+    runs: Vec<layout.TextRun>,
+    has_font_override: bool,
+    start: u64,
+    end: u64,
+    base_measure: layout.TextMeasureStyle,
+    metrics: layout.FontMetricsSpec,
+) -> f32 {
+    if start >= end { return 0.0 }
+    if has_font_override {
+        layout.measure_runs_range_width(text, runs, start, end, base_measure, metrics)
+    } else {
+        layout.measure_text_range_width(text, start, end, base_measure, metrics)
+    }
+}
+
+@inline(never)
+priv fn emit_paragraph_inline_bgs_slow(
+    node: layout.BlockNode,
+    text: str,
+    runs: Vec<layout.TextRun>,
+    has_font_override: bool,
+    content_x: f32,
+    max_w: f32,
+    marker_prefix_w: f32,
+    base_measure: layout.TextMeasureStyle,
+    metrics: layout.FontMetricsSpec,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    let line_count = node.lines.len()
+    let text_len = text.len()
+    for r in runs {
+        let .Some(bg) = r.background else { continue }
+        if bg.a == 0 { continue }
+        for li in 0..line_count {
+            let line = node.lines[li]
+            let s = std.num.min(line.start, text_len)
+            let e = std.num.min(line.end, text_len)
+            if r.end <= s || r.start >= e { continue }
+            let ov_start = std.num.max(s, r.start)
+            let ov_end = std.num.min(e, r.end)
+            if ov_start < ov_end && text.is_char_boundary(ov_start) && text.is_char_boundary(ov_end) {
+                let line_x = match st.text_align {
+                    .Left => content_x
+                    .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+                    .Right => content_x + nonneg_f32(max_w - line.width)
+                }
+                let lead_w = if li == 0 { marker_prefix_w } else { 0.0 }
+                let prefix_w = if ov_start == s && ov_end == e {
+                    lead_w
+                } else {
+                    lead_w + measure_span_fast(text, runs, has_font_override, s, ov_start, base_measure, metrics)
+                }
+                let seg_w = if ov_start == s && ov_end == e {
+                    nonneg_f32(line.width - lead_w)
+                } else {
+                    measure_span_fast(text, runs, has_font_override, ov_start, ov_end, base_measure, metrics)
+                }
+                let pill_rect = layout.Rect {
+                    x: line_x + prefix_w
+                    y: line.y
+                    width: nonneg_f32(seg_w)
+                    height: nonneg_f32(line.height)
+                }
+                if pill_rect.width > 0.0 && pill_rect.height > 0.0 && is_visible_in_clip(pill_rect, active_clip, vp_w) {
+                    ops.push(.FillRect {
+                        rect: pill_rect
+                        color: first_line_bg_color(st, li, bg)
+                        radius: 0.0
+                    })
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn emit_mixed_font_line(
+    st: css.ComputedStyle,
+    text: str,
+    runs: Vec<layout.TextRun>,
+    list_marker: Option<str>,
+    line_idx: u64,
+    line: layout.LineBox,
+    s: u64,
+    e: u64,
+    line_x: f32,
+    has_marker: bool,
+    marker_prefix_w: f32,
+    base_fs: f32,
+    base_bold: bool,
+    base_mono: bool,
+    base_measure: layout.TextMeasureStyle,
+    metrics: layout.FontMetricsSpec,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    let cur_x = line_x
+    if has_marker {
+        if list_marker is .Some(marker) {
+            let m_text = "$marker "
+            let m_rect = layout.Rect {
+                x: cur_x
+                y: line.y
+                width: nonneg_f32(marker_prefix_w)
+                height: nonneg_f32(line.height)
+            }
+            if is_visible_in_clip(m_rect, active_clip, vp_w) {
+                let m_color = first_line_text_color(st, line_idx, st.color)
+                ops.push(.Text {
+                    rect: m_rect
+                    text: move m_text
+                    color: m_color
+                    font_size: base_fs
+                    bold: base_bold
+                    monospace: base_mono
+                })
+                if st.line_through {
+                    emit_strike_through(m_rect, m_color, base_fs, mut ops)
+                }
+            }
+            cur_x += marker_prefix_w
+        }
+    }
+    let cursor = s
+    for r in runs {
+        if r.end <= cursor { continue }
+        if r.start >= e { break }
+        if r.start > cursor {
+            let gap_end = std.num.min(r.start, e)
+            let gap_w = layout.measure_text_range_width(text, cursor, gap_end, base_measure, metrics)
+            if gap_end > cursor && text.is_char_boundary(cursor) && text.is_char_boundary(gap_end) {
+                let gv: view str = text[cursor..gap_end]
+                let g_text = gv.to_owned()
+                let g_rect = layout.Rect {
+                    x: cur_x
+                    y: line.y
+                    width: nonneg_f32(gap_w)
+                    height: nonneg_f32(line.height)
+                }
+                if !g_text.is_empty() && is_visible_in_clip(g_rect, active_clip, vp_w) {
+                    let g_color = first_line_text_color(st, line_idx, st.color)
+                    ops.push(.Text {
+                        rect: g_rect
+                        text: move g_text
+                        color: g_color
+                        font_size: base_fs
+                        bold: base_bold
+                        monospace: base_mono
+                    })
+                    if st.line_through {
+                        emit_strike_through(g_rect, g_color, base_fs, mut ops)
+                    }
+                }
+            }
+            cur_x += gap_w
+            cursor = gap_end
+        }
+        let seg_end = std.num.min(r.end, e)
+        if seg_end > cursor {
+            let eff_fs = if r.font_size > 0.0 { r.font_size } else { base_fs }
+            let eff_bold = base_bold || r.bold
+            let eff_mono = base_mono || r.monospace
+            let run_measure = layout.TextMeasureStyle {
+                font_size: eff_fs
+                bold: eff_bold
+                monospace: eff_mono
+            }
+            let seg_w = layout.measure_text_range_width(text, cursor, seg_end, run_measure, metrics)
+            if text.is_char_boundary(cursor) && text.is_char_boundary(seg_end) {
+                let sv: view str = text[cursor..seg_end]
+                let seg_text = sv.to_owned()
+                let seg_y = if eff_fs < base_fs { line.y + (base_fs - eff_fs) * 0.35 } else { line.y }
+                let seg_rect = layout.Rect {
+                    x: cur_x
+                    y: seg_y
+                    width: nonneg_f32(seg_w)
+                    height: nonneg_f32(line.height)
+                }
+                if !seg_text.is_empty() && is_visible_in_clip(seg_rect, active_clip, vp_w) {
+                    let seg_color = first_line_text_color(st, line_idx, r.color)
+                    ops.push(.Text {
+                        rect: seg_rect
+                        text: move seg_text
+                        color: seg_color
+                        font_size: eff_fs
+                        bold: eff_bold
+                        monospace: eff_mono
+                    })
+                    if st.line_through {
+                        emit_strike_through(seg_rect, seg_color, eff_fs, mut ops)
+                    }
+                }
+            }
+            cur_x += seg_w
+            cursor = seg_end
+        }
+        if cursor >= e { break }
+    }
+    if cursor < e && text.is_char_boundary(cursor) && text.is_char_boundary(e) {
+        let tail_w = layout.measure_text_range_width(text, cursor, e, base_measure, metrics)
+        let tv: view str = text[cursor..e]
+        let tail_text = tv.to_owned()
+        let tail_rect = layout.Rect {
+            x: cur_x
+            y: line.y
+            width: nonneg_f32(tail_w)
+            height: nonneg_f32(line.height)
+        }
+        if !tail_text.is_empty() && is_visible_in_clip(tail_rect, active_clip, vp_w) {
+            let tail_color = first_line_text_color(st, line_idx, st.color)
+            ops.push(.Text {
+                rect: tail_rect
+                text: move tail_text
+                color: tail_color
+                font_size: base_fs
+                bold: base_bold
+                monospace: base_mono
+            })
+            if st.line_through {
+                emit_strike_through(tail_rect, tail_color, base_fs, mut ops)
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn emit_paragraph_links_slow(
+    node: layout.BlockNode,
+    text: str,
+    runs: Vec<layout.TextRun>,
+    links: Vec<layout.InlineLink>,
+    has_font_override: bool,
+    content_x: f32,
+    max_w: f32,
+    marker_prefix_w: f32,
+    base_measure: layout.TextMeasureStyle,
+    metrics: layout.FontMetricsSpec,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    let line_count = node.lines.len()
+    let text_len = text.len()
+    for link in links {
+        for li in 0..line_count {
+            let line = node.lines[li]
+            let s = std.num.min(line.start, text_len)
+            let e = std.num.min(line.end, text_len)
+            if link.end <= s || link.start >= e { continue }
+            let ov_start = std.num.max(s, link.start)
+            let ov_end = std.num.min(e, link.end)
+            if ov_start < ov_end && text.is_char_boundary(ov_start) && text.is_char_boundary(ov_end) {
+                let line_x = match st.text_align {
+                    .Left => content_x
+                    .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+                    .Right => content_x + nonneg_f32(max_w - line.width)
+                }
+                let lead_w = if li == 0 { marker_prefix_w } else { 0.0 }
+                let prefix_w = if ov_start == s && ov_end == e {
+                    lead_w
+                } else {
+                    lead_w + measure_span_fast(text, runs, has_font_override, s, ov_start, base_measure, metrics)
+                }
+                let seg_w = if ov_start == s && ov_end == e {
+                    nonneg_f32(line.width - lead_w)
+                } else {
+                    measure_span_fast(text, runs, has_font_override, ov_start, ov_end, base_measure, metrics)
+                }
+                let link_rect = layout.Rect {
+                    x: line_x + prefix_w
+                    y: line.y
+                    width: nonneg_f32(seg_w)
+                    height: nonneg_f32(line.height)
+                }
+                if link_rect.width > 0.0 && is_visible_in_clip(link_rect, active_clip, vp_w) {
+                    ops.push(.LinkOverlay {
+                        rect: link_rect
+                        href: link.href.clone()
+                    })
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn emit_paragraph_no_lines(
+    node: layout.BlockNode,
+    text: str,
+    runs: Vec<layout.TextRun>,
+    list_marker: Option<str>,
+    base_fs: f32,
+    base_bold: bool,
+    base_mono: bool,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    let rect = node.rect
+    for ib in node.inline_bg_boxes {
+        if ib.color.a > 0 && ib.rect.width > 0.0 && ib.rect.height > 0.0 && is_visible_in_clip(ib.rect, active_clip, vp_w) {
+            ops.push(.FillRect {
+                rect: ib.rect
+                color: first_line_bg_color(st, 0, ib.color)
+                radius: 0.0
+            })
+        }
+    }
+    if !(st.overflow != .Visible && rect.width <= 2.0 && rect.height <= 2.0) {
+        let text_rect = inset_rect(rect, st.padding)
+        if is_visible_in_clip(text_rect, active_clip, vp_w) {
+            let display_text = match list_marker {
+                .Some(marker) => "$marker $text"
+                .None => text.clone()
+            }
+            if !display_text.is_empty() {
+                let bold = base_bold || all_runs_bold(runs)
+                let monospace = base_mono || all_runs_monospace(runs)
+                let base_color = if runs.len() == 1 { runs[0].color } else { st.color }
+                let color = first_line_text_color(st, 0, base_color)
+                let eff_fs = if runs.len() == 1 && runs[0].font_size > 0.0 { runs[0].font_size } else { base_fs }
+                ops.push(.Text {
+                    rect: text_rect
+                    text: move display_text
+                    color
+                    font_size: eff_fs
+                    bold
+                    monospace
+                })
+                if st.line_through {
+                    emit_strike_through(text_rect, color, eff_fs, mut ops)
+                }
+                if st.underline {
+                    emit_underline(text_rect, color, eff_fs, mut ops)
+                }
+            }
+        }
+    }
+    for lb in node.link_boxes {
+        if is_visible_in_clip(lb.rect, active_clip, vp_w) {
+            ops.push(.LinkOverlay {
+                rect: lb.rect
+                href: lb.href.clone()
+            })
+        }
+    }
+}
+
+priv fn emit_paragraph_plain(
+    node: layout.BlockNode,
+    text: str,
+    base_fs: f32,
+    base_bold: bool,
+    base_mono: bool,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    let rect = node.rect
+    let bl = if st.border_left_width > 0.0 { st.border_left_width } else { nonneg_f32(st.border_width) }
+    let br = if st.border_right_width > 0.0 { st.border_right_width } else { nonneg_f32(st.border_width) }
+    let pl = nonneg_f32(st.padding.left)
+    let pr = nonneg_f32(st.padding.right)
+    let content_x = rect.x + pl + bl
+    let max_w = nonneg_f32(rect.width - pl - pr - bl - br)
+    let text_len = text.len()
+    let line_count = node.lines.len()
+    let color = st.color
+    let align = st.text_align
+
+    for i in 0..line_count {
+        let line = node.lines[i]
+        let s = std.num.min(line.start, text_len)
+        let e = std.num.min(line.end, text_len)
+        if s >= e { continue }
+        let line_x = match align {
+            .Left => content_x
+            .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+            .Right => content_x + nonneg_f32(max_w - line.width)
+        }
+        let line_rect = layout.Rect {
+            x: line_x
+            y: line.y
+            width: nonneg_f32(line.width)
+            height: nonneg_f32(line.height)
+        }
+        if is_visible_in_clip(line_rect, active_clip, vp_w) {
+            let line_text = if s == 0 && e == text_len {
+                text.clone()
+            } else if text.is_char_boundary(s) && text.is_char_boundary(e) {
+                let sv: view str = text[s..e]
+                sv.to_owned()
+            } else {
+                continue
+            }
+            if !line_text.is_empty() {
+                ops.push(.Text {
+                    rect: line_rect
+                    text: move line_text
+                    color
+                    font_size: base_fs
+                    bold: base_bold
+                    monospace: base_mono
+                })
+            }
+        }
+    }
+}
+
+priv fn emit_paragraph_text(
+    node: layout.BlockNode,
+    text: str,
+    runs: Vec<layout.TextRun>,
+    links: Vec<layout.InlineLink>,
+    list_marker: Option<str>,
+    metrics: layout.FontMetricsSpec,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    if active_clip is .Some(ac) {
+        if is_degenerate_clip(ac) { return }
+    }
+    let st = node.style
+    let base_bold = st.font_weight == .Bold || is_bold_tag(node.tag)
+    let base_mono = st.monospace
+    let base_fs = st.font_size
+    let line_count = node.lines.len()
+
+    if line_count == 0 {
+        emit_paragraph_no_lines(node, text, runs, list_marker, base_fs, base_bold, base_mono, active_clip, vp_w, mut ops)
+        return
+    }
+
+    // Ultra-fast path for plain paragraphs/headings (no runs, links, markers, decorations, or ::first-line).
+    let runs_empty = runs.is_empty()
+    if runs_empty && links.is_empty() && list_marker.is_none()
+        && node.inline_bg_boxes.is_empty() && node.link_boxes.is_empty()
+        && !st.underline && !st.line_through && st.first_line_color.is_none() {
+        emit_paragraph_plain(node, text, base_fs, base_bold, base_mono, active_clip, vp_w, mut ops)
+        return
+    }
+
+    let rect = node.rect
+    let base_measure = layout.TextMeasureStyle {
+        font_size: base_fs
+        bold: base_bold
+        monospace: base_mono
+    }
+    let marker_prefix_w: f32 = match list_marker {
+        .Some(marker) => if marker.is_empty() {
+            0.0
+        } else {
+            layout.measure_text_width("$marker ", base_measure, metrics)
+        }
+        .None => 0.0
+    }
+
+    let bl = if st.border_left_width > 0.0 { st.border_left_width } else { nonneg_f32(st.border_width) }
+    let br = if st.border_right_width > 0.0 { st.border_right_width } else { nonneg_f32(st.border_width) }
+    let pl = nonneg_f32(st.padding.left)
+    let pr = nonneg_f32(st.padding.right)
+    let content_x = rect.x + pl + bl
+    let max_w = nonneg_f32(rect.width - pl - pr - bl - br)
+    let text_len = text.len()
+
+    // Single upfront scan of runs to detect backgrounds, underlines, and font overrides.
+    let has_run_bg = false
+    let any_run_underline = false
+    let has_font_override = false
+    if !runs_empty {
+        for r in runs {
+            if r.underline { any_run_underline = true }
+            if r.background is .Some(bg) {
+                if bg.a > 0 { has_run_bg = true }
+            }
+            if (r.font_size > 0.0 && r.font_size != base_fs)
+                || (r.bold && !base_bold)
+                || (r.monospace && !base_mono) {
+                has_font_override = true
+            }
+        }
+    }
+
+    // 1. Inline background pills: reuse layout-precomputed inline_bg_boxes directly when available!
+    if !node.inline_bg_boxes.is_empty() && st.first_line_color.is_none() {
+        for ib in node.inline_bg_boxes {
+            if ib.color.a > 0 && ib.rect.width > 0.0 && ib.rect.height > 0.0 && is_visible_in_clip(ib.rect, active_clip, vp_w) {
+                ops.push(.FillRect {
+                    rect: ib.rect
+                    color: ib.color
+                    radius: 0.0
+                })
+            }
+        }
+    } else if has_run_bg {
+        emit_paragraph_inline_bgs_slow(
+            node, text, runs, has_font_override, content_x, max_w, marker_prefix_w,
+            base_measure, metrics, active_clip, vp_w, mut ops,
+        )
+    } else if !node.inline_bg_boxes.is_empty() {
+        for ib in node.inline_bg_boxes {
+            if ib.color.a > 0 && ib.rect.width > 0.0 && ib.rect.height > 0.0 && is_visible_in_clip(ib.rect, active_clip, vp_w) {
+                ops.push(.FillRect {
+                    rect: ib.rect
+                    color: ib.color
+                    radius: 0.0
+                })
+            }
+        }
+    }
+
+    let plain_line_style = LineTextStyle {
+        color: st.color
+        font_size: base_fs
+        bold: base_bold
+        monospace: base_mono
+    }
+    let single_link_box_match = line_count == 1 && links.len() == 1 && node.link_boxes.len() == 1
+
+    // 2. Per-line Text ops + strike-through + underlines.
+    for i in 0..line_count {
+        let line = node.lines[i]
+        let s = std.num.min(line.start, text_len)
+        let e = std.num.min(line.end, text_len)
+        let line_x = match st.text_align {
+            .Left => content_x
+            .Center => content_x + nonneg_f32((max_w - line.width) * 0.5)
+            .Right => content_x + nonneg_f32(max_w - line.width)
+        }
+        let has_marker = i == 0 && marker_prefix_w > 0.0
+        let mixed_runs = if !has_font_override {
+            false
+        } else {
+            line_has_mixed_font_runs(runs, s, e, base_fs, base_bold, base_mono, has_marker)
+        }
+
+        if mixed_runs {
+            emit_mixed_font_line(
+                st, text, runs, list_marker, i, line, s, e, line_x, has_marker,
+                marker_prefix_w, base_fs, base_bold, base_mono, base_measure, metrics,
+                active_clip, vp_w, mut ops,
+            )
+        } else {
+            let lstyle = if runs_empty {
+                plain_line_style
+            } else {
+                resolve_line_style(st, base_bold, runs, s, e)
+            }
+            let line_y = if lstyle.font_size < base_fs { line.y + (base_fs - lstyle.font_size) * 0.35 } else { line.y }
+            let line_rect = layout.Rect {
+                x: line_x
+                y: line_y
+                width: nonneg_f32(line.width)
+                height: nonneg_f32(line.height)
+            }
+            if is_visible_in_clip(line_rect, active_clip, vp_w) {
+                let slice = if s == 0 && e == text_len {
+                    text.clone()
+                } else if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
+                    let sv: view str = text[s..e]
+                    sv.to_owned()
+                } else {
+                    ""
+                }
+                let line_text = if i == 0 {
+                    match list_marker {
+                        .Some(marker) => if slice.is_empty() { marker.clone() } else { "$marker $slice" }
+                        .None => move slice
+                    }
+                } else {
+                    move slice
+                }
+                if !line_text.is_empty() {
+                    let line_color = first_line_text_color(st, i, lstyle.color)
+                    ops.push(.Text {
+                        rect: line_rect
+                        text: move line_text
+                        color: line_color
+                        font_size: lstyle.font_size
+                        bold: lstyle.bold
+                        monospace: lstyle.monospace
+                    })
+                    if st.line_through {
+                        emit_strike_through(line_rect, line_color, lstyle.font_size, mut ops)
+                    }
+                }
+            }
+        }
+
+        let lead_w = if i == 0 { marker_prefix_w } else { 0.0 }
+        if any_run_underline {
+            for r in runs {
+                if !r.underline { continue }
+                if r.end <= s || r.start >= e { continue }
+                let ov_start = std.num.max(s, r.start)
+                let ov_end = std.num.min(e, r.end)
+                if ov_start < ov_end && text.is_char_boundary(ov_start) && text.is_char_boundary(ov_end) {
+                    let eff_fs = if r.font_size > 0.0 { r.font_size } else { base_fs }
+                    let ul_rect = if single_link_box_match && r.start == links[0].start && r.end == links[0].end && eff_fs >= base_fs {
+                        // Reuse layout-precomputed link box geometry with zero text re-measurement!
+                        node.link_boxes[0].rect
+                    } else if ov_start == s && ov_end == e {
+                        let ul_y = if eff_fs < base_fs { line.y + (base_fs - eff_fs) * 0.35 } else { line.y }
+                        layout.Rect {
+                            x: line_x + lead_w
+                            y: ul_y
+                            width: nonneg_f32(line.width - lead_w)
+                            height: nonneg_f32(line.height)
+                        }
+                    } else {
+                        let prefix_w = lead_w + measure_span_fast(text, runs, has_font_override, s, ov_start, base_measure, metrics)
+                        let seg_w = measure_span_fast(text, runs, has_font_override, ov_start, ov_end, base_measure, metrics)
+                        let ul_y = if eff_fs < base_fs { line.y + (base_fs - eff_fs) * 0.35 } else { line.y }
+                        layout.Rect {
+                            x: line_x + prefix_w
+                            y: ul_y
+                            width: nonneg_f32(seg_w)
+                            height: nonneg_f32(line.height)
+                        }
+                    }
+                    if is_visible_in_clip(ul_rect, active_clip, vp_w) {
+                        emit_underline(ul_rect, first_line_text_color(st, i, r.color), eff_fs, mut ops)
+                    }
+                }
+            }
+        } else if runs_empty && st.underline {
+            let ul_rect = layout.Rect {
+                x: line_x
+                y: line.y
+                width: nonneg_f32(line.width)
+                height: nonneg_f32(line.height)
+            }
+            if is_visible_in_clip(ul_rect, active_clip, vp_w) {
+                emit_underline(ul_rect, first_line_text_color(st, i, st.color), base_fs, mut ops)
+            }
+        }
+    }
+
+    // 3. LinkOverlay hit rectangles: reuse layout-precomputed node.link_boxes directly!
+    if !node.link_boxes.is_empty() {
+        for lb in node.link_boxes {
+            if lb.rect.width > 0.0 && is_visible_in_clip(lb.rect, active_clip, vp_w) {
+                ops.push(.LinkOverlay {
+                    rect: lb.rect
+                    href: lb.href.clone()
+                })
+            }
+        }
+    } else if !links.is_empty() {
+        emit_paragraph_links_slow(
+            node, text, runs, links, has_font_override, content_x, max_w, marker_prefix_w,
+            base_measure, metrics, active_clip, vp_w, mut ops,
+        )
+    }
+}
+
+@inline(never)
+priv fn emit_replaced_block(
+    node: layout.BlockNode,
+    rect: layout.Rect,
+    radius: f32,
+    radii_opt: Option<CornerRadii>,
+    dec_opt: Option<BoxDecorations>,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    let st = node.style
+    emit_outset_shadows(rect, st, radius, dec_opt, mut ops)
+    emit_box_background(rect, st, radius, dec_opt, mut ops)
+    let clipped = radius > 0.0 || st.overflow != .Visible
+    let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+    if !clipped || !is_degenerate_clip(child_clip) {
+        if clipped {
+            ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+        }
+        let next_clip: Option<layout.Rect> = if clipped { .Some(child_clip) } else { active_clip }
+        if node.image is .Some(img) {
+            let inner_r = inset_rect(rect, st.padding)
+            if is_visible_in_clip(inner_r, next_clip, vp_w) {
+                ops.push(.Image {
+                    rect: inner_r
+                    src: img.src.clone()
+                    alt: img.alt.clone()
+                })
+                image_count += 1
+            }
+        } else if node.svg_markup is .Some(markup) {
+            let inner_r = inset_rect(rect, st.padding)
+            if is_visible_in_clip(inner_r, next_clip, vp_w) {
+                ops.push(.Svg {
+                    rect: inner_r
+                    markup: markup.clone()
+                })
+                svg_count += 1
+            }
+        } else if node.form_control is .Some(fc) {
+            ops.push(.FormControl {
+                rect
+                control: fc.clone()
+            })
+        } else {
+            let cmds: Vec<CanvasDrawCmd> = if canvas_cmds.is_empty() {
+                []
+            } else {
+                canvas_cmds.lookup(node.dom_id.raw) ?? []
+            }
+            ops.push(.CanvasDraw {
+                rect: inset_rect(rect, st.padding)
+                dom_id: node.dom_id.raw
+                cmds: move cmds
+            })
+        }
+        if clipped {
+            ops.push(.PopClip)
+        }
+        emit_hit_region(node, rect, mut ops)
+    }
+    emit_border(rect, st, radius, radii_opt, palette, mut ops)
+    emit_box_outline(rect, radius, dec_opt, mut ops)
+}
+
+@inline(never)
+priv fn emit_rule_block(
+    node: layout.BlockNode,
+    rect: layout.Rect,
+    radius: f32,
+    dec_opt: Option<BoxDecorations>,
+    palette: css.Palette,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    emit_outset_shadows(rect, st, radius, dec_opt, mut ops)
+    let color = match st.border_color {
+        .Some(c) => c
+        .None => st.background ?? palette.border
+    }
+    ops.push(.Rule { rect, color })
+    emit_hit_region(node, rect, mut ops)
+    emit_box_outline(rect, radius, dec_opt, mut ops)
+}
+
+@inline(never)
+priv fn emit_code_block(
+    node: layout.BlockNode,
+    text: str,
+    rect: layout.Rect,
+    radius: f32,
+    dec_opt: Option<BoxDecorations>,
+    active_clip: Option<layout.Rect>,
+    vp_w: f32,
+    palette: css.Palette,
+    mut ops: Vec<Op>,
+) {
+    let st = node.style
+    let bg = st.background ?? palette.code_bg
+    let border_c = st.border_color ?? palette.border
+    let code_radius = if radius > 0.0 { radius } else { 8.0 }
+    let border_w = if st.border_width > 0.0 { st.border_width } else { 1.0 }
+    emit_outset_shadows(rect, st, code_radius, dec_opt, mut ops)
+    ops.push(.FillRect { rect, color: bg, radius: code_radius })
+    let child_clip = narrow_clip(active_clip, rect)
+    if !is_degenerate_clip(child_clip) {
+        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius: code_radius })
+        let text_rect = inset_rect(rect, st.padding)
+        if is_visible_in_clip(text_rect, .Some(child_clip), vp_w) {
+            ops.push(.Text {
+                rect: text_rect
+                text: text.clone()
+                color: st.color
+                font_size: st.font_size
+                bold: st.font_weight == .Bold
+                monospace: true
+            })
+            if st.line_through {
+                emit_strike_through(text_rect, st.color, st.font_size, mut ops)
+            }
+        }
+        ops.push(.PopClip)
+    }
+    ops.push(.BorderRect { rect, color: border_c, width: border_w, radius: code_radius })
+    emit_box_outline(rect, code_radius, dec_opt, mut ops)
+    emit_hit_region(node, rect, mut ops)
+}
+
+@inline(never)
+priv fn emit_scrollable_paragraph_fast(
+    node: layout.BlockNode,
+    text: str,
+    runs: Vec<layout.TextRun>,
+    links: Vec<layout.InlineLink>,
+    list_marker: Option<str>,
+    rect: layout.Rect,
+    radius: f32,
+    para_content_h: f32,
+    child_clip: layout.Rect,
+    metrics: layout.FontMetricsSpec,
+    vp_w: f32,
+    mut ops: Vec<Op>,
+) {
+    ops.push(.PushScroll {
+        rect: clamp_clip_to_viewport(rect)
+        content_height: para_content_h
+        dom_id: node.dom_id.raw
+        radius
+    })
+    let scroll_y = child_clip.y
+    let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + para_content_h - scroll_y))
+    let scroll_clip: Option<layout.Rect> = .Some(layout.Rect {
+        x: child_clip.x
+        y: scroll_y
+        width: child_clip.width
+        height: scroll_h
+    })
+    emit_paragraph_text(node, text, runs, links, list_marker, metrics, scroll_clip, vp_w, mut ops)
+    ops.push(.PopScroll)
+}
+
+@inline(never)
+priv fn emit_scrollable_container_fast(
+    doc: layout.DisplayDoc,
+    node: layout.BlockNode,
+    children: Vec<layout.BlockId>,
+    child_flex_or_grid: bool,
+    rect: layout.Rect,
+    radius: f32,
+    scroll_content_h: f32,
+    child_clip: layout.Rect,
+    subtree_has_any_pos: bool,
+    local_sc_has_pos: bool,
+    use_stacking: bool,
+    flags: Vec<u8>,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    ops.push(.PushScroll {
+        rect: clamp_clip_to_viewport(rect)
+        content_height: scroll_content_h
+        dom_id: node.dom_id.raw
+        radius
+    })
+    let scroll_y = child_clip.y
+    let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + scroll_content_h - scroll_y))
+    let scroll_clip: Option<layout.Rect> = .Some(layout.Rect {
+        x: child_clip.x
+        y: scroll_y
+        width: child_clip.width
+        height: scroll_h
+    })
+    if use_stacking {
+        emit_stacking_children(
+            doc, children, child_flex_or_grid, true, 0, flags, scroll_clip, palette,
+            canvas_cmds, Map.new(), mut ops, mut svg_count, mut image_count,
+        )
+    } else {
+        for cid in children {
+            let cidx = cid.index()
+            if cidx >= doc.blocks.len() { continue }
+            if subtree_has_any_pos && is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
+            emit_block_fast(
+                doc, cid, false, subtree_has_any_pos, local_sc_has_pos, flags, scroll_clip,
+                palette, canvas_cmds, mut ops, mut svg_count, mut image_count,
+            )
+        }
+    }
+    ops.push(.PopScroll)
+}
+
+/// Lean hot-path block emitter when no per-DOM `BoxDecorations` are attached (keeps stack frame
+/// tiny by avoiding `Option<BoxDecorations>`, `PushTransform`, and `PushScroll` allocas).
+priv fn emit_block_fast(
+    doc: layout.DisplayDoc,
+    bid: layout.BlockId,
+    as_stacking_root: bool,
+    has_any_positioned: bool,
+    local_sc_has_pos: bool,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return }
+    let node = doc.blocks[idx]
+    let st = node.style
+
+    if st.opacity <= 0.0 || st.clip_zero {
+        return
+    }
+
+    let is_container = match node.kind {
+        .Container { .. } | .FlexRow { .. } => true
+        _ => false
+    }
+
+    if st.visibility_hidden {
+        if !is_container { return }
+        if !flags.is_empty() && (flags[idx] & FLAG_ANY_VISIBLE) == 0 {
+            return
+        }
+    }
+
+    if active_clip is .Some(ac) {
+        if is_degenerate_clip(ac) { return }
+    }
+
+    let rect = node.rect
+    let vp_w = doc.viewport_width
+    let radius = nonneg_f32(st.border_radius)
+
+    if !is_container && (rect.width <= 0.0 || rect.height <= 0.0) {
+        let is_rule = match node.kind { .Rule => true, _ => false }
+        if !is_rule && st.shadow_color.is_none() {
+            return
+        }
+    }
+
+    let self_visible = is_visible_in_clip(rect, active_clip, vp_w)
+    let pushed_opacity = st.opacity < 0.999
+    if pushed_opacity {
+        ops.push(.PushOpacity { alpha: std.num.clamp(st.opacity, 0.0, 1.0) })
+    }
+
+    let is_replaced = node.image.is_some()
+        || node.svg_markup.is_some()
+        || node.form_control.is_some()
+        || node.is_canvas
+        || node.tag == "canvas"
+
+    if is_replaced {
+        if self_visible {
+            emit_replaced_block(
+                node, rect, radius, .None, .None, active_clip, vp_w, palette,
+                canvas_cmds, mut ops, mut svg_count, mut image_count,
+            )
+        }
+    } else {
+        match node.kind {
+            .Rule => {
+                if self_visible {
+                    emit_rule_block(node, rect, radius, .None, palette, mut ops)
+                }
+            }
+            .CodeBlock { text } => {
+                if self_visible {
+                    emit_code_block(node, text, rect, radius, .None, active_clip, vp_w, palette, mut ops)
+                }
+            }
+            .Paragraph { text, runs, links, list_marker } => {
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let para_content_h = if scroll_overflow && rect.height > 2.0 {
+                    paragraph_content_height(node, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && para_content_h > rect.height + 1.0
+                let clipped = st.overflow != .Visible
+                    || (radius > 0.0 && (st.background.is_some() || has_any_border(st)))
+                let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                let skip_sr_box = clipped && is_degenerate_clip(child_clip)
+                if self_visible && !skip_sr_box {
+                    if st.shadow_color.is_some() {
+                        emit_box_shadow(rect, st, radius, mut ops)
+                    }
+                    if st.background is .Some(bg) {
+                        ops.push(.FillRect { rect, color: bg, radius })
+                    }
+                }
+                if !skip_sr_box {
+                    if is_scrollable {
+                        emit_scrollable_paragraph_fast(
+                            node, text, runs, links, list_marker, rect, radius, para_content_h,
+                            child_clip, doc.font_metrics, vp_w, mut ops,
+                        )
+                    } else if clipped {
+                        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                        emit_paragraph_text(node, text, runs, links, list_marker, doc.font_metrics, .Some(child_clip), vp_w, mut ops)
+                        ops.push(.PopClip)
+                    } else {
+                        emit_paragraph_text(node, text, runs, links, list_marker, doc.font_metrics, active_clip, vp_w, mut ops)
+                    }
+                }
+                if self_visible && !skip_sr_box {
+                    if has_any_border(st) {
+                        emit_border(rect, st, radius, .None, palette, mut ops)
+                    }
+                    if node.interactive {
+                        emit_hit_region(node, rect, mut ops)
+                    }
+                }
+            }
+            .Container { children } | .FlexRow { children } => {
+                let child_flex_or_grid = match node.kind {
+                    .FlexRow { .. } => true
+                    .Container { .. } => st.display == .Flex || st.grid_columns > 0
+                    _ => false
+                }
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let scroll_content_h = if scroll_overflow && rect.height > 2.0 {
+                    container_content_height(doc, children, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && scroll_content_h > rect.height + 1.0
+                let clipped = radius > 0.0 || st.overflow != .Visible
+                let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                let skip_clipped_subtree = clipped && (is_degenerate_clip(child_clip) || is_offscreen_culled(child_clip, vp_w))
+                if !st.visibility_hidden && self_visible && !(clipped && is_degenerate_clip(child_clip)) {
+                    if st.shadow_color.is_some() {
+                        emit_box_shadow(rect, st, radius, mut ops)
+                    }
+                    if st.background is .Some(bg) {
+                        ops.push(.FillRect { rect, color: bg, radius })
+                    }
+                    if node.interactive {
+                        emit_hit_region(node, rect, mut ops)
+                    }
+                }
+                if !skip_clipped_subtree {
+                    let is_local_sc = as_stacking_root || establishes_local_stacking_context(st, radius)
+                    let eff_has_pos = if is_local_sc { local_sc_has_pos } else { has_any_positioned }
+                    let subtree_has_any_pos = if !eff_has_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_ANY_POS) != 0
+                    } else {
+                        true
+                    }
+                    let subtree_has_direct_pos = if !subtree_has_any_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_DIRECT_POS) != 0
+                    } else {
+                        true
+                    }
+                    let use_stacking = is_local_sc && subtree_has_direct_pos
+                    if is_scrollable {
+                        emit_scrollable_container_fast(
+                            doc, node, children, child_flex_or_grid, rect, radius, scroll_content_h,
+                            child_clip, subtree_has_any_pos, local_sc_has_pos, use_stacking,
+                            flags, palette, canvas_cmds, mut ops, mut svg_count, mut image_count,
+                        )
+                    } else {
+                        if clipped {
+                            ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                        }
+                        let next_clip: Option<layout.Rect> = if clipped { .Some(child_clip) } else { active_clip }
+                        if use_stacking {
+                            emit_stacking_children(
+                                doc, children, child_flex_or_grid, true, 0, flags, next_clip, palette,
+                                canvas_cmds, Map.new(), mut ops, mut svg_count, mut image_count,
+                            )
+                        } else {
+                            for cid in children {
+                                let cidx = cid.index()
+                                if cidx >= doc.blocks.len() { continue }
+                                if subtree_has_any_pos && is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
+                                emit_block_fast(
+                                    doc, cid, false, subtree_has_any_pos, local_sc_has_pos, flags, next_clip,
+                                    palette, canvas_cmds, mut ops, mut svg_count, mut image_count,
+                                )
+                            }
+                        }
+                        if clipped {
+                            ops.push(.PopClip)
+                        }
+                    }
+                }
+                if !st.visibility_hidden && self_visible && !(clipped && is_degenerate_clip(child_clip)) {
+                    if has_any_border(st) {
+                        emit_border(rect, st, radius, .None, palette, mut ops)
+                    }
+                }
+            }
+        }
+    }
+
+    if pushed_opacity {
+        ops.push(.PopOpacity)
+    }
+}
+
+priv fn emit_block(
+    doc: layout.DisplayDoc,
+    bid: layout.BlockId,
+    as_stacking_root: bool,
+    has_any_positioned: bool,
+    local_sc_has_pos: bool,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    decorations: Map<u32, BoxDecorations>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return }
+    let node = doc.blocks[idx]
+    let st = node.style
+
+    // Fast skip completely invisible subtrees (`opacity: 0` or `clip: rect(0,0,0,0)`).
+    if st.opacity <= 0.0 || st.clip_zero {
+        return
+    }
+
+    let is_container = match node.kind {
+        .Container { .. } | .FlexRow { .. } => true
+        _ => false
+    }
+
+    if st.visibility_hidden {
+        if !is_container { return }
+        if !flags.is_empty() && (flags[idx] & FLAG_ANY_VISIBLE) == 0 {
+            return
+        }
+    }
+
+    if active_clip is .Some(ac) {
+        if is_degenerate_clip(ac) { return }
+    }
+
+    let rect = node.rect
+    let vp_w = doc.viewport_width
+    let dec_opt: Option<BoxDecorations> = if !decorations.is_empty() && node.dom_id.raw > 0 {
+        decorations.lookup(node.dom_id.raw)
+    } else {
+        .None
+    }
+    let radii_opt: Option<CornerRadii> = match dec_opt {
+        .Some(dec) => dec.corner_radii
+        .None => .None
+    }
+    let radius = match radii_opt {
+        .Some(cr) => f32_max(nonneg_f32(st.border_radius), cr.max_radius())
+        .None => nonneg_f32(st.border_radius)
+    }
+
+    // Fast skip empty zero-area non-container leaf blocks with no visible shadow/outline/rule.
+    if !is_container && (rect.width <= 0.0 || rect.height <= 0.0) {
+        let is_rule = match node.kind { .Rule => true, _ => false }
+        if !is_rule && dec_opt.is_none() && st.shadow_color.is_none() {
+            return
+        }
+    }
+
+    let self_visible = is_visible_in_clip(rect, active_clip, vp_w)
+    let pushed_opacity = st.opacity < 0.999
+    if pushed_opacity {
+        let alpha = std.num.clamp(st.opacity, 0.0, 1.0)
+        ops.push(.PushOpacity { alpha })
+    }
+
+    let pushed_transform = false
+    if dec_opt is .Some(dec) {
+        if !dec.transform.is_identity() {
+            pushed_transform = true
+            ops.push(.PushTransform {
+                tx: dec.transform.tx
+                ty: dec.transform.ty
+                sx: dec.transform.sx
+                sy: dec.transform.sy
+            })
+        }
+    }
+
+    let is_replaced = node.image.is_some()
+        || node.svg_markup.is_some()
+        || node.form_control.is_some()
+        || node.is_canvas
+        || node.tag == "canvas"
+
+    if is_replaced {
+        if self_visible {
+            emit_replaced_block(
+                node, rect, radius, radii_opt, dec_opt, active_clip, vp_w, palette,
+                canvas_cmds, mut ops, mut svg_count, mut image_count,
+            )
+        }
+    } else {
+        match node.kind {
+            .Rule => {
+                if self_visible {
+                    emit_rule_block(node, rect, radius, dec_opt, palette, mut ops)
+                }
+            }
+            .CodeBlock { text } => {
+                if self_visible {
+                    emit_code_block(node, text, rect, radius, dec_opt, active_clip, vp_w, palette, mut ops)
+                }
+            }
+            .Paragraph { text, runs, links, list_marker } => {
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let para_content_h = if scroll_overflow && rect.height > 2.0 {
+                    paragraph_content_height(node, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && para_content_h > rect.height + 1.0
+                let clipped = st.overflow != .Visible
+                    || (radius > 0.0 && (st.background.is_some() || has_any_border(st) || dec_opt.is_some()))
+                let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                let skip_sr_box = clipped && is_degenerate_clip(child_clip)
+                if self_visible && !skip_sr_box {
+                    emit_outset_shadows(rect, st, radius, dec_opt, mut ops)
+                    emit_box_background(rect, st, radius, dec_opt, mut ops)
+                }
+                if !skip_sr_box {
+                    if is_scrollable {
+                        ops.push(.PushScroll {
+                            rect: clamp_clip_to_viewport(rect)
+                            content_height: para_content_h
+                            dom_id: node.dom_id.raw
+                            radius
+                        })
+                    } else if clipped {
+                        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                    }
+                    let next_clip: Option<layout.Rect> = if is_scrollable {
+                        let scroll_y = child_clip.y
+                        let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + para_content_h - scroll_y))
+                        .Some(layout.Rect {
+                            x: child_clip.x
+                            y: scroll_y
+                            width: child_clip.width
+                            height: scroll_h
+                        })
+                    } else if clipped {
+                        .Some(child_clip)
+                    } else {
+                        active_clip
+                    }
+                    emit_paragraph_text(node, text, runs, links, list_marker, doc.font_metrics, next_clip, vp_w, mut ops)
+                    if is_scrollable {
+                        ops.push(.PopScroll)
+                    } else if clipped {
+                        ops.push(.PopClip)
+                    }
+                }
+                if self_visible && !skip_sr_box {
+                    emit_border(rect, st, radius, radii_opt, palette, mut ops)
+                    emit_box_outline(rect, radius, dec_opt, mut ops)
+                    emit_hit_region(node, rect, mut ops)
+                }
+            }
+            .Container { children } | .FlexRow { children } => {
+                let child_flex_or_grid = match node.kind {
+                    .FlexRow { .. } => true
+                    .Container { .. } => st.display == .Flex || st.grid_columns > 0
+                    _ => false
+                }
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let scroll_content_h = if scroll_overflow && rect.height > 2.0 {
+                    container_content_height(doc, children, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && scroll_content_h > rect.height + 1.0
+                let clipped = radius > 0.0 || st.overflow != .Visible
+                let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                let skip_clipped_subtree = clipped && (is_degenerate_clip(child_clip) || is_offscreen_culled(child_clip, vp_w))
+                if !st.visibility_hidden && self_visible && !(clipped && is_degenerate_clip(child_clip)) {
+                    emit_outset_shadows(rect, st, radius, dec_opt, mut ops)
+                    emit_box_background(rect, st, radius, dec_opt, mut ops)
+                    emit_hit_region(node, rect, mut ops)
+                }
+                if !skip_clipped_subtree {
+                    if is_scrollable {
+                        ops.push(.PushScroll {
+                            rect: clamp_clip_to_viewport(rect)
+                            content_height: scroll_content_h
+                            dom_id: node.dom_id.raw
+                            radius
+                        })
+                    } else if clipped {
+                        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                    }
+                    let next_clip: Option<layout.Rect> = if is_scrollable {
+                        let scroll_y = child_clip.y
+                        let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + scroll_content_h - scroll_y))
+                        .Some(layout.Rect {
+                            x: child_clip.x
+                            y: scroll_y
+                            width: child_clip.width
+                            height: scroll_h
+                        })
+                    } else if clipped {
+                        .Some(child_clip)
+                    } else {
+                        active_clip
+                    }
+                    let is_local_sc = as_stacking_root
+                        || pushed_transform
+                        || establishes_local_stacking_context(st, radius)
+                    let eff_has_pos = if is_local_sc { local_sc_has_pos } else { has_any_positioned }
+                    let subtree_has_any_pos = if !eff_has_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_ANY_POS) != 0
+                    } else {
+                        true
+                    }
+                    let subtree_has_direct_pos = if !subtree_has_any_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_DIRECT_POS) != 0
+                    } else {
+                        true
+                    }
+                    if is_local_sc && subtree_has_direct_pos {
+                        emit_stacking_children(
+                            doc,
+                            children,
+                            child_flex_or_grid,
+                            true,
+                            0,
+                            flags,
+                            next_clip,
+                            palette,
+                            canvas_cmds,
+                            decorations,
+                            mut ops,
+                            mut svg_count,
+                            mut image_count,
+                        )
+                    } else {
+                        for cid in children {
+                            let cidx = cid.index()
+                            if cidx >= doc.blocks.len() { continue }
+                            if subtree_has_any_pos && is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
+                            emit_block(
+                                doc,
+                                cid,
+                                false,
+                                subtree_has_any_pos,
+                                local_sc_has_pos,
+                                flags,
+                                next_clip,
+                                palette,
+                                canvas_cmds,
+                                decorations,
+                                mut ops,
+                                mut svg_count,
+                                mut image_count,
+                            )
+                        }
+                    }
+                    if is_scrollable {
+                        ops.push(.PopScroll)
+                    } else if clipped {
+                        ops.push(.PopClip)
+                    }
+                }
+                if !st.visibility_hidden && self_visible && !(clipped && is_degenerate_clip(child_clip)) {
+                    emit_border(rect, st, radius, radii_opt, palette, mut ops)
+                    emit_box_outline(rect, radius, dec_opt, mut ops)
+                }
+            }
+        }
+    }
+
+    if pushed_transform {
+        ops.push(.PopTransform)
+    }
+    if pushed_opacity {
+        ops.push(.PopOpacity)
+    }
+}
+
+priv fn emit_hit_test_stacking_children(
+    doc: layout.DisplayDoc,
+    children: Vec<layout.BlockId>,
+    in_flex_or_grid: bool,
+    has_any_positioned: bool,
+    known_pos_count: u64,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    decorations: Map<u32, BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    if !has_any_positioned {
+        for cid in children {
+            emit_hit_test_block(doc, cid, false, false, false, flags, active_clip, decorations, mut ops)
+        }
+        return
+    }
+
+    let neg: Vec<LayerEntry> = []
+    let pos: Vec<LayerEntry> = []
+    let next_order: u64 = 0
+    let remaining = if known_pos_count > 0 { known_pos_count } else { doc.blocks.len() }
+    collect_positioned_descendants(doc, children, in_flex_or_grid, flags, mut remaining, mut next_order, mut neg, mut pos)
+    let local_sc_has_pos = known_pos_count == 0 || known_pos_count > next_order
+
+    if neg.len() > 1 {
+        neg.sort_by { a, b => compare_layer_entries(a, b) }
+    }
+    if pos.len() > 1 {
+        pos.sort_by { a, b => compare_layer_entries(a, b) }
+    }
+
+    for entry in neg {
+        emit_hit_test_block(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, decorations, mut ops)
+    }
+    for cid in children {
+        let idx = cid.index()
+        if idx >= doc.blocks.len() { continue }
+        if is_positioned_block(doc.blocks[idx].style, in_flex_or_grid) { continue }
+        emit_hit_test_block(doc, cid, false, true, local_sc_has_pos, flags, active_clip, decorations, mut ops)
+    }
+    for entry in pos {
+        emit_hit_test_block(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, decorations, mut ops)
+    }
+}
+
+priv fn emit_hit_test_block(
+    doc: layout.DisplayDoc,
+    bid: layout.BlockId,
+    as_stacking_root: bool,
+    has_any_positioned: bool,
+    local_sc_has_pos: bool,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    decorations: Map<u32, BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return }
+    let node = doc.blocks[idx]
+    let st = node.style
+    if st.opacity <= 0.0 || st.clip_zero { return }
+
+    let is_container = match node.kind {
+        .Container { .. } | .FlexRow { .. } => true
+        _ => false
+    }
+    if st.visibility_hidden {
+        if !is_container { return }
+        if !flags.is_empty() && (flags[idx] & FLAG_ANY_VISIBLE) == 0 {
+            return
+        }
+    }
+    if active_clip is .Some(ac) {
+        if is_degenerate_clip(ac) { return }
+    }
+
+    let rect = node.rect
+    let vp_w = doc.viewport_width
+    let radius = nonneg_f32(st.border_radius)
+    let has_tf = false
+    let tf_tx: f32 = 0.0
+    let tf_ty: f32 = 0.0
+    let tf_sx: f32 = 1.0
+    let tf_sy: f32 = 1.0
+    if !decorations.is_empty() && node.dom_id.raw > 0 {
+        if decorations.get_view(node.dom_id.raw) is .Some(dec) {
+            if dec.corner_radii is .Some(cr) {
+                radius = f32_max(radius, cr.max_radius())
+            }
+            if !dec.transform.is_identity() {
+                has_tf = true
+                tf_tx = dec.transform.tx
+                tf_ty = dec.transform.ty
+                tf_sx = dec.transform.sx
+                tf_sy = dec.transform.sy
+            }
+        }
+    }
+
+    if !is_container && (rect.width <= 0.0 || rect.height <= 0.0) {
+        return
+    }
+
+    let self_visible = is_visible_in_clip(rect, active_clip, vp_w)
+    let tf_mark = ops.len()
+    if has_tf {
+        ops.push(.PushTransform { tx: tf_tx, ty: tf_ty, sx: tf_sx, sy: tf_sy })
+    }
+
+    let is_canvas = node.is_canvas || node.tag == "canvas"
+    let is_replaced = node.image.is_some()
+        || node.svg_markup.is_some()
+        || node.form_control.is_some()
+        || is_canvas
+
+    if is_replaced {
+        if self_visible && !st.visibility_hidden {
+            if is_canvas {
+                ops.push(.CanvasDraw { rect, dom_id: node.dom_id.raw, cmds: [] })
+            }
+            if node.interactive {
+                emit_hit_region(node, rect, mut ops)
+            }
+        }
+    } else {
+        match node.kind {
+            .Rule | .CodeBlock { .. } => {
+                if self_visible && !st.visibility_hidden && node.interactive {
+                    emit_hit_region(node, rect, mut ops)
+                }
+            }
+            .Paragraph { .. } => {
+                if !st.visibility_hidden && (node.interactive || !node.link_boxes.is_empty()) {
+                    let clipped = st.overflow != .Visible
+                        || (radius > 0.0 && (st.background.is_some() || has_any_border(st)))
+                    let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                    let skip_sr_box = clipped && is_degenerate_clip(child_clip)
+                    if !skip_sr_box {
+                        if !node.link_boxes.is_empty() {
+                            let scope_mark = ops.len()
+                            if clipped {
+                                ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                            }
+                            let next_clip: Option<layout.Rect> = if clipped { .Some(child_clip) } else { active_clip }
+                            for lb in node.link_boxes {
+                                if is_visible_in_clip(lb.rect, next_clip, vp_w) {
+                                    ops.push(.LinkOverlay { rect: lb.rect, href: lb.href.clone() })
+                                }
+                            }
+                            if clipped {
+                                if ops.len() == scope_mark + 1 {
+                                    ops.truncate(scope_mark)
+                                } else {
+                                    ops.push(.PopClip)
+                                }
+                            }
+                        }
+                        if self_visible && node.interactive {
+                            emit_hit_region(node, rect, mut ops)
+                        }
+                    }
+                }
+            }
+            .Container { children } | .FlexRow { children } => {
+                let child_flex_or_grid = match node.kind {
+                    .FlexRow { .. } => true
+                    .Container { .. } => st.display == .Flex || st.grid_columns > 0
+                    _ => false
+                }
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let scroll_content_h = if scroll_overflow && rect.height > 2.0 {
+                    container_content_height(doc, children, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && scroll_content_h > rect.height + 1.0
+                let clipped = radius > 0.0 || st.overflow != .Visible
+                let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                let skip_clipped_subtree = clipped && (is_degenerate_clip(child_clip) || is_offscreen_culled(child_clip, vp_w))
+                if !st.visibility_hidden && self_visible && !(clipped && is_degenerate_clip(child_clip)) && node.interactive {
+                    emit_hit_region(node, rect, mut ops)
+                }
+                if !skip_clipped_subtree {
+                    let scope_mark = ops.len()
+                    let pushed_scope = is_scrollable || clipped
+                    if is_scrollable {
+                        ops.push(.PushScroll {
+                            rect: clamp_clip_to_viewport(rect)
+                            content_height: scroll_content_h
+                            dom_id: node.dom_id.raw
+                            radius
+                        })
+                    } else if clipped {
+                        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                    }
+                    let next_clip: Option<layout.Rect> = if is_scrollable {
+                        let scroll_y = child_clip.y
+                        let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + scroll_content_h - scroll_y))
+                        .Some(layout.Rect {
+                            x: child_clip.x
+                            y: scroll_y
+                            width: child_clip.width
+                            height: scroll_h
+                        })
+                    } else if clipped {
+                        .Some(child_clip)
+                    } else {
+                        active_clip
+                    }
+                    let is_local_sc = as_stacking_root
+                        || has_tf
+                        || establishes_local_stacking_context(st, radius)
+                    let eff_has_pos = if is_local_sc { local_sc_has_pos } else { has_any_positioned }
+                    let subtree_has_any_pos = if !eff_has_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_ANY_POS) != 0
+                    } else {
+                        true
+                    }
+                    let subtree_has_direct_pos = if !subtree_has_any_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_DIRECT_POS) != 0
+                    } else {
+                        true
+                    }
+                    if is_local_sc && subtree_has_direct_pos {
+                        emit_hit_test_stacking_children(
+                            doc, children, child_flex_or_grid, true, 0, flags, next_clip, decorations, mut ops,
+                        )
+                    } else {
+                        for cid in children {
+                            let cidx = cid.index()
+                            if cidx >= doc.blocks.len() { continue }
+                            if subtree_has_any_pos && is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
+                            emit_hit_test_block(doc, cid, false, subtree_has_any_pos, local_sc_has_pos, flags, next_clip, decorations, mut ops)
+                        }
+                    }
+                    if pushed_scope {
+                        if ops.len() == scope_mark + 1 {
+                            ops.truncate(scope_mark)
+                        } else if is_scrollable {
+                            ops.push(.PopScroll)
+                        } else {
+                            ops.push(.PopClip)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_tf {
+        if ops.len() == tf_mark + 1 {
+            ops.truncate(tf_mark)
+        } else {
+            ops.push(.PopTransform)
+        }
+    }
+}
+
+/// Populate an existing `DisplayList` in place using `mode` (`Full`, `HeadlessNoPaint`, or `HitTestOnly`).
+pub fn record_display_list_into_with_mode(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    decorations: Map<u32, BoxDecorations>,
+    mode: Mode,
+    mut dl: DisplayList,
+) {
+    match mode {
+        .HeadlessNoPaint => {
+            dl.ops.clear()
+            dl.viewport_width = doc.viewport_width
+            dl.content_height = doc.content_height
+            dl.background = doc.canvas_background ?? palette.bg
+            dl.svg_count = 0
+            dl.image_count = 0
+        }
+        .HitTestOnly => {
+            dl.ops.clear()
+            let n_blocks = doc.blocks.len()
+            let total_positioned: u64 = 0
+            let any_hit_target = false
+            for blk in doc.blocks {
+                if blk.style.opacity <= 0.0 || blk.style.clip_zero { continue }
+                if blk.style.position != .Static || blk.style.z_index != 0 {
+                    total_positioned += 1
+                }
+                if !any_hit_target && (blk.interactive || blk.is_canvas || blk.tag == "canvas" || !blk.link_boxes.is_empty()) {
+                    any_hit_target = true
+                }
+            }
+            if any_hit_target {
+                let has_any_positioned = total_positioned > 0
+                let flags: Vec<u8> = if total_positioned > 1 {
+                    let f: Vec<u8> = Vec.with_capacity(n_blocks)
+                    for _ in 0..n_blocks { f.push(0u8) }
+                    for rbid in doc.root_blocks {
+                        let _ = compute_block_flags(doc, rbid, false, mut f)
+                    }
+                    move f
+                } else {
+                    []
+                }
+                emit_hit_test_stacking_children(
+                    doc,
+                    doc.root_blocks,
+                    false,
+                    has_any_positioned,
+                    total_positioned,
+                    flags,
+                    .None,
+                    decorations,
+                    mut dl.ops,
+                )
+            }
+            dl.viewport_width = doc.viewport_width
+            dl.content_height = doc.content_height
+            dl.background = doc.canvas_background ?? palette.bg
+            dl.svg_count = 0
+            dl.image_count = 0
+        }
+        .Full => {
+            build_display_list_into(doc, palette, canvas_cmds, decorations, mut dl)
+        }
+    }
+}
+
+/// Record a `DisplayList` with explicit `Mode` (`Full`, `HeadlessNoPaint`, `HitTestOnly`).
+pub fn record_display_list_with_mode(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    mode: Mode,
+) -> DisplayList {
+    match mode {
+        .HeadlessNoPaint => DisplayList {
+            viewport_width: doc.viewport_width
+            content_height: doc.content_height
+            background: doc.canvas_background ?? palette.bg
+            ops: []
+            svg_count: 0
+            image_count: 0
+        }
+        .HitTestOnly => {
+            let dl = DisplayList {
+                viewport_width: doc.viewport_width
+                content_height: doc.content_height
+                background: doc.canvas_background ?? palette.bg
+                ops: []
+                svg_count: 0
+                image_count: 0
+            }
+            record_display_list_into_with_mode(doc, palette, Map.new(), Map.new(), .HitTestOnly, mut dl)
+            dl
+        }
+        .Full => build_display_list(doc, palette)
+    }
+}
+
+/// Populate an existing `DisplayList` in place with rich CSS decorations
+/// (`linear-gradient`, `radial-gradient`, `box-shadow`, per-corner `border-radius`,
+/// `outline`, `transform`) extracted from `dom` + `styles`, reusing `dl.ops` capacity across
+/// live incremental repaints. Skips decoration extraction entirely in `HeadlessNoPaint` mode.
+pub fn record_display_list_rich_into_with_mode(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    dark_mode: bool,
+    mode: Mode,
+    mut dl: DisplayList,
+) {
+    match mode {
+        .HeadlessNoPaint => {
+            dl.ops.clear()
+            dl.viewport_width = doc.viewport_width
+            dl.content_height = doc.content_height
+            dl.background = doc.canvas_background ?? palette.bg
+            dl.svg_count = 0
+            dl.image_count = 0
+        }
+        .HitTestOnly => {
+            let decorations = extract_paint_decorations(dom, styles, dark_mode)
+            record_display_list_into_with_mode(doc, palette, canvas_cmds, decorations, .HitTestOnly, mut dl)
+        }
+        .Full => {
+            let decorations = extract_paint_decorations(dom, styles, dark_mode)
+            build_display_list_into(doc, palette, canvas_cmds, decorations, mut dl)
+        }
+    }
+}
+
+/// Record a rich `DisplayList` with explicit `Mode` (skipping `extract_paint_decorations`
+/// entirely in `HeadlessNoPaint` mode for zero-overhead headless automation).
+pub fn record_display_list_rich_with_mode(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    dark_mode: bool,
+    mode: Mode,
+) -> DisplayList {
+    let dl = DisplayList {
+        viewport_width: doc.viewport_width
+        content_height: doc.content_height
+        background: doc.canvas_background ?? palette.bg
+        ops: []
+        svg_count: 0
+        image_count: 0
+    }
+    record_display_list_rich_into_with_mode(
+        dom, styles, doc, palette, canvas_cmds, dark_mode, mode, mut dl,
+    )
+    dl
+}
+
+/// Populate an existing `DisplayList` in place (clearing and reusing `dl.ops` capacity across
+/// frames to avoid per-frame display-list buffer reallocation).
+pub fn build_display_list_into(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    decorations: Map<u32, BoxDecorations>,
+    mut dl: DisplayList,
+) {
+    let n_blocks = doc.blocks.len()
+    let est_ops = n_blocks * 2 + (n_blocks >> 2) + 16
+    dl.ops.clear()
+    dl.ops.reserve(est_ops)
+    let svg_count: u64 = 0
+    let image_count: u64 = 0
+
+    let total_positioned: u64 = 0
+    for blk in doc.blocks {
+        if blk.style.opacity <= 0.0 || blk.style.clip_zero { continue }
+        if blk.style.position != .Static || blk.style.z_index != 0 {
+            total_positioned += 1
+        }
+    }
+    let has_any_positioned = total_positioned > 0
+
+    // Only compute full tree flags when multiple positioned elements exist (otherwise the root
+    // stacking-context pigeonhole fast path skips local stacking contexts with zero allocation!).
+    let flags: Vec<u8> = if total_positioned > 1 {
+        let f: Vec<u8> = Vec.with_capacity(n_blocks)
+        for _ in 0..n_blocks {
+            f.push(0u8)
+        }
+        for rbid in doc.root_blocks {
+            let _ = compute_block_flags(doc, rbid, false, mut f)
+        }
+        move f
+    } else {
+        []
+    }
+
+    let canvas_bg = doc.canvas_background ?? palette.bg
+    if doc.canvas_background is .Some(c) {
+        if c.a > 0 && doc.viewport_width > 0.0 {
+            let canvas_h = f32_max(doc.content_height, 600.0)
+            dl.ops.push(.FillRect {
+                rect: layout.Rect { x: 0.0, y: 0.0, width: doc.viewport_width, height: canvas_h }
+                color: c
+                radius: 0.0
+            })
+        }
+    }
+    emit_stacking_children(
+        doc,
+        doc.root_blocks,
+        false,
+        has_any_positioned,
+        total_positioned,
+        flags,
+        .None,
+        palette,
+        canvas_cmds,
+        decorations,
+        mut dl.ops,
+        mut svg_count,
+        mut image_count,
+    )
+    dl.viewport_width = doc.viewport_width
+    dl.content_height = doc.content_height
+    dl.background = canvas_bg
+    dl.svg_count = svg_count
+    dl.image_count = image_count
+}
+
+/// Build a flat GPU display list with Canvas2D draw commands and rich per-DOM-node CSS paint
+/// decorations (`linear-gradient`, `radial-gradient`, multi/inset `box-shadow`, per-corner
+/// `border-radius`, `outline`, `scale` transforms).
+pub fn build_display_list_with_decorations(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    decorations: Map<u32, BoxDecorations>,
+) -> DisplayList {
+    let n_blocks = doc.blocks.len()
+    let dl = DisplayList {
+        viewport_width: doc.viewport_width
+        content_height: doc.content_height
+        background: doc.canvas_background ?? palette.bg
+        ops: Vec.with_capacity(n_blocks * 2 + (n_blocks >> 2) + 16)
+        svg_count: 0
+        image_count: 0
+    }
+    build_display_list_into(doc, palette, canvas_cmds, decorations, mut dl)
+    dl
+}
+
+/// Build a flat GPU display list by extracting rich CSS paint decorations directly from `dom` +
+/// `styles` and walking `doc.root_blocks` in CSS stacking-context order.
+pub fn build_display_list_rich(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    dark_mode: bool,
+) -> DisplayList {
+    let decorations = extract_paint_decorations(dom, styles, dark_mode)
+    build_display_list_with_decorations(doc, palette, canvas_cmds, decorations)
+}
+
+/// Build a flat GPU display list by walking `doc.root_blocks` in CSS stacking-context order,
+/// attaching recorded Canvas2D draw commands keyed by DOM `NodeId.raw`.
+pub fn build_display_list_with_canvas(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+) -> DisplayList {
+    build_display_list_with_decorations(doc, palette, canvas_cmds, Map.new())
+}
+
+/// Build a flat GPU display list by walking `doc.root_blocks` in CSS stacking-context order.
+pub fn build_display_list(doc: layout.DisplayDoc, palette: css.Palette) -> DisplayList {
+    build_display_list_with_decorations(doc, palette, Map.new(), Map.new())
+}
+
+/// Verify that every `PushClip`/`PopClip`, `PushScroll`/`PopScroll`, `PushOpacity`/`PopOpacity`,
+/// and `PushTransform`/`PopTransform` balances in strict LIFO order and never underflows.
+pub fn DisplayList.is_balanced(dl: DisplayList) -> bool {
+    let stack: Vec<ScopeKind> = []
+    for op in dl.ops {
+        match op {
+            .PushClip { .. } => stack.push(.Clip)
+            .PopClip => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Clip { return false }
+                stack.truncate(n - 1)
+            }
+            .PushScroll { .. } => stack.push(.Scroll)
+            .PopScroll => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Scroll { return false }
+                stack.truncate(n - 1)
+            }
+            .PushOpacity { .. } => stack.push(.Opacity)
+            .PopOpacity => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Opacity { return false }
+                stack.truncate(n - 1)
+            }
+            .PushTransform { .. } => stack.push(.Transform)
+            .PopTransform => {
+                let n = stack.len()
+                if n == 0 || stack[n - 1] != .Transform { return false }
+                stack.truncate(n - 1)
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty()
+}
+
+@inline
+priv fn point_in_rect(r: layout.Rect, x: f32, y: f32) -> bool {
+    r.width > 0.0 && r.height > 0.0
+        && x >= r.x && x < r.x + r.width
+        && y >= r.y && y < r.y + r.height
+}
+
+/// Hit-test `dl` at document coordinates `(x, y)` in a single pass respecting active
+/// `PushClip`/`PushScroll` and `PushTransform` stacks, returning the topmost matching
+/// `HitRegion` or `CanvasDraw` DOM node ID.
+pub fn DisplayList.hit_test_dom_id(dl: DisplayList, x: f32, y: f32) -> Option<u32> {
+    if dl.ops.is_empty() { return .None }
+
+    let best: Option<u32> = .None
+    // Bitmask-backed clip/scroll stack (zero heap allocations up to depth 64).
+    let clip_depth: u32 = 0
+    let fail_count: u32 = 0
+    let fail_mask: u64 = 0
+    let kind_mask: u64 = 0
+    let overflow_fail: Vec<bool> = []
+    let overflow_kind: Vec<bool> = []
+
+    // Transform state stack (zero heap allocations when no PushTransform is present).
+    let qx = x
+    let qy = y
+    let tf_valid = true
+    let tf_stack: Vec<TransformHitState> = []
+
+    for op in dl.ops {
+        match op {
+            .PushClip { rect, .. } => {
+                let failed = !tf_valid || !point_in_rect(rect, qx, qy)
+                if failed { fail_count += 1 }
+                if clip_depth < 64 {
+                    let bit: u64 = 1u64 << clip_depth.to_u64()
+                    if failed { fail_mask = fail_mask | bit } else { fail_mask = fail_mask & (~bit) }
+                    kind_mask = kind_mask & (~bit)
+                } else {
+                    overflow_fail.push(failed)
+                    overflow_kind.push(false)
+                }
+                clip_depth += 1
+            }
+            .PopClip => {
+                if clip_depth > 0 {
+                    let top = clip_depth - 1
+                    if top < 64 {
+                        let bit: u64 = 1u64 << top.to_u64()
+                        if (kind_mask & bit) == 0 {
+                            if (fail_mask & bit) != 0 {
+                                fail_count -= 1
+                                fail_mask = fail_mask & (~bit)
+                            }
+                            clip_depth = top
+                        }
+                    } else {
+                        let olen = overflow_kind.len()
+                        if olen > 0 && !overflow_kind[olen - 1] {
+                            if overflow_fail[olen - 1] { fail_count -= 1 }
+                            overflow_fail.truncate(olen - 1)
+                            overflow_kind.truncate(olen - 1)
+                            clip_depth = top
+                        }
+                    }
+                }
+            }
+            .PushScroll { rect, .. } => {
+                let failed = !tf_valid || !point_in_rect(rect, qx, qy)
+                if failed { fail_count += 1 }
+                if clip_depth < 64 {
+                    let bit: u64 = 1u64 << clip_depth.to_u64()
+                    if failed { fail_mask = fail_mask | bit } else { fail_mask = fail_mask & (~bit) }
+                    kind_mask = kind_mask | bit
+                } else {
+                    overflow_fail.push(failed)
+                    overflow_kind.push(true)
+                }
+                clip_depth += 1
+            }
+            .PopScroll => {
+                if clip_depth > 0 {
+                    let top = clip_depth - 1
+                    if top < 64 {
+                        let bit: u64 = 1u64 << top.to_u64()
+                        if (kind_mask & bit) != 0 {
+                            if (fail_mask & bit) != 0 {
+                                fail_count -= 1
+                                fail_mask = fail_mask & (~bit)
+                            }
+                            kind_mask = kind_mask & (~bit)
+                            clip_depth = top
+                        }
+                    } else {
+                        let olen = overflow_kind.len()
+                        if olen > 0 && overflow_kind[olen - 1] {
+                            if overflow_fail[olen - 1] { fail_count -= 1 }
+                            overflow_fail.truncate(olen - 1)
+                            overflow_kind.truncate(olen - 1)
+                            clip_depth = top
+                        }
+                    }
+                }
+            }
+            .PushTransform { tx, ty, sx, sy } => {
+                tf_stack.push(TransformHitState { qx, qy, valid: tf_valid })
+                if !tf_valid || sx == 0.0 || sy == 0.0 {
+                    tf_valid = false
+                } else {
+                    qx = (qx - tx) / sx
+                    qy = (qy - ty) / sy
+                }
+            }
+            .PopTransform => {
+                let tlen = tf_stack.len()
+                if tlen > 0 {
+                    let prev = tf_stack[tlen - 1]
+                    tf_stack.truncate(tlen - 1)
+                    qx = prev.qx
+                    qy = prev.qy
+                    tf_valid = prev.valid
+                }
+            }
+            .HitRegion { rect, dom_id, .. } => {
+                if fail_count == 0 && tf_valid && dom_id > 0 && point_in_rect(rect, qx, qy) {
+                    best = .Some(dom_id)
+                }
+            }
+            .CanvasDraw { rect, dom_id, .. } => {
+                if fail_count == 0 && tf_valid && dom_id > 0 && point_in_rect(rect, qx, qy) {
+                    best = .Some(dom_id)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best
+}
+
+priv fn push_json_f32(mut out: std.bytes.Bytes, v: f32) {
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0
+    std.json.put_f32(mut scratch, mut at, clean_f32(v))
+    out.push_bytes(scratch[0..at])
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+priv fn push_rect_json(mut out: std.bytes.Bytes, r: layout.Rect) {
+    out.push_str("{\"x\":")
+    push_json_f32(mut out, r.x)
+    out.push_str(",\"y\":")
+    push_json_f32(mut out, r.y)
+    out.push_str(",\"width\":")
+    push_json_f32(mut out, r.width)
+    out.push_str(",\"height\":")
+    push_json_f32(mut out, r.height)
+    out.push_byte('}')
+}
+
+priv fn push_rgba_json(mut out: std.bytes.Bytes, c: css.Rgba) {
+    out.push_str("{\"r\":")
+    out.push_u64(c.r.to_u64())
+    out.push_str(",\"g\":")
+    out.push_u64(c.g.to_u64())
+    out.push_str(",\"b\":")
+    out.push_u64(c.b.to_u64())
+    out.push_str(",\"a\":")
+    out.push_u64(c.a.to_u64())
+    out.push_byte('}')
+}
+
+priv fn push_border_style_json(mut out: std.bytes.Bytes, st: css.BorderStyle) {
+    let s = match st {
+        .None => "none"
+        .Hidden => "hidden"
+        .Solid => "solid"
+        .Dashed => "dashed"
+        .Dotted => "dotted"
+        .Double => "double"
+        .Groove => "groove"
+        .Ridge => "ridge"
+        .Inset => "inset"
+        .Outset => "outset"
+    }
+    push_json_str(mut out, s)
+}
+
+priv fn push_corner_radii_json(mut out: std.bytes.Bytes, cr: CornerRadii) {
+    out.push_str("{\"top_left\":")
+    push_json_f32(mut out, cr.top_left)
+    out.push_str(",\"top_right\":")
+    push_json_f32(mut out, cr.top_right)
+    out.push_str(",\"bottom_right\":")
+    push_json_f32(mut out, cr.bottom_right)
+    out.push_str(",\"bottom_left\":")
+    push_json_f32(mut out, cr.bottom_left)
+    out.push_byte('}')
+}
+
+priv fn push_gradient_stops_json(mut out: std.bytes.Bytes, stops: Vec<GradientStop>) {
+    out.push_byte('[')
+    for i in 0..stops.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"color\":")
+        push_rgba_json(mut out, stops[i].color)
+        out.push_str(",\"position\":")
+        push_json_f32(mut out, stops[i].position)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_canvas_cmd_json(mut out: std.bytes.Bytes, cmd: CanvasDrawCmd) {
+    match cmd {
+        .FillRect { rect, color } => {
+            out.push_str("{\"cmd\":\"fill_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_byte('}')
+        }
+        .StrokeRect { rect, color, line_width } => {
+            out.push_str("{\"cmd\":\"stroke_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"line_width\":")
+            push_json_f32(mut out, line_width)
+            out.push_byte('}')
+        }
+        .Line { x1, y1, x2, y2, color, line_width } => {
+            out.push_str("{\"cmd\":\"line\",\"x1\":")
+            push_json_f32(mut out, x1)
+            out.push_str(",\"y1\":")
+            push_json_f32(mut out, y1)
+            out.push_str(",\"x2\":")
+            push_json_f32(mut out, x2)
+            out.push_str(",\"y2\":")
+            push_json_f32(mut out, y2)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"line_width\":")
+            push_json_f32(mut out, line_width)
+            out.push_byte('}')
+        }
+        .Arc { cx, cy, radius, start_angle, end_angle, color, fill, line_width } => {
+            out.push_str("{\"cmd\":\"arc\",\"cx\":")
+            push_json_f32(mut out, cx)
+            out.push_str(",\"cy\":")
+            push_json_f32(mut out, cy)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_str(",\"start_angle\":")
+            push_json_f32(mut out, start_angle)
+            out.push_str(",\"end_angle\":")
+            push_json_f32(mut out, end_angle)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"fill\":")
+            push_json_bool(mut out, fill)
+            out.push_str(",\"line_width\":")
+            push_json_f32(mut out, line_width)
+            out.push_byte('}')
+        }
+        .FillText { text, x, y, color, font_size } => {
+            out.push_str("{\"cmd\":\"fill_text\",\"text\":")
+            push_json_str(mut out, text)
+            out.push_str(",\"x\":")
+            push_json_f32(mut out, x)
+            out.push_str(",\"y\":")
+            push_json_f32(mut out, y)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"font_size\":")
+            push_json_f32(mut out, font_size)
+            out.push_byte('}')
+        }
+        .ClearRect { rect } => {
+            out.push_str("{\"cmd\":\"clear_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_byte('}')
+        }
+        .Save => {
+            out.push_str("{\"cmd\":\"save\"}")
+        }
+        .Restore => {
+            out.push_str("{\"cmd\":\"restore\"}")
+        }
+        .Transform { a, b, c, d, e, f } => {
+            out.push_str("{\"cmd\":\"transform\",\"a\":")
+            push_json_f32(mut out, a)
+            out.push_str(",\"b\":")
+            push_json_f32(mut out, b)
+            out.push_str(",\"c\":")
+            push_json_f32(mut out, c)
+            out.push_str(",\"d\":")
+            push_json_f32(mut out, d)
+            out.push_str(",\"e\":")
+            push_json_f32(mut out, e)
+            out.push_str(",\"f\":")
+            push_json_f32(mut out, f)
+            out.push_byte('}')
+        }
+        .GlobalAlpha { alpha } => {
+            out.push_str("{\"cmd\":\"global_alpha\",\"alpha\":")
+            push_json_f32(mut out, alpha)
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn push_op_json(mut out: std.bytes.Bytes, op: Op) {
+    match op {
+        .FillRect { rect, color, radius } => {
+            out.push_str("{\"op\":\"fill_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_byte('}')
+        }
+        .BorderRect { rect, color, width, radius } => {
+            out.push_str("{\"op\":\"border_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"width\":")
+            push_json_f32(mut out, width)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_byte('}')
+        }
+        .Text { rect, text, color, font_size, bold, monospace } => {
+            out.push_str("{\"op\":\"text\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"text\":")
+            push_json_str(mut out, text)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"font_size\":")
+            push_json_f32(mut out, font_size)
+            out.push_str(",\"bold\":")
+            push_json_bool(mut out, bold)
+            out.push_str(",\"monospace\":")
+            push_json_bool(mut out, monospace)
+            out.push_byte('}')
+        }
+        .Rule { rect, color } => {
+            out.push_str("{\"op\":\"rule\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_byte('}')
+        }
+        .Image { rect, src, alt } => {
+            out.push_str("{\"op\":\"image\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"src\":")
+            push_json_str(mut out, src)
+            out.push_str(",\"alt\":")
+            push_json_str(mut out, alt)
+            out.push_byte('}')
+        }
+        .Svg { rect, markup } => {
+            out.push_str("{\"op\":\"svg\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"markup\":")
+            push_json_str(mut out, markup)
+            out.push_byte('}')
+        }
+        .LinkOverlay { rect, href } => {
+            out.push_str("{\"op\":\"link_overlay\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"href\":")
+            push_json_str(mut out, href)
+            out.push_byte('}')
+        }
+        .FormControl { rect, control } => {
+            out.push_str("{\"op\":\"form_control\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"control\":{\"tag\":")
+            push_json_str(mut out, control.tag)
+            out.push_str(",\"input_type\":")
+            push_json_str(mut out, control.input_type)
+            out.push_str(",\"name\":")
+            push_json_str(mut out, control.name)
+            out.push_str(",\"value\":")
+            push_json_str(mut out, control.value)
+            out.push_str(",\"placeholder\":")
+            push_json_str(mut out, control.placeholder)
+            out.push_str("}}")
+        }
+        .CanvasDraw { rect, dom_id, cmds } => {
+            out.push_str("{\"op\":\"canvas_draw\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"dom_id\":")
+            out.push_u64(dom_id.to_u64())
+            out.push_str(",\"cmds\":[")
+            for ci in 0..cmds.len() {
+                if ci > 0 { out.push_byte(',') }
+                push_canvas_cmd_json(mut out, cmds[ci])
+            }
+            out.push_str("]}")
+        }
+        .HitRegion { rect, dom_id, tag } => {
+            out.push_str("{\"op\":\"hit_region\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"dom_id\":")
+            out.push_u64(dom_id.to_u64())
+            out.push_str(",\"tag\":")
+            push_json_str(mut out, tag)
+            out.push_byte('}')
+        }
+        .PushClip { rect, radius } => {
+            out.push_str("{\"op\":\"push_clip\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_byte('}')
+        }
+        .PopClip => {
+            out.push_str("{\"op\":\"pop_clip\"}")
+        }
+        .PushScroll { rect, content_height, dom_id, radius } => {
+            out.push_str("{\"op\":\"push_scroll\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"content_height\":")
+            push_json_f32(mut out, content_height)
+            out.push_str(",\"dom_id\":")
+            out.push_u64(dom_id.to_u64())
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_byte('}')
+        }
+        .PopScroll => {
+            out.push_str("{\"op\":\"pop_scroll\"}")
+        }
+        .PushOpacity { alpha } => {
+            out.push_str("{\"op\":\"push_opacity\",\"alpha\":")
+            push_json_f32(mut out, alpha)
+            out.push_byte('}')
+        }
+        .PopOpacity => {
+            out.push_str("{\"op\":\"pop_opacity\"}")
+        }
+        .LinearGradientRect { rect, angle_deg, stops, radius } => {
+            out.push_str("{\"op\":\"linear_gradient_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"angle_deg\":")
+            push_json_f32(mut out, angle_deg)
+            out.push_str(",\"stops\":")
+            push_gradient_stops_json(mut out, stops)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_byte('}')
+        }
+        .RadialGradientRect { rect, cx_pct, cy_pct, stops, radius } => {
+            out.push_str("{\"op\":\"radial_gradient_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"cx_pct\":")
+            push_json_f32(mut out, cx_pct)
+            out.push_str(",\"cy_pct\":")
+            push_json_f32(mut out, cy_pct)
+            out.push_str(",\"stops\":")
+            push_gradient_stops_json(mut out, stops)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_byte('}')
+        }
+        .BoxShadow { rect, offset_x, offset_y, blur_radius, spread_radius, color, radius, inset } => {
+            out.push_str("{\"op\":\"box_shadow\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"offset_x\":")
+            push_json_f32(mut out, offset_x)
+            out.push_str(",\"offset_y\":")
+            push_json_f32(mut out, offset_y)
+            out.push_str(",\"blur_radius\":")
+            push_json_f32(mut out, blur_radius)
+            out.push_str(",\"spread_radius\":")
+            push_json_f32(mut out, spread_radius)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_str(",\"inset\":")
+            push_json_bool(mut out, inset)
+            out.push_byte('}')
+        }
+        .StyledBorderRect { rect, color, width, radii, style } => {
+            out.push_str("{\"op\":\"styled_border_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"width\":")
+            push_json_f32(mut out, width)
+            out.push_str(",\"radii\":")
+            push_corner_radii_json(mut out, radii)
+            out.push_str(",\"style\":")
+            push_border_style_json(mut out, style)
+            out.push_byte('}')
+        }
+        .OutlineRect { rect, color, width, offset, radius, style } => {
+            out.push_str("{\"op\":\"outline_rect\",\"rect\":")
+            push_rect_json(mut out, rect)
+            out.push_str(",\"color\":")
+            push_rgba_json(mut out, color)
+            out.push_str(",\"width\":")
+            push_json_f32(mut out, width)
+            out.push_str(",\"offset\":")
+            push_json_f32(mut out, offset)
+            out.push_str(",\"radius\":")
+            push_json_f32(mut out, radius)
+            out.push_str(",\"style\":")
+            push_border_style_json(mut out, style)
+            out.push_byte('}')
+        }
+        .PushTransform { tx, ty, sx, sy } => {
+            out.push_str("{\"op\":\"push_transform\",\"tx\":")
+            push_json_f32(mut out, tx)
+            out.push_str(",\"ty\":")
+            push_json_f32(mut out, ty)
+            out.push_str(",\"sx\":")
+            push_json_f32(mut out, sx)
+            out.push_str(",\"sy\":")
+            push_json_f32(mut out, sy)
+            out.push_byte('}')
+        }
+        .PopTransform => {
+            out.push_str("{\"op\":\"pop_transform\"}")
+        }
+    }
+}
+
+/// Deterministic JSON serialization of `DisplayList` for reftests and visual regression diffing.
+pub fn DisplayList.to_json(dl: DisplayList) -> str {
+    let out = std.bytes.Bytes.with_capacity(dl.ops.len() * 144 + 256)
+    out.push_str("{\"viewport_width\":")
+    push_json_f32(mut out, dl.viewport_width)
+    out.push_str(",\"content_height\":")
+    push_json_f32(mut out, dl.content_height)
+    out.push_str(",\"background\":")
+    push_rgba_json(mut out, dl.background)
+    out.push_str(",\"svg_count\":")
+    out.push_u64(dl.svg_count)
+    out.push_str(",\"image_count\":")
+    out.push_u64(dl.image_count)
+    out.push_str(",\"op_count\":")
+    out.push_u64(dl.ops.len())
+    out.push_str(",\"ops\":[")
+    for i in 0..dl.ops.len() {
+        if i > 0 { out.push_byte(',') }
+        push_op_json(mut out, dl.ops[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+/// Find every top-level `<svg>` element in `dom` in document order and serialize each via `dom.serialize_html`.
+pub fn extract_inline_svgs(dom: web_html.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    if dom.len() == 0 { return out }
+    let stack: Vec<web_html.NodeId> = [web_html.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if id.index() >= dom.len() { continue }
+        if dom.tag_of(id) is .Some(tag) {
+            if is_svg_tag(tag) {
+                let markup = dom.serialize_html(id)
+                if !markup.is_empty() {
+                    out.push(move markup)
+                }
+                continue
+            }
+        }
+        let kcur = dom.nodes[id.index()].last_child
+        while kcur is .Some(kid) {
+            stack.push(kid)
+            kcur = dom.nodes[kid.index()].prev_sibling
+        }
+    }
+    out
+}

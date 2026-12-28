@@ -1,0 +1,659 @@
+namespace automation
+
+priv fn bidi_error(id: RpcId, error_code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "error")
+    write_rpc_id(mut w, id)
+    w.field_str("error", error_code)
+    w.field_str("message", message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn bidi_ok_raw(id: RpcId, result_json: str) -> str {
+    let w = std.json.Writer.with_capacity(result_json.len() + 64)
+    w.begin_object()
+    w.field_str("type", "success")
+    write_rpc_id(mut w, id)
+    let _ = try {
+        w.field_raw("result", result_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("result")
+            w.begin_object()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Dispatch a single W3C WebDriver BiDi JSON-RPC request against `pool`.
+pub fn handle_bidi_json(mut pool: SessionPool, raw_json: str) -> str {
+    let root = match (try std.json.Value.parse(raw_json)).ok() {
+        .Some(v) => move v
+        .None => return bidi_error(.Null, "invalid argument", "Invalid JSON payload")
+    }
+    if !root.is_object() {
+        return bidi_error(.Null, "invalid argument", "Expected JSON object")
+    }
+    let id = parse_rpc_id(root)
+    let .Some(method) = val_opt_str(root, "method") else {
+        return bidi_error(id, "invalid argument", "Missing 'method' field")
+    }
+    let params_opt = root.get_view("params")
+
+    match method {
+        "session.status" => bidi_session_status(id)
+        "browsingContext.create" => bidi_context_create(mut pool, id, params_opt)
+        "browsingContext.close" => bidi_context_close(mut pool, id, params_opt)
+        "browsingContext.getTree" => bidi_context_get_tree(pool, id, params_opt)
+        "browsingContext.setViewport" => bidi_context_set_viewport(mut pool, id, params_opt)
+        "browsingContext.navigate" => bidi_context_navigate(mut pool, id, params_opt)
+        "browsingContext.setContent" => bidi_context_set_content(mut pool, id, params_opt)
+        "browsingContext.locateNodes" => bidi_context_locate_nodes(pool, id, params_opt)
+        "script.evaluate" => bidi_script_evaluate(mut pool, id, params_opt)
+        "script.callFunction" => bidi_script_call_function(mut pool, id, params_opt)
+        _ => bidi_error(id, "unknown command", "Unknown BiDi command: $method")
+    }
+}
+
+priv fn bidi_session_status(id: RpcId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ready", true)
+    w.field_str("message", "blood-web automation ready")
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_context_create(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let url = "about:blank"
+    if params_opt is .Some(p) {
+        if val_opt_str(p, "type") is .Some(kind) {
+            if kind != "tab" && kind != "window" {
+                return bidi_error(id, "invalid argument", "Invalid browsingContext type: $kind")
+            }
+        }
+        if val_opt_str(p, "url") is .Some(u) {
+            if !u.trim().is_empty() {
+                url = u
+            }
+        }
+    }
+    let ctx = pool.create_page(url)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("context", ctx)
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_context_close(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    if !pool.close_page(ctx) {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_context_get_tree(
+    pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let root_filter: Option<str> = match params_opt {
+        .Some(p) => val_opt_str(p, "root")
+        .None => .None
+    }
+    if root_filter is .Some(rf) {
+        if pool.find_page_index(rf).is_none() {
+            return bidi_error(id, "no such frame", "Root context not found: $rf")
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("contexts")
+    w.begin_array()
+    for p in pool.pages {
+        let include = match root_filter {
+            .Some(rf) => p.session_id == rf
+            .None => true
+        }
+        if include {
+            let tab = p.state.tabs[0]
+            w.begin_object()
+            w.field_str("context", p.session_id)
+            w.field_str("url", tab.url.href())
+            w.field_null("parent")
+            w.key("children")
+            w.begin_array()
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_context_set_viewport(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    if pool.find_page_index(ctx).is_none() {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    let width_opt: Option<f64> = .None
+    let height_opt: Option<f64> = .None
+    if p.get_view("viewport") is .Some(vp) {
+        if vp.is_null() {
+            let _ = pool.set_viewport(ctx, 1280.0, 720.0)
+            return bidi_ok_raw(id, "{}")
+        }
+        width_opt = val_opt_f64(vp, "width")
+        height_opt = val_opt_f64(vp, "height")
+    } else {
+        width_opt = val_opt_f64(p, "width")
+        height_opt = val_opt_f64(p, "height")
+    }
+    let .Some(width) = width_opt else {
+        return bidi_error(id, "invalid argument", "Missing viewport 'width'")
+    }
+    let .Some(height) = height_opt else {
+        return bidi_error(id, "invalid argument", "Missing viewport 'height'")
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return bidi_error(id, "invalid argument", "Viewport width and height must be positive")
+    }
+    let _ = pool.set_viewport(ctx, width.to_f32(), height.to_f32())
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_context_navigate(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    let .Some(url) = val_opt_str(p, "url") else {
+        return bidi_error(id, "invalid argument", "Missing 'url'")
+    }
+    if pool.find_page_index(ctx).is_none() {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    let html_src = if url.starts_with("data:text/html,") {
+        let raw_v: view str = url[15..url.len()]
+        web_cap.percent_decode(raw_v.to_owned())
+    } else {
+        browser.BLANK_PAGE_HTML.clone()
+    }
+    let _ = pool.load_html(ctx, url, html_src)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("navigation", "nav-1")
+    w.field_str("url", url)
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_context_set_content(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    let .Some(html_src) = val_opt_str(p, "html") else {
+        return bidi_error(id, "invalid argument", "Missing 'html'")
+    }
+    let url = val_opt_str(p, "url") ?? ""
+    if !pool.load_html(ctx, url, html_src) {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_context_locate_nodes(
+    pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    let .Some(idx) = pool.find_page_index(ctx) else {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    let .Some(locator) = p.get_view("locator") else {
+        return bidi_error(id, "invalid argument", "Missing 'locator'")
+    }
+    let .Some(loc_type) = val_opt_str(locator, "type") else {
+        return bidi_error(id, "invalid argument", "Missing 'locator.type'")
+    }
+    let max_count = val_opt_u64(p, "maxNodeCount") ?? 0
+
+    let tab = pool.pages[idx].state.tabs[0]
+    let matches: Vec<web_html.NodeId> = []
+    if loc_type == "css" {
+        let .Some(sel) = val_opt_str(locator, "value") else {
+            return bidi_error(id, "invalid argument", "Missing CSS locator 'value'")
+        }
+        matches = pool.query_selector_all(ctx, sel)
+    } else if loc_type == "innerText" {
+        let .Some(needle) = val_opt_str(locator, "value") else {
+            return bidi_error(id, "invalid argument", "Missing innerText locator 'value'")
+        }
+        let wanted = normalize_ws(needle)
+        for ni in 0..tab.dom.nodes.len() {
+            let nid = web_html.NodeId { raw: ni.to_u32() }
+            if is_node_hidden(tab.dom, tab.styles, nid) { continue }
+            if tab.dom.nodes[ni].kind is .Element(_) {
+                let txt = visible_text_styled(tab.dom, tab.styles, nid)
+                if txt == wanted || (!wanted.is_empty() && txt.contains(wanted)) {
+                    matches.push(nid)
+                }
+            }
+        }
+    } else if loc_type == "accessibility" {
+        let snap = build_a11y_snapshot(tab.dom, tab.styles, tab)
+        let want_role: Option<str> = match locator.get_view("value") {
+            .Some(v) => val_opt_str(v, "role")
+            .None => .None
+        }
+        let want_name: Option<str> = match locator.get_view("value") {
+            .Some(v) => val_opt_str(v, "name")
+            .None => .None
+        }
+        for an in snap.nodes {
+            let role_ok = match want_role {
+                .Some(r) => an.role == r
+                .None => true
+            }
+            let name_ok = match want_name {
+                .Some(nm) => an.name == nm
+                .None => true
+            }
+            if role_ok && name_ok {
+                matches.push(an.node_id)
+            }
+        }
+    } else {
+        return bidi_error(id, "invalid argument", "Unsupported locator type: $loc_type")
+    }
+
+    let limit = if max_count > 0 && max_count < matches.len() {
+        max_count
+    } else {
+        matches.len()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..limit {
+        let nid = matches[i]
+        let nidx = nid.index()
+        if nidx >= tab.dom.nodes.len() { continue }
+        w.begin_object()
+        w.field_str("type", "node")
+        w.field_str("sharedId", "node-${nid.raw}")
+        w.key("value")
+        w.begin_object()
+        match tab.dom.nodes[nidx].kind {
+            .Element(el) => {
+                w.field_i64("nodeType", 1)
+                w.field_str("localName", el.tag)
+                w.field_u64("childNodeCount", tab.dom.children_ids(nid).len())
+                w.key("attributes")
+                w.begin_object()
+                for a in el.attrs {
+                    w.field_str(a.name, a.value)
+                }
+                w.end_object()
+            }
+            .Text(t) => {
+                w.field_i64("nodeType", 3)
+                w.field_str("nodeValue", t)
+            }
+            .Document => {
+                w.field_i64("nodeType", 9)
+                w.field_u64("childNodeCount", tab.dom.children_ids(nid).len())
+            }
+            .Comment(c) => {
+                w.field_i64("nodeType", 8)
+                w.field_str("nodeValue", c)
+            }
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn resolve_bidi_target_context(params: std.json.Value) -> Option<str> {
+    if params.get_view("target") is .Some(t) {
+        if val_opt_str(t, "context") is .Some(ctx) {
+            return .Some(ctx)
+        }
+        if val_opt_str(t, "realm") is .Some(r) {
+            return .Some(r)
+        }
+    }
+    val_opt_str(params, "context")
+}
+
+priv fn write_bidi_remote_value(mut w: std.json.Writer, out: EvalOutcome) {
+    if out.value_type == "undefined" {
+        w.begin_object()
+        w.field_str("type", "undefined")
+        w.end_object()
+        return
+    }
+    if out.value_json == "null" {
+        w.begin_object()
+        w.field_str("type", "null")
+        w.end_object()
+        return
+    }
+    if out.value_type == "boolean" || out.value_type == "number" || out.value_type == "string" {
+        w.begin_object()
+        w.field_str("type", out.value_type)
+        if !out.value_json.is_empty() {
+            let _ = try {
+                w.field_raw("value", out.value_json)?
+            } catch {
+                std.json.Bad { .. } => {
+                    w.field_str("value", out.description)
+                }
+            }
+        }
+        w.end_object()
+        return
+    }
+    if out.value_json.starts_with("[") {
+        w.begin_object()
+        w.field_str("type", "array")
+        if (try std.json.Value.parse(out.value_json)).ok() is .Some(parsed) {
+            w.key("value")
+            w.begin_array()
+            for i in 0..parsed.len() {
+                if parsed.at_view(i) is .Some(item) {
+                    write_json_as_bidi_remote(mut w, item)
+                }
+            }
+            w.end_array()
+        }
+        w.end_object()
+        return
+    }
+    if out.value_json.starts_with("{") {
+        w.begin_object()
+        w.field_str("type", "object")
+        if (try std.json.Value.parse(out.value_json)).ok() is .Some(parsed) {
+            match parsed {
+                .Object { keys, values } => {
+                    w.key("value")
+                    w.begin_array()
+                    for i in 0..keys.len() {
+                        w.begin_array()
+                        w.str(keys[i])
+                        write_json_as_bidi_remote(mut w, values[i])
+                        w.end_array()
+                    }
+                    w.end_array()
+                }
+                _ => ()
+            }
+        }
+        w.end_object()
+        return
+    }
+    w.begin_object()
+    w.field_str("type", out.value_type)
+    w.field_str("value", out.description)
+    w.end_object()
+}
+
+priv fn write_json_as_bidi_remote(mut w: std.json.Writer, v: std.json.Value) {
+    match v {
+        .Null => {
+            w.begin_object()
+            w.field_str("type", "null")
+            w.end_object()
+        }
+        .Bool { value } => {
+            w.begin_object()
+            w.field_str("type", "boolean")
+            w.field_bool("value", value)
+            w.end_object()
+        }
+        .Number { .. } => {
+            w.begin_object()
+            w.field_str("type", "number")
+            let raw = v.encode()
+            let _ = try {
+                w.field_raw("value", raw)?
+            } catch {
+                std.json.Bad { .. } => {
+                    w.field_str("value", raw)
+                }
+            }
+            w.end_object()
+        }
+        .Str { value } => {
+            w.begin_object()
+            w.field_str("type", "string")
+            w.field_str("value", value)
+            w.end_object()
+        }
+        .List { items } => {
+            w.begin_object()
+            w.field_str("type", "array")
+            w.key("value")
+            w.begin_array()
+            for i in 0..items.len() {
+                write_json_as_bidi_remote(mut w, items[i])
+            }
+            w.end_array()
+            w.end_object()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            w.field_str("type", "object")
+            w.key("value")
+            w.begin_array()
+            for i in 0..keys.len() {
+                w.begin_array()
+                w.str(keys[i])
+                write_json_as_bidi_remote(mut w, values[i])
+                w.end_array()
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+}
+
+priv fn bidi_eval_response(id: RpcId, ctx: str, out: EvalOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if out.ok {
+        w.field_str("type", "success")
+        w.field_str("realm", ctx)
+        w.key("result")
+        write_bidi_remote_value(mut w, out)
+    } else {
+        let err_msg = out.exception ?? out.description
+        w.field_str("type", "exception")
+        w.field_str("realm", ctx)
+        w.key("exceptionDetails")
+        w.begin_object()
+        w.field_str("text", err_msg)
+        w.field_i64("lineNumber", 0)
+        w.field_i64("columnNumber", 0)
+        w.key("exception")
+        w.begin_object()
+        w.field_str("type", "error")
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_script_evaluate(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(expr) = val_opt_str(p, "expression") else {
+        return bidi_error(id, "invalid argument", "Missing 'expression'")
+    }
+    let .Some(ctx) = resolve_bidi_target_context(p) else {
+        return bidi_error(id, "invalid argument", "Missing 'target.context'")
+    }
+    let .Some(out) = pool.eval_js(ctx, expr) else {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    bidi_eval_response(id, ctx, out)
+}
+
+priv fn bidi_local_value_to_js(arg: std.json.Value) -> str {
+    if !arg.is_object() {
+        return arg.encode()
+    }
+    let .Some(kind) = val_opt_str(arg, "type") else {
+        return arg.encode()
+    }
+    match kind {
+        "undefined" => "undefined"
+        "null" => "null"
+        "boolean" => if val_opt_bool(arg, "value") ?? false { "true" } else { "false" }
+        "number" => match arg.get_view("value") {
+            .Some(v) => v.encode()
+            .None => "0"
+        }
+        "string" => match val_opt_str(arg, "value") {
+            .Some(s) => {
+                let w = std.json.Writer.new()
+                w.str(s)
+                w.finish()
+            }
+            .None => "\"\""
+        }
+        "array" => match arg.get_view("value") {
+            .Some(arr) => {
+                let parts: Vec<str> = []
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(el) {
+                        parts.push(bidi_local_value_to_js(el))
+                    }
+                }
+                "[${std.text.join(parts, ",")}]"
+            }
+            .None => "[]"
+        }
+        "object" => match arg.get_view("value") {
+            .Some(entries) => {
+                let pairs: Vec<str> = []
+                for i in 0..entries.len() {
+                    if entries.at_view(i) is .Some(pair) {
+                        if pair.len() >= 2 {
+                            if pair.at_view(0) is .Some(kv) {
+                                if pair.at_view(1) is .Some(vv) {
+                                    let k_str = kv.as_str() ?? ""
+                                    let kw = std.json.Writer.new()
+                                    kw.str(k_str)
+                                    let js_v = bidi_local_value_to_js(vv)
+                                    pairs.push("${kw.finish()}:$js_v")
+                                }
+                            }
+                        }
+                    }
+                }
+                "({${std.text.join(pairs, ",")}})"
+            }
+            .None => "({})"
+        }
+        _ => "undefined"
+    }
+}
+
+priv fn bidi_script_call_function(
+    mut pool: SessionPool,
+    id: RpcId,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(fn_decl) = val_opt_str(p, "functionDeclaration") else {
+        return bidi_error(id, "invalid argument", "Missing 'functionDeclaration'")
+    }
+    let .Some(ctx) = resolve_bidi_target_context(p) else {
+        return bidi_error(id, "invalid argument", "Missing 'target.context'")
+    }
+    if pool.find_page_index(ctx).is_none() {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    let arg_exprs: Vec<str> = []
+    if p.get_view("arguments") is .Some(args_val) {
+        for i in 0..args_val.len() {
+            if args_val.at_view(i) is .Some(av) {
+                arg_exprs.push(bidi_local_value_to_js(av))
+            }
+        }
+    }
+    let this_expr = match p.get_view("this") {
+        .Some(tv) => bidi_local_value_to_js(tv)
+        .None => "undefined"
+    }
+    let call_src = if arg_exprs.is_empty() {
+        "($fn_decl).call($this_expr)"
+    } else {
+        "($fn_decl).call($this_expr, ${std.text.join(arg_exprs, ", ")})"
+    }
+    let .Some(out) = pool.eval_js(ctx, call_src) else {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    bidi_eval_response(id, ctx, out)
+}

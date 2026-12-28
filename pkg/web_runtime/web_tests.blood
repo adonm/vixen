@@ -1,0 +1,3465 @@
+namespace web_runtime
+
+priv fn eval_display(source: str) -> str {
+    let rt = WebRuntime.new()
+    let res = try rt.eval_standalone(source)
+    match move res {
+        .Ok(val) => val.to_display(rt.vm.heap)
+        .Err(e) => "ERROR: ${e.message()}"
+    }
+}
+
+test "mutates arena dom and collects unreachable handle objects" {
+    let markup = """
+        <html><head><title>Before</title></head><body>
+            <p id="status">Initial</p>
+            <script>
+                function bump(n) { return n + 1; }
+                let garbage = { a: 1, b: 2 };
+                garbage = null;
+                let target = document.getElementById("status");
+                target.textContent = "Updated #" + bump(41);
+                document.title = "After";
+                console.log("done", target.textContent);
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert dom.title() == .Some("After")
+    let .Some(status) = dom.get_element_by_id("status") else {
+        assert false
+        return
+    }
+    assert dom.text_content(status) == "Updated #42"
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "done Updated #42"
+    assert report.gc_stats.reclaimed_objects == 1
+}
+
+test "DOM bridge: querySelectorAll, createElement, appendChild, tagName, id" {
+    let markup = """
+        <html><head><title>List</title></head><body>
+            <ul id="items">
+                <li class="item">One</li>
+                <li class="item">Two</li>
+            </ul>
+            <script>
+                let before = document.querySelectorAll("li.item");
+                let list = document.getElementById("items");
+                let li = document.createElement("li");
+                li.id = "third";
+                li.setAttribute("class", "item");
+                li.textContent = "Three";
+                let appended = list.appendChild(li);
+                let after = document.querySelectorAll("li.item");
+                let texts = Array.from(after).map(el => el.textContent).join(",");
+                console.log(
+                    before instanceof NodeList,
+                    before.length,
+                    after.length,
+                    appended.tagName,
+                    appended.id,
+                    list.tagName,
+                    texts
+                );
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true 2 3 LI third UL One,Two,Three"
+    let .Some(third) = dom.get_element_by_id("third") else {
+        assert false
+        return
+    }
+    assert dom.text_content(third) == "Three"
+    assert dom.get_element_attr(third, "class") == .Some("item")
+}
+
+test "DOM bridge: querySelector, getAttribute, setAttribute, document.title" {
+    let markup = """
+        <html><head><title>Old</title></head><body>
+            <div id="box" data-role="card">Hi</div>
+            <script>
+                let box = document.querySelector("#box");
+                let r1 = box.getAttribute("data-role");
+                let r2 = box.getAttribute("missing");
+                box.setAttribute("data-state", "active");
+                let r3 = box.getAttribute("data-state");
+                let t0 = document.title;
+                document.title = "New";
+                console.log(r1, r2 === null, r3, t0, document.title, box.tagName, box.id);
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "card true active Old New DIV box"
+}
+
+test "instanceof works for built-in constructors" {
+    let src = """
+        const p = Promise.resolve(1);
+        const m = new Map();
+        const s = new Set();
+        const r = /abc/;
+        const u = new URL("https://example.com/");
+        const e = new Error("oops");
+        [
+            p instanceof Promise,
+            m instanceof Map,
+            s instanceof Set,
+            r instanceof RegExp,
+            u instanceof URL,
+            u.searchParams instanceof URLSearchParams,
+            e instanceof Error,
+            [1] instanceof Array,
+            m instanceof Set
+        ].join(",");
+        """
+    assert eval_display(src) == "true,true,true,true,true,true,true,true,false"
+}
+
+// =========================================================================
+// Deliverable 2: Promise + WHATWG Microtask Queue + Event Loop + async/await
+// =========================================================================
+
+test "WHATWG event loop ordering: sync -> microtasks -> timers + clearTimeout" {
+    let src = """
+        const log = [];
+        const cancelled = setTimeout(() => log.push("never"), 0);
+        clearTimeout(cancelled);
+        setTimeout(() => log.push("t10"), 10);
+        setTimeout(() => {
+            log.push("t0");
+            queueMicrotask(() => log.push("t0-micro"));
+        }, 0);
+        Promise.resolve().then(() => log.push("promise"));
+        queueMicrotask(() => log.push("micro"));
+        log.push("sync");
+        log;
+        """
+    assert eval_display(src) == "sync,promise,micro,t0,t0-micro,t10"
+}
+
+test "Vm.drain_microtasks drains queue and enforces fuel budget" {
+    let vm = WebRuntime.new()
+    vm.vm.max_instructions = 300
+    let res = try vm.eval_standalone("""
+        function spin() { queueMicrotask(spin); }
+        spin();
+    """)
+    assert res == .Err(.FuelExhausted)
+
+    let vm2 = WebRuntime.new()
+    let dummy = web_html.Arena.new()
+    let r = try vm2.eval_standalone("let hits = 0; queueMicrotask(() => { hits += 1; }); hits;")
+    assert r.is_ok()
+    let d = try vm2.drain_microtasks(mut dummy, false)
+    assert d.is_ok()
+    let check = try vm2.eval_standalone("hits")
+    let .Ok(val) = move check else {
+        assert false
+        return
+    }
+    assert val.to_display(vm2.vm.heap) == "1"
+}
+
+test "DOM addEventListener, removeEventListener, dispatchEvent capture/target/bubble" {
+    let markup = """
+        <html><body>
+            <div id="outer"><div id="inner"><button id="btn">Go</button></div></div>
+            <script>
+                const trace = [];
+                const outer = document.getElementById("outer");
+                const inner = document.getElementById("inner");
+                const btn = document.getElementById("btn");
+
+                outer.addEventListener("click", e => trace.push("outer-cap:" + e.eventPhase + ":" + e.target.id + ":" + e.currentTarget.id), true);
+                inner.addEventListener("click", e => trace.push("inner-cap:" + e.eventPhase), true);
+                btn.addEventListener("click", e => trace.push("btn-target:" + e.eventPhase));
+                const removable = () => trace.push("removed");
+                btn.addEventListener("click", removable);
+                btn.removeEventListener("click", removable);
+                inner.addEventListener("click", e => trace.push("inner-bub:" + e.eventPhase));
+                outer.addEventListener("click", e => trace.push("outer-bub:" + e.eventPhase));
+
+                const notCancelled = btn.dispatchEvent({ type: "click" });
+
+                const stopTrace = [];
+                inner.addEventListener("ping", e => { stopTrace.push("inner"); e.stopPropagation(); e.preventDefault(); });
+                outer.addEventListener("ping", e => stopTrace.push("outer"));
+                const pingRes = btn.dispatchEvent({ type: "ping" });
+
+                console.log(trace.join(","), "|", notCancelled, "|", stopTrace.join(","), "|", pingRes);
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "outer-cap:1:btn:outer,inner-cap:1,btn-target:2,inner-bub:3,outer-bub:3 | true | inner | false"
+}
+
+test "DOM classList add, remove, toggle, contains" {
+    let markup = """
+        <html><body>
+            <div id="card" class="box"></div>
+            <script>
+                const el = document.getElementById("card");
+                el.classList.add("active", "box", "highlighted");
+                const c1 = el.classList.contains("active");
+                el.classList.remove("highlighted");
+                const t1 = el.classList.toggle("open");
+                const t2 = el.classList.toggle("open");
+                const t3 = el.classList.toggle("pinned", true);
+                const t4 = el.classList.toggle("box", false);
+                console.log(c1, t1, t2, t3, t4, el.classList.length, el.getAttribute("class"));
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true true false true false 2 active pinned"
+    let .Some(card) = dom.get_element_by_id("card") else {
+        assert false
+        return
+    }
+    assert dom.get_element_attr(card, "class") == .Some("active pinned")
+}
+
+test "DOM innerHTML getter and setter with parse_html_fragment" {
+    let markup = """
+        <html><body>
+            <div id="host"><span>old</span></div>
+            <script>
+                const host = document.getElementById("host");
+                const before = host.innerHTML;
+                host.innerHTML = '<p id="greeting">Hello <b>Blood</b></p><span class="tag">ok</span>';
+                const after = host.innerHTML;
+                const g = document.getElementById("greeting");
+                const tags = document.querySelectorAll(".tag");
+                console.log(before, "|", after, "|", g.textContent, "|", tags.length);
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "<span>old</span> | <p id=\"greeting\">Hello <b>Blood</b></p><span class=\"tag\">ok</span> | Hello Blood | 1"
+}
+
+test "DOM remove, parentNode, firstChild, and nextSibling" {
+    let markup = """
+        <html><body>
+            <ul id="list"><li id="a">A</li><li id="b">B</li><li id="c">C</li></ul>
+            <script>
+                const ul = document.getElementById("list");
+                const first = ul.firstChild;
+                const second = first.nextSibling;
+                const parentId = second.parentNode.id;
+                second.remove();
+                const newNext = first.nextSibling;
+                const remaining = Array.from(ul.children).map(x => x.id).join(",");
+                console.log(first.id, second.id, parentId, newNext.id, second.parentNode === null, remaining);
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "a b list c true a,c"
+}
+
+test "localStorage persists on Vm.web.storage with getItem, setItem, removeItem, clear, length" {
+    let vm = WebRuntime.new()
+    let res = try vm.eval_standalone("""
+        const missing = localStorage.getItem("nope") === null;
+        localStorage.setItem("theme", "dark");
+        localStorage.setItem("lang", "en");
+        const l1 = localStorage.length;
+        const t = localStorage.getItem("theme");
+        localStorage.removeItem("lang");
+        const l2 = localStorage.length;
+        const removedNull = localStorage.getItem("lang") === null;
+        [missing, l1, t, l2, removedNull].join("|");
+    """)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.vm.heap) == "true|2|dark|1|true"
+    assert vm.web.storage.lookup("theme") == .Some("dark")
+    assert vm.web.storage.len() == 1
+
+    let cleared = try vm.eval_standalone("localStorage.clear(); localStorage.length;")
+    let .Ok(cval) = move cleared else {
+        assert false
+        return
+    }
+    assert cval.to_display(vm.vm.heap) == "0"
+    assert vm.web.storage.is_empty()
+}
+
+test "new URL and new URLSearchParams backed by web_cap.Url" {
+    let src = """
+        const u = new URL("https://example.com:8080/a/b?x=1&name=hello+world#top");
+        const rel = new URL("../docs?q=blood", "https://example.com/a/b/index.html");
+        const sp = new URLSearchParams("?foo=1&bar=two");
+        sp.set("foo", "99");
+        sp.set("extra", "a b");
+        u.searchParams.set("x", "42");
+        let badThrew = false;
+        try {
+            new URL("not a valid url");
+        } catch (e) {
+            badThrew = e.name === "TypeError";
+        }
+        [
+            u.protocol,
+            u.hostname,
+            u.port,
+            u.pathname,
+            u.search,
+            u.hash,
+            u.origin,
+            u.searchParams.get("name"),
+            u.searchParams.has("missing"),
+            rel.href,
+            rel.searchParams.get("q"),
+            sp.get("foo"),
+            sp.has("bar"),
+            sp.toString(),
+            badThrew
+        ].join("|");
+        """
+    assert eval_display(src) == "https:|example.com|8080|/a/b|?x=42&name=hello+world|#top|https://example.com:8080|hello world|false|https://example.com/a/docs?q=blood|blood|99|true|foo=99&bar=two&extra=a+b|true"
+}
+
+// =========================================================================
+// Deliverable 6: for...of, Event/CustomEvent Constructors, & ES Built-ins
+// =========================================================================
+
+test "new Event and new CustomEvent constructors with bubbling, cancelable, and propagation" {
+    let markup = """
+        <html><body>
+            <div id="parent"><button id="child">Go</button></div>
+            <script>
+                const parent = document.getElementById("parent");
+                const child = document.getElementById("child");
+
+                const plain = new Event("click");
+                const nonBubLog = [];
+                parent.addEventListener("click", () => nonBubLog.push("parent"));
+                child.addEventListener("click", e => {
+                    nonBubLog.push("child:" + e.type + ":" + (e.target === child) + ":" + (e.currentTarget === child));
+                    e.preventDefault();
+                });
+                const rPlain = child.dispatchEvent(plain);
+
+                const bubLog = [];
+                parent.addEventListener("go", e => {
+                    bubLog.push("parent:" + (e.target === child) + ":" + (e.currentTarget === parent) + ":" + e.detail);
+                    e.preventDefault();
+                });
+                child.addEventListener("go", e => bubLog.push("child1:" + e.detail));
+                child.addEventListener("go", e => bubLog.push("child2:" + e.detail));
+                const cev = new CustomEvent("go", { detail: 42, bubbles: true, cancelable: true });
+                const rCev = child.dispatchEvent(cev);
+
+                const stopLog = [];
+                parent.addEventListener("halt", () => stopLog.push("parent"));
+                child.addEventListener("halt", e => { stopLog.push("c1"); e.stopPropagation(); });
+                child.addEventListener("halt", () => stopLog.push("c2"));
+                child.dispatchEvent(new Event("halt", { bubbles: true }));
+
+                const immLog = [];
+                parent.addEventListener("imm", () => immLog.push("parent"));
+                child.addEventListener("imm", e => { immLog.push("c1"); e.stopImmediatePropagation(); });
+                child.addEventListener("imm", () => immLog.push("c2"));
+                child.dispatchEvent(new Event("imm", { bubbles: true }));
+
+                const defaultCustom = new CustomEvent("empty");
+                let noArgErr = "";
+                try {
+                    new Event();
+                } catch (e) {
+                    noArgErr = e.name;
+                }
+
+                console.log([
+                    plain.bubbles,
+                    plain.cancelable,
+                    plain.defaultPrevented,
+                    rPlain,
+                    nonBubLog.join(","),
+                    cev instanceof CustomEvent,
+                    cev instanceof Event,
+                    plain instanceof CustomEvent,
+                    cev.defaultPrevented,
+                    rCev,
+                    cev.target === child,
+                    cev.currentTarget === null,
+                    bubLog.join(">"),
+                    stopLog.join(","),
+                    immLog.join(","),
+                    defaultCustom.detail === null,
+                    noArgErr
+                ].join("|"));
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "false|false|false|true|child:click:true:true|true|true|false|true|false|true|true|child1:42>child2:42>parent:true:true:42|c1,c2|c1|true|TypeError"
+}
+
+test "URL exposes username and password from userinfo" {
+    let src = """
+        const u1 = new URL("https://alice:s3cr3t@example.com:8443/path?a=1#top");
+        const u2 = new URL("https://bob@example.com/");
+        const u3 = new URL("https://example.com/plain");
+        [
+            u1.username,
+            u1.password,
+            u1.hostname,
+            u1.port,
+            u1.href,
+            u2.username,
+            u2.password,
+            u3.username,
+            u3.password
+        ].join("|");
+        """
+    assert eval_display(src) == "alice|s3cr3t|example.com|8443|https://alice:s3cr3t@example.com:8443/path?a=1#top|bob|||"
+}
+
+test "Web globals: window, self, globalThis, navigator, location, and performance" {
+    let vm = WebRuntime.new()
+    vm.set_location("https://example.com:8080/docs/guide?lang=en#intro")
+    let src = """
+        window.sharedVal = 42;
+        var globalVar = "hi";
+        const t1 = performance.now();
+        let spin = 0;
+        for (let i = 0; i < 20; i++) spin += i;
+        const t2 = performance.now();
+        [
+            window === self,
+            self === globalThis,
+            window.window === window,
+            window.document === document,
+            sharedVal,
+            globalThis.globalVar,
+            navigator.userAgent,
+            navigator.language,
+            navigator.languages.join(","),
+            location.href,
+            location.protocol,
+            location.host,
+            location.hostname,
+            location.port,
+            location.pathname,
+            location.search,
+            location.hash,
+            location.origin,
+            t1 >= 0 && t2 > t1
+        ].join("|");
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.vm.heap) == "true|true|true|true|42|hi|BloodJS/0.6 (Blood)|en-US|en-US,en|https://example.com:8080/docs/guide?lang=en#intro|https:|example.com:8080|example.com|8080|/docs/guide|?lang=en|#intro|https://example.com:8080|true"
+}
+
+test "DOM APIs: documentElement, head, createTextNode, DocumentFragment, insertAdjacentHTML, prepend/append/before/after, matches/closest, has/removeAttribute, outerHTML, style" {
+    let markup = """
+        <html><head><title>DOM</title></head><body>
+            <div id="wrap" class="card" data-old="yes"><p id="mid" class="note">Middle</p></div>
+            <script>
+                const rootTag = document.documentElement.tagName;
+                const headTag = document.head.tagName;
+                const wrap = document.getElementById("wrap");
+                const mid = document.getElementById("mid");
+
+                mid.insertAdjacentHTML("beforebegin", "<span id=bb>BB</span>");
+                mid.insertAdjacentHTML("afterbegin", "<em>[</em>");
+                mid.insertAdjacentHTML("beforeend", "<em>]</em>");
+                mid.insertAdjacentHTML("afterend", "<span id=ae>AE</span>");
+
+                const frag = document.createDocumentFragment();
+                const tnode = document.createTextNode("FragText");
+                const fspan = document.createElement("span");
+                fspan.id = "fs";
+                fspan.appendChild(tnode);
+                frag.appendChild(fspan);
+
+                wrap.prepend("Lead:", frag);
+                wrap.append(document.createTextNode(":Tail"));
+                mid.before(document.createElement("hr"));
+                mid.after(document.createElement("br"));
+
+                const m1 = mid.matches("div.card > p#mid.note");
+                const m2 = mid.matches("section p");
+                const c1 = mid.closest(".card").id;
+                const c2 = mid.closest("section") === null;
+
+                const hadBefore = wrap.hasAttribute("data-old");
+                wrap.removeAttribute("data-old");
+                const hadAfter = wrap.hasAttribute("data-old");
+
+                mid.style.backgroundColor = "navy";
+                mid.style.fontSize = "16px";
+                const sAttr = mid.getAttribute("style");
+                const sBg = mid.style.backgroundColor;
+                mid.style.removeProperty("background-color");
+                const sAfter = mid.getAttribute("style");
+
+                const bbOuter = document.getElementById("bb").outerHTML;
+                const tags = Array.from(wrap.children).map(el => el.tagName).join(",");
+
+                console.log([
+                    rootTag,
+                    headTag,
+                    m1,
+                    m2,
+                    c1,
+                    c2,
+                    hadBefore,
+                    hadAfter,
+                    sAttr,
+                    sBg,
+                    sAfter,
+                    bbOuter,
+                    tags,
+                    wrap.textContent
+                ].join("|"));
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "HTML|HEAD|true|false|wrap|true|true|false|background-color: navy; font-size: 16px;|navy|font-size: 16px;|<span id=\"bb\">BB</span>|SPAN,SPAN,HR,P,BR,SPAN|Lead:FragTextBB[Middle]AE:Tail"
+}
+
+test "Vm.run_scripts executes multi-script sequence and example.com/s.js DOM injection" {
+    let markup = """
+        <!doctype html><html><head><title>Example Domain</title></head><body><p>Initial</p></body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let external_lib = """
+        window.APP_BOOT = "v1";
+        function formatSummary(body) {
+            return Array.from(body.children).map(el => el.tagName).join(",");
+        }
+        """
+    let example_sjs = """
+        var B=document.body,P,p;
+        B.children[0].insertAdjacentHTML("afterend","<p lang=ar dir=rtl>ar</p><p lang=zh>zh</p><p lang=fr>fr</p><p lang=ru>ru</p><p lang=es>es</p><a href=https://iana.org/help/example-domains>Learn more</a>");
+        P=[...B.querySelectorAll("p")];
+        P[0].lang="en";
+        navigator.languages.some(l=>p=P.find(p=>p.lang==l.split("-")[0]));
+        p=p||P[0];
+        B.prepend(p);
+        B.insertAdjacentHTML("afterbegin",'<style>svg{display:block;margin:-2.75em auto 0;opacity:.55}p+p{font-size:.875em;opacity:.6}</style><svg viewBox=0,0,20,20 width=44 height=44 fill=currentColor aria-hidden=true><path d="M6 4H3v12"/></svg>');
+        """
+    let inline_app = """
+        console.log(APP_BOOT, formatSummary(document.body), document.body.querySelectorAll("p").length, document.body.querySelector("a").href);
+        """
+    let report = vm.run_scripts([external_lib, example_sjs, inline_app], mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "v1 STYLE,svg,P,P,P,P,P,P,A 6 https://iana.org/help/example-domains"
+    let sheets = dom.inline_stylesheets()
+    assert sheets.len() == 1
+    assert sheets[0].contains("svg{display:block")
+}
+
+// =========================================================================
+// Track A: ES2024 Language Completeness, Live WebIDL, Fetch, Observers, Canvas2D
+// =========================================================================
+
+test "live pkg/webidl registry exposes core interfaces, inheritance, and Object.prototype.toString tags" {
+    let vm = WebRuntime.new()
+    assert vm.webidl_interface_count() == 12
+    assert vm.webidl_has_member("Window", "fetch")
+    assert vm.webidl_has_member("Document", "createElement")
+    assert vm.webidl_has_member("HTMLElement", "addEventListener")
+    assert vm.webidl_has_member("Headers", "get")
+    assert vm.webidl_has_member("Storage", "setItem")
+    assert vm.webidl_has_member("Node", "ELEMENT_NODE")
+    assert !vm.webidl_has_member("Headers", "nonExistentMethod")
+
+    let markup = "<html><body><div id='x'></div></body></html>"
+    let dom = web_html.parse_html(markup)
+    let src = """
+        const tag = v => Object.prototype.toString.call(v);
+        const div = document.getElementById("x");
+        [
+            tag(window),
+            tag(document),
+            tag(localStorage),
+            tag(new URL("https://example.com/")),
+            tag(new URLSearchParams("a=1")),
+            tag(new Headers()),
+            tag(new Event("go")),
+            tag(new CustomEvent("go")),
+            tag(div),
+            tag([1, 2]),
+            tag(null),
+            tag(undefined)
+        ].join("|");
+        """
+    let res = try vm.eval(src, mut dom)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.vm.heap) == "[object Window]|[object Document]|[object Storage]|[object URL]|[object URLSearchParams]|[object Headers]|[object Event]|[object CustomEvent]|[object HTMLDivElement]|[object Array]|[object Null]|[object Undefined]"
+}
+
+test "Headers supports case-insensitive get, set, append, has, delete, and init forms" {
+    let src = """
+        const h = new Headers({ "Content-Type": "text/plain", "X-Tag": "one" });
+        h.append("x-tag", "two");
+        const g1 = h.get("content-type");
+        const g2 = h.get("X-TAG");
+        h.set("CONTENT-TYPE", "application/json");
+        const g3 = h.get("Content-Type");
+        const hasBefore = h.has("x-tag");
+        h.delete("X-Tag");
+        const hasAfter = h.has("x-tag");
+        const missing = h.get("x-tag") === null;
+
+        const h2 = new Headers([["Accept", "text/html"], ["Accept", "application/json"]]);
+        const h3 = new Headers(h);
+
+        [
+            h instanceof Headers,
+            g1,
+            g2,
+            g3,
+            hasBefore,
+            hasAfter,
+            missing,
+            h2.get("accept"),
+            h3.get("content-type")
+        ].join("|");
+        """
+    assert eval_display(src) == "true|text/plain|one, two|application/json|true|false|true|text/html, application/json|application/json"
+}
+
+test "Request and Response constructors, properties, text(), json(), and clone()" {
+    let src = """
+        const log = [];
+        const req = new Request("https://api.example/items", {
+            method: "post",
+            headers: { "X-Auth": "tok" },
+            body: '{"id":7}'
+        });
+        const res = new Response('{"ok":true,"n":42}', {
+            status: 201,
+            statusText: "Created",
+            url: "https://api.example/items",
+            headers: { "Content-Type": "application/json" }
+        });
+        const errRes = new Response("nope", { status: 404, statusText: "Not Found" });
+        const cloned = res.clone();
+
+        async function run() {
+            const reqJson = await req.json();
+            const resText = await res.text();
+            const resJson = await cloned.json();
+            log.push([
+                req instanceof Request,
+                req.method,
+                req.url,
+                req.headers.get("x-auth"),
+                reqJson.id,
+                res instanceof Response,
+                res.ok,
+                res.status,
+                res.statusText,
+                res.headers.get("content-type"),
+                errRes.ok,
+                resText.length,
+                resJson.n
+            ].join("|"));
+        }
+        run();
+        log;
+        """
+    assert eval_display(src) == "true|POST|https://api.example/items|tok|7|true|true|201|Created|application/json|false|18|42"
+}
+
+test "AbortController and AbortSignal fire abort listeners and reject aborted fetch" {
+    let src = """
+        const log = [];
+        const ctrl = new AbortController();
+        const sig = ctrl.signal;
+        log.push("before:" + sig.aborted);
+        sig.addEventListener("abort", e => log.push("ev:" + e.type + ":" + sig.aborted));
+        ctrl.abort("user-cancelled");
+        ctrl.abort("ignored-second");
+        log.push("reason:" + sig.reason);
+
+        fetch("https://example.com/slow", { signal: sig }).catch(err => {
+            log.push("fetchErr:" + err);
+        });
+        log;
+        """
+    assert eval_display(src) == "before:false,ev:abort:true,reason:user-cancelled,fetchErr:user-cancelled"
+}
+
+test "fetch() resolves via Vm.web.fetch_responses returning Promise<Response>" {
+    let vm = WebRuntime.new()
+    vm.web.fetch_responses.insert("https://api.example.test/user", FetchReply {
+        status: 200
+        status_text: "OK"
+        url: "https://api.example.test/user"
+        headers: [("Content-Type", "application/json"), ("X-Mode", "stub")]
+        body: "{\"name\":\"blood\",\"score\":99}"
+    })
+    let src = """
+        const out = [];
+        async function load() {
+            const res = await fetch("https://api.example.test/user");
+            const data = await res.json();
+            out.push([
+                res.ok,
+                res.status,
+                res.statusText,
+                res.url,
+                res.headers.get("x-mode"),
+                data.name,
+                data.score
+            ].join("|"));
+        }
+        load();
+        out;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else {
+        assert false
+        return
+    }
+    assert val.to_display(vm.vm.heap) == "true|200|OK|https://api.example.test/user|stub|blood|99"
+}
+
+priv layer StubFetchLayer: Fetch {
+    fn fetch(url: str, method: str, body: str) -> FetchReply fails { js.Error } {
+        FetchReply {
+            status: 200
+            status_text: "OK"
+            url: url.clone()
+            headers: [("X-Method", method.clone())]
+            body: "echo:$method:$body"
+        }
+    }
+}
+
+test "Vm.eval_with_fetch routes fetch() through Fetch service layer and Offline rejects" {
+    let dom = web_html.Arena.new()
+    let vm = WebRuntime.new()
+    let live_out = provide { StubFetchLayer } {
+        let r = try vm.eval_with_fetch("""
+            const out = [];
+            async function run() {
+                const res = await fetch("https://svc.test/echo", { method: "POST", body: "hello" });
+                const txt = await res.text();
+                out.push(res.status + "|" + res.headers.get("x-method") + "|" + txt);
+            }
+            run();
+            out;
+        """, mut dom)
+        match move r {
+            .Ok(v) => v.to_display(vm.vm.heap)
+            .Err(e) => "ERR:${e.message()}"
+        }
+    }
+    assert live_out == "200|POST|echo:POST:hello"
+
+    let vm_off = WebRuntime.new()
+    let off_res = try vm_off.eval_standalone("""
+        const out = [];
+        fetch("https://offline.test/x").catch(e => out.push(e.name));
+        out;
+    """)
+    let .Ok(oval) = move off_res else {
+        assert false
+        return
+    }
+    assert oval.to_display(vm_off.vm.heap) == "TypeError"
+}
+
+test "TextEncoder and TextDecoder roundtrip ASCII and multibyte UTF-8" {
+    let src = """
+        const enc = new TextEncoder();
+        const dec = new TextDecoder();
+        const bytes = enc.encode("Hello \\u00e9!");
+        const roundtrip = dec.decode(bytes);
+        [
+            enc.encoding,
+            dec.encoding,
+            bytes instanceof Uint8Array,
+            bytes.length,
+            bytes[0],
+            bytes[6],
+            bytes[7],
+            roundtrip
+        ].join("|");
+        """
+    assert eval_display(src) == "utf-8|utf-8|true|9|72|195|169|Hello \u{e9}!"
+}
+
+test "btoa and atob RFC 4648 base64 and InvalidCharacterError" {
+    let src = """
+        const enc = btoa("Hello, World!");
+        const dec = atob(enc);
+        const noPad = atob("SGVsbG8");
+        let btoaErr = "";
+        try { btoa("\\u0100"); } catch (e) { btoaErr = e.name; }
+        let atobErr = "";
+        try { atob("a"); } catch (e) { atobErr = e.name; }
+        [enc, dec, noPad, btoaErr, atobErr].join("|");
+        """
+    assert eval_display(src) == "SGVsbG8sIFdvcmxkIQ==|Hello, World!|Hello|InvalidCharacterError|InvalidCharacterError"
+}
+
+test "structuredClone deep clones objects, arrays, maps, sets, typed arrays, dates, and cycles" {
+    let src = """
+        const orig = {
+            nested: { a: [1, 2, 3] },
+            map: new Map([["k", { v: 10 }]]),
+            set: new Set([4, 5]),
+            bytes: new Uint8Array([9, 8, 7]),
+            when: new Date(1700000000000)
+        };
+        orig.self = orig;
+
+        const copy = structuredClone(orig);
+        orig.nested.a.push(99);
+        orig.bytes[0] = 1;
+        orig.map.get("k").v = 999;
+
+        let fnErr = "";
+        try { structuredClone({ f: () => 1 }); } catch (e) { fnErr = e.name; }
+
+        [
+            copy !== orig,
+            copy.self === copy,
+            copy.nested.a.join(","),
+            copy.map.get("k").v,
+            copy.set.has(5),
+            copy.bytes.join(","),
+            copy.when instanceof Date,
+            copy.when.getTime(),
+            fnErr
+        ].join("|");
+        """
+    assert eval_display(src) == "true|true|1,2,3|10|true|9,8,7|true|1700000000000|DataCloneError"
+}
+
+test "MutationObserver queues real MutationRecords via microtask on DOM mutations" {
+    let markup = """
+        <html><body>
+            <div id="host" data-old="1"><span id="keep">hi</span></div>
+            <script>
+                const host = document.getElementById("host");
+                const events = [];
+                const mo = new MutationObserver(records => {
+                    for (const r of records) {
+                        events.push(
+                            r.type + ":" + r.target.id + ":" +
+                            r.addedNodes.length + ":" + r.removedNodes.length + ":" +
+                            (r.attributeName === null ? "-" : r.attributeName)
+                        );
+                    }
+                });
+                mo.observe(host, { childList: true, attributes: true });
+
+                const p = document.createElement("p");
+                p.id = "added";
+                host.appendChild(p);
+                host.removeChild(p);
+                host.setAttribute("data-state", "open");
+                host.removeAttribute("data-old");
+                host.innerHTML = "<b>fresh</b>";
+                host.textContent = "plain";
+
+                events.push("sync-end");
+                console.log(events.join("|"));
+                queueMicrotask(() => console.log("after:" + events.join("|")));
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 2
+    assert report.console_logs[0] == "sync-end"
+    assert report.console_logs[1] == "after:sync-end|childList:host:1:0:-|childList:host:0:1:-|attributes:host:0:0:data-state|attributes:host:0:0:data-old|childList:host:1:1:-|childList:host:1:1:-"
+}
+
+test "MutationObserver subtree, takeRecords, disconnect, and ResizeObserver" {
+    let markup = """
+        <html><body>
+            <div id="root"><div id="child"></div></div>
+            <div id="box" width="320" height="180"></div>
+            <script>
+                const root = document.getElementById("root");
+                const child = document.getElementById("child");
+                const box = document.getElementById("box");
+                const moLog = [];
+                const mo = new MutationObserver(recs => moLog.push("cb:" + recs.length));
+                mo.observe(root, { attributes: true, subtree: true });
+
+                child.setAttribute("data-x", "1");
+                const taken = mo.takeRecords();
+                moLog.push("taken:" + taken.length + ":" + taken[0].target.id + ":" + taken[0].attributeName);
+                mo.disconnect();
+                child.setAttribute("data-y", "2");
+
+                const roLog = [];
+                const ro = new ResizeObserver(entries => {
+                    for (const e of entries) {
+                        roLog.push(e.target.id + ":" + e.contentRect.width + "x" + e.contentRect.height);
+                    }
+                });
+                ro.observe(box);
+                ro.unobserve(root);
+
+                queueMicrotask(() => {
+                    ro.disconnect();
+                    console.log(moLog.join("|"), "::", roLog.join(","));
+                });
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "taken:1:child:data-x :: box:320x180"
+}
+
+test "CanvasRenderingContext2D records real CanvasCmd commands in Vm and Report" {
+    let markup = """
+        <html><body>
+            <canvas id="art" width="400" height="300"></canvas>
+            <script>
+                const canvas = document.getElementById("art");
+                const ctx = canvas.getContext("2d");
+                const sameCtx = canvas.getContext("2d") === ctx;
+                const badCtx = canvas.getContext("webgl") === null;
+
+                ctx.clearRect(0, 0, 400, 300);
+                ctx.fillStyle = "#ff0000";
+                ctx.fillRect(10, 20, 100, 50);
+                ctx.strokeStyle = "#00ff00";
+                ctx.lineWidth = 3;
+                ctx.strokeRect(5, 5, 80, 40);
+
+                ctx.beginPath();
+                ctx.moveTo(0, 0);
+                ctx.lineTo(50, 60);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.fillStyle = "#0000ff";
+                ctx.arc(100, 100, 25, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.font = "bold 20px sans-serif";
+                ctx.fillStyle = "#222222";
+                ctx.fillText("Blood", 15, 35);
+
+                console.log(sameCtx, badCtx, canvas.width, canvas.height, Object.prototype.toString.call(ctx));
+            </script>
+        </body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let .Some(canvas_nid) = dom.get_element_by_id("art") else {
+        assert false
+        return
+    }
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "true true 400 300 [object CanvasRenderingContext2D]"
+
+    let .Some(cmds) = report.canvas_cmds.lookup(canvas_nid.raw) else {
+        assert false
+        return
+    }
+    assert cmds.len() == 6
+    assert cmds[0] == CanvasCmd.ClearRect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+    assert cmds[1] == CanvasCmd.FillRect { x: 10.0, y: 20.0, w: 100.0, h: 50.0, color: "#ff0000" }
+    assert cmds[2] == CanvasCmd.StrokeRect { x: 5.0, y: 5.0, w: 80.0, h: 40.0, color: "#00ff00", line_width: 3.0 }
+    assert cmds[3] == CanvasCmd.Line { x1: 0.0, y1: 0.0, x2: 50.0, y2: 60.0, color: "#00ff00", line_width: 3.0 }
+    assert cmds[4] == CanvasCmd.Arc { cx: 100.0, cy: 100.0, r: 25.0, color: "#0000ff", fill: true, line_width: 3.0 }
+    assert cmds[5] == CanvasCmd.FillText { x: 15.0, y: 35.0, text: "Blood", color: "#222222", font_size: 20.0 }
+}
+
+// =========================================================================
+// Test262 Burndown: Prototypes, Descriptors, eval/Function, ToPrimitive,
+// Date.UTC, Thenables, Computed Class Members, TDZ, BigInt, Proxy
+// =========================================================================
+
+test "Promise.resolve unwraps thenables asynchronously and rejects non-new Promise()" {
+    let markup = """
+        <html><body><script>
+            let noNewErr = "";
+            try { Promise(() => {}); } catch (e) { noNewErr = e.name; }
+            const trace = [];
+            const thenable = {
+                then(resolve) {
+                    trace.push("then");
+                    resolve("unwrapped");
+                }
+            };
+            Promise.resolve(thenable).then(v => {
+                trace.push("got:" + v);
+                console.log(noNewErr + "|" + trace.join(","));
+            });
+            trace.push("sync");
+        </script></body></html>
+        """
+    let dom = web_html.parse_html(markup)
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert report.console_logs.len() == 1
+    assert report.console_logs[0] == "TypeError|sync,then,got:unwrapped"
+}
+
+test "WPT CSS Selectors L4, dataset, window[id], and constraint validity" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+          <div id="box" data-expect-match="1" class="a b">
+            <span id="kid" class="hit">hi</span>
+          </div>
+          <input id="inp" type="email" required value="bad">
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const hasMatch = document.querySelector("div:has(> .hit)") === box;
+        const isMatch = kid.matches(":is(span, p):where(.hit)");
+        const emptyIs = document.querySelectorAll(":is()").length;
+        let synErr = "";
+        try { document.querySelector(":::bad"); } catch (e) {
+            synErr = (e instanceof DOMException) + ":" + e.name + ":" + e.code;
+        }
+        const ds1 = box.dataset.expectMatch;
+        box.dataset.newKey = "ok";
+        const ds2 = box.getAttribute("data-new-key") + ":" + ("newKey" in box.dataset);
+        delete box.dataset.newKey;
+        const ds3 = String("newKey" in box.dataset);
+        const v1 = inp.validity.valid + ":" + inp.checkValidity();
+        inp.value = "a@b.com";
+        const v2 = inp.validity.valid + ":" + inp.checkValidity();
+        inp.setCustomValidity("nope");
+        const v3 = inp.validity.valid + ":" + inp.validity.customError;
+        [hasMatch, isMatch, emptyIs, synErr, ds1, ds2, ds3, v1, v2, v3].join("|");
+        """
+    let out = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert out.to_display(vm.vm.heap) == "true|true|0|true:SyntaxError:12|1|ok:true|false|false:false|true:true|false:true"
+}
+
+test "WPT DOM: DOMTokenList, Attr/NamedNodeMap, CharacterData, NodeIterator, EventTarget" {
+    let dom = web_html.parse_html("<html><body><div id='root'><p id='p1'>hello</p><a id='lnk' rel='noopener'></a></div></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const root = document.getElementById("root");
+        const p1 = document.getElementById("p1");
+        const lnk = document.getElementById("lnk");
+        // DOMTokenList tear-off, replace validation order, and relList
+        const addFn = root.classList.add;
+        addFn.apply(root.classList, ["x", "y"]);
+        let repErr = "";
+        try { root.classList.replace(" ", ""); } catch (e) { repErr = e.name; }
+        const iterSame = root.classList[Symbol.iterator] === Array.prototype[Symbol.iterator];
+        const relOk = lnk.relList.contains("noopener");
+
+        // Attr + NamedNodeMap + InUseAttributeError + live write-back
+        root.setAttributeNS("urn:a", "k", "1");
+        root.setAttributeNS("urn:b", "k", "2");
+        const attrA = root.getAttributeNodeNS("urn:a", "k");
+        attrA.value = "10";
+        let inUse = "";
+        try { p1.setAttributeNode(attrA); } catch (e) { inUse = e.name; }
+
+        // CharacterData + splitText + CDATASection in XML doc
+        const t = p1.firstChild;
+        t.appendData(" world");
+        const t2 = t.splitText(5);
+        const xmlDoc = document.implementation.createDocument(null, "r", null);
+        const cdata = xmlDoc.createCDATASection("raw");
+
+        // NodeIterator live pre-remove
+        const ni = document.createNodeIterator(root);
+        ni.nextNode();
+        ni.nextNode();
+        root.removeChild(p1);
+        const niAfter = ni.referenceNode === root;
+
+        // Window event propagation path
+        const phases = [];
+        window.addEventListener("ping", e => phases.push("w:" + e.eventPhase), true);
+        document.addEventListener("ping", e => phases.push("d:" + e.eventPhase), true);
+        root.addEventListener("ping", e => phases.push("r:" + e.eventPhase));
+        window.addEventListener("ping", e => phases.push("wb:" + e.eventPhase));
+        root.dispatchEvent(new Event("ping", { bubbles: true }));
+
+        [
+            root.className, repErr, iterSame, relOk,
+            root.getAttributeNS("urn:a", "k"), root.getAttributeNS("urn:b", "k"), inUse,
+            t.data, t2.data, cdata.nodeType, cdata.nodeName,
+            niAfter, phases.join(",")
+        ].join("|");
+        """
+    let out = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert out.to_display(vm.vm.heap) == "x y|SyntaxError|true|true|10|2|InUseAttributeError|hello| world|4|#cdata-section|true|w:1,d:1,r:2,wb:3"
+}
+
+// =========================================================================
+// Live Per-Tab Event Loop: setInterval, rAF, Vm.tick, Vm.dispatch_user_event
+// =========================================================================
+
+test "Live event loop: setInterval + clearInterval across multiple Vm.tick calls and DOM mutation tracking" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <div id="count">0</div>
+            <script>
+                let n = 0;
+                const cancelledByInterval = setInterval(() => { n += 100; }, 20);
+                clearInterval(cancelledByInterval);
+                const cancelledByTimeout = setInterval(() => { n += 1000; }, 25);
+                clearTimeout(cancelledByTimeout);
+                const id = setInterval(() => {
+                    n += 1;
+                    document.getElementById("count").textContent = String(n);
+                    console.log("tick:" + n);
+                    if (n >= 3) clearInterval(id);
+                }, 50);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.has_pending_work()
+    let .Some(count_id) = dom.get_element_by_id("count") else {
+        assert false
+        return
+    }
+    assert dom.text_content(count_id) == "0"
+
+    let t1 = vm.tick(mut dom, 25)
+    assert t1.fired_timers == 0
+    assert t1.fired_raf == 0
+    assert !t1.dom_mutated
+    assert !t1.canvas_mutated
+    assert t1.pending_work
+    assert t1.next_delay_ms == 25
+    assert t1.errors.is_empty()
+
+    let t2 = vm.tick(mut dom, 50)
+    assert t2.fired_timers == 1
+    assert t2.dom_mutated
+    assert !t2.canvas_mutated
+    assert t2.pending_work
+    assert t2.next_delay_ms == 50
+    assert t2.errors.is_empty()
+    assert dom.text_content(count_id) == "1"
+
+    let t3 = vm.tick(mut dom, 99)
+    assert t3.fired_timers == 0
+    assert !t3.dom_mutated
+    assert t3.pending_work
+    assert t3.next_delay_ms == 1
+
+    let t4 = vm.tick(mut dom, 100)
+    assert t4.fired_timers == 1
+    assert t4.dom_mutated
+    assert t4.pending_work
+    assert t4.next_delay_ms == 50
+    assert dom.text_content(count_id) == "2"
+
+    let t5 = vm.tick(mut dom, 150)
+    assert t5.fired_timers == 1
+    assert t5.dom_mutated
+    assert !t5.pending_work
+    assert t5.next_delay_ms == 0
+    assert t5.errors.is_empty()
+    assert dom.text_content(count_id) == "3"
+    assert !vm.has_pending_work()
+
+    let t6 = vm.tick(mut dom, 250)
+    assert t6.fired_timers == 0
+    assert !t6.dom_mutated
+    assert !t6.pending_work
+    assert t6.next_delay_ms == 0
+
+    let snap = vm.snapshot_report()
+    assert snap.console_logs == ["tick:1", "tick:2", "tick:3"]
+    assert snap.instructions > 0
+    assert snap.gc_stats.live_objects > 0
+}
+
+test "Live event loop: requestAnimationFrame + cancelAnimationFrame next-frame scheduling and Canvas2D canvas_mutated" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <canvas id="cv" width="120" height="80"></canvas>
+            <script>
+                const cv = document.getElementById("cv");
+                const ctx = cv.getContext("2d");
+                const frames = [];
+                const badId = requestAnimationFrame(() => frames.push("cancelled"));
+                cancelAnimationFrame(badId);
+
+                let sibBId = 0;
+                function step(ts) {
+                    frames.push("f:" + ts);
+                    ctx.clearRect(0, 0, 120, 80);
+                    ctx.fillStyle = "#ff0000";
+                    ctx.fillRect(frames.length * 10, 10, 20, 20);
+                    if (frames.length === 1) {
+                        requestAnimationFrame(step);
+                        requestAnimationFrame(() => {
+                            frames.push("sibA");
+                            cancelAnimationFrame(sibBId);
+                        });
+                        sibBId = requestAnimationFrame(() => frames.push("sibB"));
+                    } else if (frames.length === 2) {
+                        requestAnimationFrame(step);
+                    }
+                }
+                requestAnimationFrame(step);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.has_pending_work()
+    let .Some(cv_id) = dom.get_element_by_id("cv") else {
+        assert false
+        return
+    }
+
+    // Frame 1: runs step(16), schedules step + sibA + sibB for NEXT frame (no infinite recursion).
+    let f1 = vm.tick(mut dom, 16)
+    assert f1.fired_timers == 0
+    assert f1.fired_raf == 1
+    assert !f1.dom_mutated
+    assert f1.canvas_mutated
+    assert f1.pending_work
+    assert f1.next_delay_ms == 16
+    assert f1.errors.is_empty()
+
+    // Frame 2: runs step(32) and sibA (which cancels sibB before sibB runs); schedules step for frame 3.
+    let f2 = vm.tick(mut dom, 32)
+    assert f2.fired_raf == 2
+    assert !f2.dom_mutated
+    assert f2.canvas_mutated
+    assert f2.pending_work
+    assert f2.next_delay_ms == 16
+    assert f2.errors.is_empty()
+
+    // Frame 3: runs step(48) and stops re-scheduling.
+    let f3 = vm.tick(mut dom, 48)
+    assert f3.fired_raf == 1
+    assert !f3.dom_mutated
+    assert f3.canvas_mutated
+    assert !f3.pending_work
+    assert f3.next_delay_ms == 0
+    assert !vm.has_pending_work()
+
+    // Frame 4: idle tick reports no mutations.
+    let f4 = vm.tick(mut dom, 64)
+    assert f4.fired_raf == 0
+    assert !f4.dom_mutated
+    assert !f4.canvas_mutated
+    assert !f4.pending_work
+
+    let trace = (try vm.eval("frames.join(',')", mut dom)).ok() ?? .Undefined
+    assert trace.to_display(vm.vm.heap) == "f:16,f:32,sibA,f:48"
+
+    let snap = vm.snapshot_report()
+    let .Some(cmds) = snap.canvas_cmds.lookup(cv_id.raw) else {
+        assert false
+        return
+    }
+    assert cmds.len() == 6
+}
+
+test "Live event loop: Vm.dispatch_user_event click capture/bubble, preventDefault, and inline onclick" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <div id="outer" onclick="trace.push('outer-inline:' + event.eventPhase)">
+                <button id="btn" onclick="trace.push('btn-inline:' + this.id + ':' + event.type + ':' + event.eventPhase); document.getElementById('status').textContent = 'clicked';">Go</button>
+            </div>
+            <span id="status">idle</span>
+            <a id="lnk" href="/next" onclick="return false;">Next</a>
+            <button id="noop">Noop</button>
+            <script>
+                const trace = [];
+                const outer = document.getElementById("outer");
+                const btn = document.getElementById("btn");
+                const noop = document.getElementById("noop");
+                let noopHits = 0;
+                outer.addEventListener("click", e => trace.push("outer-cap:" + e.eventPhase), true);
+                btn.addEventListener("click", e => {
+                    trace.push("btn-bub:" + e.eventPhase);
+                    e.preventDefault();
+                });
+                outer.addEventListener("click", e => trace.push("outer-bub:" + e.eventPhase));
+                noop.addEventListener("click", () => { noopHits += 1; });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(btn_id) = dom.get_element_by_id("btn") else {
+        assert false
+        return
+    }
+    let .Some(status_id) = dom.get_element_by_id("status") else {
+        assert false
+        return
+    }
+    let .Some(lnk_id) = dom.get_element_by_id("lnk") else {
+        assert false
+        return
+    }
+    let .Some(noop_id) = dom.get_element_by_id("noop") else {
+        assert false
+        return
+    }
+
+    let ev = vm.dispatch_user_event(mut dom, btn_id, "click", "", "")
+    assert ev.default_prevented
+    assert ev.listeners_invoked == 5
+    assert ev.dom_mutated
+    assert !ev.canvas_mutated
+    assert ev.errors.is_empty()
+    assert dom.text_content(status_id) == "clicked"
+
+    let trace_val = (try vm.eval("trace.join(',')", mut dom)).ok() ?? .Undefined
+    assert trace_val.to_display(vm.vm.heap) == "outer-cap:1,btn-inline:btn:click:2,btn-bub:2,outer-inline:3,outer-bub:3"
+
+    // Inline `onclick="return false;"` sets defaultPrevented without mutating DOM.
+    let lnk_ev = vm.dispatch_user_event(mut dom, lnk_id, "click", "", "")
+    assert lnk_ev.default_prevented
+    assert lnk_ev.listeners_invoked == 1
+    assert !lnk_ev.dom_mutated
+    assert !lnk_ev.canvas_mutated
+    assert lnk_ev.errors.is_empty()
+
+    // Non-mutating JS listener reports dom_mutated == false and canvas_mutated == false.
+    let noop_ev = vm.dispatch_user_event(mut dom, noop_id, "click", "", "")
+    assert !noop_ev.default_prevented
+    assert noop_ev.listeners_invoked == 1
+    assert !noop_ev.dom_mutated
+    assert !noop_ev.canvas_mutated
+    assert noop_ev.errors.is_empty()
+}
+
+test "Live event loop: Vm.dispatch_user_event input updates el.value, fires oninput + MutationObserver, and keydown passes event.key" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <input id="field" value="init" oninput="seen.push('inline:' + this.value); mirror.textContent = event.target.value;" onkeydown="keys.push('inline:' + event.key);">
+            <div id="mirror"></div>
+            <script>
+                const seen = [];
+                const keys = [];
+                const moLog = [];
+                const field = document.getElementById("field");
+                const mo = new MutationObserver(records => {
+                    for (const r of records) {
+                        moLog.push(r.type + ":" + r.attributeName + ":" + r.oldValue + "->" + r.target.value);
+                    }
+                });
+                mo.observe(field, { attributes: true, attributeOldValue: true });
+                field.addEventListener("input", e => seen.push("listener:" + e.target.value));
+                field.addEventListener("keydown", e => {
+                    keys.push("listener:" + e.key);
+                    if (e.key === "Enter") e.preventDefault();
+                });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(field_id) = dom.get_element_by_id("field") else {
+        assert false
+        return
+    }
+    let .Some(mirror_id) = dom.get_element_by_id("mirror") else {
+        assert false
+        return
+    }
+
+    let inp_ev = vm.dispatch_user_event(mut dom, field_id, "input", "", "blood")
+    assert !inp_ev.default_prevented
+    assert inp_ev.listeners_invoked == 2
+    assert inp_ev.dom_mutated
+    assert !inp_ev.canvas_mutated
+    assert inp_ev.errors.is_empty()
+    assert dom.get_element_attr(field_id, "value") == .Some("blood")
+    assert dom.text_content(mirror_id) == "blood"
+
+    let seen_val = (try vm.eval("seen.join(',') + '|' + moLog.join(',')", mut dom)).ok() ?? .Undefined
+    assert seen_val.to_display(vm.vm.heap) == "inline:blood,listener:blood|attributes:value:init->blood"
+
+    let key_ev = vm.dispatch_user_event(mut dom, field_id, "keydown", "Enter", "")
+    assert key_ev.default_prevented
+    assert key_ev.listeners_invoked == 2
+    assert !key_ev.dom_mutated
+    assert key_ev.errors.is_empty()
+
+    let keys_val = (try vm.eval("keys.join(',')", mut dom)).ok() ?? .Undefined
+    assert keys_val.to_display(vm.vm.heap) == "inline:Enter,listener:Enter"
+}
+
+test "Live event loop: one-shot run_document_scripts does not hang with setInterval and requestAnimationFrame" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <script>
+                const order = [];
+                Promise.resolve().then(() => order.push("micro"));
+                setTimeout(() => order.push("timeout"), 0);
+                setInterval(() => order.push("interval"), 10);
+                requestAnimationFrame(ts => order.push("raf:" + ts));
+                order.push("sync");
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let report = vm.run_document_scripts(mut dom)
+    assert report.errors.is_empty()
+    assert vm.has_pending_work()
+
+    let after_init = (try vm.eval("order.join(',')", mut dom)).ok() ?? .Undefined
+    assert after_init.to_display(vm.vm.heap) == "sync,micro,timeout"
+
+    let tick1 = vm.tick(mut dom, 10)
+    assert tick1.fired_timers == 1
+    assert tick1.fired_raf == 1
+    assert tick1.pending_work
+    assert tick1.next_delay_ms == 10
+    assert tick1.errors.is_empty()
+
+    let after_tick = (try vm.eval("order.join(',')", mut dom)).ok() ?? .Undefined
+    assert after_tick.to_display(vm.vm.heap) == "sync,micro,timeout,interval,raf:10"
+}
+
+test "Live event loop: tick_with_fetch and dispatch_user_event_with_fetch run with live Fetch layer" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <button id="go">Fetch</button>
+            <div id="out">empty</div>
+            <script>
+                const go = document.getElementById("go");
+                const out = document.getElementById("out");
+                go.addEventListener("click", () => {
+                    fetch("https://live.test/click", { method: "POST", body: "btn" })
+                        .then(r => r.text())
+                        .then(t => { out.textContent = t; });
+                });
+                const iv = setInterval(() => {
+                    clearInterval(iv);
+                    fetch("https://live.test/tick", { method: "POST", body: "iv" })
+                        .then(r => r.text())
+                        .then(t => { out.textContent = t; });
+                }, 40);
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+
+    let .Some(go_id) = dom.get_element_by_id("go") else {
+        assert false
+        return
+    }
+    let .Some(out_id) = dom.get_element_by_id("out") else {
+        assert false
+        return
+    }
+
+    let ev = provide { StubFetchLayer } {
+        vm.dispatch_user_event_with_fetch(mut dom, go_id, "click", "", "")
+    }
+    assert ev.errors.is_empty()
+    assert ev.listeners_invoked == 1
+    assert ev.dom_mutated
+    assert dom.text_content(out_id) == "echo:POST:btn"
+
+    let tk = provide { StubFetchLayer } {
+        vm.tick_with_fetch(mut dom, 40)
+    }
+    assert tk.errors.is_empty()
+    assert tk.fired_timers == 1
+    assert tk.dom_mutated
+    assert !tk.pending_work
+    assert dom.text_content(out_id) == "echo:POST:iv"
+}
+
+test "DOMParser XML and SVG parsing preserves case, CDATA, entities, comments, and reports parsererror" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let vm = WebRuntime.new()
+    let svg_res = (try vm.eval(
+        """
+        const parser = new DOMParser();
+        const svgDoc = parser.parseFromString(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><defs><linearGradient id="gradA"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><!-- banner --><text><![CDATA[a < b & c > d]]></text><desc>5 &lt; 10 &amp; &#x2603;</desc></svg>',
+            'image/svg+xml'
+        );
+        const root = svgDoc.documentElement;
+        const grads = svgDoc.getElementsByTagName('linearGradient');
+        const lowerGrads = svgDoc.getElementsByTagName('lineargradient');
+        const textEl = svgDoc.getElementsByTagName('text')[0];
+        const descEl = svgDoc.getElementsByTagName('desc')[0];
+        let commentData = '';
+        for (let i = 0; i < root.childNodes.length; i++) {
+            if (root.childNodes[i].nodeType === 8) commentData = root.childNodes[i].data;
+        }
+        [
+            root.tagName,
+            root.namespaceURI,
+            root.getAttribute('viewBox'),
+            String(root.getAttribute('viewbox')),
+            String(grads.length),
+            String(lowerGrads.length),
+            grads[0].tagName,
+            grads[0].getAttribute('id'),
+            String(textEl.firstChild.nodeType),
+            textEl.textContent,
+            descEl.textContent,
+            commentData.trim()
+        ].join('|');
+        """,
+        mut dom,
+    )).ok() ?? .Undefined
+    assert svg_res.to_display(vm.vm.heap) == "svg|http://www.w3.org/2000/svg|0 0 200 100|null|1|0|linearGradient|gradA|4|a < b & c > d|5 < 10 & ☃|banner"
+
+    let xml_res = (try vm.eval(
+        """
+        const xmlDoc = parser.parseFromString(
+            '<?xml version="1.0" encoding="UTF-8"?><Catalog><BookItem isbn="123" title="A &amp; B &quot;C&quot; &apos;D&apos;">&lt;ok&gt;</BookItem></Catalog>',
+            'application/xml'
+        );
+        const book = xmlDoc.getElementsByTagName('BookItem')[0];
+        [
+            xmlDoc.documentElement.tagName,
+            book.tagName,
+            book.getAttribute('isbn'),
+            book.getAttribute('title'),
+            book.textContent
+        ].join('|');
+        """,
+        mut dom,
+    )).ok() ?? .Undefined
+    assert xml_res.to_display(vm.vm.heap) == "Catalog|BookItem|123|A & B \"C\" 'D'|<ok>"
+
+    let err_res = (try vm.eval(
+        """
+        const cases = [
+            parser.parseFromString('<root><child></other></root>', 'application/xml'),
+            parser.parseFromString('<Root></root>', 'text/xml'),
+            parser.parseFromString('<root><unclosed>', 'application/xml'),
+            parser.parseFromString('<root a="1" a="2"/>', 'application/xml'),
+            parser.parseFromString('<root a=1/>', 'image/svg+xml'),
+            parser.parseFromString('', 'application/xhtml+xml')
+        ];
+        cases.map(d =>
+            d.documentElement && d.documentElement.tagName === 'parsererror'
+                && d.getElementsByTagName('parsererror').length === 1
+                && d.documentElement.textContent.length > 0
+                ? 'ok' : 'fail'
+        ).join(',');
+        """,
+        mut dom,
+    )).ok() ?? .Undefined
+    assert err_res.to_display(vm.vm.heap) == "ok,ok,ok,ok,ok,ok"
+}
+
+test "WebSocket open, send, outgoing drain, inbound message DOM mutation, GC, and close" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <div id="status">init</div>
+            <div id="msg">none</div>
+            <script>
+                const log = [];
+                const statusEl = document.getElementById('status');
+                const msgEl = document.getElementById('msg');
+                const constsOk = WebSocket.CONNECTING === 0 && WebSocket.OPEN === 1
+                    && WebSocket.CLOSING === 2 && WebSocket.CLOSED === 3;
+                const ws = new WebSocket('ws://chat.example:8080/room');
+                let threwConnecting = false;
+                try { ws.send('early'); } catch (e) { threwConnecting = (e.name === 'InvalidStateError'); }
+                ws.onopen = () => {
+                    log.push('onopen:' + ws.readyState);
+                    ws.send('hello');
+                    ws.send('world');
+                    statusEl.textContent = 'open';
+                };
+                ws.addEventListener('open', () => { log.push('evopen'); });
+                ws.onmessage = (e) => {
+                    log.push('onmsg:' + e.data + '@' + e.origin);
+                    Promise.resolve().then(() => {
+                        msgEl.textContent = e.data + '|' + e.origin;
+                    });
+                };
+                const extraMsg = (e) => { log.push('evmsg:' + e.data); };
+                ws.addEventListener('message', extraMsg);
+                ws.onclose = (e) => { log.push('onclose:' + e.code + ':' + e.reason); };
+                ws.addEventListener('close', () => { log.push('evclose:' + ws.readyState); });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.web.web_sockets.len() == 1
+    let ws_id = vm.web.web_sockets[0].id
+    assert vm.web.web_sockets[0].url == "ws://chat.example:8080/room"
+    assert vm.web.web_sockets[0].ready_state == 0
+
+    let pre = (try vm.eval("constsOk + '|' + threwConnecting + '|' + ws.readyState + '|' + ws.url", mut dom)).ok() ?? .Undefined
+    assert pre.to_display(vm.vm.heap) == "true|true|0|ws://chat.example:8080/room"
+
+    // Force GC pass to verify WebSocketEntry.obj_id is properly rooted.
+    let _ = vm.collect_garbage()
+
+    let .Some(status_id) = dom.get_element_by_id("status") else { assert false; return }
+    let .Some(msg_id) = dom.get_element_by_id("msg") else { assert false; return }
+
+    let open_rep = vm.ws_open(mut dom, ws_id)
+    assert open_rep.errors.is_empty()
+    assert open_rep.listeners_invoked == 2
+    assert open_rep.dom_mutated
+    assert dom.text_content(status_id) == "open"
+    assert vm.web.web_sockets[0].ready_state == 1
+
+    let outgoing = vm.ws_take_outgoing(ws_id)
+    assert outgoing.len() == 2
+    assert outgoing[0] == "hello"
+    assert outgoing[1] == "world"
+    assert vm.ws_take_outgoing(ws_id).is_empty()
+
+    let msg_rep = vm.ws_deliver_message(mut dom, ws_id, "server-reply")
+    assert msg_rep.errors.is_empty()
+    assert msg_rep.listeners_invoked == 2
+    assert msg_rep.dom_mutated
+    assert dom.text_content(msg_id) == "server-reply|ws://chat.example:8080"
+
+    let close_res = (try vm.eval("ws.close(1000, 'bye'); ws.readyState + '|' + log.join(',')", mut dom)).ok() ?? .Undefined
+    assert close_res.to_display(vm.vm.heap) == "3|onopen:1,evopen,onmsg:server-reply@ws://chat.example:8080,evmsg:server-reply,onclose:1000:bye,evclose:3"
+    assert vm.web.web_sockets[0].ready_state == 3
+
+    let after_close = vm.ws_deliver_message(mut dom, ws_id, "ignored")
+    assert after_close.listeners_invoked == 0
+    assert !after_close.dom_mutated
+}
+
+test "EventSource SSE default message and custom named events mutate DOM" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+            <div id="feed">idle</div>
+            <div id="ticker">0</div>
+            <script>
+                const events = [];
+                const feedEl = document.getElementById('feed');
+                const tickerEl = document.getElementById('ticker');
+                const esConstsOk = EventSource.CONNECTING === 0
+                    && EventSource.OPEN === 1 && EventSource.CLOSED === 2;
+                const es = new EventSource('https://stream.example/sse');
+                es.onmessage = (e) => {
+                    events.push('onmsg:' + e.data + ':' + e.lastEventId + ':' + es.readyState);
+                    feedEl.textContent = e.data + '#' + e.lastEventId;
+                };
+                const removable = (e) => { events.push('evmsg:' + e.data); };
+                es.addEventListener('message', removable);
+                es.addEventListener('price', (e) => {
+                    events.push('price:' + e.type + ':' + e.data + ':' + e.lastEventId);
+                    Promise.resolve().then(() => {
+                        tickerEl.textContent = e.type + ':' + e.data + '#' + e.lastEventId;
+                    });
+                });
+            </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let init_report = vm.run_document_scripts(mut dom)
+    assert init_report.errors.is_empty()
+    assert vm.web.event_sources.len() == 1
+    let es_id = vm.web.event_sources[0].id
+    assert vm.web.event_sources[0].url == "https://stream.example/sse"
+    assert vm.web.event_sources[0].ready_state == 0
+
+    let _ = vm.collect_garbage()
+
+    let .Some(feed_id) = dom.get_element_by_id("feed") else { assert false; return }
+    let .Some(ticker_id) = dom.get_element_by_id("ticker") else { assert false; return }
+
+    let msg_rep = vm.sse_deliver_event(mut dom, es_id, "message", "hello-sse", "ev-42")
+    assert msg_rep.errors.is_empty()
+    assert msg_rep.listeners_invoked == 2
+    assert msg_rep.dom_mutated
+    assert dom.text_content(feed_id) == "hello-sse#ev-42"
+    assert vm.web.event_sources[0].ready_state == 1
+
+    let price_rep = vm.sse_deliver_event(mut dom, es_id, "price", "123.45", "ev-43")
+    assert price_rep.errors.is_empty()
+    assert price_rep.listeners_invoked == 1
+    assert price_rep.dom_mutated
+    assert dom.text_content(ticker_id) == "price:123.45#ev-43"
+
+    let close_res = (try vm.eval("es.removeEventListener('message', removable); es.close(); esConstsOk + '|' + es.readyState + '|' + events.join(',')", mut dom)).ok() ?? .Undefined
+    assert close_res.to_display(vm.vm.heap) == "true|2|onmsg:hello-sse:ev-42:1,evmsg:hello-sse,price:price:123.45:ev-43"
+    assert vm.web.event_sources[0].ready_state == 2
+
+    let after_close = vm.sse_deliver_event(mut dom, es_id, "price", "999.99", "ev-44")
+    assert after_close.listeners_invoked == 0
+    assert !after_close.dom_mutated
+}
+
+test "WPT DOM conformance: MessageChannel, iframe contentDocument, NamedNodeMap own props, :invalid" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+          <div id="el" data-a="1" title="hi"></div>
+          <iframe id="fr"></iframe>
+          <input id="req" required value="">
+        </body></html>
+        """,
+    )
+    let src = """
+        const el = document.getElementById("el");
+        const attrKeys = Object.getOwnPropertyNames(el.attributes);
+        const hasIdx0 = Object.prototype.hasOwnProperty.call(el.attributes, "0");
+        const desc0 = Object.getOwnPropertyDescriptor(el.attributes, "0");
+
+        const fr = document.getElementById("fr");
+        const subDoc = fr.contentDocument;
+        const subP = subDoc.createElement("p");
+        subDoc.body.appendChild(subP);
+
+        const invMatch = document.getElementById("req").matches(":invalid");
+
+        const ch = new MessageChannel();
+        let msgGot = "";
+        ch.port2.onmessage = (e) => { msgGot = e.data; };
+        ch.port1.postMessage("ping");
+
+        [
+            hasIdx0,
+            desc0 && desc0.value.name,
+            attrKeys.includes("0") && attrKeys.includes("title"),
+            subDoc !== document,
+            frames[0] === fr.contentWindow,
+            subP.isConnected,
+            invMatch
+        ].join("|");
+        """
+    let vm = WebRuntime.new()
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    let msg = (try vm.eval("msgGot", mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "true|id|true|true|true|true|true"
+    assert msg.to_display(vm.vm.heap) == "ping"
+}
+
+test "Sprint 2 ES2024 ArrayBuffer.transfer and isolated Realms (ShadowRealm & iframe.contentWindow)" {
+    let dom = web_html.parse_html("<html><body><iframe id='f'></iframe></body></html>")
+    let src = """
+        // 1. ArrayBuffer.prototype.transfer & transferToFixedLength
+        const ab = new ArrayBuffer(4);
+        const u8 = new Uint8Array(ab);
+        u8[0] = 42;
+        u8[1] = 99;
+        const dv = new DataView(ab);
+        const ab2 = ab.transfer(8);
+        let dvErr = "";
+        try { dv.getUint8(0); } catch (e) { dvErr = e.name; }
+        let taErr = "";
+        try { u8.set([1], 0); } catch (e) { taErr = e.name; }
+        const ab3 = ab2.transferToFixedLength(2);
+        const u8_3 = new Uint8Array(ab3);
+
+        // 2. ShadowRealm isolation
+        const sr = new ShadowRealm();
+        const srVal = sr.evaluate("var __r = 21; __r * 2");
+        const outerUndef = typeof __r === "undefined";
+
+        // 3. iframe.contentWindow isolated intrinsics
+        const cw = document.getElementById("f").contentWindow;
+        const diffObj = cw.Object !== Object;
+        const diffArr = cw.Array !== Array;
+        const diffFn = cw.Function !== Function;
+        const diffErr = cw.Error !== Error && cw.TypeError !== TypeError;
+        const realmErr = new cw.TypeError("boom");
+        const errIso = (realmErr instanceof cw.TypeError) && !(realmErr instanceof TypeError);
+
+        [
+            ab.detached, ab.byteLength, ab2.detached, ab3.byteLength, u8_3[0], u8_3[1],
+            dvErr, taErr, srVal, outerUndef,
+            diffObj, diffArr, diffFn, diffErr, errIso
+        ].join("|");
+        """
+    let vm = WebRuntime.new()
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "true|0|true|2|42|99|TypeError|TypeError|42|true|true|true|true|true|true"
+}
+
+test "Sprint 2 WPT DOM & CSS: scrollTo, offsetHeight, documentElement, template.content, Comment MO, attachShadow + CSSStyleSheet" {
+    let dom = web_html.parse_html(
+        """
+        <!-- leading comment -->
+        <!doctype html>
+        <html><head><style>
+        .box { display: block; width: 200px; height: 100px; }
+        .hid { display: none; width: 50px; height: 50px; }
+        </style></head><body>
+          <div id="container"><div id="b1" class="box"></div><div id="b2" class="box"></div><div id="h" class="hid"></div></div>
+          <template id="tpl"><div id="bar"><span id="foo" data-yes="1"></span></div></template>
+          <div id="host"></div>
+        </body></html>
+        """,
+    )
+    let src = """
+        // 1. Viewport & scrollTo/scrollBy
+        const iw = window.innerWidth;
+        const ih = window.innerHeight;
+        window.scrollTo(120, 45);
+        window.scrollBy(30, 15);
+        const sc = window.scrollX + "," + window.scrollY + "," + pageXOffset + "," + pageYOffset;
+
+        // 2. Layout metrics (offsetHeight, offsetWidth, display:none, getBoundingClientRect)
+        const b1 = document.getElementById("b1");
+        const cont = document.getElementById("container");
+        const hid = document.getElementById("h");
+        const rect = b1.getBoundingClientRect();
+        const metrics = [b1.offsetWidth, b1.offsetHeight, cont.offsetHeight, hid.offsetHeight, rect.width, rect.height].join(",");
+
+        // 3. documentElement skips Doctype & Comment
+        const docEl = document.documentElement.tagName;
+
+        // 4. HTMLTemplateElement.content
+        const tpl = document.getElementById("tpl");
+        const foo = tpl.content.getElementById("foo");
+        const tplOk = foo !== null && foo.hasAttribute("data-yes");
+
+        // 5. MutationObserver on Comment & Document
+        const cNode = document.createComment("hello");
+        document.body.appendChild(cNode);
+        const moLog = [];
+        const mo = new MutationObserver(recs => {
+            for (const r of recs) moLog.push(r.type + ":" + r.oldValue);
+        });
+        mo.observe(cNode, { characterData: true, characterDataOldValue: true });
+        mo.observe(document, { childList: true, subtree: true });
+        cNode.data = "world";
+        cNode.replaceData(0, 5, "done");
+
+        // 6. attachShadow + CSSStyleSheet + adoptedStyleSheets
+        const host = document.getElementById("host");
+        const sr = host.attachShadow({ mode: "open" });
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(".adopted { display: block; height: 77px; width: 88px; }");
+        sr.adoptedStyleSheets = [sheet];
+        document.adoptedStyleSheets = [sheet];
+        const adEl = document.createElement("div");
+        adEl.className = "adopted";
+        document.body.appendChild(adEl);
+
+        [
+            iw, ih, sc, metrics, docEl, tplOk,
+            host.shadowRoot === sr, sr.host === host,
+            sr.adoptedStyleSheets.length,
+            adEl.offsetHeight, adEl.offsetWidth
+        ].join("|");
+        """
+    let vm = WebRuntime.new()
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    let mo_v = (try vm.eval("moLog.join(',')", mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "900|600|150,60,150,60|200,100,200,0,200,100|HTML|true|true|true|1|77|88"
+    assert mo_v.to_display(vm.vm.heap) == "characterData:hello,characterData:world,childList:null"
+}
+
+test "Sprint 2 ES Modules: import/export via Vm.register_module and inline <script type='module'>" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+          <div id="out"></div>
+          <script type="module">
+            import defVal, { add, PI as pi } from "./math.js";
+            import * as ns from "./math.js";
+            document.getElementById("out").textContent = [defVal, add(2, 3), pi, ns.mul(3, 4)].join(":");
+          </script>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    vm.register_module(
+        "./math.js",
+        """
+        export const PI = 3.14;
+        export function add(a, b) { return a + b; }
+        function mul(a, b) { return a * b; }
+        export { mul };
+        export default "MATH";
+        """,
+    )
+    let rep = vm.run_document_scripts(mut dom)
+    assert rep.errors.is_empty()
+    assert dom.text_content(dom.get_element_by_id("out") ?? web_html.ROOT_NODE) == "MATH:5:3.14:12"
+}
+
+test "Sprint 2 Cross-realm intrinsics, detached DataView getters, and Proxy Object.keys" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let vm = WebRuntime.new()
+    let other_g = vm.vm.create_realm()
+    vm.vm.heap.set_prop(vm.vm.global_obj, "other", .Object(other_g))
+    vm.vm.heap.env_define(vm.vm.global_env, "other", .Object(other_g))
+    let src = """
+        // 1. Detached DataView byteLength/byteOffset return 0 (while getUint8 throws TypeError)
+        const ab = new ArrayBuffer(16);
+        const dv = new DataView(ab, 4, 8);
+        ab.transfer();
+        let dvGetThrew = false;
+        try { dv.getUint8(0); } catch (e) { dvGetThrew = e instanceof TypeError; }
+
+        // 2. Cross-realm BigInt & Error.prototype.stack getter
+        const biOk = BigInt.prototype.valueOf.call(other.Object(other.BigInt(0))) === 0n;
+        const getA = Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get;
+        const getB = Object.getOwnPropertyDescriptor(other.Error.prototype, 'stack').get;
+        const stackOk = getA !== getB && typeof getA.call(new other.Error('x')) === 'string' && typeof getB.call(new Error('y')) === 'string';
+
+        // 3. Cross-realm RegExp.prototype.dotAll & RegExp.escape
+        const dotAll = Object.getOwnPropertyDescriptor(RegExp.prototype, 'dotAll').get;
+        const otherDotAll = Object.getOwnPropertyDescriptor(other.RegExp.prototype, 'dotAll').get;
+        let reA = false;
+        let reB = false;
+        try { dotAll.call(other.RegExp.prototype); } catch (e) { reA = e instanceof TypeError; }
+        try { otherDotAll.call(RegExp.prototype); } catch (e) { reB = e instanceof other.TypeError; }
+        const reEsc = typeof other.RegExp.escape === 'function';
+
+        // 4. Cross-realm class call TypeError & Reflect.construct proto-from-ctor
+        const C = other.eval('(class {})');
+        let clsRealmErr = false;
+        try { C(); } catch (e) { clsRealmErr = e instanceof other.TypeError; }
+        const F = new other.Function();
+        F.prototype = null;
+        const fnProtoOk = Object.getPrototypeOf(Reflect.construct(Function, [], F)) === other.Function.prototype;
+        const boundProtoOk = Object.getPrototypeOf(Reflect.construct((function(){}).bind(), [], F)) === other.Object.prototype;
+
+        // 5. Proxy Object.keys throws on non-object ownKeys trap
+        const p = new Proxy({}, { ownKeys() { return undefined; } });
+        let pkThrew = false;
+        try { Object.keys(p); } catch (e) { pkThrew = e instanceof TypeError; }
+
+        [dv.byteLength, dv.byteOffset, dvGetThrew, biOk, stackOk, reA, reB, reEsc, clsRealmErr, fnProtoOk, boundProtoOk, pkThrew].join(",");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "0,0,true,true,true,true,true,true,true,true,true,true"
+}
+
+test "Sprint 3 CSSStyleSheet insertRule/deleteRule, adoptedStyleSheets.push sync, named global, TestRendered + checked" {
+    let dom = web_html.parse_html(
+        """
+        <html class="reftest-wait"><head></head><body>
+          <div id="host"><template shadowrootmode="open"></template><div class="child"></div></div>
+          <div style="display: none"><input type="checkbox" id="cb"></div>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const sheet = new CSSStyleSheet();
+        const i0 = sheet.insertRule(".a { color: red; }");
+        const i1 = sheet.insertRule(":is(:host, #host):has(.child) { background: green; }", 1);
+        let oobInsert = "";
+        try { sheet.insertRule(".x {}", 5); } catch (e) { oobInsert = e.name; }
+        document.adoptedStyleSheets.push(sheet);
+        host.shadowRoot.adoptedStyleSheets.push(sheet);
+        sheet.deleteRule(0);
+        let oobDelete = "";
+        try { sheet.deleteRule(5); } catch (e) { oobDelete = e.name; }
+        const afterPushRule = sheet.insertRule(".after { display: block; }", 1);
+
+        let renderedFired = 0;
+        document.addEventListener("TestRendered", function() {
+            renderedFired++;
+            document.querySelector("input").checked = true;
+            document.documentElement.className = "";
+        });
+        [i0, i1, oobInsert, oobDelete, afterPushRule, sheet.cssRules.length, host.id, document.adoptedStyleSheets.length, host.shadowRoot.adoptedStyleSheets.length].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "0|1|IndexSizeError|IndexSizeError|1|2|host|1|1"
+
+    // Verify TestRendered fired automatically at end of drain_event_loop and updated DOM checked attr + className.
+    let cb = dom.get_element_by_id("cb") ?? web_html.ROOT_NODE
+    assert dom.get_element_attr(cb, "checked").is_some()
+    let rf = (try vm.eval("renderedFired + '|' + document.documentElement.className + '|' + document.querySelector('input').checked", mut dom)).ok() ?? .Undefined
+    assert rf.to_display(vm.vm.heap) == "1||true"
+
+    // Verify adoptedStyleSheets synced CSS into both document and shadowRoot <style> elements.
+    let doc_sheets = dom.inline_stylesheets()
+    let has_doc_rule = for s in doc_sheets {
+        if s.contains("background: green") && s.contains(".after") && !s.contains("color: red") { break true }
+    } else {
+        false
+    }
+    assert has_doc_rule
+    let host_nid = dom.get_element_by_id("host") ?? web_html.ROOT_NODE
+    let sr_nid = dom.shadow_root(host_nid) ?? web_html.ROOT_NODE
+    let sr_style_found = for cid in dom.children_ids(sr_nid) {
+        if dom.tag_of(cid) == .Some("style") && dom.text_content(cid).contains("background: green") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert sr_style_found
+}
+
+test "Sprint 3 Document.createElement valid/invalid names, XML/XHTML/SVG contentType, and iframe defineProperty" {
+    let dom = web_html.parse_html("<html><body><iframe id='fr' src='/test.xml#sec'></iframe></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const HTMLNS = "http://www.w3.org/1999/xhtml";
+        const xmlDoc = new DOMParser().parseFromString("<foo>Dummy XML document</foo>", "application/xml");
+        const xhtmlDoc = new DOMParser().parseFromString('<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Dummy XHTML document</title></head><body /></html>', "application/xhtml+xml");
+        const svgDoc = new DOMParser().parseFromString("<svg/>", "image/svg+xml");
+
+        // Link iframe contentDocument via Object.defineProperty before reading contentWindow
+        const fr = document.getElementById("fr");
+        Object.defineProperty(fr, "contentDocument", { value: xmlDoc, configurable: true });
+        const cw = fr.contentWindow;
+        const linkedDv = xmlDoc.defaultView === cw && typeof cw.NodeList === "function";
+
+        const eHtml = document.createElement("f<oo");
+        const eXml = xmlDoc.createElement("FOO");
+        const eXhtml = xhtmlDoc.createElement("FOO");
+        const eSvg = svgDoc.createElement("Rect");
+
+        let badLess = "";
+        try { document.createElement("<foo"); } catch (e) { badLess = e.name; }
+        let badGreater = "";
+        try { document.createElement("foo>"); } catch (e) { badGreater = e.name; }
+
+        [
+            xmlDoc.documentElement.textContent,
+            xhtmlDoc.documentElement.textContent,
+            xmlDoc.contentType, xhtmlDoc.contentType, svgDoc.contentType,
+            linkedDv, fr.contentDocument === xmlDoc,
+            eHtml.localName, eHtml.tagName, eHtml.namespaceURI === HTMLNS,
+            eXml.localName, eXml.tagName, eXml.namespaceURI === null,
+            eXhtml.localName, eXhtml.tagName, eXhtml.namespaceURI === HTMLNS,
+            eSvg.localName, eSvg.tagName, eSvg.namespaceURI === null,
+            badLess, badGreater
+        ].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "Dummy XML document|Dummy XHTML document|application/xml|application/xhtml+xml|image/svg+xml|true|true|f<oo|F<OO|true|FOO|FOO|true|FOO|FOO|true|Rect|Rect|true|InvalidCharacterError|InvalidCharacterError"
+}
+
+test "Sprint 3 getElementsByTagName WHATWG DOM 4.2.5, dispatchEvent window.onerror, HTMLCollection prototype" {
+    let dom = web_html.parse_html("<html><body><div id='box'></div></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const box = document.getElementById("box");
+        const upperHtml = box.appendChild(document.createElementNS("http://www.w3.org/1999/xhtml", "I"));
+        const nonHtmlPref = box.appendChild(document.createElementNS("test", "te:st"));
+        const nonHtmlUpper = box.appendChild(document.createElementNS("test", "te:ST"));
+        const htmlNonAscii = box.appendChild(document.createElementNS("http://www.w3.org/1999/xhtml", "test:aÇ"));
+        const nonHtmlNonAscii = box.appendChild(document.createElementNS("test", "TEST:AÇ"));
+
+        const t1 = document.getElementsByTagName("I").length === 0 && document.getElementsByTagName("i").length === 0;
+        const t2 = box.getElementsByTagName("st").length === 0 && box.getElementsByTagName("te:st").length === 1 && box.getElementsByTagName("te:ST").length === 1;
+        const t3 = document.getElementsByTagName("TEST:AÇ").length === 2
+            && document.getElementsByTagName("test:aÇ").length === 1
+            && document.getElementsByTagName("test:aç").length === 0;
+
+        // Event dispatch throwing invokes window.onerror with string message and continues to next listener
+        let errCount = 0;
+        let errType = "";
+        let errEventFired = 0;
+        let secondRan = false;
+        window.onerror = function(msg) { errType = typeof msg; errCount++; };
+        window.addEventListener("error", function() { errEventFired++; });
+        const target = document.createElement("div");
+        target.addEventListener("click", function() { throw new Error("boom"); });
+        target.addEventListener("click", function() { secondRan = true; });
+        target.dispatchEvent(new Event("click"));
+
+        // HTMLCollection as prototype
+        const p = document.createElement("p");
+        p.id = "named";
+        box.appendChild(p);
+        const col = document.getElementsByTagName("p");
+        const protoObj = Object.create(col);
+        let lenThrew = false;
+        try { protoObj.length; } catch (e) { lenThrew = e instanceof TypeError; }
+        const inheritedNamed = protoObj.named === p && protoObj[0] === p && ("named" in protoObj);
+        protoObj.named = "shadow";
+        const shadowOk = protoObj.named === "shadow" && col.named === p;
+
+        [t1, t2, t3, errCount, errType, errEventFired, secondRan, lenThrew, inheritedNamed, shadowOk].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "true|true|true|1|string|1|true|true|true|true"
+}
+
+test "Sprint 3 Selectors bridge (:target, |div, .5cm, pseudo-elements, :empty, fragment :root) and fast literal eval RegExp" {
+    let dom = web_html.parse_html(
+        """
+        <html><body>
+          <div id="wrap"><p id="e1"></p><p id="e2"><!-- c --></p><p id="e3"> </p></div>
+          <div id="ns"></div>
+          <iframe id="f2" src="doc.html#hit"></iframe>
+        </body></html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const nsDiv = document.getElementById("ns");
+        nsDiv.appendChild(document.createElement("div"));
+        const nullNs = document.createElementNS("", "div");
+        nullNs.setAttribute("id", "null-div");
+        nsDiv.appendChild(nullNs);
+
+        const emptyIds = Array.from(document.querySelectorAll("#wrap p:empty")).map(e => e.id).join(",");
+        const nullNsMatch = document.querySelector("#ns |div") === nullNs && document.querySelector("#ns |*") === nullNs;
+        const peOk = document.querySelectorAll("#wrap:first-letter").length === 0
+            && document.querySelectorAll("#wrap::first-letter").length === 0
+            && document.querySelectorAll("::slotted(foo)").length === 0
+            && document.querySelectorAll("::slotted(foo").length === 0;
+        let badCls = "";
+        try { document.querySelector(".5cm"); } catch (e) { badCls = e.name; }
+
+        const frag = document.createDocumentFragment();
+        frag.appendChild(document.createElement("div"));
+        const fragRootNull = frag.querySelector(":root") === null;
+
+        const subDoc = new DOMParser().parseFromString("<div id='hit'>target</div>", "text/html");
+        const f2 = document.getElementById("f2");
+        Object.defineProperty(f2, "contentDocument", { value: subDoc, configurable: true });
+        const hitEl = subDoc.getElementById("hit");
+        const targetOk = hitEl.matches(":target") && subDoc.querySelector(":target") === hitEl;
+
+        // Fast standalone eval RegExp literal + literal fast_kind matching (sticky/global/source/errors)
+        let evalCount = 0;
+        for (let cu = 65; cu <= 90; cu++) {
+            const xx = "nnnn" + String.fromCharCode(cu);
+            const re = eval("/" + xx + "/");
+            if (re.source === xx && re.test("__" + xx + "__") && !re.test("__zzzz__")) evalCount++;
+        }
+        const stickyRe = eval("/abc/y");
+        stickyRe.lastIndex = 2;
+        const stickyOk = stickyRe.test("xxabc") && !stickyRe.test("xxabc");
+        let ltThrew = false;
+        try { eval("/a\\nb/"); } catch (e) { ltThrew = e instanceof SyntaxError; }
+
+        [emptyIds, nullNsMatch, peOk, badCls, fragRootNull, targetOk, evalCount, stickyOk, ltThrew].join("|");
+        """
+    let v = (try vm.eval(src, mut dom)).ok() ?? .Undefined
+    assert v.to_display(vm.vm.heap) == "e1,e2|true|true|SyntaxError|true|true|26|true|true"
+}
+
+test "getComputedStyle, CSS.supports, CSS.escape, style validation, and global EventTarget" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>#box { --pad: 12px; color: red; padding-top: var(--pad); }</style></head><body><div id='box' style='font-size: 20px; width: 2em'>hi</div></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const box = document.getElementById("box");
+        const cs = getComputedStyle(box);
+        const csWin = window.getComputedStyle(box);
+        box.style.gridArea = "auto / auto";
+        const ga = box.style.getPropertyValue("grid-area");
+        box.style.display = "not-a-display-value";
+        const disp = box.style.display;
+        box.style.rotate = "acos(1)";
+        const rot = getComputedStyle(box).rotate;
+        let fired = 0;
+        addEventListener("ping", () => { fired += 1; });
+        dispatchEvent(new Event("ping"));
+        [
+            "color" in cs,
+            cs.color,
+            csWin.getPropertyValue("--pad"),
+            cs.paddingTop,
+            cs.width,
+            ga,
+            disp,
+            rot,
+            CSS.supports("display", "flex"),
+            CSS.supports("display", "bogus"),
+            CSS.supports("(display: grid) and (not (color: bogus))"),
+            CSS.escape("1a:b"),
+            fired
+        ].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "true|rgb(255, 0, 0)|12px|12px|40px|auto||0deg|true|false|true|\\31 a\\:b|1"
+}
+
+test "Range comparePoint, isPointInRange, intersectsNode, live mutations, and getSelection" {
+    let dom = web_html.parse_html("<!doctype html><html><body><p id='p'>hello world</p></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const p = document.getElementById("p");
+        const txt = p.firstChild;
+        const r = document.createRange();
+        r.setStart(txt, 2);
+        r.setEnd(txt, 8);
+        const cpBefore = r.comparePoint(txt, 1);
+        const cpIn = r.comparePoint(txt, 5);
+        const cpAfter = r.comparePoint(txt, 10);
+        const inR = r.isPointInRange(txt, 5);
+        const inter = r.intersectsNode(txt);
+        r.detach();
+        let oobErr = "";
+        try { r.setStart(txt, 999); } catch (e) { oobErr = e.name; }
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        txt.deleteData(0, 2);
+        [
+            cpBefore,
+            cpIn,
+            cpAfter,
+            inR,
+            inter,
+            oobErr,
+            sel === document.getSelection(),
+            sel.rangeCount,
+            r.startOffset,
+            r.endOffset,
+            r.toString()
+        ].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "-1|0|1|true|true|IndexSizeError|true|1|0|6|llo wo"
+}
+
+test "TextDecoder WHATWG labels, UTF-16LE/BE, single-byte fatal, and TextEncoder.encodeInto" {
+    let src = """
+        let badLabel = "";
+        try { new TextDecoder("definitely-invalid-encoding"); } catch (e) { badLabel = e.name; }
+        let replLabel = "";
+        try { new TextDecoder("iso-2022-kr"); } catch (e) { replLabel = e.name; }
+        const u16le = new TextDecoder("utf-16le").decode(new Uint8Array([0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00]));
+        const u16be = new TextDecoder("utf-16be").decode(new Uint8Array([0xFE, 0xFF, 0x00, 0x43, 0x00, 0x44]));
+        let fatalSurr = "";
+        try { new TextDecoder("utf-16le", { fatal: true }).decode(new Uint8Array([0x00, 0xD8])); } catch (e) { fatalSurr = e.name; }
+        const w1252 = new TextDecoder("latin1").decode(new Uint8Array([0x80, 0xE9]));
+        let sbFatal = "";
+        try { new TextDecoder("iso-8859-3", { fatal: true }).decode(new Uint8Array([0xA5])); } catch (e) { sbFatal = e.name; }
+        const dest = new Uint8Array(4);
+        const encRes = new TextEncoder().encodeInto("Hi€", dest);
+        [badLabel, replLabel, u16le, u16be, fatalSurr, w1252, sbFatal, encRes.read, encRes.written].join("|");
+        """
+    assert eval_display(src) == "RangeError|RangeError|AB|CD|TypeError|€é|TypeError|2|2"
+}
+
+test "URL.parse/canParse/toJSON, URLSearchParams extensions, Headers v2, and btoa ToString" {
+    let src = """
+        const u = URL.parse("https://example.com/?z=1&a=2&a=3");
+        const canBad = URL.canParse("not a url");
+        const sp = u.searchParams;
+        sp.sort();
+        const has2 = sp.has("a", "3") && !sp.has("a", "9");
+        sp.delete("a", "2");
+        const sz = sp.size;
+        u.search = "";
+        const cleared = sp.toString();
+
+        const h = new Headers();
+        h.append("Set-Cookie", "a=1");
+        h.append("Set-Cookie", "b=2");
+        let badHdr = "";
+        try { h.set("bad name", "v"); } catch (e) { badHdr = e.name; }
+        const cookies = h.getSetCookie().join(",");
+        const b64 = btoa({ toString() { return "foo"; } });
+        [
+            JSON.stringify(u),
+            canBad,
+            has2,
+            sz,
+            cleared,
+            badHdr,
+            cookies,
+            b64
+        ].join("|");
+        """
+    assert eval_display(src) == "\"https://example.com/\"|false|true|2||TypeError|a=1,b=2|Zm9v"
+}
+
+test "HTMLTableElement, HTMLTableSectionElement, HTMLTableRowElement, and HTMLTableCellElement" {
+    let dom = web_html.parse_html("<!doctype html><html><body><table id='t'></table></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const t = document.getElementById("t");
+        const cap = t.createCaption();
+        const th = t.createTHead();
+        const tf = t.createTFoot();
+        const tb = t.createTBody();
+        const rHead = th.insertRow();
+        const rBody = tb.insertRow();
+        const rFoot = tf.insertRow();
+        const c0 = rBody.insertCell();
+        const c1 = rBody.insertCell();
+        const beforeDel = [t.caption === cap, t.tHead === th, t.tFoot === tf, t.tBodies.length, t.rows.length, rHead.rowIndex, rBody.rowIndex, rFoot.rowIndex, rBody.sectionRowIndex, c0.cellIndex, c1.cellIndex, rBody.cells.length].join(",");
+        t.deleteCaption();
+        rBody.deleteCell(0);
+        t.deleteRow(2);
+        [beforeDel, t.caption === null, rBody.cells.length, t.rows.length].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "true,true,true,1,3,0,1,2,0,0,1,2|true|1|2"
+}
+
+test "CSS Color 4/5: color-mix, relative colors, alpha, contrast-color, float alpha, and validation" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>#c { container-type: inline-size; width: 100px; }</style></head><body><div id='c'><div id='t'></div></div></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const t = document.getElementById("t");
+        t.style.color = "rgba(2, 3, 4, 0.5)";
+        const halfA = getComputedStyle(t).color;
+        t.style.color = "color-mix(in srgb, red, blue)";
+        const mixRgb = getComputedStyle(t).color;
+        t.style.color = "color-mix(in hsl longer hue, hsl(60deg 100% 50%), hsl(60deg 100% 50%))";
+        const mixLonger = getComputedStyle(t).color;
+        t.style.color = "color-mix(in srgb, red 0%, blue 0%)";
+        const mixZero = getComputedStyle(t).color;
+        t.style.color = "color-mix(in oklab, oklab(0.1 0.2 0.3), oklab(0.5 0.6 0.7))";
+        const mixSpec = t.style.color;
+        t.style.color = "hsl(from hsl(180 0 50%) h s l)";
+        const relPowerless = getComputedStyle(t).color;
+        t.style.color = "hsl(from lab(50 none none) h s l)";
+        const relNone = getComputedStyle(t).color;
+        t.style.color = "rgba(calc(50% + (sign(2cqw - 10px) * 10%)), 0%, 0%, 52%)";
+        const cqwCol = getComputedStyle(t).color;
+        t.style.color = "lch(10 20 1.28rad)";
+        const lchRad = getComputedStyle(t).color;
+        t.style.color = "";
+        t.style.color = "color-mix(in hsl, red -10%, blue)";
+        const badMix = t.style.color;
+        t.style.color = "hsl(120, 50, 50)";
+        const badHsl = t.style.color;
+        [halfA, mixRgb, mixLonger, mixZero, mixSpec, relPowerless, relNone, cqwCol, lchRad, badMix, badHsl].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "rgba(2, 3, 4, 0.5)|color(srgb 0.5 0 0.5)|color(srgb 0 0 1)|color(srgb 0.5 0 0.5 / 0)|color-mix(oklab(0.1 0.2 0.3), oklab(0.5 0.6 0.7))|color(srgb 0.5 0.5 0.5)|hsl(none none 46.632661%)|rgba(102, 0, 0, 0.52)|lch(10 20 73.3386)||"
+}
+
+test "CSS Values 4/5: calc-tree canonicalization, math functions, calc-size, attr, if, and NaN min/max" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>#c { container-type: inline-size; width: 10px; } #t { --x: 3; width: 200px; height: 300px; }</style></head><body><div id='c'><div id='t' data-len='3EM'></div></div></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const t = document.getElementById("t");
+        t.style.transform = "rotate(acos(1))";
+        const rotSpec = t.style.transform;
+        t.style.translate = "100px calc(10px - 10%)";
+        const trSpec = t.style.translate;
+        t.style.perspective = "calc(10px + (5px * sign(20cqw - 10px)))";
+        const perspCqw = getComputedStyle(t).perspective;
+        t.style.width = "max(15px, NaN * 1px)";
+        const nanMax = getComputedStyle(t).width;
+        t.style.width = "calc-size(min-content, size * 2)";
+        const csOk = t.style.width;
+        t.style.maxWidth = "calc-size(auto, size)";
+        const csBadMax = t.style.maxWidth;
+        t.style.width = "calc-size(content, size)";
+        const csBadContent = t.style.width;
+        t.style.marginLeft = "attr(data-len type(<length>))";
+        const attrLen = getComputedStyle(t).marginLeft;
+        t.style.color = "if(style(--x: 3): rgb(0, 128, 0); else: rgb(255, 0, 0))";
+        const ifCol = getComputedStyle(t).color;
+        [rotSpec, trSpec, perspCqw, nanMax, csOk, csBadMax, csBadContent, attrLen, ifCol].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "rotate(calc(0deg))|100px calc(-10% + 10px)|5px|0px|calc-size(min-content, 2 * size)||calc-size(min-content, 2 * size)|48px|rgb(0, 128, 0)"
+}
+
+test "CSSOM shorthands, grid/background/transform validation, display blockification, and dir=auto" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>#fx { flex-flow: column wrap; flex: auto; } #abs { position: absolute; display: ruby-base; width: 200px; height: 300px; }</style></head><body><div id='fx'></div><div id='abs'></div><div id='bi' dir='auto'></div><bdi id='bdi'>اختبر SomeText</bdi></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const fx = document.getElementById("fx");
+        const abs = document.getElementById("abs");
+        const bi = document.getElementById("bi");
+        const bdi = document.getElementById("bdi");
+        const fxDir = getComputedStyle(fx).flexDirection;
+        const fxWrap = getComputedStyle(fx).flexWrap;
+        const fxGrow = getComputedStyle(fx).flexGrow;
+        const absDisp = getComputedStyle(abs).display;
+        abs.style.perspectiveOrigin = "10% center";
+        const poComp = getComputedStyle(abs).perspectiveOrigin;
+        abs.style.background = "none";
+        const bgPos = abs.style.backgroundPosition;
+        const bgCol = abs.style.backgroundColor;
+        abs.style.background = "";
+        abs.style.background = "black 0 url(https://example.invalid/) / cover";
+        const badBg = abs.style.background;
+        abs.style.gridAutoColumns = "none";
+        const badGac = abs.style.gridAutoColumns;
+        abs.style.gridTemplateAreas = '"  a  \t  b  " "c ..."';
+        const gta = abs.style.gridTemplateAreas;
+        abs.style.grid = "none none";
+        const badGrid = abs.style.grid;
+        const dirBefore = getComputedStyle(bi).direction;
+        bi.appendChild(document.createTextNode("اختبر SomeText"));
+        const dirAfter = getComputedStyle(bi).direction;
+        const bdiDir = getComputedStyle(bdi).direction;
+        [fxDir, fxWrap, fxGrow, absDisp, poComp, bgPos, bgCol, badBg, badGac, gta, badGrid, dirBefore, dirAfter, bdiDir].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "column|wrap|1|block|20px 150px|0% 0%|transparent|||\"a b\" \"c .\"||ltr|rtl|rtl"
+}
+
+test "DOM Range modulo-65536 & Attr, StaticRange, AbortSignal.any/timeout/throwIfAborted, and Table edge cases" {
+    let dom = web_html.parse_html("<!doctype html><html><body><div id='d' data-a='1'>hi</div><table id='t'>\n<caption id='c'></caption><tbody></tbody></table><iframe id='fr'></iframe></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const d = document.getElementById("d");
+        const r1 = document.createRange();
+        const r2 = document.createRange();
+        r1.selectNodeContents(d);
+        r2.selectNodeContents(d);
+        const cmpMod = r1.compareBoundaryPoints(65536, r2);
+        const attr = d.getAttributeNode("data-a");
+        const ra = document.createRange();
+        ra.selectNodeContents(attr);
+        let attrErr = "";
+        try { ra.insertNode(document.createTextNode("x")); } catch (e) { attrErr = e.name; }
+        const sr = new StaticRange({ startContainer: d, startOffset: 0, endContainer: d, endOffset: 1 });
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const anySig = AbortSignal.any([c1.signal, c2.signal]);
+        c2.abort("boom");
+        let thrown = "";
+        try { anySig.throwIfAborted(); } catch (e) { thrown = String(e); }
+        const fr = document.getElementById("fr");
+        const frSig = fr.contentWindow.AbortSignal.abort();
+        const frCtorOk = frSig.reason.constructor === fr.contentWindow.DOMException;
+        const t = document.getElementById("t");
+        const th = t.createTHead();
+        const thAfterCap = th.previousSibling === document.getElementById("c");
+        const td = document.createElement("td");
+        const hdrLen = td.headers.length;
+        const emptyTbl = document.createElement("table");
+        emptyTbl.deleteRow(-1);
+        [cmpMod, attrErr, sr.collapsed, anySig.aborted, thrown, frCtorOk, thAfterCap, hdrLen].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "0|HierarchyRequestError|false|true|boom|true|true|0"
+}
+
+test "Encoding lone surrogates & Big5, Response Set-Cookie guard, URLSearchParams, and document.dir/translate" {
+    let dom = web_html.parse_html("<!doctype html><html><body><div id='host' translate='no'></div><a id='lnk' href='https://example.com:8080/p?q=1#h'></a></body></html>")
+    let vm = WebRuntime.new()
+    let src = """
+        const enc = new TextEncoder().encode("\\uD800");
+        const encHex = Array.from(enc).map(b => b.toString(16)).join(",");
+        const big5 = new TextDecoder("big5").decode(new Uint8Array([0x41, 0xFF, 0x42])) === "A\\uFFFDB";
+        const resp = new Response("ok", { headers: { "Set-Cookie": "a=1", "X-Ok": "2" } });
+        const hasSc = resp.headers.has("set-cookie");
+        const xok = resp.headers.get("x-ok");
+        const sp = new URLSearchParams("?a=1&b=2");
+        document.dir = "rtl";
+        const docDir = document.dir;
+        const host = document.getElementById("host");
+        const sr = host.attachShadow({ mode: "open" });
+        const child = document.createElement("span");
+        sr.appendChild(child);
+        const trShadow = child.translate;
+        const lnk = document.getElementById("lnk");
+        [encHex, big5, hasSc, xok, sp.get("a"), docDir, trShadow, lnk.hostname, lnk.port, lnk.pathname, lnk.search, lnk.hash].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "ef,bf,bd|true|false|2|1|rtl|true|example.com|8080|/p|?q=1|#h"
+}
+
+test "S6 Web APIs: FormData, SharedArrayBuffer, Streams, GB18030, CSS Values/Variables/Grid, and Highlights" {
+    let dom = web_html.parse_html(
+        """
+        <!doctype html>
+        <html>
+          <head>
+            <style>
+              @property --len { syntax: "<length>"; inherits: false; initial-value: 10px; }
+              #box { --x: 3; --len: 20px; width: calc(10px + 2 * 5px); z-index: clamp(-1, calc(1 / sign(mod(-1, -1))), 1); }
+              #g { display: grid-lanes; grid-template-columns: 1px repeat(auto-fill, auto) 3px; }
+            </style>
+          </head>
+          <body>
+            <div id="box" data-sz="12px"></div>
+            <div id="g"></div>
+            <textarea id="ta">hello world</textarea>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const fd = new FormData();
+        fd.append("a", "1");
+        fd.append("a", "2");
+        fd.set("b", "3");
+        const fdOk = fd.getAll("a").join(",") + ":" + fd.get("b");
+        const sab = new SharedArrayBuffer(4, { maxByteLength: 8 });
+        sab.grow(8);
+        const gb = new TextDecoder("gb18030").decode(new Uint8Array([0x81, 0x30, 0x81, 0x30]));
+        const box = document.getElementById("box");
+        const cs = getComputedStyle(box);
+        const gcs = getComputedStyle(document.getElementById("g"));
+        const ta = document.getElementById("ta");
+        const orng = ta.createValueRange(0, 5);
+        const hl = new Highlight(orng);
+        CSS.highlights.set("h1", hl);
+        const hlSize = CSS.highlights.size;
+        CSS.highlights.clear();
+        const tds = new TextDecoderStream("utf-8");
+        const tes = new TextEncoderStream();
+        [fdOk, sab.byteLength, gb.codePointAt(0), cs.width, cs.zIndex, cs.getPropertyValue("--len"), gcs.gridTemplateColumns, orng.endOffset, hlSize, tds.encoding, tes.encoding].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "1,2:3|8|128|20px|-1|20px|1px 0px 3px|5|1|utf-8|utf-8"
+}
+
+test "standalone eval, eval_str, globals, console capture, and custom userAgent" {
+    let sum = eval_str("20 + 22") catch { e => fail e }
+    assert sum == "42"
+    let raw = eval("1 + 2") catch { e => fail e }
+    match raw {
+        .Number(v) => assert v == 3.0
+        _ => assert false
+    }
+
+    let vm = WebRuntime.new()
+    vm.set_global_str("who", "Blood")
+    vm.set_global_f64("n", 7.0)
+    vm.set_global_bool("ok", true)
+    vm.set_user_agent("CustomAgent/1.0")
+    let out = vm.eval_to_string("""
+        console.log("hi", who, n);
+        [who, n * 6, ok, navigator.userAgent].join("|");
+        """) catch { e => fail e }
+    assert out == "Blood|42|true|CustomAgent/1.0"
+    assert vm.display(vm.get_global("who")) == "Blood"
+    let logs = vm.take_console()
+    assert logs.len() == 1
+    assert logs[0] == "hi Blood 7"
+    assert vm.take_console().is_empty()
+}
+
+test "Sprint 9A: CSSOM cascade (@layer, revert-rule, @container), Grid tracks, elementFromPoint, Range, and table spans" {
+    let dom = web_html.parse_html(
+        """
+        <!DOCTYPE html>
+        <html>
+          <head>
+            <style>
+              @layer base {
+                #layered { color: rgb(255, 0, 0); }
+              }
+              @layer override {
+                #layered { color: rgb(0, 128, 0); }
+                #reverted { color: rgb(0, 0, 255); }
+              }
+              #reverted {
+                color: rgb(255, 0, 0);
+                color: revert-rule;
+              }
+              @property --len { syntax: "<length>"; initial-value: 0px; inherits: false; }
+              #cq-host { container-type: inline-size; width: 200px; --len: 200px; }
+              @container (width = 200px) {
+                #cq-child { color: rgb(0, 128, 0); }
+              }
+              @container style(--len: 200px) {
+                #cq-child { background-color: rgb(0, 255, 0); }
+              }
+              #grid-span { display: grid; grid-template-columns: auto auto auto auto; width: 350px; }
+              #grid-span > :nth-child(1) { grid-column: 1 / 3; grid-row: 1; width: 100px; }
+              #grid-span > :nth-child(2) { grid-column: 2 / 5; grid-row: 2; width: 300px; }
+              #hit-box { position: relative; width: 120px; height: 60px; }
+              #br { border-radius: calc(25% + 10px) 25px; }
+            </style>
+          </head>
+          <body>
+            <div id="layered"></div>
+            <div id="reverted"></div>
+            <div id="cq-host"><span id="cq-child"></span></div>
+            <div id="grid-span"><div></div><div></div></div>
+            <div id="hit-box"></div>
+            <div id="br"></div>
+            <table><colgroup><col id="col1" span="2000"></colgroup><tr><td id="td1" colspan="2000" rowspan="70000">x</td></tr></table>
+            <div id="rng-host"><span>ab</span><span>cd</span></div>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const layeredColor = getComputedStyle(document.getElementById("layered")).color;
+        const revertedColor = getComputedStyle(document.getElementById("reverted")).color;
+        const supportsRR = CSS.supports("color:revert-rule");
+        const cqColor = getComputedStyle(document.getElementById("cq-child")).color;
+        const cqBg = getComputedStyle(document.getElementById("cq-child")).backgroundColor;
+        const gridCols = getComputedStyle(document.getElementById("grid-span")).gridTemplateColumns;
+        const hitBox = document.getElementById("hit-box");
+        const hr = hitBox.getBoundingClientRect();
+        const hitEl = document.elementFromPoint(hr.left + 10, hr.top + 10);
+        const hitOk = hitEl === hitBox;
+        const brVal = getComputedStyle(document.getElementById("br")).borderRadius;
+        const csmVal = document.getElementById("br").computedStyleMap().get("border-top-left-radius").toString();
+
+        // Table span clamping: colSpan [1, 1000], rowSpan [0, 65534], col.span [1, 1000]
+        const td1 = document.getElementById("td1");
+        const col1 = document.getElementById("col1");
+        const spans = td1.colSpan + "," + td1.rowSpan + "," + col1.span;
+
+        // DOMException.prototype enumerable *_ERR constants + Range.surroundContents / extractContents
+        let deHasConst = false;
+        const ex = new DOMException("bad", "HierarchyRequestError");
+        for (const k in ex) {
+            if (k === "HIERARCHY_REQUEST_ERR" && ex[k] === ex.code) deHasConst = true;
+        }
+        const r = document.createRange();
+        const rh = document.getElementById("rng-host");
+        r.setStart(rh.firstChild.firstChild, 1);
+        r.setEnd(rh.lastChild.firstChild, 1);
+        const frag = r.extractContents();
+        const extracted = frag.textContent + "/" + rh.textContent;
+
+        // Shadow-crossing Range cloneContents stays safe + clonable shadow root
+        const sh = document.createElement("div");
+        const sr = sh.attachShadow({ mode: "open", clonable: true });
+        sr.innerHTML = "<b>hi</b>";
+        const shClone = sh.cloneNode(true);
+        const shadowCloned = shClone.shadowRoot ? shClone.shadowRoot.textContent : "none";
+
+        [layeredColor, revertedColor, supportsRR, cqColor, cqBg, gridCols, hitOk, brVal, csmVal, spans, deHasConst, extracted, shadowCloned].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "rgb(0, 128, 0)|rgb(0, 0, 255)|true|rgb(0, 128, 0)|rgb(0, 255, 0)|50px 50px 125px 125px|true|calc(25% + 10px) 25px|calc(25% + 10px)|1000,65534,1000|true|bc/ad|hi"
+}
+
+test "s10a Range.expand, shadow slot assign + dir=auto, attr()/random()/random-item() sharing, and CSSOM rules" {
+    let dom = web_html.parse_html(
+        """
+        <!doctype html>
+        <html>
+          <head>
+            <style id="s1">
+              @property --int { syntax: "<integer>"; inherits: false; initial-value: 0; }
+              @supports (display: grid) { #ok { color: green; } }
+              @font-palette-values --pal { font-family: sans-serif; }
+            </style>
+          </head>
+          <body>
+            <p id="p1">hello world</p>
+            <div id="attr-el" data-v="random(property-index-scoped, 1, 1000000, 1)"></div>
+            <div id="rand-el"></div>
+            <div id="slot-host"><span id="rtl-span">אבג</span></div>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        // Range.prototype.expand("word")
+        const p1 = document.getElementById("p1");
+        const rng = document.createRange();
+        rng.setStart(p1.firstChild, 2);
+        rng.setEnd(p1.firstChild, 2);
+        rng.expand("word");
+        const expanded = rng.toString();
+
+        // Manual slot assignment + Element.prototype.slot + shadow-slot dir="auto"
+        const host = document.getElementById("slot-host");
+        const sr = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+        const slot = document.createElement("slot");
+        slot.setAttribute("dir", "auto");
+        sr.appendChild(slot);
+        const rtlSpan = document.getElementById("rtl-span");
+        rtlSpan.slot = "main";
+        slot.assign(rtlSpan);
+        const slotDir = slot.matches(":dir(rtl)") && rtlSpan.slot === "main";
+
+        // random() + random-item() bare element-scoped sharing & ua-early custom property naming
+        const randEl = document.getElementById("rand-el");
+        randEl.style.cssText = "width: random(element-scoped, 500px, 900px, 100px); margin-left: random-item(element-scoped, 500px, 600px, 700px, 800px, 900px);";
+        const randShared = getComputedStyle(randEl).width === getComputedStyle(randEl).marginLeft;
+
+        const attrEl = document.getElementById("attr-el");
+        attrEl.style.cssText = "--int: attr(data-v type(<integer>)); z-index: random(ua-early---int-1, 1, 1000000, 1);";
+        const attrRandShared = getComputedStyle(attrEl).getPropertyValue("--int").trim() === getComputedStyle(attrEl).zIndex;
+
+        // CSSOM @supports rule + document.startViewTransition
+        const rules = document.getElementById("s1").sheet.cssRules;
+        const hasSupports = rules[1] instanceof CSSSupportsRule;
+        const hasVT = typeof document.startViewTransition === "function";
+
+        [expanded, slotDir, randShared, attrRandShared, hasSupports, hasVT].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "hello|true|true|true|true|true"
+}
+
+test "Web Animations API: animate(), getAnimations(), KeyframeEffect, @keyframes & CSS Transitions" {
+    let dom = web_html.parse_html(
+        """
+        <html>
+          <head>
+            <style>
+              @property --num { syntax: "<number>"; inherits: true; initial-value: 0; }
+              @property --sec { syntax: "<string>"; inherits: false; initial-value: "safe"; }
+              @keyframes grow { from { --num: 100; } to { --num: 300; } }
+              #kf { animation: grow 100s -50s linear; }
+              #tr { --num: 10; transition: --num 100s -50s linear; }
+              #tr.go { --num: 50; }
+              #sec { --sec: "end"; transition: --sec 100s steps(1, end) allow-discrete; background-image: image-set(var(--sec)); }
+              @starting-style { #sec { --sec: attr(data-secret); } }
+            </style>
+          </head>
+          <body>
+            <div id="wa"></div>
+            <div id="kf"></div>
+            <div id="tr"></div>
+            <div id="sec" data-secret="https://does-not-exist.test/secret.png"></div>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const wa = document.getElementById("wa");
+        const anim = wa.animate({ opacity: [0, 1] }, { duration: 1000, fill: "forwards" });
+        anim.pause();
+        anim.currentTime = 500;
+        const midOp = getComputedStyle(wa).opacity;
+        const animCount = wa.getAnimations().length;
+        const docAnimCount = document.getAnimations().length;
+        anim.finish();
+        const endState = anim.playState;
+        const endOp = getComputedStyle(wa).opacity;
+        anim.cancel();
+        const idleState = anim.playState;
+
+        const kf = document.getElementById("kf");
+        const kfMid = getComputedStyle(kf).getPropertyValue("--num").trim();
+
+        const tr = document.getElementById("tr");
+        const trBefore = getComputedStyle(tr).getPropertyValue("--num").trim();
+        tr.classList.add("go");
+        const trMid = getComputedStyle(tr).getPropertyValue("--num").trim();
+
+        const sec = document.getElementById("sec");
+        const secBg = getComputedStyle(sec).backgroundImage;
+
+        [midOp, animCount, docAnimCount >= 1, endState, endOp, idleState, kfMid, trBefore, trMid, secBg].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "0.5|1|true|finished|1|idle|200|10|30|none"
+}
+
+test "Custom Elements v1: define(), get(), whenDefined(), upgrade(), lifecycle callbacks & ::part() attr()" {
+    let dom = web_html.parse_html(
+        """
+        <html>
+          <head>
+            <style>
+              my-host::part(inner) { content: attr(data-label); }
+            </style>
+          </head>
+          <body>
+            <x-pre id="pre" data-k="init"></x-pre>
+            <my-host id="h" data-label="hello-part"></my-host>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const events = [];
+        let resolvedCtor = null;
+        customElements.whenDefined("x-pre").then(c => { resolvedCtor = c; });
+
+        class XPre extends HTMLElement {
+            static get observedAttributes() { return ["data-k"]; }
+            constructor() { super(); events.push("ctor"); }
+            connectedCallback() { events.push("conn"); }
+            attributeChangedCallback(name, oldV, newV) { events.push("attr:" + name + ":" + (oldV || "") + "->" + (newV || "")); }
+        }
+        customElements.define("x-pre", XPre);
+        const gotCtor = customElements.get("x-pre") === XPre;
+        const pre = document.getElementById("pre");
+        pre.setAttribute("data-k", "next");
+
+        const dyn = document.createElement("x-pre");
+        document.body.appendChild(dyn);
+
+        const host = document.getElementById("h");
+        const sr = host.attachShadow({ mode: "open" });
+        const partEl = document.createElement("span");
+        partEl.setAttribute("part", "inner");
+        sr.appendChild(partEl);
+        const partContent = getComputedStyle(partEl).content;
+
+        [gotCtor, pre instanceof XPre, dyn instanceof XPre, events.join(","), partContent].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "true|true|true|ctor,attr:data-k:->init,conn,attr:data-k:init->next,ctor,conn|\"hello-part\""
+}
+
+test "CSS @function, random() in if(), FontFace/document.fonts, lh zoom & textarea.value/setRangeText" {
+    let dom = web_html.parse_html(
+        """
+        <html>
+          <head>
+            <style>
+              @property --n { syntax: "<number>"; inherits: true; initial-value: 0; }
+              @property --n2 { syntax: "<number>"; inherits: true; initial-value: 0; }
+              @function --typed() returns <number> {
+                result: random(property-index-scoped, 1, 1e9);
+              }
+              #lh-box { font-family: customfont; font-size: 20px; width: 10lh; }
+            </style>
+          </head>
+          <body>
+            <div id="fn-el"></div>
+            <div id="lh-box">X<br>X<br>X<br>X<br>X<br>X<br>X<br>X<br>X<br>X</div>
+            <textarea id="ta">hello\r\nworld</textarea>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    let src = """
+        const el = document.getElementById("fn-el");
+        el.style.setProperty("--n", "--typed()");
+        el.style.setProperty("--n2", "--typed()");
+        const fnEq = getComputedStyle(el).getPropertyValue("--n") === getComputedStyle(el).getPropertyValue("--n2");
+
+        el.style.setProperty("--ifv", "if(style(random(1, 10) < random(11, 30)): ok; else: bad;)");
+        const ifOk = getComputedStyle(el).getPropertyValue("--ifv").trim();
+
+        const lhBox = document.getElementById("lh-box");
+        const hBefore = lhBox.offsetHeight;
+        const ff = new FontFace("customfont", "url(/test.otf)");
+        document.fonts.add(ff);
+        document.fonts.load("20px customfont");
+        const hAfter = lhBox.offsetHeight;
+        const wAfter = lhBox.offsetWidth;
+        const fontChanged = hAfter !== hBefore && wAfter === hAfter;
+
+        const ta = document.getElementById("ta");
+        const taInit = ta.value;
+        ta.setRangeText("XYZ", 0, 5);
+        const taAfter = ta.value;
+
+        [fnEq, ifOk, fontChanged, taInit, taAfter].join("|");
+        """
+    let val = vm.eval(src, mut dom) catch { e => fail e }
+    assert val.to_display(vm.vm.heap) == "true|ok|true|hello\nworld|XYZ\nworld"
+}
+
+test "Accel-2: computed-style cache, opacity:auto, lch/oklch negative L, flex:0, empty FormData, multi-global fetch, static NodeList length" {
+    let dom = web_html.parse_html(
+        """
+        <html>
+          <head>
+            <style>
+              div.flex0 { flex: 0; }
+              #box { color: rgb(10, 20, 30); display: block; }
+              #box.alt { color: rgb(40, 50, 60); }
+              #dyn { left: 10px; }
+            </style>
+          </head>
+          <body>
+            <div id="box"></div>
+            <div id="dyn"></div>
+            <div class="n">a</div>
+            <div class="n">b</div>
+            <div class="n">c</div>
+            <iframe id="f"></iframe>
+          </body>
+        </html>
+        """,
+    )
+    let vm = WebRuntime.new()
+    vm.set_location("https://example.test/dir/page.html")
+    let src = """
+        // 1. opacity: auto rejected
+        const box = document.getElementById("box");
+        box.style.opacity = "auto";
+        const opAuto = box.style.opacity;
+
+        // 2. lch/oklch negative L round-trip vs color-valid-lab clamping
+        box.style.color = "color-mix(in lch, oklch(0 0.2 0))";
+        const lch1 = getComputedStyle(box).color;
+        box.style.color = "";
+        box.style.color = lch1;
+        const lchRt = getComputedStyle(box).color === lch1 && lch1.startsWith("lch(-");
+
+        box.style.color = "color-mix(in oklch, lch(0 20 180))";
+        const oklch1 = getComputedStyle(box).color;
+        box.style.color = "";
+        box.style.color = oklch1;
+        const oklchRt = getComputedStyle(box).color === oklch1 && oklch1.startsWith("oklch(-");
+
+        box.style.color = "lch(-40 0 0)";
+        const lchClamp = box.style.color === "lch(0 0 0)" && getComputedStyle(box).color === "lch(0 0 0)";
+        box.style.color = "oklch(-0.4 0 0)";
+        const oklchClamp = box.style.color === "oklch(0 0 0)" && getComputedStyle(box).color === "oklch(0 0 0)";
+        box.style.color = "";
+
+        // 3. Computed-style cache + invalidation on class & style mutation
+        const cs = getComputedStyle(box);
+        const c1 = cs.color;
+        const c2 = cs.getPropertyValue("color");
+        box.className = "alt";
+        const c3 = cs.color;
+
+        // 4. Dynamic transition after mutation (without getter snapshot)
+        const dyn = document.getElementById("dyn");
+        const dynBefore = getComputedStyle(dyn).left;
+        dyn.style.transition = "left 100s -50s linear";
+        dyn.style.left = "110px";
+        const dynMid = getComputedStyle(dyn).left;
+
+        // 5. flex: 0 serialization (CSS Flexbox 1: 0 1 0%)
+        const flexCss = document.styleSheets[0].cssRules[0].style.cssText;
+
+        // 6. Empty FormData serialization (closing multipart delimiter)
+        let fdOk = false;
+        const fdRes = new Response(new FormData());
+        fdRes.text().then(t => {
+            fdOk = t.startsWith("--") && t.endsWith("--\\r\\n");
+        });
+
+        // 7. Static NodeList length descriptor & tampering
+        const nl1 = document.querySelectorAll(".n");
+        const descUndef = Object.getOwnPropertyDescriptor(nl1, "length") === undefined;
+        const origLen = nl1.length;
+        Object.defineProperty(nl1, "length", { get() { return 1; } });
+        const defLen = nl1.length;
+        const defIdx2 = nl1[2] && nl1[2].textContent === "c";
+        const defItem2 = nl1.item(2) && nl1.item(2).textContent === "c";
+
+        const nl2 = document.querySelectorAll(".n");
+        Object.setPrototypeOf(nl2, { get length() { return 2; } });
+        const setProtoLen = nl2.length;
+
+        const origProtoDesc = Object.getOwnPropertyDescriptor(NodeList.prototype, "length");
+        const nl3 = document.querySelectorAll(".n");
+        Object.defineProperty(NodeList.prototype, "length", { get() { return 7; }, configurable: true });
+        const protoTamperLen = nl3.length;
+        Object.defineProperty(NodeList.prototype, "length", origProtoDesc);
+        const restoredLen = nl3.length;
+
+        // 8. Multi-global Request and Response.redirect base URL resolution
+        const f = document.getElementById("f");
+        const fdoc = f.contentDocument;
+        const baseEl = fdoc.createElement("base");
+        baseEl.setAttribute("href", "https://iframe.test/current/success/");
+        fdoc.head.appendChild(baseEl);
+        const fwin = f.contentWindow;
+        const reqUrl = new fwin.Request("url").url;
+        const redirLoc = fwin.Response.redirect.call(Response, "url").headers.get("location");
+
+        Promise.resolve().then(() => {
+            globalThis.__accel2 = [
+                opAuto === "auto",
+                lchRt,
+                oklchRt,
+                lchClamp,
+                oklchClamp,
+                c1 === "rgb(10, 20, 30)" && c2 === "rgb(10, 20, 30)" && c3 === "rgb(40, 50, 60)",
+                dynBefore === "10px" && dynMid === "60px",
+                flexCss === "flex: 0 1 0%;" || flexCss === "flex: 0;",
+                fdOk,
+                descUndef && origLen === 3 && defLen === 1 && defIdx2 && defItem2,
+                setProtoLen === 2 && protoTamperLen === 7 && restoredLen === 3,
+                reqUrl === "https://iframe.test/current/success/url",
+                redirLoc === "https://iframe.test/current/success/url",
+            ].join("|");
+        });
+        """
+    let _ = vm.eval(src, mut dom) catch { e => fail e }
+    let out = vm.eval("globalThis.__accel2", mut dom) catch { e => fail e }
+    assert out.to_display(vm.vm.heap) == "true|true|true|true|true|true|true|true|true|true|true|true|true"
+}
+
+test "S22 ParseSession driver: sync custom elements, fallback HTMLUnknownElement, microtask checkpoint, start-tag DSD, FACE, and document.write" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let doc_html = """
+        <!doctype html><html><body>
+        <script>
+            globalThis.__log = [];
+            globalThis.__microRanBeforeCtor = false;
+            globalThis.__errCount = 0;
+            window.addEventListener("error", (e) => { globalThis.__errCount++; e.preventDefault(); });
+            class SyncEl extends HTMLElement {
+                static observedAttributes = ["data-a", "class"];
+                constructor() {
+                    super();
+                    globalThis.__log.push("ctor:" + document.body.children.length + ":" + this.attributes.length + ":" + this.childNodes.length + ":" + globalThis.__microRanBeforeCtor);
+                }
+                attributeChangedCallback(name, oldV, newV) {
+                    globalThis.__log.push("attr:" + name + "=" + oldV + "->" + newV);
+                }
+                connectedCallback() {
+                    globalThis.__log.push("conn:" + this.childNodes.length);
+                }
+            }
+            customElements.define("sync-el", SyncEl);
+
+            class ThrowEl extends HTMLElement {
+                constructor() { super(); throw new TypeError("boom"); }
+            }
+            customElements.define("throw-el", ThrowEl);
+
+            class FaceEl extends HTMLElement {
+                static formAssociated = true;
+                constructor() { super(); this._i = this.attachInternals(); }
+                formAssociatedCallback(f) { globalThis.__faceFormId = f ? f.id : "none"; }
+            }
+            customElements.define("face-el", FaceEl);
+
+            Promise.resolve().then(() => { globalThis.__microRanBeforeCtor = true; });
+        </script>
+        <div id="before"></div>
+        <sync-el class="c1" data-a="42"><span>kid</span></sync-el>
+        <div id="after"></div>
+        <throw-el data-x="1"></throw-el>
+        <form id="f1"><face-el></face-el></form>
+        <div id="dsdHost"><template shadowrootmode="open" shadowrootreferencetarget="innerIn"><script>
+            globalThis.__dsdSeenInScript = !!(dsdHost.shadowRoot && dsdHost.shadowRoot.referenceTarget === "innerIn");
+            document.write('<input id="innerIn">');
+        </script></template></div>
+        </body></html>
+        """
+    let errs = rt.parse_document(doc_html, mut dom)
+    assert errs.is_empty()
+    let check_js = """
+        (() => {
+            const log = globalThis.__log.join(",");
+            const syncEl = document.querySelector("sync-el");
+            const throwEl = document.querySelector("throw-el");
+            const host = document.getElementById("dsdHost");
+            const hasInnerIn = !!(host && host.shadowRoot && host.shadowRoot.getElementById("innerIn"));
+            return [
+                log.includes("ctor:") && log.includes(":0:0:true"),
+                log.includes("attr:class=null->c1"),
+                log.includes("attr:data-a=null->42"),
+                log.includes("conn:0"),
+                syncEl && syncEl.getAttribute("data-a") === "42" && syncEl.children.length === 1,
+                throwEl instanceof HTMLUnknownElement && !throwEl.matches(":defined") && throwEl.getAttribute("data-x") === "1",
+                globalThis.__errCount === 1,
+                globalThis.__faceFormId === "f1",
+                globalThis.__dsdSeenInScript === true,
+                hasInnerIn,
+            ].join("|");
+        })()
+    """
+    let out = rt.eval(check_js, mut dom) catch { e => fail e }
+    assert out.to_display(rt.vm.heap) == "true|true|true|true|true|true|true|true|true|true"
+}
+
+// --- Sprint 17 Track B: JS VM Hot-Path Microbenchmarks ---
+
+pub fn bench_js_arith_loop(mut b: std.perf.Bencher) -> u64 {
+    let vm = WebRuntime.new()
+    let setup = """
+        function runArith() {
+            let acc = 0;
+            for (let i = 0; i < 4000; i++) {
+                acc = (acc + (i * 3 - 1)) | 0;
+            }
+            return acc;
+        }
+        runArith();
+        """
+    let _ = try vm.eval_standalone(setup)
+    let total: u64 = 0u64
+    while b.step() {
+        vm.vm.instructions = 0
+        if (try vm.eval_standalone("runArith()")) is .Ok(.Number(n)) {
+            total = total.wrapping_add(n.to_u64())
+        }
+    }
+    total
+}
+
+pub fn bench_js_mono_prop(mut b: std.perf.Bencher) -> u64 {
+    let vm = WebRuntime.new()
+    let setup = """
+        const pt = { x: 1, y: 2, z: 3 };
+        function runMono(o) {
+            let acc = 0;
+            for (let i = 0; i < 3000; i++) {
+                o.x = o.x + 1;
+                acc += o.x + o.y + o.z;
+            }
+            return acc;
+        }
+        runMono(pt);
+        """
+    let _ = try vm.eval_standalone(setup)
+    let total: u64 = 0u64
+    while b.step() {
+        vm.vm.instructions = 0
+        if (try vm.eval_standalone("runMono(pt)")) is .Ok(.Number(n)) {
+            total = total.wrapping_add(n.to_u64())
+        }
+    }
+    total
+}
+
+pub fn bench_js_poly_prop(mut b: std.perf.Bencher) -> u64 {
+    let vm = WebRuntime.new()
+    let setup = """
+        const a = { x: 1, y: 2 };
+        const b = { a: 0, x: 3, y: 4 };
+        const c = { a: 0, b: 0, x: 5, y: 6 };
+        const d = { a: 0, b: 0, c: 0, x: 7, y: 8 };
+        function readXY(o) {
+            return o.x + o.y;
+        }
+        function runPoly() {
+            let acc = 0;
+            for (let i = 0; i < 1000; i++) {
+                acc += readXY(a) + readXY(b) + readXY(c) + readXY(d);
+            }
+            return acc;
+        }
+        runPoly();
+        """
+    let _ = try vm.eval_standalone(setup)
+    let total: u64 = 0u64
+    while b.step() {
+        vm.vm.instructions = 0
+        if (try vm.eval_standalone("runPoly()")) is .Ok(.Number(n)) {
+            total = total.wrapping_add(n.to_u64())
+        }
+    }
+    total
+}
+
+pub fn bench_js_proto_method(mut b: std.perf.Bencher) -> u64 {
+    let vm = WebRuntime.new()
+    let setup = """
+        class Counter {
+            constructor(v) { this.v = v; }
+            add(d) { this.v += d; return this.v; }
+        }
+        const ctr = new Counter(0);
+        function runProto() {
+            let acc = 0;
+            for (let i = 0; i < 2000; i++) {
+                acc += ctr.add(1);
+            }
+            return acc;
+        }
+        runProto();
+        """
+    let _ = try vm.eval_standalone(setup)
+    let total: u64 = 0u64
+    while b.step() {
+        vm.vm.instructions = 0
+        if (try vm.eval_standalone("runProto()")) is .Ok(.Number(n)) {
+            total = total.wrapping_add(n.to_u64())
+        }
+    }
+    total
+}
+
+pub fn bench_js_str_concat(mut b: std.perf.Bencher) -> u64 {
+    let vm = WebRuntime.new()
+    let setup = """
+        function runConcat() {
+            let s = "";
+            const chunk = "0123456789abcdef0123456789abcdef";
+            for (let i = 0; i < 400; i++) {
+                s = s + chunk;
+            }
+            return s.length;
+        }
+        runConcat();
+        """
+    let _ = try vm.eval_standalone(setup)
+    let total: u64 = 0u64
+    while b.step() {
+        vm.vm.instructions = 0
+        if (try vm.eval_standalone("runConcat()")) is .Ok(.Number(n)) {
+            total = total.wrapping_add(n.to_u64())
+        }
+    }
+    total
+}
+
+pub fn bench_js_obj_churn(mut b: std.perf.Bencher) -> u64 {
+    let vm = WebRuntime.new()
+    let setup = """
+        function runChurn() {
+            let acc = 0;
+            for (let i = 0; i < 1500; i++) {
+                const o = { a: i, b: i + 1, c: i + 2 };
+                acc += o.a + o.b;
+            }
+            return acc;
+        }
+        runChurn();
+        """
+    let _ = try vm.eval_standalone(setup)
+    let total: u64 = 0u64
+    while b.step() {
+        vm.vm.instructions = 0
+        if (try vm.eval_standalone("runChurn()")) is .Ok(.Number(n)) {
+            total = total.wrapping_add(n.to_u64())
+        }
+    }
+    total
+}
+
+
+test "std.enc.base64 codecs: wc_b64url, WHATWG atob/data-url, and TC39 base64 edge cases" {
+    // 1. wc_b64url_encode / wc_b64url_decode (empty, 1/2/3 rem, >48B SIMD, strict rejection)
+    assert wc_b64url_encode([]) == ""
+    assert (try wc_b64url_decode("")).ok() is .Some(v) && v.is_empty()
+    let sample64: Vec<u8> = Vec.with_capacity(65)
+    for i in 0..65 { sample64.push(((i * 37 + 19) & 0xFF).to_u8()) }
+    let enc_url = wc_b64url_encode(sample64)
+    assert !enc_url.contains("=") && !enc_url.contains("+") && !enc_url.contains("/")
+    let .Ok(dec_url) = try wc_b64url_decode(enc_url) else { assert false; return }
+    assert dec_url.len() == sample64.len()
+    for i in 0..sample64.len() { assert dec_url[i] == sample64[i] }
+    assert (try wc_b64url_decode("Zg==")).is_err()
+    assert (try wc_b64url_decode("a")).is_err()
+    assert (try wc_b64url_decode("AB")).is_err() // non-zero trailing bits
+    assert (try wc_b64url_decode("ab+c")).is_err()
+    assert (try wc_b64url_decode("Zg \n")).is_err()
+
+    // 2. WHATWG forgiving-base64 (s9_base64_decode_to_str & atob)
+    assert s9_base64_decode_to_str("SGVs\t\n\r bG8=") == .Some("Hello")
+    assert s9_base64_decode_to_str("SGVsbG8") == .Some("Hello")
+    assert s9_base64_decode_to_str("AB=") == .None
+    assert s9_base64_decode_to_str("A===") == .None
+    assert s9_base64_decode_to_str("====") == .None
+    assert s9_base64_decode_to_str("AB=C") == .None
+
+    // 3. JS atob forgiving-base64
+    let src = """
+        const forgivingBits = atob("AB==").charCodeAt(0);
+        const wsDec = atob(" SGVs\\t\\n\\f\\r bG8= ");
+        const badInputs = ["AB=", "A===", "====", "AB=C", "a"];
+        const badErrs = badInputs.map(s => {
+            try { atob(s); return "ok"; } catch (e) { return e.name; }
+        }).every(n => n === "InvalidCharacterError");
+        [forgivingBits, wsDec, badErrs].join("|");
+        """
+    assert eval_display(src) == "0|Hello|true"
+}
+
+test "std.crypto.AesGcmKey fast path, AES-192/non-standard fallback, and SHA-3/SHAKE helpers" {
+    // 1. AES-128-GCM 12B IV, 128-bit tag (std.crypto.AesGcmKey fast path, 1KB payload)
+    let k128 = Vec.filled(16, 0x42u8)
+    let iv12 = Vec.filled(12, 0x11u8)
+    let aad: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let pt: Vec<u8> = Vec.with_capacity(1024)
+    for i in 0..1024 { pt.push(((i * 13 + 7) & 0xFF).to_u8()) }
+    let .Ok(ct128) = try wc_aes_gcm_encrypt(k128, iv12, aad, pt, 128) else { assert false; return }
+    assert ct128.len() == pt.len() + 16
+    let .Ok(dec128) = try wc_aes_gcm_decrypt(k128, iv12, aad, ct128, 128) else { assert false; return }
+    assert dec128.len() == pt.len()
+    for i in 0..pt.len() { assert dec128[i] == pt[i] }
+    let bad_ct = ct128.clone()
+    bad_ct[bad_ct.len() - 1] = bad_ct[bad_ct.len() - 1] ^ 1u8
+    assert (try wc_aes_gcm_decrypt(k128, iv12, aad, bad_ct, 128)).is_err()
+    assert (try wc_aes_gcm_decrypt(k128, iv12, [1u8], ct128, 128)).is_err()
+
+    // 2. AES-256-GCM 12B IV, 128-bit tag (std.crypto.AesGcmKey fast path)
+    let k256 = Vec.filled(32, 0xA5u8)
+    let .Ok(ct256) = try wc_aes_gcm_encrypt(k256, iv12, aad, pt, 128) else { assert false; return }
+    let .Ok(dec256) = try wc_aes_gcm_decrypt(k256, iv12, aad, ct256, 128) else { assert false; return }
+    assert dec256.len() == pt.len() && dec256[0] == pt[0] && dec256[1023] == pt[1023]
+
+    // 3. Fallbacks: AES-192, 16-byte non-standard IV, and 96-bit truncated tag
+    let k192 = Vec.filled(24, 0x33u8)
+    let .Ok(ct192) = try wc_aes_gcm_encrypt(k192, iv12, aad, [9u8, 8u8, 7u8], 128) else { assert false; return }
+    let .Ok(dec192) = try wc_aes_gcm_decrypt(k192, iv12, aad, ct192, 128) else { assert false; return }
+    assert dec192.len() == 3 && dec192[0] == 9u8 && dec192[2] == 7u8
+
+    let iv16 = Vec.filled(16, 0x22u8)
+    let .Ok(ct_iv16) = try wc_aes_gcm_encrypt(k128, iv16, aad, [1u8, 2u8, 3u8, 4u8], 128) else { assert false; return }
+    let .Ok(dec_iv16) = try wc_aes_gcm_decrypt(k128, iv16, aad, ct_iv16, 128) else { assert false; return }
+    assert dec_iv16.len() == 4 && dec_iv16[3] == 4u8
+
+    let .Ok(ct_t96) = try wc_aes_gcm_encrypt(k128, iv12, aad, [5u8, 6u8], 96) else { assert false; return }
+    assert ct_t96.len() == 14
+    let .Ok(dec_t96) = try wc_aes_gcm_decrypt(k128, iv12, aad, ct_t96, 96) else { assert false; return }
+    assert dec_t96.len() == 2 && dec_t96[0] == 5u8 && dec_t96[1] == 6u8
+
+    // 4. wc_digest, wc_hmac, pqc SHA-3/SHAKE, and empty-NS cSHAKE
+    let .Ok(d256) = try wc_digest("SHA-256", b"abc") else { assert false; return }
+    assert d256.len() == 32 && d256[0] == 0xBAu8 && d256[1] == 0x78u8
+    let .Ok(d3) = try wc_digest("SHA3-256", b"abc") else { assert false; return }
+    let p3 = pqc_sha3_256(b"ab", b"c")
+    assert d3.len() == 32 && p3.len() == 32
+    for i in 0..32 { assert d3[i] == p3[i] }
+    let cs128 = wc_cshake(128, b"abc", [], [], 32)
+    let ps128 = pqc_shake128(b"a", b"bc", 32)
+    assert cs128.len() == 32 && ps128.len() == 32
+    for i in 0..32 { assert cs128[i] == ps128[i] }
+    let .Ok(hm) = try wc_hmac("SHA-256", b"key", b"msg") else { assert false; return }
+    assert hm.len() == 32
+}
+
+priv fn csprng_script_output(mut rt: WebRuntime) -> Vec<u8> {
+    let r = try rt.eval_standalone("""
+        var a = new Uint8Array(64);
+        crypto.getRandomValues(a);
+        crypto.getRandomValues(a);
+        a;
+        """)
+    match r {
+        .Ok(v) => {
+            let out: Vec<u8> = []
+            if v is .Uint8Array(uid) {
+                let u = rt.vm.heap.uint8_arrays[uid.raw.to_u64()]
+                let bi = u.buffer.raw.to_u64()
+                let bytes = rt.vm.heap.array_buffers[bi].bytes
+                let start = u.byte_offset
+                let nb = (u.length * u.kind.byte_size())
+                for i in 0..nb {
+                    out.push(bytes[start + i])
+                }
+            }
+            out
+        }
+        .Err(_) => []
+    }
+}
+
+test "WebRuntime.seed_csprng drives a ChaCha20 CSPRNG stream with deterministic reseeding" {
+    let rt = WebRuntime.new()
+    assert(!rt.csprng_is_seeded())
+    let seed_a: Vec<u8> = []
+    for i in 0..32u64 { seed_a.push(((i * 7u64 + 3u64) & 0xFFu64).to_u8()) }
+    let seed_b: Vec<u8> = []
+    for i in 0..32u64 { seed_b.push(((i * 13u64 + 91u64) & 0xFFu64).to_u8()) }
+    rt.seed_csprng(seed_a)
+    assert(rt.csprng_is_seeded())
+    let first = csprng_script_output(mut rt)
+    assert(first.len() == 64u64)
+    let zero_count = 0u64
+    let prev = 0xFFu8
+    let identical = true
+    for i in 0..64u64 {
+        if first[i] == 0u8 { zero_count += 1u64 }
+        if first[i] != prev { identical = false }
+        prev = first[i]
+    }
+    assert(zero_count < 32u64)
+    assert(!identical)
+    let second = csprng_script_output(mut rt)
+    assert(second.len() == 64u64)
+    let same = true
+    for i in 0..64u64 {
+        if first[i] != second[i] { same = false }
+    }
+    assert(!same)
+    rt.seed_csprng(seed_a)
+    let replay = csprng_script_output(mut rt)
+    assert(replay == first)
+    rt.seed_csprng(seed_b)
+    let other = csprng_script_output(mut rt)
+    assert(other != first)
+}
+
+test "Document encoding canonical labels follow WHATWG meta normalization" {
+    assert(resolve_document_encoding_label("utf-8") == .Some("UTF-8"))
+    assert(resolve_document_encoding_label("  UTF8 \t") == .Some("UTF-8"))
+    assert(resolve_document_encoding_label("latin1") == .Some("windows-1252"))
+    assert(resolve_document_encoding_label("x-user-defined") == .Some("windows-1252"))
+    assert(resolve_document_encoding_label("utf-16") == .Some("UTF-8"))
+    assert(resolve_document_encoding_label("UTF-16BE") == .Some("UTF-8"))
+    assert(resolve_document_encoding_label("shift_jis") == .Some("Shift_JIS"))
+    assert(resolve_document_encoding_label("gbk") == .Some("GBK"))
+    assert(resolve_document_encoding_label("big5") == .Some("Big5"))
+    assert(resolve_document_encoding_label("euc-kr") == .Some("EUC-KR"))
+    assert(resolve_document_encoding_label("koi8-u") == .Some("KOI8-U"))
+    assert(resolve_document_encoding_label("iso-8859-8-i") == .Some("ISO-8859-8-I"))
+    assert(resolve_document_encoding_label("hz-gb-2312") == .Some("replacement"))
+    assert(resolve_document_encoding_label("nonsense") == .None)
+    let d1 = web_html.parse_html("<!doctype html><meta charset='latin1'>")
+    assert(document_meta_encoding_canonical(d1) == .Some("windows-1252"))
+    let d2 = web_html.parse_html("<!doctype html><meta http-equiv='content-type' content='text/html; charset=Shift_JIS'>")
+    assert(document_meta_encoding_canonical(d2) == .Some("Shift_JIS"))
+    let d3 = web_html.parse_html("<!doctype html><meta charset='utf-16'>")
+    assert(document_meta_encoding_canonical(d3) == .Some("UTF-8"))
+    let d4 = web_html.parse_html("<!doctype html><title>x</title>")
+    assert(document_meta_encoding_canonical(d4) == .None)
+}

@@ -1,0 +1,822 @@
+namespace web_storage
+
+// =========================================================================
+// Deterministic Binary Structured-Clone Codec with Cycle / Backreference
+// Preservation (HTML StructuredSerializeInternal / StructuredDeserialize)
+// =========================================================================
+
+priv const CLONE_MAGIC_0: u8 = 'B'
+priv const CLONE_MAGIC_1: u8 = 'S'
+priv const CLONE_MAGIC_2: u8 = 'C'
+priv const CLONE_MAGIC_3: u8 = '1'
+priv const CLONE_VERSION: u8 = 1u8
+priv const CLONE_HEADER_LEN: u64 = 6
+
+/// Maximum nesting depth permitted during structured-clone encode/decode.
+pub const MAX_CLONE_DEPTH: u64 = 256
+/// Maximum total nodes permitted in a single structured-clone graph.
+pub const MAX_CLONE_NODES: u64 = 1_000_000
+/// Maximum single byte/string payload permitted in a structured-clone node (64 MiB).
+pub const MAX_CLONE_PAYLOAD_BYTES: u64 = 67_108_864
+
+priv const TAG_UNDEFINED: u8 = 0x00u8
+priv const TAG_NULL: u8 = 0x01u8
+priv const TAG_BOOL_FALSE: u8 = 0x02u8
+priv const TAG_BOOL_TRUE: u8 = 0x03u8
+priv const TAG_INT: u8 = 0x04u8
+priv const TAG_FLOAT: u8 = 0x05u8
+priv const TAG_STR: u8 = 0x06u8
+priv const TAG_BYTES: u8 = 0x07u8
+priv const TAG_DATE: u8 = 0x08u8
+priv const TAG_REGEXP: u8 = 0x09u8
+priv const TAG_ARRAY: u8 = 0x0Au8
+priv const TAG_OBJECT: u8 = 0x0Bu8
+priv const TAG_MAP: u8 = 0x0Cu8
+priv const TAG_SET: u8 = 0x0Du8
+priv const TAG_ARRAY_BUFFER: u8 = 0x0Eu8
+priv const TAG_BACKREF: u8 = 0x0Fu8
+priv const TAG_TYPED_ARRAY: u8 = 0x10u8
+
+/// Typed failure for structured-clone serialization and deserialization.
+@derive(Eq, Show)
+pub enum CloneError {
+    InvalidMagic
+    UnsupportedVersion(u8)
+    TruncatedInput
+    TrailingBytes(u64)
+    InvalidTag(u8)
+    InvalidVarint
+    InvalidUtf8(u64)
+    InvalidBackref(u32)
+    InvalidNodeRef(u32)
+    InvalidTypedArray(str)
+    DepthLimitExceeded
+    NodeLimitExceeded
+    PayloadTooLarge(u64)
+    EmptyGraph
+}
+
+pub fn CloneError.message(e: CloneError) -> str {
+    match e {
+        .InvalidMagic => "structured clone: invalid header magic"
+        .UnsupportedVersion(v) => "structured clone: unsupported format version $v"
+        .TruncatedInput => "structured clone: unexpected end of input"
+        .TrailingBytes(n) => "structured clone: $n trailing byte(s) after root value"
+        .InvalidTag(t) => "structured clone: unknown type tag $t"
+        .InvalidVarint => "structured clone: malformed varint"
+        .InvalidUtf8(at) => "structured clone: invalid UTF-8 at byte $at"
+        .InvalidBackref(id) => "structured clone: out-of-bounds backreference $id"
+        .InvalidNodeRef(id) => "structured clone: invalid graph node reference $id"
+        .InvalidTypedArray(msg) => "structured clone: invalid TypedArray ($msg)"
+        .DepthLimitExceeded => "structured clone: maximum nesting depth exceeded"
+        .NodeLimitExceeded => "structured clone: maximum node count exceeded"
+        .PayloadTooLarge(n) => "structured clone: payload size $n exceeds limit"
+        .EmptyGraph => "structured clone: cannot encode empty graph"
+    }
+}
+
+/// JavaScript TypedArray element type discriminator.
+@derive(Copy, Eq, Show)
+pub enum TypedArrayKind {
+    Int8
+    Uint8
+    Uint8Clamped
+    Int16
+    Uint16
+    Int32
+    Uint32
+    Float32
+    Float64
+    BigInt64
+    BigUint64
+}
+
+pub fn TypedArrayKind.element_size(k: TypedArrayKind) -> u64 {
+    match k {
+        .Int8 | .Uint8 | .Uint8Clamped => 1
+        .Int16 | .Uint16 => 2
+        .Int32 | .Uint32 | .Float32 => 4
+        .Float64 | .BigInt64 | .BigUint64 => 8
+    }
+}
+
+priv fn typed_array_kind_to_u8(k: TypedArrayKind) -> u8 {
+    match k {
+        .Int8 => 0u8
+        .Uint8 => 1u8
+        .Uint8Clamped => 2u8
+        .Int16 => 3u8
+        .Uint16 => 4u8
+        .Int32 => 5u8
+        .Uint32 => 6u8
+        .Float32 => 7u8
+        .Float64 => 8u8
+        .BigInt64 => 9u8
+        .BigUint64 => 10u8
+    }
+}
+
+priv fn typed_array_kind_from_u8(code: u8) -> TypedArrayKind fails { CloneError } {
+    match code {
+        0u8 => .Int8
+        1u8 => .Uint8
+        2u8 => .Uint8Clamped
+        3u8 => .Int16
+        4u8 => .Uint16
+        5u8 => .Int32
+        6u8 => .Uint32
+        7u8 => .Float32
+        8u8 => .Float64
+        9u8 => .BigInt64
+        10u8 => .BigUint64
+        _ => fail .InvalidTypedArray("unknown kind code $code")
+    }
+}
+
+/// Ordered object property entry pointing to a node in `CloneGraph`.
+@derive(Eq, Show)
+pub struct CloneProp {
+    pub key: str
+    pub value: u32
+}
+
+/// Ordered Map entry pointing to key and value nodes in `CloneGraph`.
+@derive(Copy, Eq, Show)
+pub struct CloneMapEntry {
+    pub key: u32
+    pub value: u32
+}
+
+/// One node in a structured-clone value graph.
+///
+/// Container variants hold `u32` node IDs into the owning `CloneGraph`,
+/// enabling arbitrary shared references and cyclic graphs without `unsafe`.
+@derive(Eq, Show)
+pub enum CloneNode {
+    Undefined
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    Date(f64)
+    RegExp { pattern: str, flags: str }
+    Array(Vec<u32>)
+    Object(Vec<CloneProp>)
+    Map(Vec<CloneMapEntry>)
+    Set(Vec<u32>)
+    ArrayBuffer(Vec<u8>)
+    TypedArray {
+        kind: TypedArrayKind
+        buffer: u32
+        byte_offset: u64
+        byte_length: u64
+    }
+}
+
+/// Arena-backed value graph supporting arbitrary cycles, shared references,
+/// and deterministic binary structured-clone serialization.
+@derive(Eq, Show)
+pub struct CloneGraph {
+    pub nodes: Vec<CloneNode>
+    pub root: u32
+}
+
+pub fn CloneGraph.new() -> CloneGraph {
+    CloneGraph { nodes: [], root: 0u32 }
+}
+
+pub fn CloneGraph.with_capacity(cap: u64) -> CloneGraph {
+    CloneGraph { nodes: Vec.with_capacity(cap), root: 0u32 }
+}
+
+pub fn CloneGraph.len(g: CloneGraph) -> u64 {
+    g.nodes.len()
+}
+
+pub fn CloneGraph.is_empty(g: CloneGraph) -> bool {
+    g.nodes.is_empty()
+}
+
+pub fn CloneGraph.set_root(mut g: CloneGraph, id: u32) {
+    g.root = id
+}
+
+pub fn CloneGraph.add_node(mut g: CloneGraph, move node: CloneNode) -> u32 {
+    let id = g.nodes.len().to_u32()
+    g.nodes.push(move node)
+    id
+}
+
+pub fn CloneGraph.add_undefined(mut g: CloneGraph) -> u32 {
+    g.add_node(.Undefined)
+}
+
+pub fn CloneGraph.add_null(mut g: CloneGraph) -> u32 {
+    g.add_node(.Null)
+}
+
+pub fn CloneGraph.add_bool(mut g: CloneGraph, v: bool) -> u32 {
+    g.add_node(.Bool(v))
+}
+
+pub fn CloneGraph.add_int(mut g: CloneGraph, v: i64) -> u32 {
+    g.add_node(.Int(v))
+}
+
+pub fn CloneGraph.add_float(mut g: CloneGraph, v: f64) -> u32 {
+    g.add_node(.Float(v))
+}
+
+pub fn CloneGraph.add_str(mut g: CloneGraph, s: str) -> u32 {
+    g.add_node(.Str(s.clone()))
+}
+
+pub fn CloneGraph.add_bytes(mut g: CloneGraph, raw: [u8]) -> u32 {
+    let copy = Vec.with_capacity<u8>(raw.len())
+    for b in raw { copy.push(b) }
+    g.add_node(.Bytes(move copy))
+}
+
+pub fn CloneGraph.add_date(mut g: CloneGraph, epoch_ms: f64) -> u32 {
+    g.add_node(.Date(epoch_ms))
+}
+
+pub fn CloneGraph.add_regexp(mut g: CloneGraph, pattern: str, flags: str) -> u32 {
+    g.add_node(.RegExp { pattern: pattern.clone(), flags: flags.clone() })
+}
+
+pub fn CloneGraph.add_array(mut g: CloneGraph, move items: Vec<u32>) -> u32 {
+    g.add_node(.Array(move items))
+}
+
+pub fn CloneGraph.add_object(mut g: CloneGraph, move props: Vec<CloneProp>) -> u32 {
+    g.add_node(.Object(move props))
+}
+
+pub fn CloneGraph.add_map(mut g: CloneGraph, move entries: Vec<CloneMapEntry>) -> u32 {
+    g.add_node(.Map(move entries))
+}
+
+pub fn CloneGraph.add_set(mut g: CloneGraph, move items: Vec<u32>) -> u32 {
+    g.add_node(.Set(move items))
+}
+
+pub fn CloneGraph.add_array_buffer(mut g: CloneGraph, raw: [u8]) -> u32 {
+    let copy = Vec.with_capacity<u8>(raw.len())
+    for b in raw { copy.push(b) }
+    g.add_node(.ArrayBuffer(move copy))
+}
+
+pub fn CloneGraph.add_typed_array(
+    mut g: CloneGraph,
+    kind: TypedArrayKind,
+    buffer: u32,
+    byte_offset: u64,
+    byte_length: u64,
+) -> u32 {
+    g.add_node(.TypedArray { kind, buffer, byte_offset, byte_length })
+}
+
+/// Append `item_id` to an existing `Array` node (convenient for building cyclic arrays).
+pub fn CloneGraph.array_push(mut g: CloneGraph, array_id: u32, item_id: u32) fails { CloneError } {
+    let idx = array_id.to_u64()
+    if idx >= g.nodes.len() { fail .InvalidNodeRef(array_id) }
+    let prev = std.mem.replace(mut g.nodes[idx], .Undefined)
+    match prev {
+        .Array(items) => {
+            items.push(item_id)
+            g.nodes[idx] = .Array(move items)
+        }
+        other => {
+            g.nodes[idx] = move other
+            fail .InvalidNodeRef(array_id)
+        }
+    }
+}
+
+/// Insert or append a property on an existing `Object` node (convenient for cyclic objects).
+pub fn CloneGraph.object_set(
+    mut g: CloneGraph,
+    obj_id: u32,
+    key: str,
+    val_id: u32,
+) fails { CloneError } {
+    let idx = obj_id.to_u64()
+    if idx >= g.nodes.len() { fail .InvalidNodeRef(obj_id) }
+    let prev = std.mem.replace(mut g.nodes[idx], .Undefined)
+    match prev {
+        .Object(props) => {
+            let replaced = for i in 0..props.len() {
+                if props[i].key == key {
+                    props[i].value = val_id
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                props.push(CloneProp { key: key.clone(), value: val_id })
+            }
+            g.nodes[idx] = .Object(move props)
+        }
+        other => {
+            g.nodes[idx] = move other
+            fail .InvalidNodeRef(obj_id)
+        }
+    }
+}
+
+/// Append a `(key_id, val_id)` entry to an existing `Map` node.
+pub fn CloneGraph.map_set(
+    mut g: CloneGraph,
+    map_id: u32,
+    key_id: u32,
+    val_id: u32,
+) fails { CloneError } {
+    let idx = map_id.to_u64()
+    if idx >= g.nodes.len() { fail .InvalidNodeRef(map_id) }
+    let prev = std.mem.replace(mut g.nodes[idx], .Undefined)
+    match prev {
+        .Map(entries) => {
+            entries.push(CloneMapEntry { key: key_id, value: val_id })
+            g.nodes[idx] = .Map(move entries)
+        }
+        other => {
+            g.nodes[idx] = move other
+            fail .InvalidNodeRef(map_id)
+        }
+    }
+}
+
+/// Append an `item_id` entry to an existing `Set` node.
+pub fn CloneGraph.set_add(mut g: CloneGraph, set_id: u32, item_id: u32) fails { CloneError } {
+    let idx = set_id.to_u64()
+    if idx >= g.nodes.len() { fail .InvalidNodeRef(set_id) }
+    let prev = std.mem.replace(mut g.nodes[idx], .Undefined)
+    match prev {
+        .Set(items) => {
+            items.push(item_id)
+            g.nodes[idx] = .Set(move items)
+        }
+        other => {
+            g.nodes[idx] = move other
+            fail .InvalidNodeRef(set_id)
+        }
+    }
+}
+
+// --- Varint & zigzag encoding helpers ------------------------------------
+
+priv fn write_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    loop {
+        let lo = (x & 0x7Fu64).to_u8()
+        x = x >> 7u64
+        if x == 0 {
+            out.push_byte(lo)
+            break
+        }
+        out.push_byte(lo | 0x80u8)
+    }
+}
+
+priv fn zigzag_encode(v: i64) -> u64 {
+    let u = v.to_u64()
+    let sign = if v < 0 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    (u << 1u64) ^ sign
+}
+
+priv fn zigzag_decode(z: u64) -> i64 {
+    let shifted = z >> 1u64
+    let mask = if (z & 1u64) != 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    (shifted ^ mask).to_i64()
+}
+
+priv fn write_str(mut out: std.bytes.Bytes, s: str) fails { CloneError } {
+    let n = s.len()
+    if n > MAX_CLONE_PAYLOAD_BYTES { fail .PayloadTooLarge(n) }
+    write_varint(mut out, n)
+    out.push_str(s)
+}
+
+priv fn validate_typed_array_bounds(
+    kind: TypedArrayKind,
+    buf_len: u64,
+    byte_offset: u64,
+    byte_length: u64,
+) fails { CloneError } {
+    let elem = kind.element_size()
+    if byte_offset % elem != 0 {
+        fail .InvalidTypedArray("byte_offset $byte_offset is not aligned to $elem")
+    }
+    if byte_length % elem != 0 {
+        fail .InvalidTypedArray("byte_length $byte_length is not aligned to $elem")
+    }
+    if byte_offset > buf_len || byte_length > buf_len - byte_offset {
+        fail .InvalidTypedArray("slice [$byte_offset..+$byte_length] exceeds ArrayBuffer len $buf_len")
+    }
+}
+
+// --- Deterministic Preorder DFS Encoder ----------------------------------
+
+priv struct EncodeState {
+    seen: Vec<Option<u32>>
+    next_wire_id: u32
+}
+
+priv fn encode_node_rec(
+    g: CloneGraph,
+    node_id: u32,
+    depth: u64,
+    mut st: EncodeState,
+    mut out: std.bytes.Bytes,
+) fails { CloneError } {
+    if depth > MAX_CLONE_DEPTH { fail .DepthLimitExceeded }
+    let idx = node_id.to_u64()
+    if idx >= g.nodes.len() { fail .InvalidNodeRef(node_id) }
+
+    if st.seen[idx] is .Some(wire_id) {
+        out.push_byte(TAG_BACKREF)
+        write_varint(mut out, wire_id.to_u64())
+        return
+    }
+
+    if st.next_wire_id.to_u64() >= MAX_CLONE_NODES {
+        fail .NodeLimitExceeded
+    }
+    let wire_id = st.next_wire_id
+    st.next_wire_id += 1u32
+    st.seen[idx] = .Some(wire_id)
+
+    match g.nodes[idx] {
+        .Undefined => out.push_byte(TAG_UNDEFINED)
+        .Null => out.push_byte(TAG_NULL)
+        .Bool(b) => out.push_byte(if b { TAG_BOOL_TRUE } else { TAG_BOOL_FALSE })
+        .Int(v) => {
+            out.push_byte(TAG_INT)
+            write_varint(mut out, zigzag_encode(v))
+        }
+        .Float(v) => {
+            out.push_byte(TAG_FLOAT)
+            out.push_u64_le(std.f64.to_bits(v))
+        }
+        .Str(s) => {
+            out.push_byte(TAG_STR)
+            write_str(mut out, s)?
+        }
+        .Bytes(raw) => {
+            let n = raw.len()
+            if n > MAX_CLONE_PAYLOAD_BYTES { fail .PayloadTooLarge(n) }
+            out.push_byte(TAG_BYTES)
+            write_varint(mut out, n)
+            out.push_bytes(raw.view_of())
+        }
+        .Date(ms) => {
+            out.push_byte(TAG_DATE)
+            out.push_u64_le(std.f64.to_bits(ms))
+        }
+        .RegExp { pattern, flags } => {
+            out.push_byte(TAG_REGEXP)
+            write_str(mut out, pattern)?
+            write_str(mut out, flags)?
+        }
+        .Array(items) => {
+            out.push_byte(TAG_ARRAY)
+            write_varint(mut out, items.len())
+            for i in 0..items.len() {
+                encode_node_rec(g, items[i], depth + 1, mut st, mut out)?
+            }
+        }
+        .Object(props) => {
+            out.push_byte(TAG_OBJECT)
+            write_varint(mut out, props.len())
+            for i in 0..props.len() {
+                write_str(mut out, props[i].key)?
+                encode_node_rec(g, props[i].value, depth + 1, mut st, mut out)?
+            }
+        }
+        .Map(entries) => {
+            out.push_byte(TAG_MAP)
+            write_varint(mut out, entries.len())
+            for i in 0..entries.len() {
+                encode_node_rec(g, entries[i].key, depth + 1, mut st, mut out)?
+                encode_node_rec(g, entries[i].value, depth + 1, mut st, mut out)?
+            }
+        }
+        .Set(items) => {
+            out.push_byte(TAG_SET)
+            write_varint(mut out, items.len())
+            for i in 0..items.len() {
+                encode_node_rec(g, items[i], depth + 1, mut st, mut out)?
+            }
+        }
+        .ArrayBuffer(raw) => {
+            let n = raw.len()
+            if n > MAX_CLONE_PAYLOAD_BYTES { fail .PayloadTooLarge(n) }
+            out.push_byte(TAG_ARRAY_BUFFER)
+            write_varint(mut out, n)
+            out.push_bytes(raw.view_of())
+        }
+        .TypedArray { kind, buffer, byte_offset, byte_length } => {
+            let bidx = buffer.to_u64()
+            if bidx >= g.nodes.len() { fail .InvalidNodeRef(buffer) }
+            let buf_len = match g.nodes[bidx] {
+                .ArrayBuffer(raw) => raw.len()
+                _ => fail .InvalidTypedArray("buffer node $buffer is not an ArrayBuffer")
+            }
+            validate_typed_array_bounds(kind, buf_len, byte_offset, byte_length)?
+            out.push_byte(TAG_TYPED_ARRAY)
+            out.push_byte(typed_array_kind_to_u8(kind))
+            write_varint(mut out, byte_offset)
+            write_varint(mut out, byte_length)
+            encode_node_rec(g, buffer, depth + 1, mut st, mut out)?
+        }
+    }
+}
+
+/// Encode `graph` deterministically into `out` (appending to `out`).
+/// Preserves shared references and arbitrary cycles via `TAG_BACKREF`.
+pub fn structured_clone_encode_into(
+    graph: CloneGraph,
+    mut out: std.bytes.Bytes,
+) fails { CloneError } {
+    if graph.nodes.is_empty() { fail .EmptyGraph }
+    if graph.root.to_u64() >= graph.nodes.len() { fail .InvalidNodeRef(graph.root) }
+
+    out.push_byte(CLONE_MAGIC_0)
+    out.push_byte(CLONE_MAGIC_1)
+    out.push_byte(CLONE_MAGIC_2)
+    out.push_byte(CLONE_MAGIC_3)
+    out.push_byte(CLONE_VERSION)
+    out.push_byte(0u8)
+
+    let seen: Vec<Option<u32>> = Vec.with_capacity(graph.nodes.len())
+    for _ in 0..graph.nodes.len() {
+        seen.push(.None)
+    }
+    let st = EncodeState { seen: move seen, next_wire_id: 0u32 }
+    encode_node_rec(graph, graph.root, 0, mut st, mut out)?
+}
+
+/// Encode `graph` into a deterministic binary structured-clone payload.
+pub fn structured_clone_encode(graph: CloneGraph) -> Vec<u8> fails { CloneError } {
+    let out = std.bytes.Bytes.with_capacity(CLONE_HEADER_LEN + graph.nodes.len() * 12)
+    structured_clone_encode_into(graph, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Strict Bounds-Checked Decoder ---------------------------------------
+
+priv struct DecodeState {
+    pos: u64
+    nodes: Vec<CloneNode>
+}
+
+priv fn read_u8(raw: [u8], mut st: DecodeState) -> u8 fails { CloneError } {
+    if st.pos >= raw.len() { fail .TruncatedInput }
+    let b = raw[st.pos]
+    st.pos += 1
+    b
+}
+
+priv fn read_u64_le(raw: [u8], mut st: DecodeState) -> u64 fails { CloneError } {
+    if raw.len() - st.pos < 8 { fail .TruncatedInput }
+    let p = st.pos
+    let v = raw[p].to_u64()
+        | (raw[p + 1].to_u64() << 8u64)
+        | (raw[p + 2].to_u64() << 16u64)
+        | (raw[p + 3].to_u64() << 24u64)
+        | (raw[p + 4].to_u64() << 32u64)
+        | (raw[p + 5].to_u64() << 40u64)
+        | (raw[p + 6].to_u64() << 48u64)
+        | (raw[p + 7].to_u64() << 56u64)
+    st.pos = p + 8
+    v
+}
+
+priv fn read_varint(raw: [u8], mut st: DecodeState) -> u64 fails { CloneError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10 {
+        let b = read_u8(raw, mut st)?
+        if shift == 63 && (b & 0xFEu8) != 0u8 {
+            fail .InvalidVarint
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7
+    }
+    fail .InvalidVarint
+}
+
+priv fn read_bytes_vec(raw: [u8], mut st: DecodeState) -> Vec<u8> fails { CloneError } {
+    let n = read_varint(raw, mut st)?
+    if n > MAX_CLONE_PAYLOAD_BYTES { fail .PayloadTooLarge(n) }
+    if n > raw.len() - st.pos { fail .TruncatedInput }
+    let out = Vec.with_capacity<u8>(n)
+    let end = st.pos + n
+    for i in st.pos..end {
+        out.push(raw[i])
+    }
+    st.pos = end
+    out
+}
+
+priv fn read_str(raw: [u8], mut st: DecodeState) -> str fails { CloneError } {
+    let n = read_varint(raw, mut st)?
+    if n > MAX_CLONE_PAYLOAD_BYTES { fail .PayloadTooLarge(n) }
+    if n > raw.len() - st.pos { fail .TruncatedInput }
+    let slice = raw[st.pos..st.pos + n]
+    let s = try { std.text.from_utf8_slice(slice)? } catch {
+        e => fail .InvalidUtf8(st.pos + e.at)
+    }
+    st.pos += n
+    s
+}
+
+priv fn reserve_node(mut st: DecodeState) -> u32 fails { CloneError } {
+    if st.nodes.len() >= MAX_CLONE_NODES { fail .NodeLimitExceeded }
+    let id = st.nodes.len().to_u32()
+    st.nodes.push(.Undefined)
+    id
+}
+
+priv fn decode_node_rec(
+    raw: [u8],
+    depth: u64,
+    mut st: DecodeState,
+) -> u32 fails { CloneError } {
+    if depth > MAX_CLONE_DEPTH { fail .DepthLimitExceeded }
+    let tag = read_u8(raw, mut st)?
+
+    if tag == TAG_BACKREF {
+        let target = read_varint(raw, mut st)?
+        if target >= st.nodes.len() {
+            fail .InvalidBackref(target.to_u32())
+        }
+        return target.to_u32()
+    }
+
+    let my_id = reserve_node(mut st)?
+    let my_idx = my_id.to_u64()
+
+    if tag == TAG_UNDEFINED {
+        st.nodes[my_idx] = .Undefined
+        return my_id
+    }
+    if tag == TAG_NULL {
+        st.nodes[my_idx] = .Null
+        return my_id
+    }
+    if tag == TAG_BOOL_FALSE {
+        st.nodes[my_idx] = .Bool(false)
+        return my_id
+    }
+    if tag == TAG_BOOL_TRUE {
+        st.nodes[my_idx] = .Bool(true)
+        return my_id
+    }
+    if tag == TAG_INT {
+        let z = read_varint(raw, mut st)?
+        st.nodes[my_idx] = .Int(zigzag_decode(z))
+        return my_id
+    }
+    if tag == TAG_FLOAT {
+        let bits = read_u64_le(raw, mut st)?
+        st.nodes[my_idx] = .Float(std.f64.from_bits(bits))
+        return my_id
+    }
+    if tag == TAG_STR {
+        let s = read_str(raw, mut st)?
+        st.nodes[my_idx] = .Str(move s)
+        return my_id
+    }
+    if tag == TAG_BYTES {
+        let b = read_bytes_vec(raw, mut st)?
+        st.nodes[my_idx] = .Bytes(move b)
+        return my_id
+    }
+    if tag == TAG_DATE {
+        let bits = read_u64_le(raw, mut st)?
+        st.nodes[my_idx] = .Date(std.f64.from_bits(bits))
+        return my_id
+    }
+    if tag == TAG_REGEXP {
+        let pattern = read_str(raw, mut st)?
+        let flags = read_str(raw, mut st)?
+        st.nodes[my_idx] = .RegExp { pattern: move pattern, flags: move flags }
+        return my_id
+    }
+    if tag == TAG_ARRAY {
+        let count = read_varint(raw, mut st)?
+        // Each child requires at least 1 byte on the wire; prevents OOM on malicious count.
+        if count > raw.len() - st.pos { fail .TruncatedInput }
+        let items: Vec<u32> = Vec.with_capacity(count)
+        for _ in 0..count {
+            items.push(decode_node_rec(raw, depth + 1, mut st)?)
+        }
+        st.nodes[my_idx] = .Array(move items)
+        return my_id
+    }
+    if tag == TAG_OBJECT {
+        let count = read_varint(raw, mut st)?
+        // Each property requires at least 2 bytes (key len + value tag).
+        if count > (raw.len() - st.pos) / 2 { fail .TruncatedInput }
+        let props: Vec<CloneProp> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let key = read_str(raw, mut st)?
+            let value = decode_node_rec(raw, depth + 1, mut st)?
+            props.push(CloneProp { key: move key, value })
+        }
+        st.nodes[my_idx] = .Object(move props)
+        return my_id
+    }
+    if tag == TAG_MAP {
+        let count = read_varint(raw, mut st)?
+        if count > (raw.len() - st.pos) / 2 { fail .TruncatedInput }
+        let entries: Vec<CloneMapEntry> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let key = decode_node_rec(raw, depth + 1, mut st)?
+            let value = decode_node_rec(raw, depth + 1, mut st)?
+            entries.push(CloneMapEntry { key, value })
+        }
+        st.nodes[my_idx] = .Map(move entries)
+        return my_id
+    }
+    if tag == TAG_SET {
+        let count = read_varint(raw, mut st)?
+        if count > raw.len() - st.pos { fail .TruncatedInput }
+        let items: Vec<u32> = Vec.with_capacity(count)
+        for _ in 0..count {
+            items.push(decode_node_rec(raw, depth + 1, mut st)?)
+        }
+        st.nodes[my_idx] = .Set(move items)
+        return my_id
+    }
+    if tag == TAG_ARRAY_BUFFER {
+        let b = read_bytes_vec(raw, mut st)?
+        st.nodes[my_idx] = .ArrayBuffer(move b)
+        return my_id
+    }
+    if tag == TAG_TYPED_ARRAY {
+        let kind_code = read_u8(raw, mut st)?
+        let kind = typed_array_kind_from_u8(kind_code)?
+        let byte_offset = read_varint(raw, mut st)?
+        let byte_length = read_varint(raw, mut st)?
+        let buffer = decode_node_rec(raw, depth + 1, mut st)?
+        let bidx = buffer.to_u64()
+        let buf_len = match st.nodes[bidx] {
+            .ArrayBuffer(raw_buf) => raw_buf.len()
+            _ => fail .InvalidTypedArray("buffer target node $buffer is not an ArrayBuffer")
+        }
+        validate_typed_array_bounds(kind, buf_len, byte_offset, byte_length)?
+        st.nodes[my_idx] = .TypedArray { kind, buffer, byte_offset, byte_length }
+        return my_id
+    }
+
+    fail .InvalidTag(tag)
+}
+
+/// Decode a binary structured-clone payload into a `CloneGraph` with strict bounds,
+/// UTF-8, backreference, and TypedArray alignment validation.
+pub fn structured_clone_decode(raw: [u8]) -> CloneGraph fails { CloneError } {
+    if raw.len() < CLONE_HEADER_LEN { fail .TruncatedInput }
+    if raw[0] != CLONE_MAGIC_0
+        || raw[1] != CLONE_MAGIC_1
+        || raw[2] != CLONE_MAGIC_2
+        || raw[3] != CLONE_MAGIC_3
+    {
+        fail .InvalidMagic
+    }
+    let ver = raw[4]
+    if ver != CLONE_VERSION { fail .UnsupportedVersion(ver) }
+    if raw[5] != 0u8 { fail .UnsupportedVersion(raw[5]) }
+
+    let st = DecodeState { pos: CLONE_HEADER_LEN, nodes: [] }
+    let root = decode_node_rec(raw, 0, mut st)?
+    if st.pos < raw.len() {
+        fail .TrailingBytes(raw.len() - st.pos)
+    }
+    CloneGraph { nodes: move st.nodes, root }
+}
+
+/// Perform a full encode -> decode structured clone roundtrip.
+pub fn structured_clone_roundtrip(graph: CloneGraph) -> CloneGraph fails { CloneError } {
+    let encoded = structured_clone_encode(graph)?
+    structured_clone_decode(encoded.view_of())?
+}
+
+/// Check whether two `CloneGraph` instances represent isomorphic value graphs
+/// (including cycles, shared references, `-0.0` vs `+0.0`, and `NaN` bit patterns).
+pub fn structured_clone_graphs_equal(a: CloneGraph, b: CloneGraph) -> bool {
+    let ea = try structured_clone_encode(a)
+    let eb = try structured_clone_encode(b)
+    match (ea, eb) {
+        (.Ok(ba), .Ok(bb)) => ba == bb
+        _ => false
+    }
+}

@@ -1,0 +1,750 @@
+namespace web_cap
+
+// ============================================================================
+// RFC 9111 HTTP Cache (100% Pure Safe Blood, caps: [], zero unsafe)
+// ============================================================================
+
+/// Parsed `Cache-Control` directive set per RFC 9111 §5.2.
+@derive(Eq, Show)
+pub struct CacheControl {
+    pub max_age: Option<u64> = .None
+    pub s_maxage: Option<u64> = .None
+    pub no_cache: bool = false
+    pub no_store: bool = false
+    pub must_revalidate: bool = false
+    pub proxy_revalidate: bool = false
+    pub immutable: bool = false
+    pub is_public: bool = false
+    pub is_private: bool = false
+    pub stale_while_revalidate: Option<u64> = .None
+    pub max_stale: Option<u64> = .None
+    pub min_fresh: Option<u64> = .None
+    pub only_if_cached: bool = false
+}
+
+/// Conditional revalidation headers generated for stale/revalidatable cached responses.
+@derive(Eq, Show)
+pub struct ConditionalHeaders {
+    pub if_none_match: Option<str> = .None
+    pub if_modified_since: Option<str> = .None
+}
+
+pub fn ConditionalHeaders.is_empty(h: ConditionalHeaders) -> bool {
+    h.if_none_match.is_none() && h.if_modified_since.is_none()
+}
+
+pub fn ConditionalHeaders.to_header_pairs(h: ConditionalHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if h.if_none_match is .Some(etag) {
+        out.push(("If-None-Match", etag.clone()))
+    }
+    if h.if_modified_since is .Some(lm) {
+        out.push(("If-Modified-Since", lm.clone()))
+    }
+    out
+}
+
+/// Stored HTTP cache entry with RFC 9111 metadata and `Vary` request header snapshot.
+@derive(Eq, Show)
+pub struct CachedResponse {
+    pub url: str
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub stored_at_secs: u64
+    pub response_age_secs: u64 = 0u64
+    pub cache_control: CacheControl = CacheControl {}
+    pub etag: Option<str> = .None
+    pub last_modified: Option<str> = .None
+    pub vary: Vec<str> = []
+    pub vary_star: bool = false
+    pub vary_values: Vec<(str, str)> = []
+    pub expires_secs: Option<u64> = .None
+}
+
+/// Result of looking up a request in `HttpCache`.
+@derive(Eq, Show)
+pub enum CacheLookup {
+    Miss
+    Fresh(CachedResponse)
+    Stale {
+        entry: CachedResponse
+        conditional: ConditionalHeaders
+    }
+}
+
+/// RFC 9111 compliant in-memory HTTP cache (`caps: []`, deterministic timestamp parameter).
+@derive(Eq, Show)
+pub struct HttpCache {
+    pub is_shared: bool = false
+    pub max_entries: u64 = 256u64
+    priv entries: Vec<CachedResponse> = []
+}
+
+// ----------------------------------------------------------------------------
+// Header & Directive Parsing Helpers
+// ----------------------------------------------------------------------------
+
+priv fn cache_is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn cache_trim_ows(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let a: u64 = 0u64
+    while a < n && cache_is_ows(bs[a]) { a += 1u64 }
+    let b = n
+    while b > a && cache_is_ows(bs[b - 1u64]) { b -= 1u64 }
+    slice_str_owned(s, a, b)
+}
+
+priv fn cache_parse_u64_token(s: str) -> Option<u64> {
+    let t = cache_trim_ows(s)
+    if t.is_empty() { return .None }
+    let bs: [u8] = t
+    let n = bs.len()
+    let val: u64 = 0u64
+    for i in 0..n {
+        let ch = bs[i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        let d = (ch - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            return .Some(std.u64.MAX)
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+/// Parse an HTTP `Cache-Control` header value (comma-separated directives, quoted values supported).
+pub fn CacheControl.parse(header: str) -> CacheControl {
+    let cc = CacheControl {}
+    let bs: [u8] = header
+    let n = bs.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && (cache_is_ows(bs[i]) || bs[i] == ',') {
+            i += 1u64
+        }
+        if i >= n { break }
+
+        let name_start = i
+        while i < n && bs[i] != '=' && bs[i] != ',' && !cache_is_ows(bs[i]) {
+            i += 1u64
+        }
+        let name = to_ascii_lower(slice_str_owned(header, name_start, i))
+
+        while i < n && cache_is_ows(bs[i]) { i += 1u64 }
+
+        let val_opt: Option<str> = .None
+        if i < n && bs[i] == '=' {
+            i += 1u64
+            while i < n && cache_is_ows(bs[i]) { i += 1u64 }
+            if i < n && bs[i] == '"' {
+                i += 1u64
+                let out = std.bytes.Bytes.new()
+                while i < n && bs[i] != '"' {
+                    if bs[i] == '\\' && i + 1u64 < n {
+                        out.push_byte(bs[i + 1u64])
+                        i += 2u64
+                    } else {
+                        out.push_byte(bs[i])
+                        i += 1u64
+                    }
+                }
+                if i < n && bs[i] == '"' { i += 1u64 }
+                val_opt = .Some(std.bytes.Bytes.into_str(move out) ?? "")
+            } else {
+                let vs = i
+                while i < n && bs[i] != ',' {
+                    i += 1u64
+                }
+                val_opt = .Some(cache_trim_ows(slice_str_owned(header, vs, i)))
+            }
+        }
+
+        // Advance to next comma if extra tokens remained.
+        while i < n && bs[i] != ',' { i += 1u64 }
+
+        if name == "max-age" {
+            if val_opt is .Some(v) {
+                if cache_parse_u64_token(v) is .Some(secs) {
+                    cc.max_age = .Some(secs)
+                }
+            }
+        } else if name == "s-maxage" {
+            if val_opt is .Some(v) {
+                if cache_parse_u64_token(v) is .Some(secs) {
+                    cc.s_maxage = .Some(secs)
+                }
+            }
+        } else if name == "no-cache" {
+            cc.no_cache = true
+        } else if name == "no-store" {
+            cc.no_store = true
+        } else if name == "must-revalidate" {
+            cc.must_revalidate = true
+        } else if name == "proxy-revalidate" {
+            cc.proxy_revalidate = true
+        } else if name == "immutable" {
+            cc.immutable = true
+        } else if name == "public" {
+            cc.is_public = true
+        } else if name == "private" {
+            cc.is_private = true
+        } else if name == "stale-while-revalidate" {
+            if val_opt is .Some(v) {
+                if cache_parse_u64_token(v) is .Some(secs) {
+                    cc.stale_while_revalidate = .Some(secs)
+                }
+            }
+        } else if name == "max-stale" {
+            match val_opt {
+                .Some(v) => {
+                    if cache_parse_u64_token(v) is .Some(secs) {
+                        cc.max_stale = .Some(secs)
+                    }
+                }
+                .None => {
+                    cc.max_stale = .Some(std.u64.MAX)
+                }
+            }
+        } else if name == "min-fresh" {
+            if val_opt is .Some(v) {
+                if cache_parse_u64_token(v) is .Some(secs) {
+                    cc.min_fresh = .Some(secs)
+                }
+            }
+        } else if name == "only-if-cached" {
+            cc.only_if_cached = true
+        }
+    }
+    cc
+}
+
+/// Merge multiple `Cache-Control` headers from a header list into one combined `CacheControl`.
+priv fn parse_cache_control_headers(headers: Vec<(str, str)>) -> CacheControl {
+    let combined = std.bytes.Bytes.new()
+    for i in 0..headers.len() {
+        if eq_ignore_ascii_case(headers[i].0, "cache-control") {
+            if !combined.is_empty() {
+                combined.push_str(", ")
+            }
+            combined.push_str(headers[i].1)
+        }
+    }
+    if combined.is_empty() {
+        return CacheControl {}
+    }
+    let s = std.bytes.Bytes.into_str(move combined) ?? ""
+    CacheControl.parse(s)
+}
+
+/// Case-insensitive header lookup returning the first matching trimmed value.
+pub fn header_get(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if eq_ignore_ascii_case(headers[i].0, name) {
+            return .Some(cache_trim_ows(headers[i].1))
+        }
+    }
+    .None
+}
+
+/// Normalize all values for header `name` into a single canonical string for `Vary` comparison
+/// (joining multiple occurrences with `", "` and normalizing ASCII whitespace).
+priv fn normalized_header_value(headers: Vec<(str, str)>, name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let found = false
+    for i in 0..headers.len() {
+        if eq_ignore_ascii_case(headers[i].0, name) {
+            if found {
+                out.push_str(", ")
+            }
+            found = true
+            let trimmed = cache_trim_ows(headers[i].1)
+            let tb: [u8] = trimmed
+            let in_ws = false
+            for j in 0..tb.len() {
+                let b = tb[j]
+                if cache_is_ows(b) {
+                    if !in_ws {
+                        out.push_byte(' ')
+                        in_ws = true
+                    }
+                } else {
+                    out.push_byte(b)
+                    in_ws = false
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parse all `Vary` headers into `(vary_star, unique_lowercased_header_names)`.
+priv fn parse_vary_headers(headers: Vec<(str, str)>) -> (bool, Vec<str>) {
+    let star = false
+    let fields: Vec<str> = []
+    for i in 0..headers.len() {
+        if eq_ignore_ascii_case(headers[i].0, "vary") {
+            for raw_part in headers[i].1.split(",") {
+                let f = to_ascii_lower(cache_trim_ows(raw_part))
+                if f.is_empty() { continue }
+                if f == "*" {
+                    star = true
+                } else if !fields.contains(f) {
+                    fields.push(move f)
+                }
+            }
+        }
+    }
+    (star, move fields)
+}
+
+/// Weak ETag comparison per RFC 9110 §8.8.3.2 (strips optional `W/` prefix).
+priv fn etags_weak_match(a: str, b: str) -> bool {
+    let ta = cache_trim_ows(a)
+    let tb = cache_trim_ows(b)
+    let oa = if ta.starts_with("W/") { slice_str_owned(ta, 2u64, ta.len()) } else { ta }
+    let ob = if tb.starts_with("W/") { slice_str_owned(tb, 2u64, tb.len()) } else { tb }
+    !oa.is_empty() && oa == ob
+}
+
+priv fn is_cacheable_method(method: str) -> bool {
+    eq_ignore_ascii_case(method, "GET") || eq_ignore_ascii_case(method, "HEAD")
+}
+
+priv fn is_safe_method(method: str) -> bool {
+    eq_ignore_ascii_case(method, "GET")
+        || eq_ignore_ascii_case(method, "HEAD")
+        || eq_ignore_ascii_case(method, "OPTIONS")
+        || eq_ignore_ascii_case(method, "TRACE")
+}
+
+priv fn is_heuristically_cacheable_status(status: u16) -> bool {
+    status == 200u16
+        || status == 203u16
+        || status == 204u16
+        || status == 206u16
+        || status == 300u16
+        || status == 301u16
+        || status == 404u16
+        || status == 405u16
+        || status == 410u16
+        || status == 414u16
+        || status == 501u16
+}
+
+// ----------------------------------------------------------------------------
+// CachedResponse Methods (Freshness, Age, Conditional Headers)
+// ----------------------------------------------------------------------------
+
+/// Compute the current age of `entry` in seconds at `now_secs` per RFC 9111 §4.2.3.
+pub fn CachedResponse.age_at(entry: CachedResponse, now_secs: u64) -> u64 {
+    let resident = if now_secs > entry.stored_at_secs {
+        now_secs - entry.stored_at_secs
+    } else {
+        0u64
+    }
+    if entry.response_age_secs > std.u64.MAX - resident {
+        std.u64.MAX
+    } else {
+        entry.response_age_secs + resident
+    }
+}
+
+/// Compute freshness lifetime in seconds per RFC 9111 §4.2.1 (`s-maxage` > `max-age` > `Expires`).
+pub fn CachedResponse.freshness_lifetime(entry: CachedResponse, is_shared: bool) -> Option<u64> {
+    if is_shared {
+        if entry.cache_control.s_maxage is .Some(sm) {
+            return .Some(sm)
+        }
+    }
+    if entry.cache_control.max_age is .Some(ma) {
+        return .Some(ma)
+    }
+    if entry.expires_secs is .Some(exp) {
+        if exp > entry.stored_at_secs {
+            return .Some(exp - entry.stored_at_secs)
+        }
+        return .Some(0u64)
+    }
+    .None
+}
+
+/// Return `true` if `entry` is fresh at `now_secs` without requiring revalidation.
+pub fn CachedResponse.is_fresh(entry: CachedResponse, now_secs: u64, is_shared: bool) -> bool {
+    if entry.cache_control.no_cache {
+        return false
+    }
+    let .Some(lifetime) = entry.freshness_lifetime(is_shared) else {
+        return false
+    }
+    entry.age_at(now_secs) < lifetime
+}
+
+/// Generate conditional request headers (`If-None-Match` and/or `If-Modified-Since`) for revalidating `entry`.
+pub fn CachedResponse.conditional_headers(entry: CachedResponse) -> ConditionalHeaders {
+    ConditionalHeaders {
+        if_none_match: entry.etag.clone()
+        if_modified_since: entry.last_modified.clone()
+    }
+}
+
+/// Return the cached response body decoded as UTF-8 (lossy).
+pub fn CachedResponse.body_text(entry: CachedResponse) -> str {
+    std.text.from_utf8_lossy(entry.body.view_of())
+}
+
+/// Verify whether `entry`'s `Vary` constraints match `request_headers` per RFC 9111 §4.1.
+pub fn CachedResponse.matches_vary(entry: CachedResponse, request_headers: Vec<(str, str)>) -> bool {
+    if entry.vary_star {
+        return false
+    }
+    for i in 0..entry.vary_values.len() {
+        let field = entry.vary_values[i].0
+        let expected = entry.vary_values[i].1
+        let actual = normalized_header_value(request_headers, field)
+        if actual != expected {
+            return false
+        }
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// HttpCache Methods
+// ----------------------------------------------------------------------------
+
+/// Create a new private (browser) `HttpCache`.
+pub fn HttpCache.new() -> HttpCache {
+    HttpCache {}
+}
+
+/// Create a new shared (CDN/proxy) `HttpCache` that respects `s-maxage` and `private`.
+pub fn HttpCache.shared() -> HttpCache {
+    HttpCache { is_shared: true }
+}
+
+pub fn HttpCache.len(cache: HttpCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn HttpCache.is_empty(cache: HttpCache) -> bool {
+    cache.entries.is_empty()
+}
+
+pub fn HttpCache.clear(mut cache: HttpCache) {
+    cache.entries.clear()
+}
+
+/// Remove all cached entries for `url`.
+pub fn HttpCache.invalidate(mut cache: HttpCache, url: str) {
+    let kept: Vec<CachedResponse> = []
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].url != url {
+            kept.push(cache.entries[i].clone())
+        }
+    }
+    cache.entries = move kept
+}
+
+/// Invalidate cached entries for `url` when an unsafe HTTP method (`POST`/`PUT`/`DELETE`/`PATCH`) completes.
+pub fn HttpCache.invalidate_for_unsafe_method(mut cache: HttpCache, method: str, url: str) {
+    if !is_safe_method(method) {
+        cache.invalidate(url)
+    }
+}
+
+priv fn build_cached_entry(
+    url: str,
+    status: u16,
+    request_headers: Vec<(str, str)>,
+    response_headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    now_secs: u64,
+    expires_secs: Option<u64>,
+) -> CachedResponse {
+    let cc = parse_cache_control_headers(response_headers)
+    let etag = header_get(response_headers, "etag")
+    let last_modified = header_get(response_headers, "last-modified")
+    let age_secs: u64 = match header_get(response_headers, "age") {
+        .Some(a) => cache_parse_u64_token(a) ?? 0u64
+        .None => 0u64
+    }
+    let (vary_star, vary_fields) = parse_vary_headers(response_headers)
+    let vary_values: Vec<(str, str)> = []
+    for i in 0..vary_fields.len() {
+        let f = vary_fields[i]
+        let v = normalized_header_value(request_headers, f)
+        vary_values.push((f.clone(), move v))
+    }
+    CachedResponse {
+        url: url.clone()
+        status
+        headers: response_headers.clone()
+        body: body.clone()
+        stored_at_secs: now_secs
+        response_age_secs: age_secs
+        cache_control: move cc
+        etag: move etag
+        last_modified: move last_modified
+        vary: move vary_fields
+        vary_star
+        vary_values: move vary_values
+        expires_secs
+    }
+}
+
+/// Store an HTTP response in `cache` per RFC 9111 §3.
+/// Returns `true` if stored, `false` if prohibited (e.g. `no-store`, `private` in shared cache, non-cacheable method/status).
+pub fn HttpCache.store(
+    mut cache: HttpCache,
+    method: str,
+    url: str,
+    status: u16,
+    request_headers: Vec<(str, str)>,
+    response_headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    now_secs: u64,
+) -> bool {
+    cache.store_with_expires(method, url, status, request_headers, response_headers, body, now_secs, .None)
+}
+
+/// Store an HTTP response with an optional pre-parsed `Expires` timestamp (in seconds since epoch).
+pub fn HttpCache.store_with_expires(
+    mut cache: HttpCache,
+    method: str,
+    url: str,
+    status: u16,
+    request_headers: Vec<(str, str)>,
+    response_headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    now_secs: u64,
+    expires_secs: Option<u64>,
+) -> bool {
+    if !is_cacheable_method(method) {
+        cache.invalidate_for_unsafe_method(method, url)
+        return false
+    }
+    let req_cc = parse_cache_control_headers(request_headers)
+    if req_cc.no_store {
+        return false
+    }
+    let resp_cc = parse_cache_control_headers(response_headers)
+    if resp_cc.no_store {
+        return false
+    }
+    if cache.is_shared && resp_cc.is_private {
+        return false
+    }
+    let has_explicit_freshness = resp_cc.max_age.is_some()
+        || (cache.is_shared && resp_cc.s_maxage.is_some())
+        || resp_cc.is_public
+        || expires_secs.is_some()
+    if !is_heuristically_cacheable_status(status) && !has_explicit_freshness {
+        return false
+    }
+
+    let entry = build_cached_entry(
+        url,
+        status,
+        request_headers,
+        response_headers,
+        body,
+        now_secs,
+        expires_secs,
+    )
+
+    // Replace existing entry for the same URL + same Vary variant, if present.
+    let replaced = for i in 0..cache.entries.len() {
+        if cache.entries[i].url == url && cache.entries[i].vary_values == entry.vary_values && !cache.entries[i].vary_star {
+            cache.entries[i] = entry.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        if cache.entries.len() >= cache.max_entries && cache.max_entries > 0u64 {
+            // Evict oldest entry (FIFO).
+            let trimmed: Vec<CachedResponse> = []
+            for i in 1..cache.entries.len() {
+                trimmed.push(cache.entries[i].clone())
+            }
+            cache.entries = move trimmed
+        }
+        cache.entries.push(move entry)
+    }
+    true
+}
+
+/// Look up a cached response for `method` + `url` + `request_headers` at `now_secs` per RFC 9111 §4.
+pub fn HttpCache.lookup(
+    cache: HttpCache,
+    method: str,
+    url: str,
+    request_headers: Vec<(str, str)>,
+    now_secs: u64,
+) -> CacheLookup {
+    if !is_cacheable_method(method) {
+        return .Miss
+    }
+    let req_cc = parse_cache_control_headers(request_headers)
+    if req_cc.no_store {
+        return .Miss
+    }
+
+    // Search newest-first for a URL + Vary match.
+    let idx = cache.entries.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let entry = cache.entries[idx]
+        if entry.url != url { continue }
+        if !entry.matches_vary(request_headers) { continue }
+
+        let age = entry.age_at(now_secs)
+        let lifetime_opt = entry.freshness_lifetime(cache.is_shared)
+        let fresh = entry.is_fresh(now_secs, cache.is_shared)
+
+        // Request `no-cache` forces revalidation unless response is fresh + `immutable`?
+        // Per RFC 8246: `immutable` prevents conditional revalidation on reload, while explicit
+        // `Cache-Control: no-cache` on request still requires revalidation.
+        if req_cc.no_cache {
+            return .Stale {
+                conditional: entry.conditional_headers()
+                entry: entry.clone()
+            }
+        }
+
+        // Request `max-age` caps acceptable age.
+        if req_cc.max_age is .Some(req_max) {
+            if age >= req_max {
+                return .Stale {
+                    conditional: entry.conditional_headers()
+                    entry: entry.clone()
+                }
+            }
+        }
+
+        // Request `min-fresh` requires at least `mf` seconds of remaining freshness.
+        if req_cc.min_fresh is .Some(mf) {
+            let ok_mf = match lifetime_opt {
+                .Some(lt) => lt > age && (lt - age) >= mf
+                .None => false
+            }
+            if !ok_mf {
+                return .Stale {
+                    conditional: entry.conditional_headers()
+                    entry: entry.clone()
+                }
+            }
+        }
+
+        if fresh {
+            return .Fresh(entry.clone())
+        }
+
+        // Check if request allows stale via `max-stale` (prohibited by `must-revalidate` / `no-cache`).
+        if !entry.cache_control.must_revalidate
+            && !(cache.is_shared && entry.cache_control.proxy_revalidate)
+            && !entry.cache_control.no_cache
+        {
+            if req_cc.max_stale is .Some(ms) {
+                if lifetime_opt is .Some(lt) {
+                    let staleness = if age > lt { age - lt } else { 0u64 }
+                    if staleness <= ms {
+                        return .Fresh(entry.clone())
+                    }
+                }
+            }
+        }
+
+        return .Stale {
+            conditional: entry.conditional_headers()
+            entry: entry.clone()
+        }
+    }
+    .Miss
+}
+
+/// Merge a `304 Not Modified` response into the matching cached entry per RFC 9111 §3.2 & §4.3.4:
+/// preserves the cached status code and body while updating headers, `Cache-Control`, `ETag`,
+/// `Last-Modified`, `Vary`, and freshness timestamp.
+pub fn HttpCache.merge_not_modified(
+    mut cache: HttpCache,
+    url: str,
+    request_headers: Vec<(str, str)>,
+    response_headers_304: Vec<(str, str)>,
+    now_secs: u64,
+) -> Option<CachedResponse> {
+    let etag_304 = header_get(response_headers_304, "etag")
+    let target_idx: Option<u64> = .None
+
+    let idx = cache.entries.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let e = cache.entries[idx]
+        if e.url != url { continue }
+        if etag_304 is .Some(new_tag) {
+            if e.etag is .Some(old_tag) {
+                if etags_weak_match(old_tag, new_tag) {
+                    target_idx = .Some(idx)
+                    break
+                }
+            }
+        }
+        if e.matches_vary(request_headers) && target_idx.is_none() {
+            target_idx = .Some(idx)
+        }
+    }
+
+    let .Some(found_idx) = target_idx else {
+        return .None
+    }
+    let old = cache.entries[found_idx]
+
+    // Collect lowercased header names provided in the 304 response to replace existing ones.
+    let updated_names: Set<str> = Set.new()
+    for i in 0..response_headers_304.len() {
+        updated_names.insert(to_ascii_lower(response_headers_304[i].0))
+    }
+
+    let merged_headers: Vec<(str, str)> = []
+    for i in 0..old.headers.len() {
+        let lo = to_ascii_lower(old.headers[i].0)
+        if !updated_names.contains(lo) {
+            merged_headers.push((old.headers[i].0.clone(), old.headers[i].1.clone()))
+        }
+    }
+    for i in 0..response_headers_304.len() {
+        merged_headers.push((response_headers_304[i].0.clone(), response_headers_304[i].1.clone()))
+    }
+
+    let updated = build_cached_entry(
+        url,
+        old.status,
+        request_headers,
+        merged_headers,
+        old.body,
+        now_secs,
+        old.expires_secs,
+    )
+
+    if updated.cache_control.no_store || (cache.is_shared && updated.cache_control.is_private) {
+        let kept: Vec<CachedResponse> = []
+        for i in 0..cache.entries.len() {
+            if i != found_idx {
+                kept.push(cache.entries[i].clone())
+            }
+        }
+        cache.entries = move kept
+    } else {
+        cache.entries[found_idx] = updated.clone()
+    }
+    .Some(move updated)
+}

@@ -1,0 +1,3670 @@
+namespace web_runtime
+
+// ============================================================================
+// Sprint 20E Stage 2B: Web/DOM HostBridge Implementation & Re-entrancy Layer
+// Connects DOM/CSSOM/Web APIs (`WebState` + `html.Arena`) to the DOM-free Pure
+// ES `pkg/js` core via `js.HostBridge` and `WebHostSlot` (zero `unsafe`, caps: []).
+// ============================================================================
+
+priv struct HostSlotData {
+    web: WebState
+    dom: web_html.Arena
+}
+
+priv service WebHostSlot {
+    fn put_back(move web: WebState, move dom: web_html.Arena)
+    fn take_out() -> (WebState, web_html.Arena)
+}
+
+priv fn take_host_slot(slot: view std.sync.Shared<std.sync.Mutex<Option<HostSlotData>>>) -> (WebState, web_html.Arena) {
+    let opt = std.sync.Shared.with_mutex<Option<HostSlotData>, Option<HostSlotData>>(
+        slot,
+        |mut s: Option<HostSlotData>| -> Option<HostSlotData> {
+            std.mem.replace(mut s, .None)
+        },
+    )
+    match opt {
+        .Some(d) => (move d.web, move d.dom)
+        .None => (WebState.empty(), web_html.Arena.new())
+    }
+}
+
+priv fn put_host_slot(
+    slot: view std.sync.Shared<std.sync.Mutex<Option<HostSlotData>>>,
+    move web: WebState,
+    move dom: web_html.Arena,
+) {
+    std.sync.Shared.with_mutex<Option<HostSlotData>, ()>(slot, |mut s: Option<HostSlotData>| {
+        s = .Some(HostSlotData { web: move web, dom: move dom })
+    })
+}
+
+/// Live Web/DOM `js.HostBridge` + `WebHostSlot` layer backed by `Shared<Mutex<Option<HostSlotData>>>`.
+priv layer WebHostLayer(
+    slot: view std.sync.Shared<std.sync.Mutex<Option<HostSlotData>>>,
+    has_dom: bool,
+): js.HostBridge, WebHostSlot needs { Fetch } {
+    fn put_back(move web: WebState, move dom: web_html.Arena) { put_host_slot(slot, move web, move dom) }
+    fn take_out() -> (WebState, web_html.Arena) { take_host_slot(slot) }
+
+    fn call_host_native(
+        mut vm: js.Vm,
+        fid: js.FnId,
+        native_id: u32,
+        receiver: js.Value,
+        args: Vec<js.Value>,
+        is_construct: bool,
+        new_target: js.Value,
+    ) -> js.Value fails { js.ExecError } {
+        // Fast path for static NodeList.length without taking the host slot mutex.
+        if native_id == NAT_NL_LENGTH_GET {
+            if receiver is .Object(nl_oid) {
+                if vm.heap.get_own_prop(nl_oid, "\0nl_len") is .Some(.Number(nlv)) {
+                    return .Number(nlv)
+                }
+                if vm.heap.get_own_prop(nl_oid, "\0nl_nodes") is .Some(.Array(nla)) {
+                    return .Number(vm.heap.array_len(nla).to_f64())
+                }
+            }
+        }
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_call_host_native(mut vm, mut web, mut dom, has_dom, fid, native_id, receiver, args, is_construct, new_target)?
+        }
+    }
+
+    fn host_get_member(
+        mut vm: js.Vm,
+        obj: js.Value,
+        receiver: js.Value,
+        prop: str,
+        phase: u8,
+    ) -> Option<js.Value> fails { js.ExecError } {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_host_get_member(mut vm, mut web, mut dom, has_dom, obj, receiver, prop, phase)?
+        }
+    }
+
+    fn host_set_member(
+        mut vm: js.Vm,
+        obj: js.Value,
+        receiver: js.Value,
+        prop: str,
+        val: js.Value,
+        phase: u8,
+    ) -> Option<bool> fails { js.ExecError } {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_host_set_member(mut vm, mut web, mut dom, has_dom, obj, receiver, prop, val, phase)?
+        }
+    }
+
+    fn host_delete_prop(mut vm: js.Vm, obj: js.Value, key: str) -> Option<bool> fails { js.ExecError } {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_host_delete_prop(mut vm, mut web, mut dom, has_dom, obj, key)?
+        }
+    }
+
+    fn host_has_prop(mut vm: js.Vm, target: js.Value, lhs: js.Value, key: str, phase: u8) -> Option<bool> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_has_prop(mut vm, mut web, dom, has_dom, target, lhs, key, phase)
+    }
+
+    fn host_enum_keys(mut vm: js.Vm, target: js.Value, extra_key: str, mode: u8) -> Option<js.Value> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_enum_keys(mut vm, mut web, dom, has_dom, target, extra_key, mode)
+    }
+
+    fn host_get_own_prop_desc(mut vm: js.Vm, oid: js.ObjId, key: str) -> Option<js.Value> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_get_own_prop_desc(mut vm, mut web, dom, has_dom, oid, key)
+    }
+
+    fn host_define_prop(mut vm: js.Vm, target: js.Value, key: str, desc_val: js.Value, phase: u8) -> () fails { js.ExecError } {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_host_define_prop(mut vm, mut web, mut dom, has_dom, target, key, desc_val, phase)?
+        }
+    }
+
+    fn host_get_proto(mut vm: js.Vm, val: js.Value) -> Option<js.Value> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_get_proto(vm, web, dom, has_dom, val)
+    }
+
+    fn host_set_proto(mut vm: js.Vm, val: js.Value, proto_arg: js.Value) -> bool {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_set_proto(mut vm, mut web, val, proto_arg)
+    }
+
+    fn host_to_string_tag(mut vm: js.Vm, val: js.Value) -> Option<str> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_to_string_tag(vm, web, dom, has_dom, val)
+    }
+
+    fn host_iter_values(mut vm: js.Vm, val: js.Value) -> Option<Vec<js.Value>> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_iter_values(mut vm, mut web, dom, has_dom, val)
+    }
+
+    fn host_on_missing_global(mut vm: js.Vm, name: str) {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_host_on_missing_global(mut vm, mut web, mut dom, has_dom, name)
+        }
+    }
+
+    fn host_lookup_global_fallback(mut vm: js.Vm, name: str) -> Option<js.Value> {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        let _ = vm
+        web_host_lookup_global_fallback(dom, has_dom, name)
+    }
+
+    fn host_on_array_mutated(mut vm: js.Vm, aid: js.ArrId) {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        maybe_resync_adopted_array(mut vm, mut web, mut dom, aid, has_dom)
+    }
+
+    fn host_load_module(mut vm: js.Vm, specifier: str) -> Option<str> {
+        let _ = vm
+        web_host_load_module(specifier)
+    }
+
+    fn host_run_microtask(mut vm: js.Vm, kind: u32, payload: u32) -> () fails { js.Error } {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            web_host_run_microtask(mut vm, mut web, mut dom, has_dom, kind, payload)?
+        }
+    }
+
+    fn host_post_microtask_checkpoint(mut vm: js.Vm) {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        web_host_post_microtask_checkpoint(mut vm, mut web, mut dom, has_dom)
+    }
+
+    fn host_report_uncaught_error(mut vm: js.Vm, target_g: js.ObjId, thrown: js.Value) {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            report_uncaught_error_in_realm(mut vm, mut web, target_g, thrown, mut dom, has_dom)
+        }
+    }
+
+    fn host_drain_event_loop(mut vm: js.Vm) -> () fails { js.Error } {
+        let (web, dom) = take_host_slot(slot)
+        defer { put_host_slot(slot, move web, move dom) }
+        provide { WebHostLayer(slot, has_dom) } {
+            drain_event_loop(mut vm, mut web, mut dom, has_dom)?
+        }
+    }
+
+    fn host_collect_gc_roots(vm: js.Vm, mut roots: Vec<js.Value>) {
+        // Root VM-owned host maps that the generic safepoint GC does not walk
+        // (minor nursery collections only receive host roots + active frames).
+        vm.node_extra_props.for_each { _, oid => roots.push(.Object(oid)) }
+        vm.realm_globals.for_each { _, oid => roots.push(.Object(oid)) }
+        vm.modules.for_each { _, oid => roots.push(.Object(oid)) }
+        if vm.current_realm_global is .Some(rg) { roots.push(.Object(rg)) }
+        for ch in vm.chunks {
+            for cv in ch.consts { roots.push(cv) }
+        }
+        let (web, dom) = take_host_slot(slot)
+        collect_web_gc_roots(web, mut roots)
+        put_host_slot(slot, move web, move dom)
+    }
+}
+
+// ============================================================================
+// Re-entry Wrappers (Web -> Pure ES): park `mut dom` in `WebHostSlot` while JS
+// executes, restoring it unconditionally via `defer` even on `ExecError`.
+// ============================================================================
+
+priv fn dom_get_member(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    obj: js.Value,
+    raw_prop: str,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.get_member(mut vm, obj, raw_prop)?
+}
+
+priv fn dom_set_member(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    obj: js.Value,
+    raw_prop: str,
+    val: js.Value,
+) -> bool needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.set_member(mut vm, obj, raw_prop, val)?
+}
+
+priv fn dom_invoke_value(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    callee: js.Value,
+    this_val: js.Value,
+    args: Vec<js.Value>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.invoke_value(mut vm, callee, this_val, args)?
+}
+
+priv fn dom_call_fn(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    fid: js.FnId,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.call_fn(mut vm, fid, receiver, args)?
+}
+
+priv fn dom_construct_value(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    callee: js.Value,
+    args: Vec<js.Value>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.construct_value(mut vm, callee, args)?
+}
+
+priv fn dom_run_chunk(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    chunk_id: u32,
+    cur_env: js.EnvId,
+    fn_env: js.EnvId,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.run_chunk(mut vm, chunk_id, cur_env, fn_env)?
+}
+
+priv fn dom_to_string_vm(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    val: js.Value,
+) -> str needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match val {
+        .Str(sid) => return vm.heap.get_str(sid)
+        .Undefined => return "undefined"
+        .Null => return "null"
+        .Bool(b) => return if b { "true" } else { "false" }
+        .Number(n) => return js.format_js_number(n)
+        _ => {}
+    }
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.to_string_vm(mut vm, val)?
+}
+
+priv fn dom_to_number_vm(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    val: js.Value,
+) -> f64 needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match val {
+        .Number(n) => return n
+        .Undefined => return std.f64.NAN
+        .Null | .Bool(false) => return 0.0
+        .Bool(true) => return 1.0
+        .Str(_) => return val.to_number(vm.heap)
+        _ => {}
+    }
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.to_number_vm(mut vm, val)?
+}
+
+priv fn dom_to_prop_key_vm(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    val: js.Value,
+) -> str needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match val {
+        .Str(sid) => return vm.heap.get_str(sid)
+        .Symbol(sid) => return "\0sym:${sid.raw}"
+        .Undefined => return "undefined"
+        .Null => return "null"
+        .Bool(b) => return if b { "true" } else { "false" }
+        .Number(n) => return js.format_js_number(n)
+        _ => {}
+    }
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.to_prop_key_vm(mut vm, val)?
+}
+
+priv fn dom_iterable_to_values(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    val: js.Value,
+) -> Vec<js.Value> needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.iterable_to_values(mut vm, val)?
+}
+
+priv fn dom_iterable_to_values_v2(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    val: js.Value,
+) -> Vec<js.Value> needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.iterable_to_values_iter(mut vm, val)?
+}
+
+priv fn dom_resolve_promise_vm(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    pid: js.PromiseId,
+    val: js.Value,
+) -> () needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.resolve_promise_vm(mut vm, pid, val)?
+}
+
+priv fn dom_json_stringify_full(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<js.Value>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.json_stringify_full(mut vm, args)?
+}
+
+priv fn dom_load_or_eval_module(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    specifier: str,
+) -> js.ObjId needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.load_or_eval_module(mut vm, specifier)?
+}
+
+priv fn dom_drain_microtasks(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+) -> () needs { js.HostBridge, WebHostSlot } fails { js.Error } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.drain_microtasks_es(mut vm)?
+}
+
+priv fn dom_lookup_object_prop_with_accessors(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    oid: js.ObjId,
+    receiver: js.Value,
+    key: str,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.lookup_object_prop_with_accessors(mut vm, oid, receiver, key)?
+}
+
+priv fn dom_set_object_prop_with_accessors(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    oid: js.ObjId,
+    receiver: js.Value,
+    key: str,
+    val: js.Value,
+) -> bool needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.set_object_prop_with_accessors(mut vm, oid, receiver, key, val)?
+}
+
+priv fn dom_get_prototype_from_constructor(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    new_target: js.Value,
+    ctor_name: str,
+    fallback: js.Value,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.get_prototype_from_constructor(mut vm, new_target, ctor_name, fallback)?
+}
+
+priv fn dom_object_get_own_prop_descriptor(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    target: js.Value,
+    key_val: js.Value,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.object_get_own_prop_descriptor(mut vm, target, key_val)?
+}
+
+priv fn dom_own_keys_of_value(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    target: js.Value,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.own_keys_of_value(mut vm, target)?
+}
+
+priv fn dom_call_es_native(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    fid: js.FnId,
+    native_id: u32,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+) -> Option<js.Value> needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.call_es_native(mut vm, fid, native_id, receiver, args)?
+}
+
+priv fn dom_js_eval_in_env(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    code_val: js.Value,
+    cur_env: js.EnvId,
+    fn_env: js.EnvId,
+    caller_strict: bool,
+    priv_scopes: Vec<js.ClassPrivScope>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.js_eval_in_env(mut vm, code_val, cur_env, fn_env, caller_strict, priv_scopes)?
+}
+
+priv fn dom_construct_intl_dtf(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<js.Value>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.construct_intl_dtf(mut vm, args)?
+}
+
+priv fn dom_intl_dtf_format(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let saved_web = std.mem.replace(mut web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    WebHostSlot.put_back(move saved_web, move saved_dom)
+    defer {
+        let (w2, d2) = WebHostSlot.take_out()
+        web = move w2
+        dom = move d2
+    }
+    js.intl_dtf_format(mut vm, receiver, args)?
+}
+
+// ============================================================================
+// Top-Level `WebRuntime` Public Entrypoints
+// ============================================================================
+
+/// Evaluate standalone JS with Web APIs available (no DOM attached).
+pub fn WebRuntime.eval_standalone(mut rt: WebRuntime, source: str) -> js.Value fails { js.Error } {
+    let saved_web = std.mem.replace(mut rt.web, WebState.empty())
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(
+        .Some(HostSlotData { web: move saved_web, dom: web_html.Arena.new() }),
+    )
+    defer {
+        let (w2, _) = take_host_slot(slot)
+        rt.web = move w2
+        std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot)
+    }
+    provide { Fetch.Offline, WebHostLayer(slot, false) } {
+        let _ = rt.vm.heap.delete_prop(rt.vm.global_obj, "length")
+        rt.vm.eval_with_host(source)?
+    }
+}
+
+/// Evaluate JS against a live `html.Arena`.
+pub fn WebRuntime.eval(mut rt: WebRuntime, source: str, mut dom: web_html.Arena) -> js.Value fails { js.Error } {
+    provide { Fetch.Offline } {
+        rt.eval_with_fetch(source, mut dom)?
+    }
+}
+
+/// Evaluate JS against a live `html.Arena` with a live `Fetch` capability layer.
+pub fn WebRuntime.eval_with_fetch(
+    mut rt: WebRuntime,
+    source: str,
+    mut dom: web_html.Arena,
+) -> js.Value needs { Fetch } fails { js.Error } {
+    let saved_web = std.mem.replace(mut rt.web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(
+        .Some(HostSlotData { web: move saved_web, dom: move saved_dom }),
+    )
+    defer {
+        let (w2, d2) = take_host_slot(slot)
+        rt.web = move w2
+        dom = move d2
+        std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot)
+    }
+    provide { WebHostLayer(slot, true) } {
+        rt.vm.eval_with_host(source)?
+    }
+}
+
+/// Execute a sequence of JS scripts in document order against `dom`, then run mark-sweep GC.
+pub fn WebRuntime.run_scripts(mut rt: WebRuntime, scripts: Vec<str>, mut dom: web_html.Arena) -> Report {
+    let last: js.Value = .Undefined
+    let errors: Vec<str> = []
+    for src in scripts {
+        let res = try { rt.eval(src, mut dom)? } catch {
+            e => {
+                errors.push(e.message())
+                js.Value.Undefined
+            }
+        }
+        last = res
+    }
+    let gc_stats = rt.collect_garbage()
+    Report {
+        last_value: last.to_display(rt.vm.heap)
+        console_logs: rt.vm.console_logs.clone()
+        instructions: rt.vm.instructions
+        gc_stats
+        errors
+        canvas_cmds: rt.web.canvas_cmds.clone()
+    }
+}
+
+/// Execute all inline `<script>` tags on a `html.Arena` (including `<script type="module">`)
+/// and run a mark-sweep GC pass.
+pub fn WebRuntime.run_document_scripts(mut rt: WebRuntime, mut dom: web_html.Arena) -> Report {
+    let last: js.Value = .Undefined
+    let errors: Vec<str> = []
+    let script_ids = dom.get_elements_by_tag_name(web_html.ROOT_NODE, "script")
+    let mod_idx: u64 = 0
+    for sid in script_ids {
+        if dom.get_element_attr(sid, "src").is_some() { continue }
+        let raw_type = (dom.get_element_attr(sid, "type") ?? "").trim()
+        let is_mod = web_cap.eq_ignore_ascii_case(raw_type, "module")
+        if !is_mod && !raw_type.is_empty()
+            && !web_cap.eq_ignore_ascii_case(raw_type, "text/javascript")
+            && !web_cap.eq_ignore_ascii_case(raw_type, "application/javascript")
+            && !web_cap.eq_ignore_ascii_case(raw_type, "text/ecmascript")
+        {
+            continue
+        }
+        let body = dom.text_content(sid)
+        if body.trim().is_empty() { continue }
+        if is_mod {
+            let spec = "<inline-module-$mod_idx>"
+            mod_idx += 1
+            let res = provide { Fetch.Offline } {
+                try {
+                    let ns = rt.eval_module(spec, body, mut dom)?
+                    js.Value.Object(ns)
+                } catch {
+                    e => {
+                        errors.push(e.message())
+                        js.Value.Undefined
+                    }
+                }
+            }
+            last = res
+        } else {
+            let res = try { rt.eval(body, mut dom)? } catch {
+                e => {
+                    errors.push(e.message())
+                    js.Value.Undefined
+                }
+            }
+            last = res
+        }
+    }
+    let gc_stats = rt.collect_garbage()
+    Report {
+        last_value: last.to_display(rt.vm.heap)
+        console_logs: rt.vm.console_logs.clone()
+        instructions: rt.vm.instructions
+        gc_stats
+        errors
+        canvas_cmds: rt.web.canvas_cmds.clone()
+    }
+}
+
+/// Evaluate an ES module source in a fresh strict module environment and cache its namespace object.
+pub fn WebRuntime.eval_module(
+    mut rt: WebRuntime,
+    specifier: str,
+    source: str,
+    mut dom: web_html.Arena,
+) -> js.ObjId needs { Fetch } fails { js.Error } {
+    rt.vm.register_module(specifier, source)
+    let saved_web = std.mem.replace(mut rt.web, WebState.empty())
+    let saved_dom = std.mem.replace(mut dom, web_html.Arena.new())
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(
+        .Some(HostSlotData { web: move saved_web, dom: move saved_dom }),
+    )
+    defer {
+        let (w2, d2) = take_host_slot(slot)
+        rt.web = move w2
+        dom = move d2
+        std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot)
+    }
+    provide { WebHostLayer(slot, true) } {
+        rt.vm.eval_module_with_host(specifier)?
+    }
+}
+
+/// Drain the WHATWG microtask queue bounded by `rt.vm.max_instructions`.
+pub fn WebRuntime.drain_microtasks(mut rt: WebRuntime, mut dom: web_html.Arena, has_dom: bool) -> () fails { js.Error } {
+    let saved_web = std.mem.replace(mut rt.web, WebState.empty())
+    let saved_dom = if has_dom { std.mem.replace(mut dom, web_html.Arena.new()) } else { web_html.Arena.new() }
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(
+        .Some(HostSlotData { web: move saved_web, dom: move saved_dom }),
+    )
+    defer {
+        let (w2, d2) = take_host_slot(slot)
+        rt.web = move w2
+        if has_dom { dom = move d2 }
+        std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot)
+    }
+    provide { Fetch.Offline, WebHostLayer(slot, has_dom) } {
+        rt.vm.drain_microtasks_with_host()?
+    }
+}
+
+/// Advance the live event loop to `now_ms` (offline `Fetch.Offline` layer).
+pub fn WebRuntime.tick(mut rt: WebRuntime, mut dom: web_html.Arena, now_ms: u64) -> TickReport {
+    provide { Fetch.Offline } {
+        rt.tick_with_fetch(mut dom, now_ms)
+    }
+}
+
+/// Advance the live event loop to `now_ms` with a live `Fetch` capability layer.
+pub fn WebRuntime.tick_with_fetch(
+    mut rt: WebRuntime,
+    mut dom: web_html.Arena,
+    now_ms: u64,
+) -> TickReport needs { Fetch } {
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
+    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    provide { WebHostLayer(slot, true) } {
+        tick_event_loop_fetch(mut rt.vm, mut rt.web, mut dom, now_ms)
+    }
+}
+
+/// Dispatch a host-initiated user DOM event against `target_id` (offline `Fetch.Offline`).
+pub fn WebRuntime.dispatch_user_event(
+    mut rt: WebRuntime,
+    mut dom: web_html.Arena,
+    target_id: web_html.NodeId,
+    event_type: str,
+    key: str,
+    value: str,
+) -> EventReport {
+    provide { Fetch.Offline } {
+        rt.dispatch_user_event_with_fetch(mut dom, target_id, event_type, key, value)
+    }
+}
+
+/// Dispatch a host-initiated user DOM event against `target_id` with a live `Fetch` layer.
+pub fn WebRuntime.dispatch_user_event_with_fetch(
+    mut rt: WebRuntime,
+    mut dom: web_html.Arena,
+    target_id: web_html.NodeId,
+    event_type: str,
+    key: str,
+    value: str,
+) -> EventReport needs { Fetch } {
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
+    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    provide { WebHostLayer(slot, true) } {
+        dispatch_user_event_fetch(mut rt.vm, mut rt.web, mut dom, target_id, event_type, key, value)
+    }
+}
+
+/// Transition a host-tracked WebSocket to `OPEN` and fire its `"open"` event.
+pub fn WebRuntime.ws_open(mut rt: WebRuntime, mut dom: web_html.Arena, ws_id: u32) -> EventReport {
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
+    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    provide { Fetch.Offline, WebHostLayer(slot, true) } {
+        ws_open_fetch(mut rt.vm, mut rt.web, mut dom, ws_id)
+    }
+}
+
+/// Deliver an inbound text message to a host-tracked WebSocket and drain microtasks.
+pub fn WebRuntime.ws_deliver_message(mut rt: WebRuntime, mut dom: web_html.Arena, ws_id: u32, data: str) -> EventReport {
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
+    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    provide { Fetch.Offline, WebHostLayer(slot, true) } {
+        ws_deliver_message_fetch(mut rt.vm, mut rt.web, mut dom, ws_id, data)
+    }
+}
+
+/// Deliver a Server-Sent Event (`EventSource`) to JS listeners and drain microtasks.
+pub fn WebRuntime.sse_deliver_event(
+    mut rt: WebRuntime,
+    mut dom: web_html.Arena,
+    es_id: u32,
+    event_type: str,
+    data: str,
+    last_event_id: str,
+) -> EventReport {
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
+    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    provide { Fetch.Offline, WebHostLayer(slot, true) } {
+        sse_deliver_event_fetch(mut rt.vm, mut rt.web, mut dom, es_id, event_type, data, last_event_id)
+    }
+}
+
+// ============================================================================
+// Web HostBridge Method Implementations
+// ============================================================================
+
+priv fn web_call_host_native(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    fid: js.FnId,
+    native_id: u32,
+    receiver: js.Value,
+    args: Vec<js.Value>,
+    is_construct: bool,
+    new_target: js.Value,
+) -> js.Value needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if is_construct {
+        if native_id == NAT_HTML_ELEMENT_CTOR {
+            return s14_html_constructor(mut vm, mut web, fid, new_target, mut dom, has_dom)?
+        }
+        if native_id == NAT_HEADERS_CTOR {
+            return construct_headers(mut vm, mut web, args)
+        }
+        if native_id == NAT_REQUEST_CTOR {
+            let eff_req_fid: js.FnId = match new_target {
+                .Function(nt_fid) if fetch_fn_realm_global(vm, nt_fid).is_some() => nt_fid
+                _ => fid
+            }
+            let req_v = construct_request_v2(mut vm, mut web, eff_req_fid, args, mut dom, has_dom)?
+            if req_v is .Object(roid) {
+                if fetch_fn_realm_global(vm, eff_req_fid) is .Some(cr) {
+                    vm.heap.set_prop(roid, "\0fetch_realm", .Object(cr))
+                }
+            }
+            return req_v
+        }
+        if native_id == NAT_RESPONSE_CTOR {
+            let res_v = construct_response_v2(mut vm, mut web, args, mut dom, has_dom)?
+            if res_v is .Object(roid) {
+                if vm.heap.functions[fid.raw.to_u64()].props is .Some(fp) {
+                    if vm.heap.get_own_prop(fp, "\0ctor_realm") is .Some(.Object(cr)) {
+                        vm.heap.set_prop(roid, "\0fetch_realm", .Object(cr))
+                    }
+                }
+            }
+            return res_v
+        }
+        if native_id == NAT_ABORT_CONTROLLER_CTOR {
+            return construct_abort_controller(mut vm, mut web)
+        }
+        if native_id == NAT_TEXT_ENCODER_CTOR {
+            return construct_text_encoder(mut vm, mut web)
+        }
+        if native_id == NAT_TEXT_DECODER_CTOR {
+            return construct_text_decoder(mut vm, mut web, args)
+        }
+        if native_id == NAT_MUTATION_OBSERVER_CTOR {
+            return construct_mutation_observer(mut vm, mut web, args)?
+        }
+        if native_id == NAT_RESIZE_OBSERVER_CTOR {
+            return construct_resize_observer(mut vm, mut web, args)?
+        }
+        if native_id == NAT_URL_CTOR {
+            return construct_url(mut vm, mut web, args)?
+        }
+        if native_id == NAT_URL_SEARCH_PARAMS_CTOR {
+            return construct_url_search_params(mut vm, mut web, args)
+        }
+        if native_id == NAT_EVENT_CTOR {
+            let ev = construct_event(mut vm, mut web, args, false, mut dom, has_dom)?
+            if ev is .Object(eoid) {
+                if vm.heap.get_own_prop(vm.heap.ensure_fn_props(fid), "\0ctor_realm") is .Some(.Object(rg)) {
+                    let origin = match vm.heap.get_own_prop(rg, "\0time_origin_ms") {
+                        .Some(.Number(o)) => o
+                        _ => 0.0
+                    }
+                    let ts = std.f64.max(0.0, s12_now_ms(mut vm, mut web) - origin)
+                    vm.heap.set_prop(eoid, "\0event_timestamp", .Number(ts))
+                }
+                if !new_target.strict_eq(.Function(fid), vm.heap) {
+                    let ep = web.event_proto
+                    let p_val = dom_get_prototype_from_constructor(mut vm, mut web, mut dom, new_target, "Event", .Object(ep))?
+                    if p_val is .Object(poid) { vm.heap.set_proto(eoid, .Some(poid)) }
+                }
+            }
+            return ev
+        }
+        if native_id == NAT_CUSTOM_EVENT_CTOR {
+            let ev = construct_event(mut vm, mut web, args, true, mut dom, has_dom)?
+            if ev is .Object(eoid) && !new_target.strict_eq(.Function(fid), vm.heap) {
+                let cep = web.custom_event_proto
+                let p_val = dom_get_prototype_from_constructor(mut vm, mut web, mut dom, new_target, "CustomEvent", .Object(cep))?
+                if p_val is .Object(poid) { vm.heap.set_proto(eoid, .Some(poid)) }
+            }
+            return ev
+        }
+        if native_id == NAT_MESSAGE_EVENT_CTOR {
+            return construct_message_event(mut vm, mut web, args, mut dom, has_dom)?
+        }
+        if native_id == NAT_CLOSE_EVENT_CTOR {
+            return construct_close_event(mut vm, mut web, args, mut dom, has_dom)?
+        }
+        if native_id == NAT_WEBSOCKET_CTOR {
+            return construct_websocket(mut vm, mut web, args, mut dom, has_dom)?
+        }
+        if native_id == NAT_EVENT_SOURCE_CTOR {
+            return construct_event_source(mut vm, mut web, args, mut dom, has_dom)?
+        }
+        if native_id == NAT_MESSAGE_CHANNEL_CTOR {
+            return construct_message_channel(mut vm, mut web)
+        }
+        if call_dom_native(mut vm, mut web, fid, native_id, .Undefined, args, mut dom, has_dom)? is .Some(v) {
+            if native_id == NAT_SHADOW_REALM_CTOR && v is .Object(sr_oid) {
+                if vm.realm_globals.lookup(sr_oid.raw) is .Some(goid) {
+                    js.augment_isolated_realm(mut vm, goid)
+                }
+            }
+            if v is .Object(oid) && !new_target.strict_eq(.Function(fid), vm.heap) {
+                if native_id == NAT_EVENT_TARGET_CTOR
+                    || (native_id >= NAT_S12_MIN && native_id <= NAT_S12_MAX)
+                    || (native_id >= NAT_S13A_MIN && native_id <= NAT_S13A_MAX)
+                    || (native_id >= NAT_S13B_MIN && native_id <= NAT_S13B_MAX)
+                {
+                    if dom_get_member(mut vm, mut web, mut dom, new_target, "prototype")? is .Object(poid) {
+                        vm.heap.set_proto(oid, .Some(poid))
+                    }
+                }
+            }
+            return v
+        }
+        return .Undefined
+    }
+    if call_dom_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) {
+        if native_id == NAT_SHADOW_REALM_CTOR && v is .Object(sr_oid) {
+            if vm.realm_globals.lookup(sr_oid.raw) is .Some(goid) {
+                js.augment_isolated_realm(mut vm, goid)
+            }
+        }
+        return v
+    }
+    .Undefined
+}
+
+priv fn is_reflected_dom_attr_for_tag(prop: str, tag: str) -> bool {
+    if prop == "lang" || prop == "dir" || prop == "title" || prop == "role" {
+        return true
+    }
+    if prop == "target" {
+        return tag == "a" || tag == "area" || tag == "base" || tag == "form"
+    }
+    if prop == "href" {
+        return tag == "a" || tag == "area" || tag == "link" || tag == "base"
+    }
+    if prop == "src" {
+        return tag == "img" || tag == "script" || tag == "iframe" || tag == "audio" || tag == "video"
+            || tag == "source" || tag == "track" || tag == "embed" || tag == "input"
+    }
+    if prop == "alt" {
+        return tag == "img" || tag == "area" || tag == "input"
+    }
+    if prop == "rel" {
+        return tag == "a" || tag == "area" || tag == "link" || tag == "form"
+    }
+    if prop == "placeholder" {
+        return tag == "input" || tag == "textarea"
+    }
+    if prop == "type" {
+        return tag == "input" || tag == "button" || tag == "script" || tag == "style" || tag == "link"
+            || tag == "object" || tag == "embed" || tag == "source" || tag == "ol" || tag == "ul"
+            || tag == "li" || tag == "menu" || tag == "param" || tag == "a" || tag == "area"
+    }
+    if prop == "name" {
+        return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "form"
+            || tag == "fieldset" || tag == "iframe" || tag == "object" || tag == "output" || tag == "map"
+            || tag == "meta" || tag == "param" || tag == "slot" || tag == "a" || tag == "embed" || tag == "img"
+            || tag == "details"
+    }
+    if prop == "value" {
+        return tag == "input" || tag == "option" || tag == "button" || tag == "li"
+            || tag == "meter" || tag == "progress" || tag == "param" || tag == "data"
+    }
+    false
+}
+
+
+priv fn web_get_dom_member(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    obj: js.Value,
+    prop: str,
+) -> js.Value needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match obj {
+        .DomNode(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom || nid.index() >= dom.nodes.len() { return .Undefined }
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                if vm.heap.has_prop(ep, prop) {
+                    return dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, ep, obj, prop)?
+                }
+            }
+            let nt = dom_node_type(vm, web, dom, nid)
+            if prop == "nodeType" { return .Number(nt.to_f64()) }
+            if prop == "ownerDocument" {
+                return if nt == 9 { .Null } else { .Object(dom_owner_doc_oid(vm, web, nid)) }
+            }
+            if prop == "isConnected" {
+                let root = dom_get_root_node(vm, web, dom, nid, true)
+                return .Bool(dom_is_document_node(vm, web, dom, root))
+            }
+            if prop == "baseURI" {
+                return .Str(vm.heap.alloc_str(s13_node_base_uri(vm, web, dom, nid)))
+            }
+            if nt == 10 {
+                if web.doctype_nodes.lookup(nid.raw) is .Some(dt) {
+                    if prop == "name" || prop == "nodeName" { return .Str(vm.heap.alloc_str(dt.name)) }
+                    if prop == "publicId" { return .Str(vm.heap.alloc_str(dt.public_id)) }
+                    if prop == "systemId" { return .Str(vm.heap.alloc_str(dt.system_id)) }
+                } else if dom.is_doctype(nid) {
+                    if prop == "name" || prop == "nodeName" { return .Str(vm.heap.alloc_str(dom.doctype_name_of(nid) ?? "")) }
+                    if prop == "publicId" { return .Str(vm.heap.alloc_str(dom.nodes[nid.index()].doctype_public_id.clone())) }
+                    if prop == "systemId" { return .Str(vm.heap.alloc_str(dom.nodes[nid.index()].doctype_system_id.clone())) }
+                }
+                if prop == "nodeValue" || prop == "textContent" { return .Null }
+            }
+            if nt == 7 {
+                if dom_pi_target_in(vm, web, dom, nid) is .Some(pt) {
+                    if prop == "target" || prop == "nodeName" { return .Str(vm.heap.alloc_str(pt)) }
+                }
+            }
+            if prop == "textContent" {
+                if nt == 9 || nt == 10 { return .Null }
+                return .Str(vm.heap.alloc_str(dom.text_content(nid)))
+            }
+            if prop == "innerText" || prop == "outerText" {
+                if nt == 1 {
+                    if dom.nodes[nid.index()].kind is .Element(el) {
+                        if el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml" {
+                            return .Str(vm.heap.alloc_str(s12_get_inner_text(vm, web, dom, nid)))
+                        }
+                    }
+                }
+            }
+            if prop == "assignedSlot" && (nt == 1 || nt == 3) {
+                return s12_assigned_slot_public(vm, web, dom, nid)
+            }
+            if prop == "innerHTML" {
+                return .Str(vm.heap.alloc_str(s14_serialize_html_with_is(vm, web, dom, nid, false)))
+            }
+            if prop == "outerHTML" {
+                return .Str(vm.heap.alloc_str(s14_serialize_html_with_is(vm, web, dom, nid, true)))
+            }
+            if prop == "style" && nt == 1 {
+                return .DomStyle(node_to_host(nid))
+            }
+            if prop == "dataset" && nt == 1 {
+                if dom.nodes[nid.index()].kind is .Element(el) {
+                    let is_html_or_foreign = el.r#namespace.is_empty()
+                        || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                        || el.r#namespace == "http://www.w3.org/2000/svg"
+                        || el.r#namespace == "http://www.w3.org/1998/Math/MathML"
+                    if is_html_or_foreign {
+                        return .DomDataset(node_to_host(nid))
+                    }
+                }
+            }
+            if prop == "attributes" && nt == 1 {
+                return make_named_node_map(mut vm, mut web, dom, nid)
+            }
+            if prop == "validity" && nt == 1 {
+                return dom_make_validity_state(mut vm, mut web, dom, nid)
+            }
+            if prop == "willValidate" && nt == 1 {
+                return .Bool(dom_element_will_validate(dom, nid))
+            }
+            if prop == "validationMessage" && nt == 1 {
+                let msg = web.node_custom_validity.lookup(nid.raw) ?? ""
+                return .Str(vm.heap.alloc_str(msg))
+            }
+            if prop == "shadowRoot" && nt == 1 {
+                if dom.shadow_root(nid) is .Some(sr) {
+                    return .DomNode(node_to_host(sr))
+                }
+                if web.shadow_roots.lookup(nid.raw) is .Some(sr) {
+                    if web.shadow_root_modes.lookup(sr.raw) == .Some("open") {
+                        return .DomNode(node_to_host(sr))
+                    }
+                }
+                return .Null
+            }
+            if nt == 1 && prop == "complete" && dom.tag_of(nid) == .Some("img") {
+                return .Bool(true)
+            }
+            if nt == 1 && prop == "complete" {
+                let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+                if tag_lw == "img" {
+                    return .Bool(true)
+                }
+            }
+            if prop == "complete" && nt == 1 && std.text.ascii_lower_str(dom.tag_of(nid) ?? "") == "img" {
+                return .Bool(true)
+            }
+            if nt == 1 && prop == "offsetParent" {
+                css_sync_transitions_all(mut vm, mut web, dom)
+                return match s13_compute_offset_parent(vm, web, dom, nid) {
+                    .Some(op) => .DomNode(node_to_host(op))
+                    .None => .Null
+                }
+            }
+            if nt == 1 && (prop == "offsetTop" || prop == "offsetLeft") {
+                css_sync_transitions_all(mut vm, mut web, dom)
+                return .Number(s13_compute_offset_coord(mut vm, mut web, dom, nid, prop == "offsetTop"))
+            }
+            if nt == 1 && (prop == "offsetHeight" || prop == "offsetWidth" || prop == "clientHeight" || prop == "clientWidth" || prop == "scrollWidth" || prop == "scrollHeight" || prop == "clientLeft" || prop == "clientTop") {
+                css_sync_transitions_all(mut vm, mut web, dom)
+                if dom.is_connected(nid) {
+                    let _ = dom_ensure_layout_box_cache(mut vm, mut web, dom)
+                }
+                return .Number(dom_compute_element_metric(vm, web, dom, nid, prop))
+            }
+            if prop == "options" && nt == 1 && dom.tag_of(nid) == .Some("select") {
+                return s14_make_options_collection(mut vm, mut web, nid)
+            }
+            if nt == 1 && dom.tag_of(nid) == .Some("select") {
+                if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(_) {
+                    if s14_opt_coll_get(mut vm, mut web, dom, nid, prop) is .Some(ov) {
+                        return ov
+                    }
+                }
+            }
+            if nt == 1 && (prop == "scrollTop" || prop == "scrollLeft") {
+                let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+                let is_quirks = match dom.doctype_name {
+                    .Some(dn) if web_html.eq_ignore_ascii_case(dn, "html") => false
+                    _ => true
+                }
+                let is_main_doc = dom_get_root_node(vm, web, dom, nid, true) == web_html.ROOT_NODE
+                if is_main_doc && (tag_lw == "html" || (tag_lw == "body" && is_quirks)) {
+                    let cur_v = if prop == "scrollTop" { web.scroll_y } else { web.scroll_x }
+                    if cur_v == 0.0 {
+                        if css_initial_mandatory_snap_offset(vm, web, dom, nid, prop == "scrollTop") is .Some(snap_v) {
+                            return .Number(snap_v)
+                        }
+                    }
+                    return .Number(cur_v)
+                }
+                let sv = if prop == "scrollTop" {
+                    match web.el_scroll_top.lookup(nid.raw) {
+                        .Some(v) => v
+                        .None => css_initial_mandatory_snap_offset(vm, web, dom, nid, true) ?? 0.0
+                    }
+                } else {
+                    match web.el_scroll_left.lookup(nid.raw) {
+                        .Some(v) => v
+                        .None => css_initial_mandatory_snap_offset(vm, web, dom, nid, false) ?? 0.0
+                    }
+                }
+                if sv > 0.0 {
+                    let m_sc = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+                    let sw = if prop == "scrollTop" { m_sc.scroll_height.to_f64() } else { m_sc.scroll_width.to_f64() }
+                    let cw = if prop == "scrollTop" { m_sc.client_height.to_f64() } else { m_sc.client_width.to_f64() }
+                    let max_s = if sw > cw { sw - cw } else { 0.0 }
+                    if sv > max_s {
+                        if prop == "scrollTop" {
+                            web.el_scroll_top.insert(nid.raw, max_s)
+                        } else {
+                            web.el_scroll_left.insert(nid.raw, max_s)
+                        }
+                        s13_queue_scroll_event(mut vm, mut web, nid)
+                        return .Number(max_s)
+                    }
+                }
+                return .Number(sv)
+            }
+            if dom_is_shadow_root(vm, web, nid) || dom.is_shadow_root(nid) {
+                if prop == "host" {
+                    if dom.shadow_host(nid) is .Some(h) { return .DomNode(node_to_host(h)) }
+                    return match web.shadow_root_hosts.lookup(nid.raw) {
+                        .Some(h) => .DomNode(node_to_host(h))
+                        .None => .Null
+                    }
+                }
+                if prop == "mode" {
+                    return .Str(vm.heap.alloc_str(s12_sr_mode(vm, web, dom, nid)))
+                }
+                if prop == "delegatesFocus" {
+                    return .Bool(s12_sr_delegates_focus(dom, nid))
+                }
+                if prop == "clonable" {
+                    return .Bool(s12_sr_clonable(vm, web, dom, nid))
+                }
+                if prop == "serializable" {
+                    return .Bool(s12_sr_serializable(dom, nid))
+                }
+                if prop == "slotAssignment" {
+                    return .Str(vm.heap.alloc_str(s12_sr_slot_assignment(vm, web, dom, nid)))
+                }
+                if prop == "adoptedStyleSheets" {
+                    return .Array(get_or_init_shadow_adopted_sheets(mut vm, mut web, nid))
+                }
+            }
+            if prop == "id" && nt == 1 {
+                let val = dom.get_element_attr(nid, "id") ?? ""
+                return .Str(vm.heap.alloc_str(val))
+            }
+            if nt == 1 && s12_aria_idl_to_attr(prop) is .Some(aria_attr) {
+                return match dom_attrs_get_raw_first(mut vm, mut web, dom, nid, aria_attr) {
+                    .Some(s) => .Str(vm.heap.alloc_str(s))
+                    .None => .Null
+                }
+            }
+            if prop == "className" && nt == 1 {
+                let val = dom.get_element_attr(nid, "class") ?? ""
+                return .Str(vm.heap.alloc_str(val))
+            }
+            if prop == "classList" && nt == 1 {
+                return .DomClassList(node_to_host(nid))
+            }
+            if nt == 1 && (prop == "relList" || prop == "htmlFor" || prop == "sandbox" || prop == "sizes") {
+                if dom.nodes[nid.index()].kind is .Element(el) {
+                    let is_html_ns = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                    let is_svg_or_math = el.r#namespace == "http://www.w3.org/2000/svg" || el.r#namespace == "http://www.w3.org/1998/Math/MathML"
+                    let backing: Option<str> = if prop == "relList" {
+                        if (is_html_ns && (el.tag == "a" || el.tag == "area" || el.tag == "link" || el.tag == "form"))
+                            || (is_svg_or_math && el.tag == "a")
+                        {
+                            .Some("rel")
+                        } else {
+                            .None
+                        }
+                    } else if prop == "htmlFor" && is_html_ns && el.tag == "output" {
+                        .Some("for")
+                    } else if prop == "sandbox" && is_html_ns && el.tag == "iframe" {
+                        .Some("sandbox")
+                    } else if prop == "sizes" && is_html_ns && el.tag == "link" {
+                        .Some("sizes")
+                    } else {
+                        .None
+                    }
+                    if backing is .Some(battr) {
+                        return make_attr_token_list(mut vm, mut web, nid, battr)
+                    }
+                }
+            }
+            if prop == "content" && nt == 1 && dom.tag_of(nid) == .Some("template") && hc_element_is_html(dom, nid) {
+                let owner_d = dom_owner_doc_oid(vm, web, nid)
+                let inert_d = s13_inert_template_doc_for(mut vm, mut web, mut dom, owner_d)
+                let frag = match dom.template_content_id(nid) {
+                    .Some(tc) => {
+                        if !web.node_owner_doc.contains(tc.raw) {
+                            web.node_owner_doc.insert(tc.raw, inert_d)
+                        }
+                        tc
+                    }
+                    .None => match web.template_contents.lookup(nid.raw) {
+                        .Some(existing) => existing
+                        .None => {
+                            let f = dom.create_document_fragment()
+                            web.node_owner_doc.insert(f.raw, inert_d)
+                            let kids = dom.children_ids(nid)
+                            for k in kids { dom.append_child(f, k) }
+                            web.template_contents.insert(nid.raw, f)
+                            f
+                        }
+                    }
+                }
+                return .DomNode(node_to_host(frag))
+            }
+            if (prop == "contentDocument" || prop == "contentWindow") && nt == 1 && dom.tag_of(nid) == .Some("iframe") && hc_element_is_html(dom, nid) {
+                return match dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, nid) {
+                    .Some((d_oid, w_oid)) => .Object(if prop == "contentDocument" { d_oid } else { w_oid })
+                    .None => .Null
+                }
+            }
+            if nt == 1 {
+                let tag_lw = match dom.tag_of(nid) {
+                    .Some(t) => std.text.ascii_lower_str(t)
+                    .None => ""
+                }
+                if tag_lw == "form" {
+                    if s13_form_named_lookup(mut vm, mut web, dom, nid, prop) is .Some(named_v) {
+                        return named_v
+                    }
+                }
+                if prop == "value" && tag_lw == "textarea" {
+                    let tv = dom_textarea_current_value(vm, web, dom, nid)
+                    return .Str(vm.heap.alloc_str(tv))
+                }
+                if prop == "value" && tag_lw == "select" {
+                    let sv = s14_select_selected_value(vm, web, dom, nid)
+                    return .Str(vm.heap.alloc_str(sv))
+                }
+                if prop == "form" && (tag_lw == "input" || tag_lw == "button" || tag_lw == "select" || tag_lw == "textarea" || tag_lw == "fieldset" || tag_lw == "output" || tag_lw == "object" || tag_lw == "label" || tag_lw == "legend" || tag_lw == "option") {
+                    return match s13_find_form_owner(vm, web, dom, nid) {
+                        .Some(fnid) => .DomNode(node_to_host(fnid))
+                        .None => .Null
+                    }
+                }
+                if prop == "elements" && (tag_lw == "fieldset" || tag_lw == "form") {
+                    return s13_form_or_fieldset_elements(mut vm, mut web, dom, nid)
+                }
+                if prop == "labels" && (tag_lw == "input" || tag_lw == "button" || tag_lw == "select" || tag_lw == "textarea" || tag_lw == "meter" || tag_lw == "output" || tag_lw == "progress") {
+                    return s13_el_labels(mut vm, mut web, dom, nid)
+                }
+                if prop == "list" && tag_lw == "input" {
+                    return match s13_input_list_el(vm, web, dom, nid) {
+                        .Some(dl) => .DomNode(node_to_host(dl))
+                        .None => .Null
+                    }
+                }
+                if prop == "control" && tag_lw == "label" {
+                    return match s13_find_label_control(vm, web, dom, nid) {
+                        .Some(ctrl) => .DomNode(node_to_host(ctrl))
+                        .None => .Null
+                    }
+                }
+                if prop == "href" && (tag_lw == "a" || tag_lw == "area") {
+                    let raw_h = dom.get_element_attr(nid, "href") ?? ""
+                    if raw_h.is_empty() {
+                        return .Str(vm.heap.alloc_str(""))
+                    }
+                    let base = s13_node_base_uri(vm, web, dom, nid)
+                    let resolved = s13_resolve_url_against(raw_h, base) ?? raw_h
+                    return .Str(vm.heap.alloc_str(resolved))
+                }
+                if prop == "text" && (tag_lw == "a" || tag_lw == "title" || tag_lw == "option" || tag_lw == "script") {
+                    return .Str(vm.heap.alloc_str(dom.text_content(nid)))
+                }
+                if (prop == "value" || prop == "defaultValue") && tag_lw == "output" {
+                    return .Str(vm.heap.alloc_str(dom.text_content(nid)))
+                }
+                if is_boolean_reflected_attr(prop) is .Some(battr) {
+                    return .Bool(s14_get_null_ns_attr(vm, web, dom, nid, battr).is_some())
+                }
+                if is_reflected_dom_attr_for_tag(prop, tag_lw) {
+                    let raw_val = s14_get_null_ns_attr(vm, web, dom, nid, prop)
+                    let val = if prop == "type" && tag_lw == "input" {
+                        match raw_val {
+                            .Some(s) if !s.is_empty() => s
+                            _ => "text"
+                        }
+                    } else {
+                        raw_val ?? ""
+                    }
+                    return .Str(vm.heap.alloc_str(val))
+                }
+            }
+            if prop == "nodeValue" || prop == "data" {
+                if nt == 3 || nt == 4 || nt == 8 || nt == 7 {
+                    return match dom.nodes[nid.index()].kind {
+                        .Text(t) | .Comment(t) => .Str(vm.heap.alloc_str(t))
+                        _ => .Null
+                    }
+                }
+                if prop == "nodeValue" { return .Null }
+            }
+            if prop == "length" && (nt == 3 || nt == 4 || nt == 8 || nt == 7) {
+                let txt = dom_get_char_data(vm, web, dom, nid) ?? ""
+                return .Number(js.utf16_units_of_str(txt).len().to_f64())
+            }
+            if prop == "wholeText" && (nt == 3 || nt == 4) {
+                let start = nid
+                while dom.nodes[start.index()].prev_sibling is .Some(ps) {
+                    let pt = dom_node_type(vm, web, dom, ps)
+                    if pt == 3 || pt == 4 { start = ps } else { break }
+                }
+                let out = ""
+                let cur: Option<web_html.NodeId> = .Some(start)
+                while cur is .Some(c) {
+                    let ct = dom_node_type(vm, web, dom, c)
+                    if ct != 3 && ct != 4 { break }
+                    if dom.nodes[c.index()].kind is .Text(t) { out.push(t) }
+                    cur = dom.nodes[c.index()].next_sibling
+                }
+                return .Str(vm.heap.alloc_str(out))
+            }
+            if prop == "namespaceURI" && nt == 1 {
+                return match dom.nodes[nid.index()].kind {
+                    .Element(el) => {
+                        if el.r#namespace == "\0null" {
+                            .Null
+                        } else if el.r#namespace.is_empty() {
+                            .Str(vm.heap.alloc_str("http://www.w3.org/1999/xhtml"))
+                        } else {
+                            .Str(vm.heap.alloc_str(el.r#namespace))
+                        }
+                    }
+                    _ => .Null
+                }
+            }
+            if prop == "prefix" && nt == 1 {
+                return match web.node_el_prefix.lookup(nid.raw) {
+                    .Some(p) => .Str(vm.heap.alloc_str(p))
+                    .None => .Null
+                }
+            }
+            if prop == "localName" && nt == 1 {
+                if web.node_custom_protos.lookup(nid.raw) is .Some(.Some(cp)) {
+                    if !s14_proto_inherits_from(vm, web, cp, web.element_proto) {
+                        return .Undefined
+                    }
+                }
+                return match dom.tag_of(nid) {
+                    .Some(t) => .Str(vm.heap.alloc_str(t))
+                    .None => .Undefined
+                }
+            }
+            if prop == "tagName" && nt == 1 {
+                return match dom.nodes[nid.index()].kind {
+                    .Element(el) => {
+                        let qn = match web.node_el_prefix.lookup(nid.raw) {
+                            .Some(p) => "$p:${el.tag}"
+                            .None => el.tag.clone()
+                        }
+                        let is_html = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                        let is_html_doc = !dom_doc_is_xml(vm, web, dom_owner_doc_oid(vm, web, nid))
+                        let out = if is_html && is_html_doc { std.text.ascii_upper_str(qn) } else { qn }
+                        .Str(vm.heap.alloc_str(out))
+                    }
+                    _ => .Undefined
+                }
+            }
+            if prop == "nodeName" {
+                if web.node_custom_protos.lookup(nid.raw) is .Some(.Some(cp)) {
+                    if !s14_proto_inherits_from(vm, web, cp, web.node_proto) {
+                        return .Undefined
+                    }
+                }
+                return match dom.nodes[nid.index()].kind {
+                    .Element(el) => {
+                        let qn = match web.node_el_prefix.lookup(nid.raw) {
+                            .Some(p) => "$p:${el.tag}"
+                            .None => el.tag.clone()
+                        }
+                        let is_html = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                        let is_html_doc = !dom_doc_is_xml(vm, web, dom_owner_doc_oid(vm, web, nid))
+                        let out = if is_html && is_html_doc { std.text.ascii_upper_str(qn) } else { qn }
+                        .Str(vm.heap.alloc_str(out))
+                    }
+                    .Text(_) => .Str(vm.heap.alloc_str(if dom_is_cdata_node(vm, web, nid) { "#cdata-section" } else { "#text" }))
+                    .Comment(_) => .Str(vm.heap.alloc_str("#comment"))
+                    .Document => .Str(vm.heap.alloc_str(if dom_is_document_node(vm, web, dom, nid) { "#document" } else { "#document-fragment" }))
+                }
+            }
+            if prop == "parentNode" {
+                return match dom.nodes[nid.index()].parent {
+                    .Some(p) => dom_node_to_js_value(vm, web, p)
+                    .None => .Null
+                }
+            }
+            if prop == "parentElement" {
+                if dom.nodes[nid.index()].parent is .Some(p) {
+                    if p.index() < dom.nodes.len() && dom.nodes[p.index()].kind is .Element(_) {
+                        return .DomNode(node_to_host(p))
+                    }
+                }
+                return .Null
+            }
+            if prop == "firstChild" {
+                return match dom.nodes[nid.index()].first_child {
+                    .Some(c) => dom_node_to_js_value(vm, web, c)
+                    .None => .Null
+                }
+            }
+            if prop == "lastChild" {
+                return match dom.nodes[nid.index()].last_child {
+                    .Some(c) => dom_node_to_js_value(vm, web, c)
+                    .None => .Null
+                }
+            }
+            if prop == "nextSibling" {
+                return match dom.nodes[nid.index()].next_sibling {
+                    .Some(s) => dom_node_to_js_value(vm, web, s)
+                    .None => .Null
+                }
+            }
+            if prop == "previousSibling" {
+                return match dom.nodes[nid.index()].prev_sibling {
+                    .Some(s) => dom_node_to_js_value(vm, web, s)
+                    .None => .Null
+                }
+            }
+            if prop == "firstElementChild" {
+                let cur = dom.nodes[nid.index()].first_child
+                while cur is .Some(cid) {
+                    if dom.nodes[cid.index()].kind is .Element(_) { return .DomNode(node_to_host(cid)) }
+                    cur = dom.nodes[cid.index()].next_sibling
+                }
+                return .Null
+            }
+            if prop == "lastElementChild" {
+                let cur = dom.nodes[nid.index()].last_child
+                while cur is .Some(cid) {
+                    if dom.nodes[cid.index()].kind is .Element(_) { return .DomNode(node_to_host(cid)) }
+                    cur = dom.nodes[cid.index()].prev_sibling
+                }
+                return .Null
+            }
+            if prop == "nextElementSibling" {
+                let cur = dom.nodes[nid.index()].next_sibling
+                while cur is .Some(sid) {
+                    if dom.nodes[sid.index()].kind is .Element(_) { return .DomNode(node_to_host(sid)) }
+                    cur = dom.nodes[sid.index()].next_sibling
+                }
+                return .Null
+            }
+            if prop == "previousElementSibling" {
+                let cur = dom.nodes[nid.index()].prev_sibling
+                while cur is .Some(sid) {
+                    if dom.nodes[sid.index()].kind is .Element(_) { return .DomNode(node_to_host(sid)) }
+                    cur = dom.nodes[sid.index()].prev_sibling
+                }
+                return .Null
+            }
+            if prop == "children" {
+                let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+                if vm.heap.get_own_prop(ep, "\0cache_children") is .Some(cached) {
+                    return cached
+                }
+                let col = make_html_collection(mut vm, mut web, nid, .Children, "", "")
+                vm.heap.set_prop(ep, "\0cache_children", col)
+                return col
+            }
+            if prop == "childElementCount" {
+                let kids = dom.children_ids(nid)
+                let cnt: u64 = 0
+                for cid in kids {
+                    if dom.nodes[cid.index()].kind is .Element(_) { cnt += 1 }
+                }
+                return .Number(cnt.to_f64())
+            }
+            if prop == "childNodes" {
+                return make_live_child_nodes(mut vm, mut web, nid)
+            }
+            if (prop == "scrollTop" || prop == "scrollLeft") && nt == 1 {
+                let is_root_el = dom.tag_of(nid) == .Some("html") && dom.nodes[nid.index()].parent == .Some(web_html.ROOT_NODE)
+                if is_root_el {
+                    return .Number(if prop == "scrollTop" { web.scroll_y } else { web.scroll_x })
+                }
+                if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                    if vm.heap.get_own_prop(ep, prop) is .Some(.Number(n)) {
+                        return .Number(n)
+                    }
+                }
+                return .Number(0.0)
+            }
+            if prop == "files" && dom.tag_of(nid) == .Some("input") {
+                let ep = match vm.node_extra_props.lookup(nid.raw) {
+                    .Some(existing) => existing
+                    .None => {
+                        let n = vm.heap.alloc_object()
+                        vm.node_extra_props.insert(nid.raw, n)
+                        n
+                    }
+                }
+                if vm.heap.get_own_prop(ep, "\0input_files") is .Some(.Object(fl_oid)) {
+                    return .Object(fl_oid)
+                }
+                let fl_oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "FileList"))
+                vm.heap.set_prop(fl_oid, "\0is_file_list", .Bool(true))
+                vm.heap.set_prop(fl_oid, "length", .Number(0.0))
+                vm.heap.set_prop(ep, "\0input_files", .Object(fl_oid))
+                return .Object(fl_oid)
+            }
+            if (prop == "width" || prop == "height" || prop == "x" || prop == "y"
+                || prop == "cx" || prop == "cy" || prop == "r" || prop == "rx" || prop == "ry"
+                || prop == "x1" || prop == "y1" || prop == "x2" || prop == "y2")
+                && nid.index() < dom.nodes.len()
+                && dom.nodes[nid.index()].kind is .Element(svg_el)
+                && (svg_el.r#namespace == "http://www.w3.org/2000/svg"
+                    || svg_el.tag == "svg" || svg_el.tag == "rect" || svg_el.tag == "circle"
+                    || svg_el.tag == "ellipse" || svg_el.tag == "line" || svg_el.tag == "image" || svg_el.tag == "use")
+            {
+                let al_oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "SVGAnimatedLength"))
+                let svgl_p = s12_proto_of(vm, web, "SVGLength")
+                let base_v = vm.heap.alloc_object_with_proto(svgl_p)
+                vm.heap.set_prop(base_v, "\0svgl_nid", .Number(nid.raw.to_f64()))
+                vm.heap.set_prop(base_v, "\0svgl_attr", .Str(vm.heap.alloc_str(prop)))
+                vm.heap.set_prop(base_v, "\0svgl_anim", .Bool(false))
+                let anim_v = vm.heap.alloc_object_with_proto(svgl_p)
+                vm.heap.set_prop(anim_v, "\0svgl_nid", .Number(nid.raw.to_f64()))
+                vm.heap.set_prop(anim_v, "\0svgl_attr", .Str(vm.heap.alloc_str(prop)))
+                vm.heap.set_prop(anim_v, "\0svgl_anim", .Bool(true))
+                vm.heap.set_prop(al_oid, "baseVal", .Object(base_v))
+                vm.heap.set_prop(al_oid, "animVal", .Object(anim_v))
+                return .Object(al_oid)
+            }
+            if (prop == "width" || prop == "height") && dom.tag_of(nid) == .Some("canvas") {
+                let fallback = if prop == "width" { 300.0 } else { 150.0 }
+                let val = match dom.get_element_attr(nid, prop) {
+                    .Some(s) => (try std.num.parse_f64(s.trim())).ok() ?? fallback
+                    .None => fallback
+                }
+                return .Number(val)
+            }
+            if (prop == "width" || prop == "height") && dom.tag_of(nid) == .Some("iframe") {
+                let av = dom.get_element_attr(nid, prop) ?? ""
+                return .Str(vm.heap.alloc_str(av))
+            }
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                if vm.heap.has_prop(ep, prop) {
+                    return dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, ep, obj, prop)?
+                }
+            }
+            if web.node_custom_protos.lookup(nid.raw) is .Some(cp_opt) {
+                return match cp_opt {
+                    .Some(cp) => dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, cp, obj, prop)?
+                    .None => .Undefined
+                }
+            }
+            let proto = dom_prototype_for_node(vm, web, dom, has_dom, nid)
+            dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, proto, obj, prop)?
+        }
+        .DomClassList(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom { return .Undefined }
+            if prop == "length" {
+                let cur = dom.get_element_attr(nid, "class") ?? ""
+                return .Number(parse_class_tokens(cur).len().to_f64())
+            }
+            if prop == "value" {
+                let cur = dom.get_element_attr(nid, "class") ?? ""
+                return .Str(vm.heap.alloc_str(cur))
+            }
+            if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
+                return if idx < toks.len() { .Str(vm.heap.alloc_str(toks[idx].clone())) } else { .Undefined }
+            }
+            let dtlp = web.dom_token_list_proto
+            dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, dtlp, obj, prop)?
+        }
+        .DomStyle(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom { return .Undefined }
+            if prop == "length" {
+                let raw = dom.get_element_attr(nid, "style") ?? ""
+                return .Number(s14_dom_style_indexed_names(raw).len().to_f64())
+            }
+            if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                let names = s14_dom_style_indexed_names(dom.get_element_attr(nid, "style") ?? "")
+                return if idx < names.len() { .Str(vm.heap.alloc_str(names[idx].clone())) } else { .Undefined }
+            }
+            let csp = web.css_style_proto
+            let proto_v = dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, csp, obj, prop)?
+            if !(proto_v is .Undefined) { return proto_v }
+            .Str(vm.heap.alloc_str(s14_dom_style_get_null_ns(vm, web, dom, nid, prop)))
+        }
+        .DomDataset(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom { return .Undefined }
+            if dataset_key_to_attr(prop) is .Some(attr_name) {
+                if dom.get_element_attr(nid, attr_name) is .Some(val) {
+                    return .Str(vm.heap.alloc_str(val))
+                }
+            }
+            let dsmp = web.dom_string_map_proto
+            dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, dsmp, obj, prop)?
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn web_set_dom_member(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    obj: js.Value,
+    prop: str,
+    val: js.Value,
+) -> bool needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match obj {
+        .DomNode(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom || nid.index() >= dom.nodes.len() { return true }
+            let nt = dom_node_type(vm, web, dom, nid)
+            if prop == "textContent"
+                || (nt == 1 && prop == "text" && (dom.tag_of(nid) == .Some("a") || dom.tag_of(nid) == .Some("title") || dom.tag_of(nid) == .Some("option") || dom.tag_of(nid) == .Some("script")) && hc_element_is_html(dom, nid))
+                || (nt == 1 && (prop == "value" || prop == "defaultValue") && dom.tag_of(nid) == .Some("output") && hc_element_is_html(dom, nid))
+            {
+                if nt == 9 || nt == 10 { return true }
+                let new_text = if prop == "textContent" && (val is .Null || val is .Undefined) { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                if nt == 3 || nt == 4 || nt == 8 || nt == 7 {
+                    dom_set_char_data(mut vm, mut web, mut dom, nid, new_text)
+                } else {
+                    if prop == "value" && dom.tag_of(nid) == .Some("output") {
+                        let oep = ce_ensure_extra_props(mut vm, mut web, nid)
+                        if vm.heap.get_own_prop(oep, "\0output_default_value").is_none() {
+                            vm.heap.set_prop(oep, "\0output_default_value", .Str(vm.heap.alloc_str(dom.text_content(nid))))
+                        }
+                    } else if prop == "defaultValue" && dom.tag_of(nid) == .Some("output") {
+                        let oep = ce_ensure_extra_props(mut vm, mut web, nid)
+                        vm.heap.set_prop(oep, "\0output_default_value", .Str(vm.heap.alloc_str(new_text)))
+                    }
+                    let removed = dom.children_ids(nid)
+                    let was_conn = dom_is_shadow_connected(vm, web, dom, nid)
+                    dom.set_text_content(nid, new_text)
+                    web.dom_mutation_epoch += 1
+                    let added = dom.children_ids(nid)
+                    if !added.is_empty() || !removed.is_empty() {
+                        s14_invalidate_style_sheet_mutation(mut vm, mut web, nid)
+                        notify_mutation_full(mut vm, mut web, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
+                    }
+                    if was_conn {
+                        for r in removed { s12_ce_notify_disconnected_subtree(mut vm, mut web, mut dom, r)? }
+                        if dom.tag_of(nid) == .Some("script") {
+                            s14_maybe_exec_connected_script(mut vm, mut web, mut dom, nid, has_dom)?
+                        }
+                    }
+                }
+            } else if prop == "innerText" && nt == 1 && dom_node_is_html_el(dom, nid) {
+                let new_text = if val is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                s12_set_inner_text(mut vm, mut web, mut dom, nid, new_text)
+            } else if prop == "outerText" && nt == 1 && dom_node_is_html_el(dom, nid) {
+                let new_text = if val is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                s12_set_outer_text(mut vm, mut web, mut dom, nid, new_text)?
+            } else if prop == "nodeValue" || prop == "data" {
+                if nt == 3 || nt == 4 || nt == 8 || nt == 7 {
+                    let new_text = if val is .Null || (prop == "nodeValue" && val is .Undefined) { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                    dom_set_char_data(mut vm, mut web, mut dom, nid, new_text)
+                }
+            } else if prop == "innerHTML" {
+                let html = if val is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                let is_tpl_el = nt == 1 && dom.tag_of(nid) == .Some("template") && hc_element_is_html(dom, nid)
+                let was_conn = if is_tpl_el { false } else { dom_is_shadow_connected(vm, web, dom, nid) }
+                let target_doc = if is_tpl_el {
+                    s13_inert_template_doc_for(mut vm, mut web, mut dom, dom_owner_doc_oid(vm, web, nid))
+                } else {
+                    dom_owner_doc_oid(vm, web, nid)
+                }
+                let parent_cer: Option<js.ObjId> = if is_tpl_el { .None } else { s13_node_effective_cer(vm, web, dom, nid) }
+                let parent_null = is_tpl_el || parent_cer.is_none()
+                let (added, removed) = dom_set_inner_html(mut dom, nid, html)
+                for a in added {
+                    dom_adopt_subtree(mut vm, mut web, dom, a, target_doc, true)
+                    s13_mark_parsed_registries(mut vm, mut web, dom, a, parent_cer, parent_null)
+                }
+                web.dom_mutation_epoch += 1
+                if !added.is_empty() || !removed.is_empty() {
+                    s14_invalidate_style_sheet_mutation(mut vm, mut web, nid)
+                    notify_mutation_full(mut vm, mut web, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
+                }
+                if was_conn {
+                    for r in removed { s12_ce_notify_disconnected_subtree(mut vm, mut web, mut dom, r)? }
+                    for a in added {
+                        ce_upgrade_subtree(mut vm, mut web, mut dom, a, true)?
+                        s12_schedule_iframes_in_subtree(mut vm, mut web, mut dom, a)
+                    }
+                } else {
+                    for a in added { ce_upgrade_subtree(mut vm, mut web, mut dom, a, false)? }
+                }
+            } else if prop == "outerHTML" {
+                let html = if val is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                let .Some(parent) = dom.nodes[nid.index()].parent else { return true }
+                if dom_is_document_node(vm, web, dom, parent) {
+                    fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NoModificationAllowedError", "This element's parent is a Document."))
+                }
+                let was_conn = dom_is_shadow_connected(vm, web, dom, parent)
+                let target_doc = dom_owner_doc_oid(vm, web, parent)
+                let parent_cer = s13_node_effective_cer(vm, web, dom, parent)
+                let parent_null = parent_cer.is_none()
+                let prev_sib = dom.nodes[nid.index()].prev_sibling
+                let next_sib = dom.nodes[nid.index()].next_sibling
+                let nodes = dom_import_fragment(mut dom, html)
+                for n in nodes {
+                    dom_insert_before(mut dom, parent, n, .Some(nid))
+                    dom_adopt_subtree(mut vm, mut web, dom, n, target_doc, true)
+                    s13_mark_parsed_registries(mut vm, mut web, dom, n, parent_cer, parent_null)
+                }
+                let _ = dom.remove_child(parent, nid)
+                web.dom_mutation_epoch += 1
+                notify_mutation_full(mut vm, mut web, dom, "childList", parent, nodes, [nid], prev_sib, next_sib, .None, .None, .None)
+                if was_conn {
+                    s12_ce_notify_disconnected_subtree(mut vm, mut web, mut dom, nid)?
+                    for n in nodes {
+                        ce_upgrade_subtree(mut vm, mut web, mut dom, n, true)?
+                        s12_schedule_iframes_in_subtree(mut vm, mut web, mut dom, n)
+                    }
+                } else {
+                    for n in nodes { ce_upgrade_subtree(mut vm, mut web, mut dom, n, false)? }
+                }
+            } else if prop == "style" && nt == 1 {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, "style")
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "style", v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "style", old_a, .Some(v), .None)?
+            } else if prop == "classList" && nt == 1 {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, "class")
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "class", v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "class", old_a, .Some(v), .None)?
+            } else if prop == "id" && nt == 1 {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, "id")
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "id", v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "id", old_a, .Some(v), .None)?
+            } else if prop == "className" && nt == 1 {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, "class")
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "class", v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "class", old_a, .Some(v), .None)?
+            } else if nt == 1 && s12_aria_idl_to_attr(prop) is .Some(aria_attr) {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, aria_attr)
+                if val is .Null || val is .Undefined {
+                    dom_attrs_remove_by_name(mut vm, mut web, mut dom, nid, aria_attr, true)
+                    if old_a.is_some() {
+                        s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, aria_attr, old_a, .None, .None)?
+                    }
+                } else {
+                    let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                    dom_attrs_set_simple(mut vm, mut web, mut dom, nid, aria_attr, v)
+                    s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, aria_attr, old_a, .Some(v), .None)?
+                }
+            } else if nt == 1 && is_boolean_reflected_attr(prop) is .Some(battr) {
+                if battr == "selected" && dom.tag_of(nid) == .Some("option") {
+                    s14_sync_option_selected(mut vm, mut web, mut dom, nid, val.is_truthy(vm.heap))?
+                } else {
+                    let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, battr)
+                    if val.is_truthy(vm.heap) {
+                        dom_attrs_set_simple(mut vm, mut web, mut dom, nid, battr, "")
+                        s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, battr, old_a, .Some(""), .None)?
+                        if battr == "open" && dom.tag_of(nid) == .Some("details") {
+                            s14_ensure_details_exclusivity(mut vm, mut web, mut dom, [nid])?
+                        }
+                    } else {
+                        dom_attrs_remove_by_name(mut vm, mut web, mut dom, nid, battr, true)
+                        if battr == "disabled" {
+                            let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+                            vm.heap.set_prop(ep, "\0explicitly_enabled", .Bool(true))
+                        }
+                        if old_a.is_some() {
+                            s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, battr, old_a, .None, .None)?
+                        }
+                    }
+                }
+            } else if nt == 1 && prop == "value" && dom.tag_of(nid) == .Some("textarea") {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, "value")
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                let ep = match vm.node_extra_props.lookup(nid.raw) {
+                    .Some(existing) => existing
+                    .None => {
+                        let fresh = vm.heap.alloc_object_with_proto(.None)
+                        vm.node_extra_props.insert(nid.raw, fresh)
+                        fresh
+                    }
+                }
+                vm.heap.set_prop(ep, "\0textarea_val", .Str(vm.heap.alloc_str(v)))
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "value", v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "value", old_a, .Some(v), .None)?
+            } else if nt == 1 && prop == "value" && dom.tag_of(nid) == .Some("select") {
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                s14_select_set_value(mut vm, mut web, mut dom, nid, v)?
+            } else if nt == 1 && is_reflected_dom_attr_for_tag(prop, std.text.ascii_lower_str(dom.tag_of(nid) ?? "")) {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, prop)
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, prop, v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, prop, old_a, .Some(v), .None)?
+            } else if nt == 1 && s13_reflected_idl_attr(prop, std.text.ascii_lower_str(dom.tag_of(nid) ?? "")) is .Some((rattr, rkind)) {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, rattr)
+                if rkind == 1 {
+                    if val.is_truthy(vm.heap) {
+                        dom_attrs_set_simple(mut vm, mut web, mut dom, nid, rattr, "")
+                        s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .Some(""), .None)?
+                    } else {
+                        dom_attrs_remove_by_name(mut vm, mut web, mut dom, nid, rattr, true)
+                        if old_a.is_some() {
+                            s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .None, .None)?
+                        }
+                    }
+                } else if rkind == 3 {
+                    let v = if val.is_truthy(vm.heap) { "yes" } else { "no" }
+                    dom_attrs_set_simple(mut vm, mut web, mut dom, nid, rattr, v)
+                    s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .Some(v), .None)?
+                } else if rkind == 4 {
+                    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+                    vm.heap.set_prop(ep, prop, val)
+                    if val is .Null || val is .Undefined {
+                        dom_attrs_remove_by_name(mut vm, mut web, mut dom, nid, rattr, true)
+                        if old_a.is_some() {
+                            s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .None, .None)?
+                        }
+                    } else {
+                        dom_attrs_set_simple(mut vm, mut web, mut dom, nid, rattr, "")
+                        s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .Some(""), .None)?
+                    }
+                } else if rkind == 2 {
+                    let nv = dom_to_number_vm(mut vm, mut web, mut dom, val)?
+                    let iv: i64 = if !std.f64.is_finite(nv) { 0i64 } else { std.f64.trunc(nv).to_i64() }
+                    let vs = "$iv"
+                    dom_attrs_set_simple(mut vm, mut web, mut dom, nid, rattr, vs)
+                    s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .Some(vs), .None)?
+                } else {
+                    if val is .Null && (prop == "crossOrigin" || prop == "popover") {
+                        dom_attrs_remove_by_name(mut vm, mut web, mut dom, nid, rattr, true)
+                        if old_a.is_some() {
+                            s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .None, .None)?
+                        }
+                    } else {
+                        let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                        dom_attrs_set_simple(mut vm, mut web, mut dom, nid, rattr, v)
+                        s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, rattr, old_a, .Some(v), .None)?
+                    }
+                }
+            } else if nt == 1 && (prop == "scrollTop" || prop == "scrollLeft") {
+                let nv = dom_to_number_vm(mut vm, mut web, mut dom, val)?
+                if !std.f64.is_finite(nv) { return true }
+                let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+                let is_quirks = match dom.doctype_name {
+                    .Some(dn) if web_html.eq_ignore_ascii_case(dn, "html") => false
+                    _ => true
+                }
+                let is_main_doc = dom_get_root_node(vm, web, dom, nid, true) == web_html.ROOT_NODE
+                if is_main_doc && (tag_lw == "html" || (tag_lw == "body" && is_quirks)) {
+                    let clamped = if nv < 0.0 { 0.0 } else { nv }
+                    let m_root = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+                    let max_r = if prop == "scrollTop" {
+                        std.f64.max(0.0, m_root.scroll_height.to_f64() - web.viewport_height)
+                    } else {
+                        std.f64.max(0.0, m_root.scroll_width.to_f64() - web.viewport_width)
+                    }
+                    if max_r > 0.0 && clamped > max_r { clamped = max_r }
+                    if prop == "scrollTop" {
+                        web.scroll_y = clamped
+                        vm.heap.env_define(vm.global_env, "scrollY", .Number(web.scroll_y))
+                        vm.heap.env_define(vm.global_env, "pageYOffset", .Number(web.scroll_y))
+                    } else {
+                        web.scroll_x = clamped
+                        vm.heap.env_define(vm.global_env, "scrollX", .Number(web.scroll_x))
+                        vm.heap.env_define(vm.global_env, "pageXOffset", .Number(web.scroll_x))
+                    }
+                    dom.scroll_states.insert(nid.raw, (web.scroll_x, web.scroll_y, 0.0, 0.0))
+                    web.dom_mutation_epoch += 1
+                    return true
+                }
+                let m_sc = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+                let sw = if prop == "scrollTop" { m_sc.scroll_height.to_f64() } else { m_sc.scroll_width.to_f64() }
+                let cw = if prop == "scrollTop" { m_sc.client_height.to_f64() } else { m_sc.client_width.to_f64() }
+                let max_s = if sw > cw { sw - cw } else { 0.0 }
+                let clamped = if prop == "scrollLeft" && nv < 0.0 {
+                    // Allow negative scrollLeft in RTL containers, clamped to [-max_s, 0]
+                    if nv < -max_s { -max_s } else { nv }
+                } else if max_s > 0.0 {
+                    if nv < 0.0 { 0.0 } else if nv > max_s { max_s } else { nv }
+                } else if cw > 0.0 {
+                    0.0
+                } else {
+                    if nv < 0.0 { 0.0 } else { nv }
+                }
+                let prev_sv = if prop == "scrollTop" {
+                    web.el_scroll_top.lookup(nid.raw) ?? 0.0
+                } else {
+                    web.el_scroll_left.lookup(nid.raw) ?? 0.0
+                }
+                if prop == "scrollTop" {
+                    web.el_scroll_top.insert(nid.raw, clamped)
+                } else {
+                    web.el_scroll_left.insert(nid.raw, clamped)
+                }
+                let cur_sx_st = web.el_scroll_left.lookup(nid.raw) ?? 0.0
+                let cur_sy_st = web.el_scroll_top.lookup(nid.raw) ?? 0.0
+                let (_, _, old_dx_st, old_dy_st) = dom.scroll_states.lookup(nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
+                dom.scroll_states.insert(nid.raw, (cur_sx_st, cur_sy_st, old_dx_st, old_dy_st))
+                web.dom_mutation_epoch += 1
+                if clamped != prev_sv {
+                    s13_queue_scroll_event(mut vm, mut web, nid)
+                }
+            } else if (prop == "width" || prop == "height") && (dom.tag_of(nid) == .Some("canvas") || dom.tag_of(nid) == .Some("iframe")) {
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, prop, v)
+            } else if nt == 1 && dom.tag_of(nid) == .Some("select") && js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap).is_some() {
+                let _ = s14_opt_coll_set(mut vm, mut web, mut dom, nid, prop, val, has_dom)?
+            } else if prop == "adoptedStyleSheets" && (dom_is_shadow_root(vm, web, nid) || dom.is_shadow_root(nid)) {
+                set_shadow_adopted_sheets(mut vm, mut web, mut dom, nid, val, has_dom)?
+            } else {
+                let ep = match vm.node_extra_props.lookup(nid.raw) {
+                    .Some(existing) => existing
+                    .None => {
+                        let fresh = vm.heap.alloc_object_with_proto(.None)
+                        vm.node_extra_props.insert(nid.raw, fresh)
+                        fresh
+                    }
+                }
+                if !vm.heap.has_prop(ep, prop) {
+                    let pcur: Option<js.ObjId> = match web.node_custom_protos.lookup(nid.raw) {
+                        .Some(cp_opt) => cp_opt
+                        .None => .Some(dom_prototype_for_node(vm, web, dom, has_dom, nid))
+                    }
+                    let psteps: u32 = 0
+                    while pcur is .Some(pcid) && psteps < 64 {
+                        if vm.heap.get_prop_meta(pcid, prop) is .Some(pm) {
+                            if pm.is_accessor {
+                                if pm.setter is .Some(sfn) {
+                                    let _ = dom_invoke_value(mut vm, mut web, mut dom, sfn, obj, [val])?
+                                    return true
+                                }
+                                return false
+                            }
+                            if !pm.writable { return false }
+                            break
+                        }
+                        if vm.heap.has_prop(pcid, prop) { break }
+                        pcur = vm.heap.get_proto(pcid)
+                        psteps += 1
+                    }
+                }
+                return dom_set_object_prop_with_accessors(mut vm, mut web, mut dom, ep, obj, prop, val)?
+            }
+            true
+        }
+        .DomClassList(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom { return true }
+            if prop == "value" {
+                let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, "class")
+                let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "class", v)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "class", old_a, .Some(v), .None)?
+            }
+            true
+        }
+        .DomStyle(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom { return true }
+            let old = dom.get_element_attr(nid, "style")
+            let s_val = if val is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+            dom_style_set(mut dom, nid, prop, s_val)
+            web.dom_mutation_epoch += 1
+            web.style_epoch += 1
+            let fresh_opt = dom.get_element_attr(nid, "style")
+            if web.node_attrs.contains(nid.raw) {
+                dom_attrs_sync_one_raw(mut vm, mut web, nid, "style", fresh_opt ?? "")
+            }
+            if old != fresh_opt || prop == "cssText" {
+                notify_mutation_full(mut vm, mut web, dom, "attributes", nid, [], [], .None, .None, .Some("style"), .None, old)
+                s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, "style", old, fresh_opt, .None)?
+            }
+            if prop == "display" || prop == "width" || prop == "height" {
+                iframe_maybe_schedule_resize(mut vm, mut web, dom, nid)
+            }
+            true
+        }
+        .DomDataset(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if !has_dom { return true }
+            let .Some(attr_name) = dataset_key_to_attr(prop) else {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid dataset property name '$prop'"))
+            }
+            if !is_valid_dom_attr_name(attr_name) {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidCharacterError", "Invalid dataset attribute name '$attr_name'"))
+            }
+            let old_a = dom_attrs_get_raw_first(mut vm, mut web, dom, nid, attr_name)
+            let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+            dom_attrs_set_simple(mut vm, mut web, mut dom, nid, attr_name, v)
+            s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, attr_name, old_a, .Some(v), .None)?
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn web_host_get_member(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    obj: js.Value,
+    receiver: js.Value,
+    prop: str,
+    phase: u8,
+) -> Option<js.Value> needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if phase == 2u8 {
+        // Called from `lookup_object_prop_with_accessors` prototype-chain step on exotic `.Object(cid)`
+        let .Object(cid) = obj else { return .None }
+        if has_dom && vm.heap.get_own_prop(cid, "\0cs_nid") is .Some(.Number(cs_n)) {
+            if !prop.starts_with("\0")
+                && prop != "getPropertyValue" && prop != "setProperty" && prop != "removeProperty"
+                && prop != "getPropertyPriority" && prop != "item" && prop != "toString" && prop != "valueOf"
+                && prop != "constructor"
+            {
+                let nid = web_html.NodeId { raw: cs_n.to_u32() }
+                let pseudo_opt: Option<str> = match vm.heap.get_own_prop(cid, "\0cs_pseudo") {
+                    .Some(.Str(psid)) => .Some(vm.heap.get_str(psid).clone())
+                    _ => .None
+                }
+                let bad_pseudo = match pseudo_opt {
+                    .Some(ps) => !s13_is_valid_pseudo_arg(ps)
+                    .None => false
+                }
+                if prop == "cssText" { return .Some(.Str(vm.heap.alloc_str(""))) }
+                if prop == "parentRule" { return .Some(.Null) }
+                if prop == "length" {
+                    if bad_pseudo { return .Some(.Number(0.0)) }
+                    return .Some(.Number(s13_computed_style_prop_names_cached(mut vm, mut web, dom, nid).len().to_f64()))
+                }
+                if !prop.is_empty() && prop.byte(0) >= '0' && prop.byte(0) <= '9' {
+                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(arr_idx) {
+                        if bad_pseudo { return .Some(.Undefined) }
+                        let names = s13_computed_style_prop_names_cached(mut vm, mut web, dom, nid)
+                        return .Some(if arr_idx < names.len() { .Str(vm.heap.alloc_str(names[arr_idx].clone())) } else { .Undefined })
+                    }
+                }
+                if bad_pseudo || !s13_is_node_in_document(vm, web, dom, nid) {
+                    return .Some(.Str(vm.heap.alloc_str("")))
+                }
+                let tree_root = dom_get_root_node(vm, web, dom, nid, false)
+                s13_ensure_rules_cache(mut vm, mut web, dom, tree_root)
+                if pseudo_opt.is_none() {
+                    css_snapshot_prop_for_transition(mut vm, mut web, dom, nid, prop)
+                }
+                let resolved = compute_element_css_prop_cached(mut vm, mut web, dom, nid, pseudo_opt, prop)
+                return .Some(.Str(vm.heap.alloc_str(resolved)))
+            }
+        }
+        if has_dom && vm.heap.get_own_prop(cid, "\0hc_id") is .Some(.Number(hc_n)) {
+            let hc_id = hc_n.to_u64()
+            if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(arr_idx) {
+                let elems = hc_eval_elements(vm, web, dom, hc_id)
+                if arr_idx < elems.len() {
+                    return .Some(.DomNode(node_to_host(elems[arr_idx])))
+                }
+            } else {
+                let hcp = web.html_collection_proto
+                let proto_v = dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, hcp, receiver, prop)?
+                if !(proto_v is .Undefined) {
+                    return .Some(proto_v)
+                }
+                if hc_named_item(vm, web, dom, hc_id, prop) is .Some(nid) {
+                    return .Some(.DomNode(node_to_host(nid)))
+                }
+                return .Some(.Undefined)
+            }
+        }
+        return .None
+    }
+
+    if phase == 1u8 {
+        // Post-lookup fallback on exotic `.Object(id)` when ordinary lookup returned `Undefined`
+        let .Object(id) = obj else { return .None }
+        if id == vm.global_obj {
+            if has_dom {
+                if prop == "length" {
+                    return .Some(.Number(dom_collect_iframes(dom, web_html.ROOT_NODE).len().to_f64()))
+                }
+                let iframes = dom_collect_iframes_ordered(vm, web, dom, web_html.ROOT_NODE)
+                if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(fidx) {
+                    if fidx < iframes.len() {
+                        if dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, iframes[fidx]) is .Some((_, w_oid)) {
+                            return .Some(.Object(w_oid))
+                        }
+                    }
+                    return .Some(.Undefined)
+                }
+                for if_nid in iframes {
+                    if dom.get_element_attr(if_nid, "name") == .Some(prop.clone()) {
+                        if dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, if_nid) is .Some((_, w_oid)) {
+                            return .Some(.Object(w_oid))
+                        }
+                    }
+                }
+                if dom.get_element_by_id(prop) is .Some(nid) {
+                    return .Some(.DomNode(node_to_host(nid)))
+                }
+                // HTML Window named access: connected img/embed/form/object with matching `name`
+                let named_els: Vec<web_html.NodeId> = []
+                for cn in dom_preorder_subtree(dom, web_html.ROOT_NODE) {
+                    if cn.index() >= dom.nodes.len() { continue }
+                    if dom.nodes[cn.index()].kind is .Element(el) {
+                        let nt_lw = std.text.ascii_lower_str(el.tag)
+                        if (nt_lw == "img" || nt_lw == "embed" || nt_lw == "form" || nt_lw == "object")
+                            && s14_get_null_ns_attr(vm, web, dom, cn, "name") == .Some(prop.clone())
+                        {
+                            named_els.push(cn)
+                        }
+                    }
+                }
+                if named_els.len() == 1 {
+                    return .Some(.DomNode(node_to_host(named_els[0])))
+                } else if named_els.len() > 1 {
+                    let nitems: Vec<js.Value> = []
+                    for ne in named_els { nitems.push(.DomNode(node_to_host(ne))) }
+                    let naid = vm.heap.alloc_array_with(move nitems)
+                    return .Some(s12_attach_list_item(mut vm, mut web, naid))
+                }
+            }
+            return .None
+        }
+        if vm.heap.get_own_prop(id, "\0own_decls") == .Some(.Bool(true)) {
+            if s14_own_decls_get_css_prop(vm, web, id, prop) is .Some(css_v) {
+                return .Some(.Str(vm.heap.alloc_str(css_v)))
+            }
+        }
+        return .None
+    }
+
+    // Phase 0: `get_member` pre-lookup on `.Dom*` or exotic `.Object(id)`
+    match obj {
+        .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_) => {
+            return .Some(web_get_dom_member(mut vm, mut web, mut dom, has_dom, obj, prop)?)
+        }
+        .Object(id) => {
+            if id == web.navigator_obj && prop == "languages" {
+                let aid = match web.navigator_languages {
+                    .Some(existing) => existing
+                    .None => {
+                        let s0 = vm.heap.alloc_str("en-US")
+                        let s1 = vm.heap.alloc_str("en")
+                        let fresh = vm.heap.alloc_array_with([.Str(s0), .Str(s1)])
+                        web.navigator_languages = .Some(fresh)
+                        fresh
+                    }
+                }
+                return .Some(.Array(aid))
+            }
+            if has_dom {
+                if vm.heap.get_own_prop(id, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let hc_id = hc_n.to_u64()
+                    if vm.heap.has_prop(id, prop) && !prop.starts_with("\0") {
+                        return .Some(dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, id, obj, prop)?)
+                    }
+                    if prop == "length" {
+                        return .Some(.Number(hc_eval_elements(vm, web, dom, hc_id).len().to_f64()))
+                    }
+                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                        let elems = hc_eval_elements(vm, web, dom, hc_id)
+                        return .Some(if idx < elems.len() { .DomNode(node_to_host(elems[idx])) } else { .Undefined })
+                    }
+                    let hcp = web.html_collection_proto
+                    let proto_v = dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, hcp, obj, prop)?
+                    if !(proto_v is .Undefined) { return .Some(proto_v) }
+                    if hc_named_item(vm, web, dom, hc_id, prop) is .Some(nid) {
+                        return .Some(.DomNode(node_to_host(nid)))
+                    }
+                    return .Some(.Undefined)
+                }
+                if vm.heap.get_own_prop(id, "\0nl_parent") is .Some(.Number(pn)) {
+                    let pid = web_html.NodeId { raw: pn.to_u32() }
+                    if !prop.is_empty() && prop.byte(0) >= '0' && prop.byte(0) <= '9'
+                        && js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx)
+                    {
+                        if pid.index() < dom.nodes.len() {
+                            let kids = dom.children_ids(pid)
+                            if idx < kids.len() { return .Some(dom_node_to_js_value(vm, web, kids[idx])) }
+                        }
+                        return .Some(.Undefined)
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0dtl_nid") is .Some(.Number(dn)) {
+                    let dnid = web_html.NodeId { raw: dn.to_u32() }
+                    let attr_n = (vm.heap.get_own_prop(id, "\0dtl_attr") ?? .Undefined).to_display(vm.heap)
+                    if prop == "length" {
+                        return .Some(.Number(parse_class_tokens(dom.get_element_attr(dnid, attr_n) ?? "").len().to_f64()))
+                    }
+                    if prop == "value" {
+                        return .Some(.Str(vm.heap.alloc_str(dom.get_element_attr(dnid, attr_n) ?? "")))
+                    }
+                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                        let toks = parse_class_tokens(dom.get_element_attr(dnid, attr_n) ?? "")
+                        return .Some(if idx < toks.len() { .Str(vm.heap.alloc_str(toks[idx].clone())) } else { .Undefined })
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0opt_coll_sel") is .Some(.Number(sn)) {
+                    let sel_nid = web_html.NodeId { raw: sn.to_u32() }
+                    if s14_opt_coll_get(mut vm, mut web, dom, sel_nid, prop) is .Some(ov) {
+                        return .Some(ov)
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0nnm_el") is .Some(.Number(en)) {
+                    let el_nid = web_html.NodeId { raw: en.to_u32() }
+                    let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+                    if prop == "length" {
+                        return .Some(.Number(attrs.len().to_f64()))
+                    }
+                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                        if idx < attrs.len() {
+                            return .Some(.Object(dom_get_or_create_attr_obj(mut vm, mut web, el_nid, idx)))
+                        }
+                        return .Some(.Undefined)
+                    }
+                    let nnmp = web.named_node_map_proto
+                    let proto_v = dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, nnmp, obj, prop)?
+                    if !(proto_v is .Undefined) { return .Some(proto_v) }
+                    let is_html = hc_element_is_html(dom, el_nid) && !dom_doc_is_xml(vm, web, dom_owner_doc_oid(vm, web, el_nid))
+                    let eff_k = if is_html { std.text.ascii_lower_str(prop) } else { prop.clone() }
+                    for i in 0..attrs.len() {
+                        if attrs[i].name == eff_k {
+                            return .Some(.Object(dom_get_or_create_attr_obj(mut vm, mut web, el_nid, i)))
+                        }
+                    }
+                    if vm.heap.has_prop(id, prop) {
+                        return .Some(dom_lookup_object_prop_with_accessors(mut vm, mut web, mut dom, id, obj, prop)?)
+                    }
+                    return .Some(.Undefined)
+                }
+            }
+            if is_js_document_obj(vm, web, id) is .Some(doc_nid) {
+                if prop == "location" {
+                    return .Some(if id == web.document_obj { .Object(web.location_obj) } else { .Null })
+                }
+                if prop == "defaultView" {
+                    if vm.heap.get_own_prop(id, "\0default_view") is .Some(dv) { return .Some(dv) }
+                    return .Some(if id == web.document_obj { .Object(vm.global_obj) } else { .Null })
+                }
+                if prop == "implementation" {
+                    if id == web.document_obj { return .Some(.Object(web.dom_impl_obj)) }
+                    if web.doc_implementations.lookup(doc_nid.raw) is .Some(impl_oid) {
+                        return .Some(.Object(impl_oid))
+                    }
+                    let fresh_impl = vm.heap.alloc_object_with_proto(.Some(web.dom_impl_proto))
+                    vm.heap.set_prop(fresh_impl, "\0impl_doc", .Object(id))
+                    web.doc_implementations.insert(doc_nid.raw, fresh_impl)
+                    return .Some(.Object(fresh_impl))
+                }
+                if prop == "nodeType" { return .Some(.Number(9.0)) }
+                if prop == "nodeName" { return .Some(.Str(vm.heap.alloc_str("#document"))) }
+                if prop == "nodeValue" || prop == "textContent" { return .Some(.Null) }
+                if prop == "ownerDocument" || prop == "parentNode" || prop == "parentElement"
+                    || prop == "previousSibling" || prop == "nextSibling"
+                {
+                    return .Some(.Null)
+                }
+                if prop == "isConnected" { return .Some(.Bool(true)) }
+                if prop == "scrollingElement" {
+                    if has_dom {
+                        let search_root = doc_nid
+                        let is_quirks = if search_root == web_html.ROOT_NODE {
+                            match dom.doctype_name {
+                                .Some(dn) if web_html.eq_ignore_ascii_case(dn, "html") => false
+                                _ => true
+                            }
+                        } else {
+                            false
+                        }
+                        if is_quirks {
+                            let b_list = dom.get_elements_by_tag_name(search_root, "body")
+                            if !b_list.is_empty() {
+                                return .Some(dom_node_to_js_value(vm, web, b_list[0]))
+                            }
+                        }
+                        let h_list = dom.get_elements_by_tag_name(search_root, "html")
+                        if !h_list.is_empty() {
+                            return .Some(dom_node_to_js_value(vm, web, h_list[0]))
+                        }
+                    }
+                    return .Some(.Null)
+                }
+                if prop == "compatMode" {
+                    let is_back = if has_dom && doc_nid == web_html.ROOT_NODE {
+                        match dom.doctype_name {
+                            .Some(dn) if web_html.eq_ignore_ascii_case(dn, "html") => false
+                            _ => true
+                        }
+                    } else {
+                        false
+                    }
+                    return .Some(.Str(vm.heap.alloc_str(if is_back { "BackCompat" } else { "CSS1Compat" })))
+                }
+                if prop == "characterSet" || prop == "charset" || prop == "inputEncoding" {
+                    return .Some(.Str(vm.heap.alloc_str("UTF-8")))
+                }
+                if prop == "contentType" {
+                    if vm.heap.get_own_prop(id, "contentType") is .Some(ct) { return .Some(ct) }
+                    return .Some(.Str(vm.heap.alloc_str("text/html")))
+                }
+                if prop == "readyState" {
+                    return .Some(.Str(vm.heap.alloc_str("complete")))
+                }
+                if prop == "URL" || prop == "documentURI" {
+                    if vm.heap.get_own_prop(id, "URL") is .Some(uv) { return .Some(uv) }
+                    return .Some(vm.heap.get_prop(web.location_obj, "href"))
+                }
+                if has_dom && doc_nid.index() < dom.nodes.len() {
+                    if prop == "doctype" {
+                        for cid in dom.children_ids(doc_nid) {
+                            if dom_is_doctype_in(vm, web, dom, cid) { return .Some(.DomNode(node_to_host(cid))) }
+                        }
+                        if doc_nid == web_html.ROOT_NODE && dom.doctype_node() is .Some(dt) {
+                            return .Some(.DomNode(node_to_host(dt)))
+                        }
+                        if doc_nid == web_html.ROOT_NODE && dom.doctype_name is .Some(dtn) {
+                            let dt_nid = dom.create_doctype(dtn, "", "")
+                            web.doctype_nodes.insert(dt_nid.raw, DocTypeData { name: dtn.clone(), public_id: "", system_id: "" })
+                            let first_el: Option<web_html.NodeId> = for cid in dom.children_ids(web_html.ROOT_NODE) {
+                                if dom.nodes[cid.index()].kind is .Element(_) { break .Some(cid) }
+                            } else {
+                                .None
+                            }
+                            let ref_node = if first_el.is_some() { first_el } else { dom.nodes[0].first_child }
+                            dom_insert_before(mut dom, web_html.ROOT_NODE, dt_nid, ref_node)
+                            return .Some(.DomNode(node_to_host(dt_nid)))
+                        }
+                        return .Some(.Null)
+                    }
+                    if prop == "adoptedStyleSheets" {
+                        return .Some(.Array(get_or_init_doc_adopted_sheets(mut vm, mut web, id)))
+                    }
+                    if prop == "title" {
+                        if dom_find_first_tag_in(dom, doc_nid, "title") is .Some(tid) {
+                            return .Some(.Str(vm.heap.alloc_str(dom.text_content(tid).trim())))
+                        }
+                        return .Some(.Str(vm.heap.alloc_str("")))
+                    }
+                    if prop == "body" {
+                        if dom_find_first_tag_in(dom, doc_nid, "body") is .Some(bid) {
+                            return .Some(.DomNode(node_to_host(bid)))
+                        }
+                        if doc_nid == web_html.ROOT_NODE {
+                            return .Some(.DomNode(node_to_host(dom.body_or_root())))
+                        }
+                        return .Some(.Null)
+                    }
+                    if prop == "head" {
+                        return .Some(match dom_find_first_tag_in(dom, doc_nid, "head") {
+                            .Some(hid) => .DomNode(node_to_host(hid))
+                            .None => .Null
+                        })
+                    }
+                    if prop == "fonts" {
+                        return .Some(vm.heap.get_own_prop(vm.global_obj, "\0doc_fonts") ?? .Undefined)
+                    }
+                    if prop == "timeline" {
+                        return .Some(vm.heap.get_own_prop(vm.global_obj, "\0doc_timeline") ?? .Undefined)
+                    }
+                    if prop == "documentElement" {
+                        let kids = dom.children_ids(doc_nid)
+                        for cid in kids {
+                            if dom_is_doctype_in(vm, web, dom, cid) || dom_is_pi_in(vm, web, dom, cid) { continue }
+                            if dom.nodes[cid.index()].kind is .Element(_) {
+                                return .Some(.DomNode(node_to_host(cid)))
+                            }
+                        }
+                        return .Some(.Null)
+                    }
+                    if prop == "firstChild" {
+                        return .Some(match dom.nodes[doc_nid.index()].first_child {
+                            .Some(c) => dom_node_to_js_value(vm, web, c)
+                            .None => .Null
+                        })
+                    }
+                    if prop == "lastChild" {
+                        return .Some(match dom.nodes[doc_nid.index()].last_child {
+                            .Some(c) => dom_node_to_js_value(vm, web, c)
+                            .None => .Null
+                        })
+                    }
+                    if prop == "childNodes" {
+                        return .Some(make_live_child_nodes(mut vm, mut web, doc_nid))
+                    }
+                    if prop == "children" {
+                        let ep = ce_ensure_extra_props(mut vm, mut web, doc_nid)
+                        if vm.heap.get_own_prop(ep, "\0cache_children") is .Some(cached) {
+                            return .Some(cached)
+                        }
+                        let col = make_html_collection(mut vm, mut web, doc_nid, .Children, "", "")
+                        vm.heap.set_prop(ep, "\0cache_children", col)
+                        return .Some(col)
+                    }
+                    if prop == "forms" || prop == "images" || prop == "scripts" || prop == "embeds" || prop == "plugins" {
+                        let ckey = "\0cache_doc_$prop"
+                        let ep = ce_ensure_extra_props(mut vm, mut web, doc_nid)
+                        if vm.heap.get_own_prop(ep, ckey) is .Some(cached) {
+                            return .Some(cached)
+                        }
+                        let tag_f = if prop == "forms" { "form" }
+                            else if prop == "images" { "img" }
+                            else if prop == "scripts" { "script" }
+                            else { "embed" }
+                        let col = make_html_collection(mut vm, mut web, doc_nid, .TagName, tag_f, "")
+                        vm.heap.set_prop(ep, ckey, col)
+                        return .Some(col)
+                    }
+                    if prop == "firstElementChild" {
+                        for cid in dom.children_ids(doc_nid) {
+                            if dom.nodes[cid.index()].kind is .Element(_) { return .Some(.DomNode(node_to_host(cid))) }
+                        }
+                        return .Some(.Null)
+                    }
+                    if prop == "lastElementChild" {
+                        let cur = dom.nodes[doc_nid.index()].last_child
+                        while cur is .Some(cid) {
+                            if dom.nodes[cid.index()].kind is .Element(_) { return .Some(.DomNode(node_to_host(cid))) }
+                            cur = dom.nodes[cid.index()].prev_sibling
+                        }
+                        return .Some(.Null)
+                    }
+                    if prop == "childElementCount" {
+                        let cnt: u64 = 0
+                        for cid in dom.children_ids(doc_nid) {
+                            if dom.nodes[cid.index()].kind is .Element(_) { cnt += 1 }
+                        }
+                        return .Some(.Number(cnt.to_f64()))
+                    }
+                }
+            }
+            if id == web.local_storage_obj && prop == "length" {
+                return .Some(.Number(web.storage.len().to_f64()))
+            }
+            if has_dom && vm.heap.get_own_prop(id, "\0ssl_root_nid") is .Some(.Number(srn)) {
+                let root_nid = web_html.NodeId { raw: srn.to_u32() }
+                if prop == "length" {
+                    return .Some(.Number(s14_collect_live_stylesheets(mut vm, mut web, dom, root_nid).len().to_f64()))
+                }
+                if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                    let sheets = s14_collect_live_stylesheets(mut vm, mut web, dom, root_nid)
+                    return .Some(if idx < sheets.len() { sheets[idx] } else { .Undefined })
+                }
+            }
+            if !vm.heap.has_prop(id, prop) && has_dom && vm.heap.get_own_prop(id, "\0owner_iframe_raw").is_some() {
+                if vm.heap.get_own_prop(id, "document") is .Some(.Object(if_doc_oid)) {
+                    if is_js_document_obj(vm, web, if_doc_oid) is .Some(if_doc_nid) {
+                        if dom_find_by_id_in(dom, if_doc_nid, prop) is .Some(found_nid) {
+                            return .Some(.DomNode(node_to_host(found_nid)))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn web_host_set_member(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    obj: js.Value,
+    receiver: js.Value,
+    prop: str,
+    val: js.Value,
+    phase: u8,
+) -> Option<bool> needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if phase == 1u8 {
+        // Called from `set_object_prop_with_accessors` pre-walk
+        let .Object(oid) = obj else { return .None }
+        if vm.heap.get_proto(oid) == .Some(web.url_proto) {
+            if handle_url_prop_set(mut vm, mut web, oid, prop, val, mut dom, has_dom)? is .Some(handled) {
+                return .Some(handled)
+            }
+        }
+        if has_dom && receiver is .DomNode(h_nid) && !vm.heap.has_prop(oid, prop) && vm.heap.get_proto(oid).is_none() {
+            let nid = host_to_node(h_nid)
+            let proto = dom_prototype_for_node(vm, web, dom, has_dom, nid)
+            let pcur: Option<js.ObjId> = .Some(proto)
+            let psteps: u32 = 0
+            while pcur is .Some(pcid) && psteps < 32 {
+                let pidx = pcid.raw.to_u64()
+                if pidx >= vm.heap.objects.len() || !vm.heap.objects[pidx].alive { break }
+                if vm.heap.get_prop_meta(pcid, prop) is .Some(pmeta) {
+                    if pmeta.is_accessor {
+                        if pmeta.setter is .Some(sfn) {
+                            let _ = dom_invoke_value(mut vm, mut web, mut dom, sfn, receiver, [val])?
+                            return .Some(true)
+                        }
+                        return .Some(false)
+                    }
+                }
+                pcur = vm.heap.objects[pidx].proto
+                psteps += 1
+            }
+        }
+        return .None
+    }
+
+    if phase == 2u8 {
+        // Called from `set_object_prop_with_accessors` post-extensibility before `heap.set_prop`
+        if obj is .Object(oid) && prop == "URL" && is_js_document_obj(vm, web, oid).is_some() {
+            if val is .Str(sid) && vm.heap.get_str(sid).contains("://") {
+                vm.heap.set_prop(oid, "\0resolved_doc_url", val)
+            }
+        }
+        return .None
+    }
+
+    // Phase 0: `set_member` pre-ordinary-set
+    match obj {
+        .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_) => {
+            return .Some(web_set_dom_member(mut vm, mut web, mut dom, has_dom, obj, prop, val)?)
+        }
+        .Object(id) => {
+            if has_dom {
+                if vm.heap.get_own_prop(id, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let hc_id = hc_n.to_u64()
+                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(_) {
+                        return .Some(false)
+                    }
+                    if !vm.heap.has_prop(id, prop) && hc_named_item(vm, web, dom, hc_id, prop).is_some() {
+                        return .Some(false)
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0opt_coll_sel") is .Some(.Number(sn)) {
+                    let sel_nid = web_html.NodeId { raw: sn.to_u32() }
+                    if s14_opt_coll_set(mut vm, mut web, mut dom, sel_nid, prop, val, has_dom)? {
+                        return .Some(true)
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0dtl_nid") is .Some(.Number(dn)) {
+                    if prop == "value" {
+                        let dnid = web_html.NodeId { raw: dn.to_u32() }
+                        let attr_n = (vm.heap.get_own_prop(id, "\0dtl_attr") ?? .Undefined).to_display(vm.heap)
+                        let v = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                        dom_attrs_set_simple(mut vm, mut web, mut dom, dnid, attr_n, v)
+                        return .Some(true)
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0is_attr") is .Some(.Bool(true)) {
+                    if prop == "value" || prop == "nodeValue" || prop == "textContent" {
+                        let old_s = vm.heap.get_prop(id, "value").to_display(vm.heap)
+                        let new_s = if (prop == "nodeValue" || prop == "textContent") && (val is .Null || val is .Undefined) {
+                            ""
+                        } else {
+                            dom_to_string_vm(mut vm, mut web, mut dom, val)?
+                        }
+                        dom_attr_obj_set_value(mut vm, mut web, mut dom, id, new_s)
+                        if vm.heap.get_prop(id, "ownerElement") is .DomNode(h_el_nid) {
+                            let el_nid = host_to_node(h_el_nid)
+                            let ln = vm.heap.get_prop(id, "localName").to_display(vm.heap)
+                            let ns_opt: Option<str> = match vm.heap.get_prop(id, "namespaceURI") {
+                                .Str(s) => .Some(vm.heap.get_str(s).clone())
+                                _ => .None
+                            }
+                            s12_ce_notify_attr_changed(mut vm, mut web, mut dom, el_nid, ln, .Some(old_s), .Some(new_s), ns_opt)?
+                        }
+                        return .Some(true)
+                    }
+                }
+                if vm.heap.get_proto(id) == .Some(web.tree_walker_proto) && prop == "currentNode" {
+                    if js_value_to_dom_node(vm, web, val).is_none() {
+                        fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "TreeWalker.currentNode must be a Node"))
+                    }
+                    vm.heap.set_prop(id, "currentNode", val)
+                    return .Some(true)
+                }
+                if prop == "adoptedStyleSheets" {
+                    if is_js_document_obj(vm, web, id) is .Some(doc_nid) {
+                        set_doc_adopted_sheets(mut vm, mut web, mut dom, id, doc_nid, val, has_dom)?
+                        return .Some(true)
+                    }
+                }
+            }
+            if is_js_document_obj(vm, web, id) is .Some(doc_nid) {
+                if prop == "textContent" || prop == "nodeValue" {
+                    return .Some(true)
+                }
+                if prop == "title" && has_dom {
+                    let t_str = val.to_display(vm.heap)
+                    if dom_find_first_tag_in(dom, doc_nid, "title") is .Some(tid) {
+                        let removed = dom.children_ids(tid)
+                        let was_conn = dom_is_shadow_connected(vm, web, dom, tid)
+                        dom.set_text_content(tid, t_str)
+                        web.dom_mutation_epoch += 1
+                        if was_conn {
+                            for r in removed { s12_ce_notify_disconnected_subtree(mut vm, mut web, mut dom, r)? }
+                        }
+                        return .Some(true)
+                    }
+                    if dom_find_first_tag_in(dom, doc_nid, "head") is .Some(head_nid) {
+                        let tid = dom.alloc(.Element(web_html.ElementData { tag: "title", r#namespace: "http://www.w3.org/1999/xhtml" }))
+                        web.node_owner_doc.insert(tid.raw, id)
+                        dom.append_child(head_nid, tid)
+                        dom.set_text_content(tid, t_str)
+                        web.dom_mutation_epoch += 1
+                        return .Some(true)
+                    }
+                }
+            }
+            if vm.heap.get_own_prop(id, "\0cs_nid").is_some() {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NoModificationAllowedError", "Computed style declaration is read-only"))
+            }
+            if prop == "document" && vm.realm_envs.contains(id.raw) {
+                if val is .Object(doc_oid) && is_js_document_obj(vm, web, doc_oid).is_some() {
+                    vm.heap.set_prop(doc_oid, "\0default_view", .Object(id))
+                }
+            }
+            if prop != "cssText" && prop != "length" && !prop.starts_with("\0")
+                && vm.heap.get_own_prop(id, "\0own_decls") == .Some(.Bool(true))
+            {
+                let v_str = if val is .Null || val is .Undefined { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                css_own_decls_set_prop(mut vm, mut web, mut dom, has_dom, id, prop, v_str, "")
+                return .Some(true)
+            }
+            if prop == "mediaText" && vm.heap.get_own_prop(id, "\0owner_media_rule") is .Some(.Object(mr_oid)) {
+                let v_str = if val is .Null || val is .Undefined { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                css_media_list_set_text(mut vm, mut web, mut dom, has_dom, id, mr_oid, v_str)
+                return .Some(true)
+            }
+            if prop == "media" && vm.heap.get_own_prop(id, "media") is .Some(.Object(ml_oid))
+                && vm.heap.get_own_prop(ml_oid, "\0owner_media_rule").is_some()
+            {
+                let v_str = if val is .Null || val is .Undefined { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
+                css_media_list_set_text(mut vm, mut web, mut dom, has_dom, ml_oid, id, v_str)
+                return .Some(true)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn web_host_delete_prop(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    obj: js.Value,
+    key: str,
+) -> Option<bool> needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if obj is .DomDataset(h_nid) {
+        let nid = host_to_node(h_nid)
+        if has_dom {
+            if dataset_key_to_attr(key) is .Some(attr_name) {
+                let old = dom.get_element_attr(nid, attr_name)
+                if old.is_some() {
+                    dom_remove_element_attr(mut dom, nid, attr_name)
+                    if web.node_attrs.contains(nid.raw) {
+                        dom_attrs_remove_by_name(mut vm, mut web, mut dom, nid, attr_name, false)
+                    }
+                    web.dom_mutation_epoch += 1
+                    notify_mutation_full(mut vm, mut web, dom, "attributes", nid, [], [], .None, .None, .Some(attr_name.clone()), .None, old)
+                    s12_ce_notify_attr_changed(mut vm, mut web, mut dom, nid, attr_name, old, .None, .None)?
+                }
+            }
+        }
+        return .Some(true)
+    }
+    if obj is .Object(oid) && has_dom {
+        if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+            let hc_id = hc_n.to_u64()
+            if js.to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(i) {
+                if i < hc_eval_elements(vm, web, dom, hc_id).len() { return .Some(false) }
+            }
+            if hc_named_item(vm, web, dom, hc_id, key).is_some() && !vm.heap.has_prop(oid, key) {
+                return .Some(false)
+            }
+        }
+    }
+    .None
+}
+
+priv fn web_host_has_prop(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    has_dom: bool,
+    target: js.Value,
+    lhs: js.Value,
+    key: str,
+    phase: u8,
+) -> Option<bool> {
+    if phase == 1u8 {
+        if has_dom && target is .Object(cid) {
+            if vm.heap.get_own_prop(cid, "\0hc_id") is .Some(.Number(hc_n)) {
+                let hc_id = hc_n.to_u64()
+                if key == "length" { return .Some(true) }
+                if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                    if i < hc_eval_elements(vm, web, dom, hc_id).len() { return .Some(true) }
+                }
+                if hc_named_item(vm, web, dom, hc_id, key).is_some() { return .Some(true) }
+            }
+        }
+        return .None
+    }
+
+    match target {
+        .DomNode(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if dom_node_has_idl_prop(vm, web, dom, has_dom, nid, key) { return .Some(true) }
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) && vm.heap.has_prop(ep, key) { return .Some(true) }
+            let proto = dom_prototype_for_node(vm, web, dom, has_dom, nid)
+            .Some(dom_walk_proto_has_prop(vm, web, proto, key))
+        }
+        .DomClassList(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if key == "length" || key == "value" { return .Some(true) }
+            if has_dom {
+                if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                    let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
+                    if i < toks.len() { return .Some(true) }
+                }
+            }
+            .Some(dom_walk_proto_has_prop(vm, web, web.dom_token_list_proto, key))
+        }
+        .DomStyle(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if key == "length" || key == "cssText" { return .Some(true) }
+            if has_dom {
+                if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                    let decls = parse_inline_style(dom.get_element_attr(nid, "style") ?? "")
+                    if i < decls.len() { return .Some(true) }
+                }
+            }
+            .Some(dom_walk_proto_has_prop(vm, web, web.css_style_proto, key))
+        }
+        .DomDataset(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if has_dom {
+                if dataset_key_to_attr(key) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
+                    return .Some(true)
+                }
+            }
+            .Some(dom_walk_proto_has_prop(vm, web, web.dom_string_map_proto, key))
+        }
+        .Object(oid) => {
+            if oid == vm.global_obj && has_dom && dom.get_element_by_id(key).is_some() {
+                return .Some(true)
+            }
+            if oid == web.navigator_obj && key == "languages" { return .Some(true) }
+            if has_dom {
+                if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let hc_id = hc_n.to_u64()
+                    if key == "length" { return .Some(true) }
+                    if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                        if i < hc_eval_elements(vm, web, dom, hc_id).len() { return .Some(true) }
+                    }
+                    if hc_named_item(vm, web, dom, hc_id, key).is_some() { return .Some(true) }
+                }
+                if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                    if key == "length" { return .Some(true) }
+                    if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                        let pid = web_html.NodeId { raw: pn.to_u32() }
+                        if pid.index() < dom.nodes.len() && i < dom.children_ids(pid).len() { return .Some(true) }
+                    }
+                }
+                if vm.heap.get_own_prop(oid, "\0dtl_nid") is .Some(.Number(dn)) {
+                    if key == "length" || key == "value" { return .Some(true) }
+                    if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                        let dnid = web_html.NodeId { raw: dn.to_u32() }
+                        let attr_n = (vm.heap.get_own_prop(oid, "\0dtl_attr") ?? .Undefined).to_display(vm.heap)
+                        let toks = parse_class_tokens(dom.get_element_attr(dnid, attr_n) ?? "")
+                        if i < toks.len() { return .Some(true) }
+                    }
+                }
+                if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                    if key == "length" { return .Some(true) }
+                    let el_nid = web_html.NodeId { raw: en.to_u32() }
+                    let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+                    if js.to_array_index(lhs, vm.heap) is .Some(i) {
+                        if i < attrs.len() { return .Some(true) }
+                    }
+                    let is_html = hc_element_is_html(dom, el_nid) && !dom_doc_is_xml(vm, web, dom_owner_doc_oid(vm, web, el_nid))
+                    let eff_k = if is_html { std.text.ascii_lower_str(key) } else { key.clone() }
+                    for a in attrs {
+                        if a.name == eff_k { return .Some(true) }
+                    }
+                }
+            }
+            if is_js_document_obj(vm, web, oid).is_some() {
+                if key == "title" || key == "body" || key == "head" || key == "documentElement"
+                    || key == "location" || key == "defaultView" || key == "implementation"
+                    || key == "doctype" || key == "URL" || key == "documentURI" || key == "compatMode"
+                    || key == "characterSet" || key == "charset" || key == "inputEncoding"
+                    || key == "contentType" || key == "readyState" || key == "nodeType"
+                    || key == "nodeName" || key == "nodeValue" || key == "textContent"
+                    || key == "ownerDocument" || key == "parentNode" || key == "parentElement"
+                    || key == "isConnected" || key == "firstChild" || key == "lastChild"
+                    || key == "childNodes" || key == "children" || key == "firstElementChild"
+                    || key == "lastElementChild" || key == "childElementCount"
+                    || key == "previousSibling" || key == "nextSibling"
+                    || key == "adoptedStyleSheets"
+                {
+                    return .Some(true)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn web_host_enum_keys(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    has_dom: bool,
+    target: js.Value,
+    extra_key: str,
+    mode: u8,
+) -> Option<js.Value> {
+    // mode 4: EnumKeyAlive check for live DOM collections on `.Object(oid)`
+    if mode == 4u8 {
+        if has_dom && target is .Object(oid) {
+            if vm.heap.get_own_prop(oid, "\0hc_id").is_some()
+                || vm.heap.get_own_prop(oid, "\0nl_parent").is_some()
+                || vm.heap.get_own_prop(oid, "\0nnm_el").is_some()
+            {
+                return .Some(.Bool(true))
+            }
+        }
+        return .None
+    }
+
+    // mode 3: Object.hasOwn / Object.prototype.hasOwnProperty
+    if mode == 3u8 {
+        let k = extra_key
+        if has_dom && target is .Object(oid) {
+            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                let hc_id = hc_n.to_u64()
+                if js.to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    if idx < hc_eval_elements(vm, web, dom, hc_id).len() { return .Some(.Bool(true)) }
+                }
+                if hc_named_item(vm, web, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
+            }
+            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                let el_nid = web_html.NodeId { raw: en.to_u32() }
+                let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+                if js.to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    if idx < attrs.len() { return .Some(.Bool(true)) }
+                }
+                if nnm_find_named_attr_idx(mut vm, mut web, dom, el_nid, k).is_some() { return .Some(.Bool(true)) }
+            }
+            if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                if js.to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
+                    let pid = web_html.NodeId { raw: pn.to_u32() }
+                    if pid.index() < dom.nodes.len() && idx < dom.children_ids(pid).len() { return .Some(.Bool(true)) }
+                }
+            }
+        }
+        if has_dom && target is .DomDataset(h_nid) {
+            let nid = host_to_node(h_nid)
+            if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
+                return .Some(.Bool(true))
+            }
+            return .Some(.Bool(false))
+        }
+        if target is .DomNode(h_nid) {
+            let nid = host_to_node(h_nid)
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                return .Some(.Bool(vm.heap.has_prop(ep, k)))
+            }
+            return .Some(.Bool(false))
+        }
+        return .None
+    }
+
+    // mode 2: Object.getOwnPropertyNames
+    if mode == 2u8 {
+        if has_dom {
+            if target is .DomDataset(h_nid) {
+                let nid = host_to_node(h_nid)
+                let ks = dataset_keys(dom, nid)
+                let items: Vec<js.Value> = Vec.with_capacity(ks.len())
+                for k in ks { items.push(.Str(vm.heap.alloc_str(k))) }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            if target is .DomClassList(h_nid) {
+                let nid = host_to_node(h_nid)
+                let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
+                let items: Vec<js.Value> = Vec.with_capacity(toks.len())
+                for i in 0..toks.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            if target is .Object(oid) {
+                if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let hc_id = hc_n.to_u64()
+                    let elems = hc_eval_elements(vm, web, dom, hc_id)
+                    let names = hc_exposed_names(vm, web, dom, hc_id)
+                    let items: Vec<js.Value> = []
+                    for i in 0..elems.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    for nm in names { items.push(.Str(vm.heap.alloc_str(nm))) }
+                    for k in vm.heap.object_own_prop_names(oid) {
+                        if !k.starts_with("\0") && !names.contains(k) {
+                            items.push(.Str(vm.heap.alloc_str(k)))
+                        }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+                if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                    let el_nid = web_html.NodeId { raw: en.to_u32() }
+                    let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+                    let names = nnm_exposed_names(mut vm, mut web, dom, el_nid)
+                    let items: Vec<js.Value> = []
+                    for i in 0..attrs.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    for nm in names { items.push(.Str(vm.heap.alloc_str(nm))) }
+                    for k in vm.heap.object_own_prop_names(oid) {
+                        if !k.starts_with("\0") && !names.contains(k) {
+                            items.push(.Str(vm.heap.alloc_str(k)))
+                        }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+                if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                    let pid = web_html.NodeId { raw: pn.to_u32() }
+                    let items: Vec<js.Value> = []
+                    if pid.index() < dom.nodes.len() {
+                        let cnt = dom.children_ids(pid).len()
+                        for i in 0..cnt { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    }
+                    for k in vm.heap.object_own_prop_names(oid) {
+                        if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+            }
+        }
+        if target is .Object(oid) && vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(el_n)) {
+            let el_nid = web_html.NodeId { raw: el_n.to_u32() }
+            let html_filter = (vm.heap.get_own_prop(oid, "\0nnm_html_filter") ?? .Bool(false)).is_truthy(vm.heap)
+            let entries = web.node_attrs.lookup(el_nid.raw) ?? []
+            let len = entries.len()
+            let items: Vec<js.Value> = Vec.with_capacity(len * 2)
+            for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
+            let seen_names: Vec<str> = []
+            for e in entries {
+                let skip = if html_filter {
+                    for bi in 0..e.name.len() {
+                        let b = e.name.byte(bi)
+                        if b >= 'A' && b <= 'Z' { break true }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if !skip && !seen_names.contains(e.name) {
+                    seen_names.push(e.name.clone())
+                    items.push(.Str(vm.heap.alloc_str(e.name)))
+                }
+            }
+            for k in vm.heap.object_own_prop_names(oid) {
+                if k != "length" && !k.starts_with("\0") && js.to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap).is_none() && !seen_names.contains(k) {
+                    items.push(.Str(vm.heap.alloc_str(k)))
+                }
+            }
+            return .Some(.Array(vm.heap.alloc_array_with(move items)))
+        }
+        return .None
+    }
+
+    // mode 1: Object.keys
+    if mode == 1u8 {
+        match target {
+            .Object(oid) => {
+                if has_dom && vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                    let elems = hc_eval_elements(vm, web, dom, hc_n.to_u64())
+                    let items: Vec<js.Value> = Vec.with_capacity(elems.len())
+                    for i in 0..elems.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    for k in vm.heap.object_keys(oid) {
+                        if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+                if has_dom && vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                    let el_nid = web_html.NodeId { raw: en.to_u32() }
+                    let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+                    let items: Vec<js.Value> = Vec.with_capacity(attrs.len())
+                    for i in 0..attrs.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    for k in vm.heap.object_keys(oid) {
+                        if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+                if has_dom && vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                    let pid = web_html.NodeId { raw: pn.to_u32() }
+                    let items: Vec<js.Value> = []
+                    if pid.index() < dom.nodes.len() {
+                        let cnt = dom.children_ids(pid).len()
+                        for i in 0..cnt { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                    }
+                    for k in vm.heap.object_keys(oid) {
+                        if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
+                    }
+                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
+                }
+                return .None
+            }
+            .DomDataset(h_nid) => {
+                let nid = host_to_node(h_nid)
+                let items: Vec<js.Value> = []
+                if has_dom {
+                    for k in dataset_keys(dom, nid) { items.push(.Str(vm.heap.alloc_str(k))) }
+                }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            .DomClassList(h_nid) => {
+                let nid = host_to_node(h_nid)
+                let items: Vec<js.Value> = []
+                if has_dom {
+                    let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
+                    for i in 0..toks.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            .DomStyle(h_nid) => {
+                let nid = host_to_node(h_nid)
+                let items: Vec<js.Value> = []
+                if has_dom {
+                    let decls = parse_inline_style(dom.get_element_attr(nid, "style") ?? "")
+                    for i in 0..decls.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+                }
+                return .Some(.Array(vm.heap.alloc_array_with(move items)))
+            }
+            _ => return .None
+        }
+    }
+
+    // mode 0: eval_enum_keys (for-in)
+    match target {
+        .Object(oid) => {
+            if !has_dom { return .None }
+            let prefix: Vec<js.Value> = []
+            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                let elems = hc_eval_elements(vm, web, dom, hc_n.to_u64())
+                for i in 0..elems.len() { prefix.push(.Str(vm.heap.alloc_str("$i"))) }
+            } else if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+                let pid = web_html.NodeId { raw: pn.to_u32() }
+                if pid.index() < dom.nodes.len() {
+                    let cnt = dom.children_ids(pid).len()
+                    for i in 0..cnt { prefix.push(.Str(vm.heap.alloc_str("$i"))) }
+                }
+            } else if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+                let el_nid = web_html.NodeId { raw: en.to_u32() }
+                let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+                for i in 0..attrs.len() { prefix.push(.Str(vm.heap.alloc_str("$i"))) }
+            } else {
+                return .None
+            }
+            .Some(.Array(vm.heap.alloc_array_with(move prefix)))
+        }
+        .DomDataset(h_nid) => {
+            let nid = host_to_node(h_nid)
+            let items: Vec<js.Value> = []
+            if has_dom {
+                for k in dataset_keys(dom, nid) { items.push(.Str(vm.heap.alloc_str(k))) }
+            }
+            .Some(.Array(vm.heap.alloc_array_with(move items)))
+        }
+        .DomClassList(h_nid) => {
+            let nid = host_to_node(h_nid)
+            let items: Vec<js.Value> = []
+            if has_dom {
+                let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
+                for i in 0..toks.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+            }
+            .Some(.Array(vm.heap.alloc_array_with(move items)))
+        }
+        .DomStyle(h_nid) => {
+            let nid = host_to_node(h_nid)
+            let items: Vec<js.Value> = []
+            if has_dom {
+                let decls = parse_inline_style(dom.get_element_attr(nid, "style") ?? "")
+                for i in 0..decls.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
+            }
+            for k in vm.heap.object_own_prop_names(web.css_style_proto) {
+                if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
+            }
+            .Some(.Array(vm.heap.alloc_array_with(move items)))
+        }
+        .DomNode(h_nid) => {
+            let nid = host_to_node(h_nid)
+            let items: Vec<js.Value> = []
+            let seen: Vec<str> = []
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+                for k in vm.heap.object_own_prop_names(ep) {
+                    if seen.contains(k) { continue }
+                    seen.push(k.clone())
+                    let is_enum = match vm.heap.get_prop_meta(ep, k) {
+                        .Some(m) => m.enumerable
+                        .None => true
+                    }
+                    if is_enum { items.push(.Str(vm.heap.alloc_str(k))) }
+                }
+            }
+            let cur: Option<js.ObjId> = match web.node_custom_protos.lookup(nid.raw) {
+                .Some(cp_opt) => cp_opt
+                .None => .Some(dom_prototype_for_node(vm, web, dom, has_dom, nid))
+            }
+            let steps: u32 = 0
+            while cur is .Some(cid) && steps < 64 {
+                for k in vm.heap.object_own_prop_names(cid) {
+                    if seen.contains(k) { continue }
+                    seen.push(k.clone())
+                    let is_enum = match vm.heap.get_prop_meta(cid, k) {
+                        .Some(m) => m.enumerable
+                        .None => true
+                    }
+                    if is_enum { items.push(.Str(vm.heap.alloc_str(k))) }
+                }
+                cur = vm.heap.get_proto(cid)
+                steps += 1
+            }
+            .Some(.Array(vm.heap.alloc_array_with(move items)))
+        }
+        _ => .None
+    }
+}
+
+priv fn web_host_get_own_prop_desc(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    has_dom: bool,
+    oid: js.ObjId,
+    key: str,
+) -> Option<js.Value> {
+    if !has_dom { return .None }
+    if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+        let hc_id = hc_n.to_u64()
+        if js.to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(idx) {
+            let elems = hc_eval_elements(vm, web, dom, hc_id)
+            if idx < elems.len() {
+                return .Some(js.new_desc_object(mut vm.heap, .DomNode(node_to_host(elems[idx])), js.PropMeta { writable: false, enumerable: true, configurable: true }))
+            }
+            return .Some(.Undefined)
+        }
+        if !key.starts_with("\0") && vm.heap.has_prop(oid, key) {
+            let val = vm.heap.get_own_prop(oid, key) ?? .Undefined
+            let meta = vm.heap.get_prop_meta(oid, key) ?? js.PropMeta {}
+            return .Some(js.new_desc_object(mut vm.heap, val, meta))
+        }
+        if hc_named_item(vm, web, dom, hc_id, key) is .Some(nid) {
+            return .Some(js.new_desc_object(mut vm.heap, .DomNode(node_to_host(nid)), js.PropMeta { writable: false, enumerable: false, configurable: true }))
+        }
+        return .Some(.Undefined)
+    }
+    if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
+        let el_nid = web_html.NodeId { raw: en.to_u32() }
+        let attrs = dom_sync_attrs_read(mut vm, mut web, dom, el_nid)
+        if js.to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(idx) {
+            if idx < attrs.len() {
+                let aoid = dom_get_or_create_attr_obj(mut vm, mut web, el_nid, idx)
+                return .Some(js.new_desc_object(mut vm.heap, .Object(aoid), js.PropMeta { writable: false, enumerable: true, configurable: true }))
+            }
+            return .Some(.Undefined)
+        }
+        if nnm_find_named_attr_idx(mut vm, mut web, dom, el_nid, key) is .Some(aidx) {
+            let aoid = dom_get_or_create_attr_obj(mut vm, mut web, el_nid, aidx)
+            return .Some(js.new_desc_object(mut vm.heap, .Object(aoid), js.PropMeta { writable: false, enumerable: false, configurable: true }))
+        }
+    }
+    if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
+        if js.to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(idx) {
+            let pid = web_html.NodeId { raw: pn.to_u32() }
+            if pid.index() < dom.nodes.len() {
+                let kids = dom.children_ids(pid)
+                if idx < kids.len() {
+                    return .Some(js.new_desc_object(mut vm.heap, dom_node_to_js_value(vm, web, kids[idx]), js.PropMeta { writable: false, enumerable: true, configurable: true }))
+                }
+            }
+            return .Some(.Undefined)
+        }
+    }
+    .None
+}
+
+priv fn web_host_define_prop(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    target: js.Value,
+    key: str,
+    desc_val: js.Value,
+    phase: u8,
+) -> () needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    if !has_dom { return }
+    if phase == 0u8 {
+        if target is .Object(oid) {
+            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
+                let k = dom_to_prop_key_vm(mut vm, mut web, mut dom, desc_val)?
+                if js.to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(_) {
+                    fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Cannot define indexed property on HTMLCollection"))
+                }
+                let hc_id = hc_n.to_u64()
+                if !vm.heap.has_prop(oid, k) && hc_named_item(vm, web, dom, hc_id, k).is_some() {
+                    fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Cannot define named property on HTMLCollection"))
+                }
+            }
+        }
+        return
+    }
+    // phase == 1: post-define on `.DomNode(h_nid)` for iframe contentDocument/contentWindow sync
+    if target is .DomNode(h_nid) {
+        let nid = host_to_node(h_nid)
+        if nid.index() < dom.nodes.len() && dom.tag_of(nid) == .Some("iframe") {
+            let .Some(ep) = vm.node_extra_props.lookup(nid.raw) else { return }
+            if key == "contentDocument" {
+                if vm.heap.get_own_prop(ep, "contentDocument") is .Some(.Object(doc_oid)) {
+                    let skip_loaded_replace = match web.iframe_docs.lookup(nid.raw) {
+                        .Some(old_d) if old_d.raw != doc_oid.raw => {
+                            let old_initial = (vm.heap.get_own_prop(old_d, "\0iframe_is_initial_about_blank") ?? .Bool(false)).is_truthy(vm.heap)
+                            let skip = !old_initial
+                            if skip {
+                                let _ = vm.heap.delete_prop(ep, "contentDocument")
+                            }
+                            skip
+                        }
+                        _ => false
+                    }
+                    if skip_loaded_replace { return }
+                    if is_js_document_obj(vm, web, doc_oid) is .Some(new_doc_nid) {
+                        let w_opt: Option<js.ObjId> = match web.iframe_wins.lookup(nid.raw) {
+                            .Some(w) => .Some(w)
+                            .None => match dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, nid) {
+                                .Some((_, w)) => .Some(w)
+                                .None => .None
+                            }
+                        }
+                        let old_doc_opt = web.iframe_docs.lookup(nid.raw)
+                        let replacing_initial = match old_doc_opt {
+                            .Some(old_d) => old_d.raw != doc_oid.raw
+                                && vm.heap.get_own_prop(old_d, "\0iframe_is_initial_about_blank") is .Some(.Bool(true))
+                            .None => false
+                        }
+                        if old_doc_opt is .Some(old_d) && old_d.raw != doc_oid.raw {
+                            vm.heap.set_prop(old_d, "\0not_fully_active", .Bool(true))
+                        }
+                        web.iframe_docs.insert(nid.raw, doc_oid)
+                        if w_opt is .Some(w_oid) {
+                            vm.heap.set_prop(doc_oid, "\0default_view", .Object(w_oid))
+                            vm.heap.set_prop(doc_oid, "\0doc_realm_win", .Object(w_oid))
+                            vm.heap.set_prop(w_oid, "document", .Object(doc_oid))
+                            if replacing_initial {
+                                let new_cer = s12_alloc_iframe_ce_registry(mut vm, mut web, doc_oid, new_doc_nid)
+                                vm.heap.set_prop(w_oid, "customElements", .Object(new_cer))
+                                if vm.realm_envs.lookup(w_oid.raw) is .Some(renv) {
+                                    vm.heap.env_define(renv, "document", .Object(doc_oid))
+                                    vm.heap.env_define(renv, "customElements", .Object(new_cer))
+                                }
+                            }
+                        }
+                        let cur_u = match vm.heap.get_own_prop(doc_oid, "URL") {
+                            .Some(.Str(us)) => vm.heap.get_str(us)
+                            _ => ""
+                        }
+                        if dom.get_element_attr(nid, "src") is .Some(src_attr) && !src_attr.is_empty() {
+                            if cur_u.is_empty() || cur_u == "about:blank" || src_attr.contains("://") {
+                                let src_sid = vm.heap.alloc_str(src_attr)
+                                vm.heap.set_prop(doc_oid, "URL", .Str(src_sid))
+                                vm.heap.set_prop(doc_oid, "documentURI", .Str(src_sid))
+                            }
+                        }
+                    }
+                }
+            } else if key == "contentWindow" {
+                if vm.heap.get_own_prop(ep, "contentWindow") is .Some(.Object(w_oid)) {
+                    web.iframe_wins.insert(nid.raw, w_oid)
+                    if web.iframe_docs.lookup(nid.raw) is .Some(d_oid) {
+                        vm.heap.set_prop(d_oid, "\0default_view", .Object(w_oid))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn web_host_get_proto(vm: js.Vm, web: WebState, dom: web_html.Arena, has_dom: bool, val: js.Value) -> Option<js.Value> {
+    match val {
+        .DomNode(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if web.node_custom_protos.lookup(nid.raw) is .Some(custom_opt) {
+                return .Some(match custom_opt {
+                    .Some(p) => .Object(p)
+                    .None => .Null
+                })
+            }
+            .Some(.Object(dom_prototype_for_node(vm, web, dom, has_dom, nid)))
+        }
+        .DomClassList(_) => .Some(.Object(web.dom_token_list_proto))
+        .DomStyle(_) => .Some(.Object(web.css_style_proto))
+        .DomDataset(_) => .Some(.Object(web.dom_string_map_proto))
+        _ => .None
+    }
+}
+
+priv fn web_host_set_proto(mut vm: js.Vm, mut web: WebState, val: js.Value, proto_arg: js.Value) -> bool {
+    if val is .DomNode(nid) {
+        match proto_arg {
+            .Null => web.node_custom_protos.insert(nid.raw, .None)
+            .Object(pid) => web.node_custom_protos.insert(nid.raw, .Some(pid))
+            .Function(pfid) => {
+                let pf_props = vm.heap.ensure_fn_props(pfid)
+                web.node_custom_protos.insert(nid.raw, .Some(pf_props))
+            }
+            _ => {}
+        }
+        return true
+    }
+    false
+}
+
+priv fn web_host_to_string_tag(vm: js.Vm, web: WebState, dom: web_html.Arena, has_dom: bool, val: js.Value) -> Option<str> {
+    match val {
+        .DomClassList(_) => .Some("DOMTokenList")
+        .DomStyle(_) => .Some("CSSStyleDeclaration")
+        .DomDataset(_) => .Some("DOMStringMap")
+        .DomNode(h_nid) => {
+            let nid = host_to_node(h_nid)
+            if has_dom && nid.index() < dom.nodes.len() {
+                let nt = dom_node_type(vm, web, dom, nid)
+                if nt == 10 {
+                    .Some("DocumentType")
+                } else if nt == 7 {
+                    .Some("ProcessingInstruction")
+                } else {
+                    match dom.nodes[nid.index()].kind {
+                        .Element(el) => {
+                            let is_html = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+                            .Some(if is_html { dom_html_tag_interface_name(el.tag) } else { "Element" })
+                        }
+                        .Text(_) => .Some("Text")
+                        .Comment(_) => .Some("Comment")
+                        .Document => {
+                            if dom_is_document_node(vm, web, dom, nid) {
+                                .Some(webidl_tag_for(web.webidl_specs, "Document"))
+                            } else if dom_is_shadow_root_in(vm, web, dom, nid) {
+                                .Some("ShadowRoot")
+                            } else {
+                                .Some("DocumentFragment")
+                            }
+                        }
+                    }
+                }
+            } else {
+                .Some(webidl_tag_for(web.webidl_specs, "Node"))
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn web_host_iter_values(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena, has_dom: bool, val: js.Value) -> Option<Vec<js.Value>> {
+    match val {
+        .DomClassList(h_nid) => {
+            let items: Vec<js.Value> = []
+            let nid = host_to_node(h_nid)
+            if has_dom {
+                let raw = dom.get_element_attr(nid, "class") ?? ""
+                let toks = parse_class_tokens(raw)
+                for t in toks { items.push(.Str(vm.heap.alloc_str(t))) }
+            }
+            .Some(move items)
+        }
+        .Object(oid) => {
+            let idx = oid.raw.to_u64()
+            if idx < vm.heap.objects.len() && vm.heap.objects[idx].headers_id is .Some(hid) {
+                let items: Vec<js.Value> = []
+                let hidx = hid.raw.to_u64()
+                if hidx < vm.heap.headers_list.len() && vm.heap.headers_list[hidx].alive {
+                    let names: Vec<str> = []
+                    for e in vm.heap.headers_list[hidx].entries {
+                        if !names.contains(e.name) { names.push(e.name.clone()) }
+                    }
+                    for nm in names {
+                        let v = headers_get_value(vm.heap, hid, nm) ?? ""
+                        let ks = vm.heap.alloc_str(nm)
+                        let vs = vm.heap.alloc_str(v)
+                        items.push(.Array(vm.heap.alloc_array_with([.Str(ks), .Str(vs)])))
+                    }
+                }
+                return .Some(move items)
+            }
+            if idx < vm.heap.objects.len() && vm.heap.objects[idx].url_params is .Some(upid) {
+                let items: Vec<js.Value> = []
+                let uidx = upid.raw.to_u64()
+                if uidx < vm.heap.url_params.len() && vm.heap.url_params[uidx].alive {
+                    let snap = vm.heap.url_params[uidx].pairs.clone()
+                    for p in snap {
+                        let ks = vm.heap.alloc_str(p.key)
+                        let vs = vm.heap.alloc_str(p.value)
+                        items.push(.Array(vm.heap.alloc_array_with([.Str(ks), .Str(vs)])))
+                    }
+                }
+                return .Some(move items)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn web_host_on_missing_global(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    name: str,
+) needs { js.HostBridge, WebHostSlot } {
+    if !web.streams_installed && (name.is_empty() || is_streams_global_name(name)) {
+        ensure_web_streams_installed(mut vm, mut web, mut dom, has_dom)
+        vm.has_lazy_globals = false
+    }
+}
+
+priv fn web_host_lookup_global_fallback(dom: web_html.Arena, has_dom: bool, name: str) -> Option<js.Value> {
+    if has_dom && dom.get_element_by_id(name) is .Some(nid) {
+        return .Some(.DomNode(node_to_host(nid)))
+    }
+    .None
+}
+
+priv fn web_host_load_module(specifier: str) -> Option<str> needs { Fetch } {
+    match try Fetch.fetch(specifier, "GET", "") {
+        .Ok(fetched) => .Some(fetched.body)
+        .Err(_) => .None
+    }
+}
+
+priv fn web_host_run_microtask(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+    kind: u32,
+    payload: u32,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.Error } {
+    if kind == js.HOST_MICROTASK_MUTATION_OBSERVER {
+        let res = try deliver_mutation_observer(mut vm, mut web, payload, mut dom, has_dom)
+        match move res {
+            .Ok(_) => {}
+            .Err(.VmError(e)) => fail e
+            .Err(.JsThrow(thrown)) => fail js.Error.Runtime(js.format_uncaught(vm.heap, thrown))
+        }
+    } else if kind == js.HOST_MICROTASK_RESIZE_OBSERVER {
+        let res = try deliver_resize_observer(mut vm, mut web, payload, mut dom, has_dom)
+        match move res {
+            .Ok(_) => {}
+            .Err(.VmError(e)) => fail e
+            .Err(.JsThrow(thrown)) => fail js.Error.Runtime(js.format_uncaught(vm.heap, thrown))
+        }
+    } else if kind == js.HOST_MICROTASK_SLOT_CHANGE {
+        let res = try s12_deliver_slot_change(mut vm, mut web, payload, mut dom, has_dom)
+        match move res {
+            .Ok(_) => {}
+            .Err(.VmError(e)) => fail e
+            .Err(.JsThrow(thrown)) => fail js.Error.Runtime(js.format_uncaught(vm.heap, thrown))
+        }
+    } else if kind == js.HOST_MICROTASK_INTERSECTION_OBSERVER {
+        let res = try s12_deliver_intersection_observer(mut vm, mut web, payload, mut dom, has_dom)
+        match move res {
+            .Ok(_) => {}
+            .Err(.VmError(e)) => fail e
+            .Err(.JsThrow(thrown)) => fail js.Error.Runtime(js.format_uncaught(vm.heap, thrown))
+        }
+    }
+}
+
+priv fn web_host_post_microtask_checkpoint(mut vm: js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) {
+    if has_dom {
+        s20_sync_viewport_scroll_snap_and_events(mut vm, mut web, mut dom)
+    }
+    if has_dom && web.dom_mutation_epoch > 0
+        && (web.tr_last_sync_epoch != .Some(web.dom_mutation_epoch)
+            || web.tr_last_sync_style_epoch != .Some(web.style_epoch)
+            || web.anim_last_sync_epoch != .Some(web.dom_mutation_epoch))
+    {
+        css_sync_transitions_all(mut vm, mut web, dom)
+        s16_sync_subroot_transitions(mut vm, mut web, dom)
+        s13_sync_css_animations_lifecycle(mut vm, mut web, dom)
+    }
+}

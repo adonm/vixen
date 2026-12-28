@@ -1,0 +1,2739 @@
+namespace layout
+
+@derive(Copy, Eq)
+priv struct GridAreaDef {
+    row_start: u64 // 1-based line
+    row_end: u64   // 1-based line
+    col_start: u64 // 1-based line
+    col_end: u64   // 1-based line
+}
+
+priv struct NamedAreaEntry {
+    name: str
+    def: GridAreaDef
+}
+
+priv struct NamedLine {
+    name: str
+    line_idx: u64 // 1-based grid line
+}
+
+priv struct ParsedAxisTemplate {
+    tracks: Vec<css.GridTrack>
+    is_auto_fit: Vec<bool>
+    is_fit_content: Vec<bool>
+    named_lines: Vec<NamedLine>
+}
+
+@derive(Copy, Eq)
+priv struct GridItemPlacement {
+    row_start: u64
+    row_span: u64
+    col_start: u64
+    col_span: u64
+}
+
+@derive(Copy, Eq)
+priv struct AxisLineSpec {
+    definite_line: Option<i32> = .None
+    span: u64 = 0
+    is_auto: bool = false
+    named: bool = false
+}
+
+priv fn parse_grid_single_track(
+    tok: str,
+    avail: Option<f32>,
+    em_font: f32,
+    root_font: f32,
+    vw: f32,
+    vh: f32,
+) -> (css.GridTrack, bool) {
+    let t = tok.trim()
+    let tl = web_html.ascii_lower(t)
+    if tl == "auto" {
+        return (css.GridTrack { kind: .Auto }, false)
+    }
+    if tl == "min-content" {
+        return (css.GridTrack { kind: .MinContent }, false)
+    }
+    if tl == "max-content" {
+        return (css.GridTrack { kind: .MaxContent }, false)
+    }
+    if is_css_fit_content_expr(tl) {
+        let iv: view str = t[12..(t.len() - 1)]
+        let inner = iv.to_owned().trim()
+        let arg = parse_grid_single_track(inner, avail, em_font, root_font, vw, vh).0
+        return (css.GridTrack {
+            kind: .MinMax
+            min_kind: .MaxContent
+            max_kind: arg.kind
+            max_value: arg.value
+        }, true)
+    }
+    if tl.starts_with("minmax(") && tl.ends_with(")") && tl.len() > 8 {
+        let iv: view str = t[7..(t.len() - 1)]
+        let args = split_top_level_char(iv.to_owned(), ',')
+        if args.len() >= 2 {
+            let mn = parse_grid_single_track(args[0], avail, em_font, root_font, vw, vh).0
+            let mx = parse_grid_single_track(args[1], avail, em_font, root_font, vw, vh).0
+            return (css.GridTrack {
+                kind: .MinMax
+                min_kind: mn.kind
+                min_value: mn.value
+                max_kind: mx.kind
+                max_value: mx.value
+            }, false)
+        }
+    }
+    if is_css_math_expr(tl) {
+        if avail.is_none() && tl.contains("%") {
+            return (css.GridTrack { kind: .Percent, value: 0.0 }, false)
+        }
+        if eval_css_math(t, avail, em_font, root_font, vw, vh) is .Some(px) {
+            return (css.GridTrack { kind: .Px, value: f32_max(px, 0.0) }, false)
+        }
+    }
+    if tl.ends_with("fr") && tl.len() > 2 {
+        let nv: view str = tl[0..(tl.len() - 2)]
+        if (try std.num.parse_f64(nv.to_owned().trim())).ok() is .Some(v) {
+            if v >= 0.0 {
+                return (css.GridTrack { kind: .Fr, value: v.to_f32() }, false)
+            }
+        }
+    }
+    if tl.ends_with("%") && tl.len() > 1 {
+        let nv: view str = tl[0..(tl.len() - 1)]
+        if (try std.num.parse_f64(nv.to_owned().trim())).ok() is .Some(v) {
+            if v >= 0.0 {
+                return (css.GridTrack { kind: .Percent, value: v.to_f32() }, false)
+            }
+        }
+    }
+    if parse_extra_length(t, em_font, root_font) is .Some(px) {
+        if px >= 0.0 {
+            return (css.GridTrack { kind: .Px, value: px }, false)
+        }
+    }
+    (css.GridTrack { kind: .Auto }, false)
+}
+
+priv fn auto_repeat_track_size(tr: css.GridTrack, avail: Option<f32>) -> f32 {
+    match tr.kind {
+        .Px => f32_max(tr.value, 0.0)
+        .Percent => match avail {
+            .Some(av) => f32_max(av * tr.value / 100.0, 0.0)
+            .None => 0.0
+        }
+        .MinMax => {
+            let min_def: Option<f32> = match tr.min_kind {
+                .Px => .Some(f32_max(tr.min_value, 0.0))
+                .Percent => match avail {
+                    .Some(av) => .Some(f32_max(av * tr.min_value / 100.0, 0.0))
+                    .None => .None
+                }
+                _ => .None
+            }
+            let max_def: Option<f32> = match tr.max_kind {
+                .Px => .Some(f32_max(tr.max_value, 0.0))
+                .Percent => match avail {
+                    .Some(av) => .Some(f32_max(av * tr.max_value / 100.0, 0.0))
+                    .None => .None
+                }
+                _ => .None
+            }
+            match min_def {
+                .Some(mn) => match max_def {
+                    .Some(mx) => f32_max(mn, mx)
+                    .None => mn
+                }
+                .None => match max_def {
+                    .Some(mx) => mx
+                    .None => 0.0
+                }
+            }
+        }
+        _ => 0.0
+    }
+}
+
+priv fn parse_axis_template(
+    raw_opt: Option<str>,
+    fallback: Vec<css.GridTrack>,
+    fallback_col_count: u32,
+    avail: Option<f32>,
+    axis_gap: f32,
+    em_font: f32,
+    root_font: f32,
+    vw: f32,
+    vh: f32,
+) -> ParsedAxisTemplate {
+    let tracks: Vec<css.GridTrack> = []
+    let is_auto_fit: Vec<bool> = []
+    let is_fit_content: Vec<bool> = []
+    let named_lines: Vec<NamedLine> = []
+
+    if raw_opt is .Some(raw) {
+        let lw = web_html.ascii_lower(raw.trim())
+        if !lw.is_empty() && lw != "none" && !is_subgrid_raw(raw_opt) {
+            let toks = split_ws_balanced(raw)
+            // CSS Grid §7.2.3.2: Pre-compute non-auto-repeat sibling track sizes & count
+            // so `repeat(auto-fill/auto-fit, ...)` deducts sibling fixed tracks from `avail`.
+            let non_auto_fixed_sum: f32 = 0.0
+            let non_auto_track_cnt: u64 = 0
+            for t0 in toks {
+                let st0 = t0.trim()
+                if st0.is_empty() || (st0.starts_with("[") && st0.ends_with("]")) { continue }
+                let stl = web_html.ascii_lower(st0)
+                if stl.starts_with("repeat(") && stl.ends_with(")") && stl.len() > 8 {
+                    let iv0: view str = st0[7..(st0.len() - 1)]
+                    let args0 = split_top_level_char(iv0.to_owned(), ',')
+                    if args0.len() >= 2 {
+                        let rep0 = web_html.ascii_lower(args0[0].trim())
+                        if rep0 == "auto-fill" || rep0 == "auto-fit" { continue }
+                        if (try std.num.parse_u64(rep0)).ok() is .Some(rn0) {
+                            let u0 = parse_axis_template(.Some(args0[1].clone()), [], 0, avail, axis_gap, em_font, root_font, vw, vh)
+                            let r_clamped = std.num.min(rn0, 256)
+                            let u0_sum: f32 = 0.0
+                            for ut0 in u0.tracks { u0_sum += auto_repeat_track_size(ut0, avail) }
+                            non_auto_fixed_sum += u0_sum * r_clamped.to_f32()
+                            non_auto_track_cnt += u0.tracks.len() * r_clamped
+                        }
+                    }
+                    continue
+                }
+                let p0 = parse_grid_single_track(st0, avail, em_font, root_font, vw, vh)
+                non_auto_fixed_sum += auto_repeat_track_size(p0.0, avail)
+                non_auto_track_cnt += 1
+            }
+            for tok in toks {
+                let t = tok.trim()
+                if t.is_empty() { continue }
+                if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+                    let iv: view str = t[1..(t.len() - 1)]
+                    let line_idx = tracks.len() + 1
+                    for nm in split_ws_balanced(iv.to_owned()) {
+                        named_lines.push(NamedLine { name: nm.clone(), line_idx })
+                    }
+                    continue
+                }
+                let tl = web_html.ascii_lower(t)
+                if tl.starts_with("repeat(") && tl.ends_with(")") && tl.len() > 8 {
+                    let iv: view str = t[7..(t.len() - 1)]
+                    let args = split_top_level_char(iv.to_owned(), ',')
+                    if args.len() >= 2 {
+                        let rep_s = web_html.ascii_lower(args[0].trim())
+                        let unit = parse_axis_template(.Some(args[1].clone()), [], 0, avail, axis_gap, em_font, root_font, vw, vh)
+                        let unit_len = unit.tracks.len()
+                        if unit_len > 0 {
+                            let is_afit = rep_s == "auto-fit"
+                            let reps: u64 = if rep_s == "auto-fill" || is_afit {
+                                let unit_sum: f32 = 0.0
+                                for ut in unit.tracks {
+                                    unit_sum += auto_repeat_track_size(ut, avail)
+                                }
+                                let unit_stride = unit_sum + (unit_len - 1).to_f32() * axis_gap
+                                let denom = unit_stride + axis_gap
+                                if avail is .Some(av) && av > 0.0 && denom > 0.001 {
+                                    let rem_av = f32_max(av - non_auto_fixed_sum - non_auto_track_cnt.to_f32() * axis_gap, 0.0)
+                                    let raw_r = ((rem_av + axis_gap + 0.001) / denom).to_i64()
+                                    if raw_r < 1 { 1 } else { std.num.min(raw_r.to_u64(), 256) }
+                                } else {
+                                    1
+                                }
+                            } else if (try std.num.parse_u64(rep_s)).ok() is .Some(rn) {
+                                std.num.min(rn, 256)
+                            } else {
+                                0
+                            }
+                            for _ in 0..reps {
+                                if tracks.len() >= 256 { break }
+                                let base_line = tracks.len()
+                                for nl in unit.named_lines {
+                                    named_lines.push(NamedLine {
+                                        name: nl.name.clone()
+                                        line_idx: base_line + nl.line_idx
+                                    })
+                                }
+                                for ui in 0..unit.tracks.len() {
+                                    if tracks.len() >= 256 { break }
+                                    tracks.push(unit.tracks[ui])
+                                    is_auto_fit.push(is_afit)
+                                    is_fit_content.push(unit.is_fit_content[ui])
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                let parsed = parse_grid_single_track(t, avail, em_font, root_font, vw, vh)
+                tracks.push(parsed.0)
+                is_auto_fit.push(false)
+                is_fit_content.push(parsed.1)
+            }
+            return ParsedAxisTemplate { tracks, is_auto_fit, is_fit_content, named_lines }
+        }
+    }
+
+    if !fallback.is_empty() {
+        for tr in fallback {
+            tracks.push(tr)
+            is_auto_fit.push(false)
+            is_fit_content.push(false)
+        }
+    } else if fallback_col_count > 1 {
+        for _ in 0..fallback_col_count.to_u64() {
+            tracks.push(css.GridTrack { kind: .Fr, value: 1.0 })
+            is_auto_fit.push(false)
+            is_fit_content.push(false)
+        }
+    }
+    ParsedAxisTemplate { tracks, is_auto_fit, is_fit_content, named_lines }
+}
+
+priv fn parse_template_areas(raw_opt: Option<str>) -> Vec<NamedAreaEntry> {
+    let out: Vec<NamedAreaEntry> = []
+    let .Some(raw) = raw_opt else { return out }
+    let n = raw.len()
+    let i: u64 = 0
+    let row_idx: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            let start = i
+            while i < n && raw.byte(i) != q { i += 1 }
+            let rv: view str = raw[start..i]
+            let row_str = rv.to_owned()
+            if i < n { i += 1 }
+            let cols = split_ws_balanced(row_str)
+            for c in 0..cols.len() {
+                let tok = cols[c]
+                let all_dots = for k in 0..tok.len() {
+                    if tok.byte(k) != '.' { break false }
+                } else {
+                    true
+                }
+                if all_dots || tok.is_empty() { continue }
+                let found = for ei in 0..out.len() {
+                    if out[ei].name == tok {
+                        if row_idx + 1 < out[ei].def.row_start { out[ei].def.row_start = row_idx + 1 }
+                        if row_idx + 2 > out[ei].def.row_end { out[ei].def.row_end = row_idx + 2 }
+                        if c + 1 < out[ei].def.col_start { out[ei].def.col_start = c + 1 }
+                        if c + 2 > out[ei].def.col_end { out[ei].def.col_end = c + 2 }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    out.push(NamedAreaEntry {
+                        name: tok.clone()
+                        def: GridAreaDef {
+                            row_start: row_idx + 1
+                            row_end: row_idx + 2
+                            col_start: c + 1
+                            col_end: c + 2
+                        }
+                    })
+                }
+            }
+            row_idx += 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn find_named_area(areas: Vec<NamedAreaEntry>, name: str) -> Option<GridAreaDef> {
+    for a in areas {
+        if a.name == name { return .Some(a.def) }
+    }
+    .None
+}
+
+priv fn find_named_line_1based(
+    named_lines: Vec<NamedLine>,
+    areas: Vec<NamedAreaEntry>,
+    is_col: bool,
+    is_end_edge: bool,
+    ident: str,
+    nth: i64,
+    after_1based: Option<u64>,
+) -> Option<u64> {
+    let matches: Vec<u64> = []
+    for nl in named_lines {
+        if nl.name == ident {
+            matches.push(nl.line_idx)
+        }
+    }
+    // Implicit `<area>-start` / `<area>-end` lines from grid-template-areas
+    if ident.ends_with("-start") && ident.len() > 6 {
+        let av: view str = ident[0..(ident.len() - 6)]
+        if find_named_area(areas, av.to_owned()) is .Some(ad) {
+            matches.push(if is_col { ad.col_start } else { ad.row_start })
+        }
+    } else if ident.ends_with("-end") && ident.len() > 4 {
+        let av: view str = ident[0..(ident.len() - 4)]
+        if find_named_area(areas, av.to_owned()) is .Some(ad) {
+            matches.push(if is_col { ad.col_end } else { ad.row_end })
+        }
+    } else if find_named_area(areas, ident) is .Some(ad) {
+        if is_end_edge {
+            matches.push(if is_col { ad.col_end } else { ad.row_end })
+        } else {
+            matches.push(if is_col { ad.col_start } else { ad.row_start })
+        }
+    }
+    if matches.is_empty() { return .None }
+    if after_1based is .Some(after_l) {
+        for m in matches {
+            if m > after_l { return .Some(m) }
+        }
+        return .None
+    }
+    if nth > 0 {
+        let idx = (nth - 1).to_u64()
+        if idx < matches.len() { return .Some(matches[idx]) }
+        return .Some(matches[matches.len() - 1])
+    }
+    if nth < 0 {
+        let back = (0 - nth).to_u64()
+        if back <= matches.len() { return .Some(matches[matches.len() - back]) }
+        return .Some(matches[0])
+    }
+    .Some(matches[0])
+}
+
+priv fn parse_axis_line_token(
+    raw: str,
+    named_lines: Vec<NamedLine>,
+    areas: Vec<NamedAreaEntry>,
+    is_col: bool,
+    is_end_edge: bool,
+    after_1based: Option<u64>,
+) -> AxisLineSpec {
+    let toks = split_ws_balanced(raw.trim())
+    if toks.is_empty() { return AxisLineSpec { is_auto: true } }
+    if toks.len() == 1 {
+        let tl = web_html.ascii_lower(toks[0])
+        if tl == "auto" { return AxisLineSpec { is_auto: true } }
+        if tl == "span" { return AxisLineSpec { span: 1 } }
+        if (try std.num.parse_i64(tl)).ok() is .Some(n) {
+            if n != 0 {
+                return AxisLineSpec { definite_line: .Some(std.num.clamp(n, -10000, 10000).to_i32()) }
+            }
+            return AxisLineSpec { is_auto: true }
+        }
+        if find_named_line_1based(named_lines, areas, is_col, is_end_edge, toks[0], 1, after_1based) is .Some(line1) {
+            return AxisLineSpec { definite_line: .Some(line1.to_i32()), named: true }
+        }
+        return AxisLineSpec { is_auto: true }
+    }
+    let has_span = false
+    let num_opt: Option<i64> = .None
+    let ident_opt: Option<str> = .None
+    for tok in toks {
+        let tl = web_html.ascii_lower(tok)
+        if tl == "span" {
+            has_span = true
+        } else if (try std.num.parse_i64(tl)).ok() is .Some(n) {
+            num_opt = .Some(n)
+        } else {
+            ident_opt = .Some(tok.clone())
+        }
+    }
+    if has_span {
+        let sp: u64 = match num_opt {
+            .Some(n) if n > 0 => std.num.min(n.to_u64(), 256)
+            _ => 1
+        }
+        return AxisLineSpec { span: sp }
+    }
+    if ident_opt is .Some(ident) {
+        let nth = num_opt ?? 1
+        if find_named_line_1based(named_lines, areas, is_col, is_end_edge, ident, nth, after_1based) is .Some(line1) {
+            return AxisLineSpec { definite_line: .Some(line1.to_i32()), named: true }
+        }
+    } else if num_opt is .Some(n) {
+        if n != 0 {
+            return AxisLineSpec { definite_line: .Some(std.num.clamp(n, -10000, 10000).to_i32()) }
+        }
+    }
+    AxisLineSpec { is_auto: true }
+}
+
+priv fn resolve_signed_grid_line(line: i32, explicit_tracks: u64) -> u64 {
+    if line > 0 {
+        (line - 1).to_u64()
+    } else {
+        // -1 refers to the end line of the explicit grid = track index `explicit_tracks`.
+        let total_lines: i64 = explicit_tracks.to_i64() + 1
+        let resolved: i64 = total_lines + line.to_i64()
+        if resolved < 0 { 0 } else { resolved.to_u64() }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct AxisSpanResolved {
+    definite_start: Option<u64>
+    span: u64
+}
+
+priv fn resolve_item_axis(
+    raw_start: Option<str>,
+    raw_end: Option<str>,
+    st_start: i32,
+    st_end: i32,
+    st_span: u32,
+    explicit_tracks: u64,
+    named_lines: Vec<NamedLine>,
+    areas: Vec<NamedAreaEntry>,
+    is_col: bool,
+) -> AxisSpanResolved {
+    let start_spec = if raw_start is .Some(rs) {
+        parse_axis_line_token(rs, named_lines, areas, is_col, false, .None)
+    } else if st_start != 0 {
+        AxisLineSpec { definite_line: .Some(st_start) }
+    } else if st_span > 0 && st_end != 0 {
+        AxisLineSpec { span: st_span.to_u64() }
+    } else if st_span > 0 && st_end == 0 {
+        AxisLineSpec { span: st_span.to_u64() }
+    } else {
+        AxisLineSpec { is_auto: true }
+    }
+
+    let start_1based: Option<u64> = match start_spec.definite_line {
+        .Some(l) => .Some(resolve_signed_grid_line(l, explicit_tracks) + 1)
+        .None => .None
+    }
+
+    let end_spec = if raw_end is .Some(re) {
+        parse_axis_line_token(re, named_lines, areas, is_col, true, start_1based)
+    } else if st_end != 0 {
+        AxisLineSpec { definite_line: .Some(st_end) }
+    } else if st_span > 0 && start_spec.definite_line.is_some() {
+        AxisLineSpec { span: st_span.to_u64() }
+    } else {
+        AxisLineSpec { is_auto: true }
+    }
+
+    let sp = if end_spec.span > 0 {
+        end_spec.span
+    } else if start_spec.span > 0 {
+        start_spec.span
+    } else if st_span > 0 {
+        st_span.to_u64()
+    } else {
+        1
+    }
+    let eff_span = if sp == 0 { 1 } else { sp }
+
+    if start_spec.definite_line is .Some(sl) {
+        let s0 = resolve_signed_grid_line(sl, explicit_tracks)
+        if end_spec.definite_line is .Some(el) {
+            let e0 = resolve_signed_grid_line(el, explicit_tracks)
+            if e0 > s0 {
+                return AxisSpanResolved { definite_start: .Some(s0), span: e0 - s0 }
+            } else if s0 > e0 {
+                return AxisSpanResolved { definite_start: .Some(e0), span: s0 - e0 }
+            }
+            return AxisSpanResolved { definite_start: .Some(s0), span: 1 }
+        }
+        return AxisSpanResolved { definite_start: .Some(s0), span: eff_span }
+    }
+    if end_spec.definite_line is .Some(el) {
+        let e0 = resolve_signed_grid_line(el, explicit_tracks)
+        let s0 = if e0 >= eff_span { e0 - eff_span } else { 0 }
+        return AxisSpanResolved { definite_start: .Some(s0), span: eff_span }
+    }
+    AxisSpanResolved { definite_start: .None, span: eff_span }
+}
+
+priv fn grid_occ_ensure_rows(mut occ: Vec<bool>, num_cols: u64, needed_rows: u64) {
+    let target = needed_rows * num_cols
+    if target > occ.len() {
+        occ.reserve(target - occ.len())
+        while occ.len() < target {
+            occ.push(false)
+        }
+    }
+}
+
+priv fn grid_occ_is_free(occ: Vec<bool>, num_cols: u64, r0: u64, r_span: u64, c0: u64, c_span: u64) -> bool {
+    if c0 + c_span > num_cols { return false }
+    for r in r0..(r0 + r_span) {
+        for c in c0..(c0 + c_span) {
+            let idx = r * num_cols + c
+            if idx < occ.len() && occ[idx] { return false }
+        }
+    }
+    true
+}
+
+priv fn grid_occ_mark(mut occ: Vec<bool>, num_cols: u64, r0: u64, r_span: u64, c0: u64, c_span: u64) {
+    grid_occ_ensure_rows(mut occ, num_cols, r0 + r_span)
+    for r in r0..(r0 + r_span) {
+        for c in c0..(c0 + c_span) {
+            occ[r * num_cols + c] = true
+        }
+    }
+}
+
+priv struct GridPlacementResult {
+    placements: Vec<GridItemPlacement>
+    num_cols: u64
+    num_rows: u64
+}
+
+priv fn place_grid_items(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    inflow: Vec<BlockId>,
+    col_tpl: ParsedAxisTemplate,
+    row_tpl: ParsedAxisTemplate,
+    areas: Vec<NamedAreaEntry>,
+) -> GridPlacementResult {
+    let n = inflow.len()
+    let explicit_cols = col_tpl.tracks.len()
+    let explicit_rows = row_tpl.tracks.len()
+    for a in areas {
+        if a.def.col_end > 1 && a.def.col_end - 1 > explicit_cols { explicit_cols = a.def.col_end - 1 }
+        if a.def.row_end > 1 && a.def.row_end - 1 > explicit_rows { explicit_rows = a.def.row_end - 1 }
+    }
+
+    let raw_rows: Vec<AxisSpanResolved> = Vec.with_capacity(n)
+    let raw_cols: Vec<AxisSpanResolved> = Vec.with_capacity(n)
+    let num_cols: u64 = if explicit_cols > 0 { explicit_cols } else { 1 }
+    let num_rows: u64 = explicit_rows
+
+    for i in 0..n {
+        let cidx = inflow[i].index()
+        let cst = blocks[cidx].style
+        let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+        let mut_row: AxisSpanResolved = AxisSpanResolved { definite_start: .None, span: 1 }
+        let mut_col: AxisSpanResolved = AxisSpanResolved { definite_start: .None, span: 1 }
+        let used_area = false
+        let cex_grid_area: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_area.clone() } else { .None }
+        if cex_grid_area is .Some(aname) {
+            if find_named_area(areas, aname.trim()) is .Some(ad) {
+                mut_row = AxisSpanResolved {
+                    definite_start: .Some(ad.row_start - 1)
+                    span: if ad.row_end > ad.row_start { ad.row_end - ad.row_start } else { 1 }
+                }
+                mut_col = AxisSpanResolved {
+                    definite_start: .Some(ad.col_start - 1)
+                    span: if ad.col_end > ad.col_start { ad.col_end - ad.col_start } else { 1 }
+                }
+                used_area = true
+            }
+        }
+        if !used_area {
+            let cex_cs: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_col_start.clone() } else { .None }
+            let cex_ce: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_col_end.clone() } else { .None }
+            let cex_rs: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_row_start.clone() } else { .None }
+            let cex_re: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_row_end.clone() } else { .None }
+            mut_col = resolve_item_axis(
+                cex_cs,
+                cex_ce,
+                cst.grid_col_start,
+                cst.grid_col_end,
+                cst.grid_col_span,
+                if explicit_cols > 0 { explicit_cols } else { 1 },
+                col_tpl.named_lines,
+                areas,
+                true,
+            )
+            mut_row = resolve_item_axis(
+                cex_rs,
+                cex_re,
+                cst.grid_row_start,
+                cst.grid_row_end,
+                cst.grid_row_span,
+                if explicit_rows > 0 { explicit_rows } else { 1 },
+                row_tpl.named_lines,
+                areas,
+                false,
+            )
+        }
+        if mut_col.definite_start is .Some(cs) {
+            if cs + mut_col.span > num_cols { num_cols = cs + mut_col.span }
+        } else if mut_col.span > num_cols {
+            num_cols = mut_col.span
+        }
+        if mut_row.definite_start is .Some(rs) {
+            if rs + mut_row.span > num_rows { num_rows = rs + mut_row.span }
+        }
+        raw_cols.push(mut_col)
+        raw_rows.push(mut_row)
+    }
+
+    let placements: Vec<GridItemPlacement> = Vec.with_capacity(n)
+    let placed: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        placements.push(GridItemPlacement { row_start: 0, row_span: 1, col_start: 0, col_span: 1 })
+        placed.push(false)
+    }
+
+    let occ: Vec<bool> = []
+    grid_occ_ensure_rows(mut occ, num_cols, if num_rows > 0 { num_rows } else { 1 })
+
+    // Step 1: Items with definite row AND definite column.
+    for i in 0..n {
+        if raw_rows[i].definite_start is .Some(r0) {
+            if raw_cols[i].definite_start is .Some(c0) {
+                let r_sp = raw_rows[i].span
+                let c_sp = raw_cols[i].span
+                placements[i] = GridItemPlacement { row_start: r0, row_span: r_sp, col_start: c0, col_span: c_sp }
+                placed[i] = true
+                grid_occ_mark(mut occ, num_cols, r0, r_sp, c0, c_sp)
+                if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
+            }
+        }
+    }
+
+    // Step 2: Items with definite row and auto column.
+    for i in 0..n {
+        if placed[i] { continue }
+        if raw_rows[i].definite_start is .Some(r0) {
+            let r_sp = raw_rows[i].span
+            let c_sp = raw_cols[i].span
+            let chosen_c: u64 = 0
+            let found = false
+            if num_cols >= c_sp {
+                for c in 0..(num_cols - c_sp + 1) {
+                    if grid_occ_is_free(occ, num_cols, r0, r_sp, c, c_sp) {
+                        chosen_c = c
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found {
+                chosen_c = 0
+            }
+            placements[i] = GridItemPlacement { row_start: r0, row_span: r_sp, col_start: chosen_c, col_span: c_sp }
+            placed[i] = true
+            grid_occ_mark(mut occ, num_cols, r0, r_sp, chosen_c, c_sp)
+            if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
+        }
+    }
+
+    // Step 3: Remaining items (auto row, with definite or auto col) in row-major order.
+    let cur_r: u64 = 0
+    let cur_c: u64 = 0
+    for i in 0..n {
+        if placed[i] { continue }
+        let r_sp = raw_rows[i].span
+        let c_sp = raw_cols[i].span
+        if raw_cols[i].definite_start is .Some(c0) {
+            if c0 < cur_c {
+                cur_r += 1
+            }
+            let r = cur_r
+            while !grid_occ_is_free(occ, num_cols, r, r_sp, c0, c_sp) {
+                r += 1
+            }
+            placements[i] = GridItemPlacement { row_start: r, row_span: r_sp, col_start: c0, col_span: c_sp }
+            placed[i] = true
+            grid_occ_mark(mut occ, num_cols, r, r_sp, c0, c_sp)
+            cur_r = r
+            cur_c = c0 + c_sp
+            if cur_c >= num_cols {
+                cur_c = 0
+                cur_r += 1
+            }
+            if r + r_sp > num_rows { num_rows = r + r_sp }
+        } else {
+            loop {
+                if cur_c + c_sp <= num_cols && grid_occ_is_free(occ, num_cols, cur_r, r_sp, cur_c, c_sp) {
+                    placements[i] = GridItemPlacement { row_start: cur_r, row_span: r_sp, col_start: cur_c, col_span: c_sp }
+                    placed[i] = true
+                    grid_occ_mark(mut occ, num_cols, cur_r, r_sp, cur_c, c_sp)
+                    if cur_r + r_sp > num_rows { num_rows = cur_r + r_sp }
+                    cur_c += c_sp
+                    if cur_c >= num_cols {
+                        cur_c = 0
+                        cur_r += 1
+                    }
+                    break
+                }
+                cur_c += 1
+                if cur_c + c_sp > num_cols {
+                    cur_c = 0
+                    cur_r += 1
+                }
+            }
+        }
+    }
+
+    if num_rows == 0 && n > 0 { num_rows = 1 }
+    GridPlacementResult { placements, num_cols, num_rows }
+}
+
+priv struct SizedAxisResult {
+    sizes: Vec<f32>
+    starts: Vec<f32>
+    ends: Vec<f32>
+    collapsed: Vec<bool>
+    total_size: f32
+}
+
+priv fn count_active_gaps_in_span(collapsed: Vec<bool>, s0: u64, s1: u64) -> u64 {
+    let active: u64 = 0
+    for t in s0..s1 {
+        if !collapsed[t] { active += 1 }
+    }
+    if active > 1 { active - 1 } else { 0 }
+}
+
+priv fn size_and_position_grid_axis(
+    tracks: Vec<css.GridTrack>,
+    is_auto_fit: Vec<bool>,
+    is_fit_content: Vec<bool>,
+    item_starts: Vec<u64>,
+    item_spans: Vec<u64>,
+    item_min_contribs: Vec<f32>,
+    item_max_contribs: Vec<f32>,
+    avail: Option<f32>,
+    origin: f32,
+    axis_gap: f32,
+    stretch_auto: bool,
+    content_align: css.JustifyContent,
+) -> SizedAxisResult {
+    let t_count = tracks.len()
+    let collapsed: Vec<bool> = Vec.with_capacity(t_count)
+    let has_item: Vec<bool> = Vec.with_capacity(t_count)
+    for _ in 0..t_count {
+        collapsed.push(false)
+        has_item.push(false)
+    }
+    for i in 0..item_starts.len() {
+        let s0 = item_starts[i]
+        let s1 = std.num.min(s0 + item_spans[i], t_count)
+        for t in s0..s1 {
+            has_item[t] = true
+        }
+    }
+    let active_count: u64 = 0
+    for t in 0..t_count {
+        if t < is_auto_fit.len() && is_auto_fit[t] && !has_item[t] {
+            collapsed[t] = true
+        } else {
+            active_count += 1
+        }
+    }
+
+    let base: Vec<f32> = Vec.with_capacity(t_count)
+    let limit: Vec<f32> = Vec.with_capacity(t_count)
+    let has_limit: Vec<bool> = Vec.with_capacity(t_count)
+    let fr: Vec<f32> = Vec.with_capacity(t_count)
+    let is_intrinsic: Vec<bool> = Vec.with_capacity(t_count)
+    let is_min_content_track: Vec<bool> = Vec.with_capacity(t_count)
+    let is_auto_track: Vec<bool> = Vec.with_capacity(t_count)
+    let is_flex: Vec<bool> = Vec.with_capacity(t_count)
+    let flex_has_auto_min: Vec<bool> = Vec.with_capacity(t_count)
+    let flex_demand: Vec<f32> = Vec.with_capacity(t_count)
+    let auto_min_base: Vec<f32> = Vec.with_capacity(t_count)
+
+    for t in 0..t_count {
+        let tr = tracks[t]
+        let b: f32 = 0.0
+        let lim: f32 = 0.0
+        let hlim = false
+        let f: f32 = 0.0
+        let intr = false
+        let is_mc = false
+        let is_a = false
+        let flex = false
+        let f_auto_min = false
+        if !collapsed[t] {
+            match tr.kind {
+                .Px => {
+                    b = f32_max(tr.value, 0.0)
+                    lim = b
+                    hlim = true
+                }
+                .Percent => match avail {
+                    .Some(av) => {
+                        b = f32_max(av * tr.value / 100.0, 0.0)
+                        lim = b
+                        hlim = true
+                    }
+                    .None => {
+                        intr = true
+                    }
+                }
+                .Fr => {
+                    f = f32_max(tr.value, 0.0)
+                    flex = true
+                    f_auto_min = true
+                }
+                .Auto => {
+                    intr = true
+                    is_a = true
+                }
+                .MinContent => {
+                    intr = true
+                    is_mc = true
+                }
+                .MaxContent => {
+                    intr = true
+                }
+                .MinMax => {
+                    match tr.min_kind {
+                        .Px => { b = f32_max(tr.min_value, 0.0) }
+                        .Percent => match avail {
+                            .Some(av) => { b = f32_max(av * tr.min_value / 100.0, 0.0) }
+                            .None => { intr = true }
+                        }
+                        .MinContent => {
+                            intr = true
+                            is_mc = true
+                        }
+                        .Auto | .MaxContent => { intr = true }
+                        _ => {}
+                    }
+                    match tr.max_kind {
+                        .Px => {
+                            lim = f32_max(tr.max_value, b)
+                            hlim = true
+                        }
+                        .Percent => match avail {
+                            .Some(av) => {
+                                lim = f32_max(av * tr.max_value / 100.0, b)
+                                hlim = true
+                            }
+                            .None => { intr = true }
+                        }
+                        .Fr => {
+                            f = f32_max(tr.max_value, 0.0)
+                            flex = true
+                            f_auto_min = tr.min_kind == .Auto || tr.min_kind == .MinContent || tr.min_kind == .MaxContent
+                        }
+                        .Auto | .MinContent | .MaxContent => { intr = true }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        base.push(b)
+        limit.push(lim)
+        has_limit.push(hlim)
+        fr.push(f)
+        is_intrinsic.push(intr)
+        is_min_content_track.push(is_mc)
+        is_auto_track.push(is_a)
+        is_flex.push(flex)
+        flex_has_auto_min.push(f_auto_min)
+        flex_demand.push(0.0)
+        auto_min_base.push(b)
+    }
+
+    // Intrinsic sizing: single-span items first.
+    for i in 0..item_starts.len() {
+        let s0 = item_starts[i]
+        let sp = item_spans[i]
+        if sp == 1 && s0 < t_count && !collapsed[s0] {
+            let need_min = f32_max(item_min_contribs[i], 0.0)
+            let need_max = f32_max(item_max_contribs[i], need_min)
+            if is_intrinsic[s0] {
+                let is_fc = s0 < is_fit_content.len() && is_fit_content[s0]
+                let cand = if is_fc && has_limit[s0] {
+                    f32_max(need_min, f32_min(need_max, limit[s0]))
+                } else {
+                    let need = if is_min_content_track[s0] { need_min } else { need_max }
+                    let capped = if has_limit[s0] { f32_min(need, limit[s0]) } else { need }
+                    f32_max(need_min, capped)
+                }
+                if cand > base[s0] { base[s0] = cand }
+                if is_auto_track[s0] {
+                    let mcand = if has_limit[s0] { f32_min(need_min, limit[s0]) } else { need_min }
+                    if mcand > auto_min_base[s0] { auto_min_base[s0] = mcand }
+                }
+            } else if avail.is_none() && is_flex[s0] {
+                if flex_has_auto_min[s0] && need_min > base[s0] {
+                    base[s0] = need_min
+                }
+                if need_max > flex_demand[s0] {
+                    flex_demand[s0] = need_max
+                }
+            }
+        }
+    }
+
+    // Intrinsic sizing: multi-span items sorted by span ascending (CSS Grid §11.5).
+    let max_span: u64 = 1
+    for i in 0..item_starts.len() {
+        if item_spans[i] > max_span { max_span = item_spans[i] }
+    }
+    let cur_span: u64 = 2
+    while cur_span <= max_span {
+        for i in 0..item_starts.len() {
+            let s0 = item_starts[i]
+            let sp = item_spans[i]
+            if sp == cur_span && s0 < t_count {
+                let s1 = std.num.min(s0 + sp, t_count)
+                let cur_sum: f32 = 0.0
+                let growable: Vec<u64> = []
+                let all_mc = true
+                for t in s0..s1 {
+                    if collapsed[t] { continue }
+                    cur_sum += base[t]
+                    if is_intrinsic[t] || (avail.is_none() && is_flex[t]) {
+                        growable.push(t)
+                        if !is_min_content_track[t] { all_mc = false }
+                    }
+                }
+                let need = if all_mc && !growable.is_empty() {
+                    f32_max(item_min_contribs[i], 0.0)
+                } else {
+                    f32_max(item_max_contribs[i], 0.0)
+                }
+                let span_gaps = count_active_gaps_in_span(collapsed, s0, s1)
+                let extra = need - (cur_sum + span_gaps.to_f32() * axis_gap)
+                if extra > 0.001 && !growable.is_empty() {
+                    let share = extra / growable.len().to_f32()
+                    for t in growable {
+                        let cand = base[t] + share
+                        base[t] = if has_limit[t] { f32_min(cand, limit[t]) } else { cand }
+                    }
+                }
+            }
+        }
+        cur_span += 1
+    }
+
+    let total_active_gaps: u64 = if active_count > 1 { active_count - 1 } else { 0 }
+    let total_gap_px = total_active_gaps.to_f32() * axis_gap
+
+    // When definite `avail` is smaller than summed track bases, shrink `auto` tracks back
+    // toward their min-content base so an unwrapped paragraph doesn't starve sibling `1fr` tracks.
+    if avail is .Some(av) {
+        let used_base = total_gap_px
+        let shrinkable: f32 = 0.0
+        for t in 0..t_count {
+            if !collapsed[t] {
+                used_base += base[t]
+                if is_auto_track[t] && base[t] > auto_min_base[t] + 0.001 {
+                    shrinkable += base[t] - auto_min_base[t]
+                }
+            }
+        }
+        let excess = used_base - av
+        if excess > 0.001 && shrinkable > 0.001 {
+            let cut_ratio = f32_min(excess / shrinkable, 1.0)
+            for t in 0..t_count {
+                if !collapsed[t] && is_auto_track[t] && base[t] > auto_min_base[t] + 0.001 {
+                    base[t] = base[t] - (base[t] - auto_min_base[t]) * cut_ratio
+                }
+            }
+        }
+    }
+
+    let sizes: Vec<f32> = Vec.with_capacity(t_count)
+    for t in 0..t_count { sizes.push(base[t]) }
+
+    // Maximize non-flex tracks with definite growth limit > base (e.g. minmax(50px, 100px)),
+    // skipping `fit-content()` tracks which clamp at content max-size.
+    if avail is .Some(av) {
+        let used_now = total_gap_px
+        let grow_cnt: u64 = 0
+        for t in 0..t_count {
+            used_now += sizes[t]
+            let is_fc = t < is_fit_content.len() && is_fit_content[t]
+            if !collapsed[t] && !is_flex[t] && !is_fc && has_limit[t] && limit[t] > sizes[t] + 0.001 {
+                grow_cnt += 1
+            }
+        }
+        let free_m = av - used_now
+        if free_m > 0.001 && grow_cnt > 0 {
+            let add = free_m / grow_cnt.to_f32()
+            for t in 0..t_count {
+                let is_fc = t < is_fit_content.len() && is_fit_content[t]
+                if !collapsed[t] && !is_flex[t] && !is_fc && has_limit[t] && limit[t] > sizes[t] + 0.001 {
+                    sizes[t] = f32_min(sizes[t] + add, limit[t])
+                }
+            }
+        }
+    }
+
+    // Flexible (fr) track distribution (CSS Grid §11.7).
+    let any_flex = false
+    let sum_all_fr: f32 = 0.0
+    for t in 0..t_count {
+        if !collapsed[t] && is_flex[t] {
+            any_flex = true
+            sum_all_fr += fr[t]
+        }
+    }
+    let distributed_fr_to_avail = false
+    if any_flex {
+        if avail is .Some(av) {
+            let frozen: Vec<bool> = Vec.with_capacity(t_count)
+            for t in 0..t_count {
+                frozen.push(collapsed[t] || !is_flex[t] || fr[t] <= 0.0)
+            }
+            loop {
+                let used = total_gap_px
+                let rem_fr: f32 = 0.0
+                for t in 0..t_count {
+                    if frozen[t] {
+                        used += sizes[t]
+                    } else {
+                        rem_fr += fr[t]
+                    }
+                }
+                if rem_fr <= 0.0 { break }
+                let free = f32_max(av - used, 0.0)
+                let denom = f32_max(rem_fr, 1.0)
+                let hyp = free / denom
+                let newly_frozen = false
+                for t in 0..t_count {
+                    if !frozen[t] && fr[t] * hyp < base[t] - 0.0001 {
+                        sizes[t] = base[t]
+                        frozen[t] = true
+                        newly_frozen = true
+                    }
+                }
+                if !newly_frozen {
+                    for t in 0..t_count {
+                        if !frozen[t] {
+                            sizes[t] = fr[t] * hyp
+                        }
+                    }
+                    if rem_fr >= 1.0 && free > 0.0 {
+                        distributed_fr_to_avail = true
+                    }
+                    break
+                }
+            }
+        } else if sum_all_fr > 0.0 {
+            let hyp: f32 = 0.0
+            for t in 0..t_count {
+                if !collapsed[t] && is_flex[t] && fr[t] > 0.0 {
+                    let demand = f32_max(base[t], flex_demand[t])
+                    let denom = if sum_all_fr < 1.0 { f32_max(fr[t], 1.0) } else { fr[t] }
+                    hyp = f32_max(hyp, demand / denom)
+                }
+            }
+            for t in 0..t_count {
+                if !collapsed[t] && is_flex[t] {
+                    sizes[t] = f32_max(base[t], fr[t] * hyp)
+                }
+            }
+        }
+    } else if stretch_auto {
+        // Stretch `auto` tracks to fill remaining definite space when no fr tracks exist.
+        if avail is .Some(av) {
+            let used = total_gap_px
+            let auto_cnt: u64 = 0
+            for t in 0..t_count {
+                used += sizes[t]
+                if !collapsed[t] && is_auto_track[t] { auto_cnt += 1 }
+            }
+            let free = av - used
+            if free > 0.001 && auto_cnt > 0 {
+                let add = free / auto_cnt.to_f32()
+                for t in 0..t_count {
+                    if !collapsed[t] && is_auto_track[t] {
+                        sizes[t] += add
+                    }
+                }
+            }
+        }
+    }
+
+    // Content distribution (`justify-content` / `align-content`).
+    let sum_sizes: f32 = 0.0
+    for t in 0..t_count {
+        if !collapsed[t] { sum_sizes += sizes[t] }
+    }
+    let tracks_plus_gaps = sum_sizes + total_gap_px
+    let rem: f32 = match avail {
+        .Some(av) => f32_max(av - tracks_plus_gaps, 0.0)
+        .None => 0.0
+    }
+    let lead: f32 = 0.0
+    let extra_gap: f32 = 0.0
+    if active_count > 0 && rem > 0.001 {
+        match content_align {
+            .Start => {}
+            .Center => { lead = rem * 0.5 }
+            .End => { lead = rem }
+            .SpaceBetween => {
+                if active_count > 1 {
+                    extra_gap = rem / (active_count - 1).to_f32()
+                }
+            }
+            .SpaceAround => {
+                let slot = rem / active_count.to_f32()
+                lead = slot * 0.5
+                extra_gap = slot
+            }
+            .SpaceEvenly => {
+                let slot = rem / (active_count + 1).to_f32()
+                lead = slot
+                extra_gap = slot
+            }
+        }
+    }
+
+    let starts: Vec<f32> = Vec.with_capacity(t_count)
+    let ends: Vec<f32> = Vec.with_capacity(t_count)
+    let pos = origin + lead
+    let seen_active: u64 = 0
+    let last_active_end = origin
+    for t in 0..t_count {
+        if collapsed[t] {
+            starts.push(pos)
+            ends.push(pos)
+        } else {
+            if seen_active > 0 {
+                pos += axis_gap + extra_gap
+            }
+            starts.push(pos)
+            let next_pos = pos + sizes[t]
+            // Snap last active track to exact definite container edge when fr tracks filled it,
+            // eliminating cumulative f32 rounding loss (e.g. 99 * 1fr in 100px).
+            if seen_active + 1 == active_count && distributed_fr_to_avail {
+                if avail is .Some(av) {
+                    let target_edge = origin + av
+                    if next_pos - target_edge < 0.1 && target_edge - next_pos < 0.1 {
+                        next_pos = target_edge
+                        sizes[t] = f32_max(next_pos - pos, 0.0)
+                    }
+                }
+            }
+            ends.push(next_pos)
+            pos = next_pos
+            last_active_end = next_pos
+            seen_active += 1
+        }
+    }
+
+    let total_size = if seen_active > 0 {
+        f32_max(last_active_end - origin, tracks_plus_gaps)
+    } else {
+        0.0
+    }
+    SizedAxisResult { sizes, starts, ends, collapsed, total_size }
+}
+
+priv fn grid_effective_gaps(
+    st: css.ComputedStyle,
+    extra: LayoutExtra,
+    extras: LayoutExtras,
+    col_basis: Option<f32>,
+    row_basis: Option<f32>,
+) -> (f32, f32) {
+    let math_rg = eval_ex_math(extras, extra.str_slot, 16, row_basis, st.font_size)
+    let math_cg = eval_ex_math(extras, extra.str_slot, 17, col_basis, st.font_size)
+    let any_ex_gap = extra.row_gap.is_some()
+        || extra.col_gap.is_some()
+        || extra.row_gap_pct.is_some()
+        || extra.col_gap_pct.is_some()
+        || math_rg.is_some()
+        || math_cg.is_some()
+    let row_gap = if math_rg is .Some(v) {
+        f32_max(v, 0.0)
+    } else if extra.row_gap_pct is .Some(rp) {
+        match row_basis {
+            .Some(rb) if rb > 0.0 => f32_max(rb * rp / 100.0, 0.0)
+            _ => 0.0
+        }
+    } else if st.row_gap is .Some(rg) {
+        f32_max(rg, 0.0)
+    } else if any_ex_gap {
+        f32_max(extra.row_gap ?? 0.0, 0.0)
+    } else {
+        f32_max(st.gap, 0.0)
+    }
+    let col_gap = if math_cg is .Some(v) {
+        f32_max(v, 0.0)
+    } else if extra.col_gap_pct is .Some(cp) {
+        match col_basis {
+            .Some(cb) if cb > 0.0 => f32_max(cb * cp / 100.0, 0.0)
+            _ => 0.0
+        }
+    } else if st.column_gap is .Some(cg) {
+        f32_max(cg, 0.0)
+    } else if any_ex_gap {
+        f32_max(extra.col_gap ?? 0.0, 0.0)
+    } else {
+        f32_max(st.gap, 0.0)
+    }
+    (row_gap, col_gap)
+}
+
+priv fn measure_grid_intrinsic_widths(
+    blocks: Vec<BlockNode>,
+    dom: web_html.Arena,
+    extras: LayoutExtras,
+    dom_id: web_html.NodeId,
+    st: css.ComputedStyle,
+    extra: LayoutExtra,
+    kids: Vec<BlockId>,
+    metrics: FontMetricsSpec,
+    mut cache: Cache,
+) -> IntrinsicWidths {
+    let _ = dom_id
+    let root_font = extras.root_font
+    let gaps = grid_effective_gaps(st, extra, extras, .None, .None)
+    let row_gap = gaps.0
+    let col_gap = gaps.1
+    let raw_ct: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_col_tracks.clone() } else { .None }
+    let raw_rt: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_row_tracks.clone() } else { .None }
+    let raw_ta: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_template_areas.clone() } else { .None }
+    let raw_ar: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_auto_rows.clone() } else { .None }
+    let raw_ac: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_auto_cols.clone() } else { .None }
+    let col_tpl = parse_axis_template(raw_ct, st.grid_col_tracks, st.grid_columns, .None, col_gap, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+    let row_tpl = parse_axis_template(raw_rt, st.grid_row_tracks, 0, .None, row_gap, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+    let areas = parse_template_areas(raw_ta)
+
+    let inflow: Vec<BlockId> = []
+    for c in kids {
+        let p = blocks[c.index()].style.position
+        if p != .Absolute && p != .Fixed { inflow.push(c) }
+    }
+    let placed = place_grid_items(blocks, extras, inflow, col_tpl, row_tpl, areas)
+    let is_vert_wm = st.writing_mode == .VerticalLr || st.writing_mode == .VerticalRl
+    let x_tracks: Vec<css.GridTrack> = []
+    let x_afit: Vec<bool> = []
+    let x_fc: Vec<bool> = []
+    let x_gap: f32 = if is_vert_wm { row_gap } else { col_gap }
+    if is_vert_wm {
+        let auto_row_pair = match raw_ar {
+            .Some(rr) => parse_grid_single_track(rr, .None, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+            .None => (css.GridTrack { kind: .Auto }, false)
+        }
+        x_tracks = row_tpl.tracks.clone()
+        x_afit = row_tpl.is_auto_fit.clone()
+        x_fc = row_tpl.is_fit_content.clone()
+        while x_tracks.len() < placed.num_rows {
+            x_tracks.push(auto_row_pair.0)
+            x_afit.push(false)
+            x_fc.push(auto_row_pair.1)
+        }
+    } else {
+        let auto_col_pair = match raw_ac {
+            .Some(rc) => parse_grid_single_track(rc, .None, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+            .None => (css.GridTrack { kind: .Auto }, false)
+        }
+        x_tracks = col_tpl.tracks.clone()
+        x_afit = col_tpl.is_auto_fit.clone()
+        x_fc = col_tpl.is_fit_content.clone()
+        while x_tracks.len() < placed.num_cols {
+            x_tracks.push(auto_col_pair.0)
+            x_afit.push(false)
+            x_fc.push(auto_col_pair.1)
+        }
+    }
+
+    let c_starts: Vec<u64> = Vec.with_capacity(inflow.len())
+    let c_spans: Vec<u64> = Vec.with_capacity(inflow.len())
+    let min_contribs: Vec<f32> = Vec.with_capacity(inflow.len())
+    let max_contribs: Vec<f32> = Vec.with_capacity(inflow.len())
+    for i in 0..inflow.len() {
+        if is_vert_wm {
+            c_starts.push(placed.placements[i].row_start)
+            c_spans.push(placed.placements[i].row_span)
+        } else {
+            c_starts.push(placed.placements[i].col_start)
+            c_spans.push(placed.placements[i].col_span)
+        }
+        let cid = inflow[i]
+        let cidx = cid.index()
+        let cst = blocks[cidx].style
+        let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
+        let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+        let min_c = match cst.min_width {
+            .Some(mnw) => f32_max(resolve_box_width(blocks[cidx].tag, cst, f32_max(mnw, 0.0)) + hm, 0.0)
+            .None => if cst.overflow != .Visible { hm } else { f32_max(ci.min_w, 0.0) }
+        }
+        min_contribs.push(min_c)
+        max_contribs.push(f32_max(ci.max_w, 0.0))
+    }
+
+    let min_axis = size_and_position_grid_axis(
+        x_tracks,
+        x_afit,
+        x_fc,
+        c_starts,
+        c_spans,
+        min_contribs,
+        min_contribs,
+        .None,
+        0.0,
+        x_gap,
+        false,
+        .Start,
+    )
+    let max_axis = size_and_position_grid_axis(
+        x_tracks,
+        x_afit,
+        x_fc,
+        c_starts,
+        c_spans,
+        min_contribs,
+        max_contribs,
+        .None,
+        0.0,
+        x_gap,
+        false,
+        .Start,
+    )
+    IntrinsicWidths {
+        min_w: min_axis.total_size
+        max_w: f32_max(max_axis.total_size, min_axis.total_size)
+    }
+}
+
+priv fn track_needs_content_size(tr: css.GridTrack, has_definite_avail: bool) -> bool {
+    match tr.kind {
+        .Px => false
+        .Percent | .Fr => !has_definite_avail
+        .Auto | .MinContent | .MaxContent => true
+        .MinMax => {
+            let min_needs = match tr.min_kind {
+                .Px => false
+                .Percent => !has_definite_avail
+                _ => true
+            }
+            let max_needs = match tr.max_kind {
+                .Px => false
+                .Percent | .Fr => !has_definite_avail
+                _ => true
+            }
+            min_needs || max_needs
+        }
+    }
+}
+
+priv fn solve_grid_2d(
+    mut blocks: Vec<BlockNode>,
+    dom: web_html.Arena,
+    extras: LayoutExtras,
+    grid_dom_id: web_html.NodeId,
+    grid_st: css.ComputedStyle,
+    kids: Vec<BlockId>,
+    start_x: f32,
+    start_y: f32,
+    inner_w: f32,
+    definite_inner_h: Option<f32>,
+    min_inner_h: f32,
+    metrics: FontMetricsSpec,
+    mut cache: Cache,
+    mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>,
+) -> f32 {
+    if kids.is_empty() { return 0.0 }
+    let inflow: Vec<BlockId> = []
+    let abs_children: Vec<BlockId> = []
+    for child in kids {
+        let pos = blocks[child.index()].style.position
+        if pos == .Absolute {
+            abs_children.push(child)
+        } else if pos == .Fixed {
+            fixed_queue.push(DeferredPos { bid: child, static_x: start_x, static_y: start_y })
+        } else {
+            inflow.push(child)
+        }
+    }
+    if inflow.is_empty() && abs_children.is_empty() { return 0.0 }
+
+    let extra = get_layout_extra(extras, grid_dom_id)
+    let root_font = extras.root_font
+    let gaps = grid_effective_gaps(grid_st, extra, extras, .Some(inner_w), definite_inner_h)
+    let row_gap = gaps.0
+    let col_gap = gaps.1
+
+    let is_vert_wm = grid_st.writing_mode == .VerticalLr || grid_st.writing_mode == .VerticalRl
+    let is_vert_rl = grid_st.writing_mode == .VerticalRl
+    let col_avail_opt: Option<f32> = if is_vert_wm { definite_inner_h } else { .Some(inner_w) }
+    let row_avail_opt: Option<f32> = if is_vert_wm { .Some(inner_w) } else { definite_inner_h }
+    let raw_ct: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_col_tracks.clone() } else { .None }
+    let raw_rt: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_row_tracks.clone() } else { .None }
+    let raw_ta: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_template_areas.clone() } else { .None }
+    let raw_ac: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_auto_cols.clone() } else { .None }
+    let raw_ar: Option<str> = if extra.str_slot > 0 { extras.str_pool[(extra.str_slot - 1).to_u64()].raw_auto_rows.clone() } else { .None }
+
+    let sub_inh_opt = peek_subgrid_inheritance(cache, grid_dom_id)
+    let active_col_sub = false
+    let active_row_sub = false
+    let col_tpl = match sub_inh_opt {
+        .Some(inh) if inh.has_col_subgrid => {
+            active_col_sub = true
+            col_gap = inh.col_gap
+            make_subgrid_axis_template(inh.col_sizes, inh.col_named_lines)
+        }
+        _ => parse_axis_template(
+            raw_ct,
+            grid_st.grid_col_tracks,
+            grid_st.grid_columns,
+            col_avail_opt,
+            col_gap,
+            grid_st.font_size,
+            root_font,
+            extras.viewport_width,
+            extras.viewport_height,
+        )
+    }
+    let row_tpl = match sub_inh_opt {
+        .Some(inh) if inh.has_row_subgrid => {
+            active_row_sub = true
+            row_gap = inh.row_gap
+            make_subgrid_axis_template(inh.row_sizes, inh.row_named_lines)
+        }
+        _ => parse_axis_template(
+            raw_rt,
+            grid_st.grid_row_tracks,
+            0,
+            row_avail_opt,
+            row_gap,
+            grid_st.font_size,
+            root_font,
+            extras.viewport_width,
+            extras.viewport_height,
+        )
+    }
+    let areas = parse_template_areas(raw_ta)
+    let placed = place_grid_items(blocks, extras, inflow, col_tpl, row_tpl, areas)
+    if active_col_sub && !col_tpl.tracks.is_empty() {
+        let max_c = col_tpl.tracks.len()
+        for pi in 0..placed.placements.len() {
+            if placed.placements[pi].col_start >= max_c {
+                placed.placements[pi].col_start = max_c - 1
+            }
+            if placed.placements[pi].col_start + placed.placements[pi].col_span > max_c {
+                placed.placements[pi].col_span = max_c - placed.placements[pi].col_start
+            }
+        }
+        placed.num_cols = max_c
+    }
+    if active_row_sub && !row_tpl.tracks.is_empty() {
+        let max_r = row_tpl.tracks.len()
+        for pi in 0..placed.placements.len() {
+            if placed.placements[pi].row_start >= max_r {
+                placed.placements[pi].row_start = max_r - 1
+            }
+            if placed.placements[pi].row_start + placed.placements[pi].row_span > max_r {
+                placed.placements[pi].row_span = max_r - placed.placements[pi].row_start
+            }
+        }
+        placed.num_rows = max_r
+    }
+
+    let auto_col_pair = match raw_ac {
+        .Some(rc) => parse_grid_single_track(rc, col_avail_opt, grid_st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+        .None => (css.GridTrack { kind: .Auto }, false)
+    }
+    let auto_row_pair = match raw_ar {
+        .Some(rr) => parse_grid_single_track(rr, row_avail_opt, grid_st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+        .None => (css.GridTrack { kind: .Auto }, false)
+    }
+
+    let col_tracks = col_tpl.tracks.clone()
+    let col_afit = col_tpl.is_auto_fit.clone()
+    let col_fc = col_tpl.is_fit_content.clone()
+    while col_tracks.len() < placed.num_cols {
+        col_tracks.push(auto_col_pair.0)
+        col_afit.push(false)
+        col_fc.push(auto_col_pair.1)
+    }
+    let row_tracks = row_tpl.tracks.clone()
+    let row_afit = row_tpl.is_auto_fit.clone()
+    let row_fc = row_tpl.is_fit_content.clone()
+    while row_tracks.len() < placed.num_rows {
+        row_tracks.push(auto_row_pair.0)
+        row_afit.push(false)
+        row_fc.push(auto_row_pair.1)
+    }
+
+    // Physical X/Y axis mapping: in vertical writing modes, grid rows run horizontally (X)
+    // and grid columns run vertically (Y).
+    let x_tracks = if is_vert_wm { row_tracks.clone() } else { col_tracks.clone() }
+    let x_afit = if is_vert_wm { row_afit.clone() } else { col_afit.clone() }
+    let x_fc = if is_vert_wm { row_fc.clone() } else { col_fc.clone() }
+    let x_gap = if is_vert_wm { row_gap } else { col_gap }
+    let y_tracks = if is_vert_wm { col_tracks.clone() } else { row_tracks.clone() }
+    let y_afit = if is_vert_wm { col_afit.clone() } else { row_afit.clone() }
+    let y_fc = if is_vert_wm { col_fc.clone() } else { row_fc.clone() }
+    let y_gap = if is_vert_wm { col_gap } else { row_gap }
+
+    let x_need_content = for t in 0..x_tracks.len() {
+        if track_needs_content_size(x_tracks[t], true) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let n = inflow.len()
+    let x_starts: Vec<u64> = Vec.with_capacity(n)
+    let x_spans: Vec<u64> = Vec.with_capacity(n)
+    let y_starts: Vec<u64> = Vec.with_capacity(n)
+    let y_spans: Vec<u64> = Vec.with_capacity(n)
+    let x_min_contribs: Vec<f32> = Vec.with_capacity(n)
+    let x_max_contribs: Vec<f32> = Vec.with_capacity(n)
+    let child_is_col_sub: Vec<bool> = Vec.with_capacity(n)
+    let child_is_row_sub: Vec<bool> = Vec.with_capacity(n)
+    let any_col_sub_child = false
+    let any_row_sub_child = false
+    for i in 0..n {
+        let sub_ax = child_subgrid_axes(blocks, extras, inflow[i])
+        child_is_col_sub.push(sub_ax.0)
+        child_is_row_sub.push(sub_ax.1)
+        if sub_ax.0 { any_col_sub_child = true }
+        if sub_ax.1 { any_row_sub_child = true }
+        let p = placed.placements[i]
+        if is_vert_wm {
+            x_starts.push(p.row_start)
+            x_spans.push(p.row_span)
+            y_starts.push(p.col_start)
+            y_spans.push(p.col_span)
+        } else {
+            x_starts.push(p.col_start)
+            x_spans.push(p.col_span)
+            y_starts.push(p.row_start)
+            y_spans.push(p.row_span)
+        }
+        if x_need_content && !(!is_vert_wm && sub_ax.0) {
+            let cid = inflow[i]
+            let cidx = cid.index()
+            let cst = blocks[cidx].style
+            let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
+            let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+            let min_c = match cst.min_width {
+                .Some(mnw) => f32_max(resolve_box_width(blocks[cidx].tag, cst, f32_max(mnw, 0.0)) + hm, 0.0)
+                .None => if cst.overflow != .Visible {
+                    hm
+                } else {
+                    let raw_mc = f32_max(ci.min_w, 0.0)
+                    if x_spans[i] == 1 && x_starts[i] < x_tracks.len() && cst.width.is_none() && cst.width_percent.is_none() {
+                        let is_fc_track = x_starts[i] < x_fc.len() && x_fc[x_starts[i]]
+                        let tr = x_tracks[x_starts[i]]
+                        let fmax_opt: Option<f32> = if is_fc_track {
+                            .None
+                        } else {
+                            match tr.kind {
+                                .Px => .Some(f32_max(tr.value, 0.0))
+                                .MinMax => match tr.max_kind {
+                                    .Px => .Some(f32_max(tr.max_value, 0.0))
+                                    _ => .None
+                                }
+                                _ => .None
+                            }
+                        }
+                        match fmax_opt {
+                            .Some(fmax) => f32_max(style_h_extras(cst) + hm, f32_min(raw_mc, fmax))
+                            .None => raw_mc
+                        }
+                    } else {
+                        raw_mc
+                    }
+                }
+            }
+            x_min_contribs.push(min_c)
+            x_max_contribs.push(f32_max(ci.max_w, 0.0))
+        } else {
+            x_min_contribs.push(0.0)
+            x_max_contribs.push(0.0)
+        }
+    }
+
+    // CSS Grid §11.5: column-axis baseline-alignment shims when justify-items/justify-self is baseline!
+    let has_col_justify_bl = !is_vert_wm && n > 1 && (extra.justify_items_baseline != 0 || for i in 0..n {
+        if get_layout_extra(extras, blocks[inflow[i].index()].dom_id).justify_self_baseline != 0 { break true }
+    } else {
+        false
+    })
+    if has_col_justify_bl {
+        // Measure orthogonal items once so we know their baseline offsets before sizing X tracks!
+        let c_cnt = x_tracks.len()
+        for i in 0..n {
+            let cid = inflow[i]
+            let cidx = cid.index()
+            let cst = blocks[cidx].style
+            let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+            let eff_jbl = if cex.justify_self_baseline != 0 { cex.justify_self_baseline } else { extra.justify_items_baseline }
+            if eff_jbl != 0 && cst.writing_mode != .HorizontalTb {
+                let da: Vec<DeferredPos> = []
+                let df: Vec<DeferredPos> = []
+                let _ = solve_block_at_opts_ex(
+                    mut blocks, dom, extras, cid, start_x, start_y, f32_max(inner_w, 1.0),
+                    .None, .None, inner_w, definite_inner_h, true, metrics, mut cache, mut da, mut df,
+                )
+            }
+        }
+        for tk in 0..c_cnt {
+            let max_s_asc: f32 = 0.0
+            let any_bl = false
+            let item_ascs: Vec<f32> = Vec.with_capacity(n)
+            let item_in_bl: Vec<bool> = Vec.with_capacity(n)
+            for i in 0..n {
+                if x_starts[i] == tk && x_spans[i] == 1 {
+                    let cid = inflow[i]
+                    let cidx = cid.index()
+                    let cst = blocks[cidx].style
+                    let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+                    let eff_jbl = if cex.justify_self_baseline != 0 { cex.justify_self_baseline } else { extra.justify_items_baseline }
+                    if eff_jbl == 1 && cst.writing_mode != .HorizontalTb {
+                        any_bl = true
+                        let bl_off = compute_block_baseline_offset(blocks, extras, cid, false, true, 0)
+                        let asc = cst.margin.left + bl_off
+                        if asc > max_s_asc { max_s_asc = asc }
+                        item_ascs.push(asc)
+                        item_in_bl.push(true)
+                    } else {
+                        item_ascs.push(0.0)
+                        item_in_bl.push(false)
+                    }
+                } else {
+                    item_ascs.push(0.0)
+                    item_in_bl.push(false)
+                }
+            }
+            if any_bl {
+                let tr = x_tracks[tk]
+                let fixed_max_opt: Option<f32> = match tr.kind {
+                    .MinMax => match tr.max_kind {
+                        .Px => .Some(f32_max(tr.max_value, 0.0))
+                        _ => .None
+                    }
+                    _ => .None
+                }
+                for i in 0..n {
+                    if item_in_bl[i] {
+                        let shim = f32_max(max_s_asc - item_ascs[i], 0.0)
+                        if shim > 0.001 {
+                            let cidx = inflow[i].index()
+                            let cst = blocks[cidx].style
+                            let pad_bdr_m = style_h_extras(cst) + cst.margin.left + cst.margin.right
+                            let base_ow = f32_max(blocks[cidx].rect.width + cst.margin.left + cst.margin.right, x_max_contribs[i])
+                            x_max_contribs[i] = base_ow + shim
+                            x_min_contribs[i] = match fixed_max_opt {
+                                .Some(fmax) => f32_max(pad_bdr_m + shim, f32_min(x_max_contribs[i], fmax))
+                                .None => x_min_contribs[i] + shim
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let x_is_subgrid = if is_vert_wm { active_row_sub } else { active_col_sub }
+    let y_is_subgrid = if is_vert_wm { active_col_sub } else { active_row_sub }
+    let x_content_align = if x_is_subgrid {
+        css.JustifyContent.Start
+    } else if is_vert_wm {
+        align_content_to_justify(grid_st.align_content) ?? css.JustifyContent.Start
+    } else {
+        grid_st.justify_content
+    }
+    let x_stretch_auto = if x_is_subgrid {
+        false
+    } else if is_vert_wm {
+        grid_st.align_content == .Stretch
+    } else {
+        grid_st.justify_content == .Start
+    }
+    let col_axis = if x_need_content && any_col_sub_child && !is_vert_wm {
+        let sx_starts: Vec<u64> = Vec.with_capacity(n * 2)
+        let sx_spans: Vec<u64> = Vec.with_capacity(n * 2)
+        let sx_mins: Vec<f32> = Vec.with_capacity(n * 2)
+        let sx_maxs: Vec<f32> = Vec.with_capacity(n * 2)
+        for i in 0..n {
+            if child_is_col_sub[i] {
+                contribute_col_subgrid_intrinsic_widths(
+                    blocks, dom, extras, inflow[i], x_starts[i], x_spans[i], col_tpl.named_lines,
+                    metrics, mut cache, mut sx_starts, mut sx_spans, mut sx_mins, mut sx_maxs,
+                )
+            } else {
+                sx_starts.push(x_starts[i])
+                sx_spans.push(x_spans[i])
+                sx_mins.push(x_min_contribs[i])
+                sx_maxs.push(x_max_contribs[i])
+            }
+        }
+        size_and_position_grid_axis(
+            x_tracks,
+            x_afit,
+            x_fc,
+            sx_starts,
+            sx_spans,
+            sx_mins,
+            sx_maxs,
+            .Some(inner_w),
+            start_x,
+            x_gap,
+            x_stretch_auto,
+            x_content_align,
+        )
+    } else {
+        size_and_position_grid_axis(
+            x_tracks,
+            x_afit,
+            x_fc,
+            x_starts,
+            x_spans,
+            x_min_contribs,
+            x_max_contribs,
+            .Some(inner_w),
+            start_x,
+            x_gap,
+            x_stretch_auto,
+            x_content_align,
+        )
+    }
+    if is_vert_rl {
+        let right_edge = start_x + inner_w
+        for t in 0..col_axis.starts.len() {
+            let s = col_axis.starts[t]
+            let e = col_axis.ends[t]
+            col_axis.starts[t] = right_edge - (e - start_x)
+            col_axis.ends[t] = right_edge - (s - start_x)
+        }
+    }
+
+    let has_def_h = definite_inner_h.is_some()
+    let row_avail: Option<f32> = match definite_inner_h {
+        .Some(dh) => .Some(dh)
+        .None => if min_inner_h > 0.0 { .Some(min_inner_h) } else { .None }
+    }
+    let max_inner_h_opt: Option<f32> = match grid_st.max_height {
+        .Some(mxh) if mxh >= 0.0 => {
+            let rv = resolve_box_height("div", grid_st, mxh)
+            .Some(f32_max(rv - style_v_extras(grid_st), 0.0))
+        }
+        _ => .None
+    }
+    let row_content_align = if y_is_subgrid {
+        css.JustifyContent.Start
+    } else if is_vert_wm {
+        grid_st.justify_content
+    } else {
+        align_content_to_justify(grid_st.align_content) ?? css.JustifyContent.Start
+    }
+    let row_stretch_auto = if y_is_subgrid {
+        false
+    } else if is_vert_wm {
+        grid_st.justify_content == .Start && has_def_h
+    } else {
+        grid_st.align_content == .Stretch && has_def_h
+    }
+
+    let rows_need_content = for t in 0..y_tracks.len() {
+        if track_needs_content_size(y_tracks[t], has_def_h) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let parent_ji = extra.justify_items ?? css.AlignItems.Stretch
+    let parent_ai = grid_st.align_items
+
+    if !rows_need_content {
+        // Single-pass: all Y tracks are definite upfront!
+        let fast_abs_starts: Vec<u64> = Vec.with_capacity(n)
+        let fast_abs_ends: Vec<u64> = Vec.with_capacity(n)
+        let zero_contribs: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n { zero_contribs.push(0.0) }
+        let row_axis = size_and_position_grid_axis(
+            y_tracks,
+            y_afit,
+            y_fc,
+            y_starts,
+            y_spans,
+            zero_contribs,
+            zero_contribs,
+            row_avail,
+            start_y,
+            y_gap,
+            row_stretch_auto,
+            row_content_align,
+        )
+        if !has_def_h {
+            if max_inner_h_opt is .Some(mxih) {
+                if row_axis.total_size > mxih + 0.001 {
+                    let clamped_h = f32_max(mxih, min_inner_h)
+                    row_axis = size_and_position_grid_axis(
+                        y_tracks,
+                        y_afit,
+                        y_fc,
+                        y_starts,
+                        y_spans,
+                        zero_contribs,
+                        zero_contribs,
+                        .Some(clamped_h),
+                        start_y,
+                        y_gap,
+                        row_stretch_auto,
+                        row_content_align,
+                    )
+                }
+            }
+        }
+        for i in 0..n {
+            let cid = inflow[i]
+            let cidx = cid.index()
+            let cst = blocks[cidx].style.clone()
+            let ctag = blocks[cidx].tag.clone()
+            let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+            let chints = get_inline_hints(extras, blocks[cidx].dom_id)
+            let xs0 = x_starts[i]
+            let xs1 = xs0 + x_spans[i] - 1
+            let area_x = f32_min(col_axis.starts[xs0], col_axis.starts[xs1])
+            let area_x_end = f32_max(col_axis.ends[xs0], col_axis.ends[xs1])
+            let area_w = f32_max(area_x_end - area_x, 0.0)
+            let ys0 = y_starts[i]
+            let ys1 = ys0 + y_spans[i] - 1
+            let area_y = row_axis.starts[ys0]
+            let area_h = f32_max(row_axis.ends[ys1] - area_y, 0.0)
+
+            let ml = cst.margin.left
+            let mr = cst.margin.right
+            let mt = cst.margin.top
+            let mb = cst.margin.bottom
+            let auto_ml = chints.margin_left_auto || cex.margin_left_auto
+            let auto_mr = chints.margin_right_auto || cex.margin_right_auto
+            let auto_mt = chints.margin_top_auto || cex.margin_top_auto
+            let auto_mb = chints.margin_bottom_auto || cex.margin_bottom_auto
+
+            let eff_j_raw = match cex.justify_self {
+                .Some(js) => align_self_to_items(js) ?? parent_ji
+                .None => parent_ji
+            }
+            let eff_a_raw = align_self_to_items(cst.align_self) ?? (chints.align_self ?? parent_ai)
+            let eff_j = if is_vert_wm {
+                if is_vert_rl { flip_align_items(eff_a_raw) } else { eff_a_raw }
+            } else {
+                eff_j_raw
+            }
+            let eff_a = if is_vert_wm { eff_j_raw } else { eff_a_raw }
+            let has_exp_w = cst.width.is_some() || cst.width_mode != .Auto || chints.width_pct.is_some() || chints.width_intrinsic != .None || cex.has_width_str
+            let has_exp_h = cst.height.is_some() || cst.height_mode != .Auto || chints.height_pct.is_some() || cst.aspect_ratio.is_some() || cex.has_height_str
+
+            let forced_w: Option<f32> = if has_exp_w {
+                .None
+            } else if eff_j == .Stretch && !auto_ml && !auto_mr {
+                let sw = f32_max(area_w - ml - mr, 0.0)
+                if cst.max_width is .Some(mw) && mw > 0.0 { sw = f32_min(sw, resolve_box_width(ctag, cst, mw)) }
+                if cst.min_width is .Some(mnw) && mnw > 0.0 { sw = f32_max(sw, resolve_box_width(ctag, cst, mnw)) }
+                .Some(sw)
+            } else {
+                let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
+                let stf = f32_min(f32_max(ci.max_w - ml - mr, style_h_extras(cst)), f32_max(area_w - ml - mr, 0.0))
+                .Some(stf)
+            }
+
+            let abs_s = abs_queue.len()
+            let pushed_sub = !is_vert_wm && (child_is_col_sub[i] || child_is_row_sub[i])
+            if pushed_sub {
+                let inh = build_child_subgrid_inheritance(
+                    blocks, extras, cid, child_is_col_sub[i], child_is_row_sub[i],
+                    xs0, x_spans[i], col_axis.sizes, x_gap, col_tpl.named_lines,
+                    ys0, y_spans[i], row_axis.sizes, y_gap, row_tpl.named_lines,
+                    true, area_w, .Some(area_h),
+                )
+                cache.subgrid_stack.push(move inh)
+            }
+            let _ = solve_block_at_opts_ex(
+                mut blocks,
+                dom,
+                extras,
+                cid,
+                area_x,
+                area_y + mt,
+                area_w,
+                forced_w,
+                .None,
+                area_w,
+                .Some(area_h),
+                true,
+                metrics,
+                mut cache,
+                mut abs_queue,
+                mut fixed_queue,
+            )
+            if pushed_sub && !cache.subgrid_stack.is_empty() {
+                cache.subgrid_stack.truncate(cache.subgrid_stack.len() - 1)
+            }
+            let abs_e = abs_queue.len()
+            fast_abs_starts.push(abs_s)
+            fast_abs_ends.push(abs_e)
+
+            if !has_exp_h && eff_a == .Stretch && !auto_mt && !auto_mb {
+                let target_h = f32_max(area_h - mt - mb, 0.0)
+                if cst.max_height is .Some(mxh) && mxh > 0.0 {
+                    target_h = f32_min(target_h, resolve_box_height(ctag, cst, mxh))
+                }
+                if cst.min_height is .Some(mnh) && mnh > 0.0 {
+                    target_h = f32_max(target_h, resolve_box_height(ctag, cst, mnh))
+                }
+                if target_h > blocks[cidx].rect.height + 0.001 || target_h < blocks[cidx].rect.height - 0.001 {
+                    blocks[cidx].rect.height = target_h
+                }
+                if subtree_has_pct_height(blocks, extras, cid) {
+                    let da: Vec<DeferredPos> = []
+                    let df: Vec<DeferredPos> = []
+                    if pushed_sub {
+                        let inh2 = build_child_subgrid_inheritance(
+                            blocks, extras, cid, child_is_col_sub[i], child_is_row_sub[i],
+                            xs0, x_spans[i], col_axis.sizes, x_gap, col_tpl.named_lines,
+                            ys0, y_spans[i], row_axis.sizes, y_gap, row_tpl.named_lines,
+                            true, area_w, .Some(area_h),
+                        )
+                        cache.subgrid_stack.push(move inh2)
+                    }
+                    let _ = solve_block_at_opts_ex(
+                        mut blocks,
+                        dom,
+                        extras,
+                        cid,
+                        area_x,
+                        area_y + mt,
+                        area_w,
+                        .Some(blocks[cidx].rect.width),
+                        .Some(blocks[cidx].rect.height),
+                        area_w,
+                        .Some(area_h),
+                        true,
+                        metrics,
+                        mut cache,
+                        mut da,
+                        mut df,
+                    )
+                    if pushed_sub && !cache.subgrid_stack.is_empty() {
+                        cache.subgrid_stack.truncate(cache.subgrid_stack.len() - 1)
+                    }
+                }
+            }
+
+            let item_outer_w = blocks[cidx].rect.width + ml + mr
+            let item_outer_h = blocks[cidx].rect.height + mt + mb
+            let rem_x = f32_max(area_w - item_outer_w, 0.0)
+            let rem_y = f32_max(area_h - item_outer_h, 0.0)
+            let dx: f32 = if auto_ml && auto_mr {
+                rem_x * 0.5
+            } else if auto_ml {
+                rem_x
+            } else if auto_mr {
+                0.0
+            } else if eff_j == .Center {
+                rem_x * 0.5
+            } else if eff_j == .End {
+                rem_x
+            } else {
+                0.0
+            }
+            let dy: f32 = if auto_mt && auto_mb {
+                rem_y * 0.5
+            } else if auto_mt {
+                rem_y
+            } else if auto_mb {
+                0.0
+            } else if eff_a == .Center {
+                rem_y * 0.5
+            } else if eff_a == .End {
+                rem_y
+            } else {
+                0.0
+            }
+            if dx > 0.001 || dx < -0.001 || dy > 0.001 || dy < -0.001 {
+                offset_block_subtree(mut blocks, cid, dx, dy)
+                for k in abs_s..abs_e {
+                    abs_queue[k].static_x += dx
+                    abs_queue[k].static_y += dy
+                    abs_queue[k].flex_x += dx
+                    abs_queue[k].flex_y += dy
+                }
+            }
+        }
+        align_grid_track_baselines(
+            mut blocks, extras, grid_st, extra, is_vert_wm, inflow, x_starts, x_spans, y_starts, y_spans,
+            col_axis, row_axis, fast_abs_starts, fast_abs_ends, mut abs_queue,
+        )
+        push_grid_abspos(
+            blocks, extras, abs_children, is_vert_wm, col_tpl, row_tpl, areas,
+            col_axis, row_axis, start_x, start_y, inner_w, mut abs_queue,
+        )
+        if cache.record_grid_tracks {
+            cache.grid_tracks.push(GridTrackMetrics {
+                dom_id: grid_dom_id
+                columns: if is_vert_wm { row_axis.sizes.clone() } else { col_axis.sizes.clone() }
+                rows: if is_vert_wm { col_axis.sizes.clone() } else { row_axis.sizes.clone() }
+            })
+        }
+        return row_axis.total_size
+    }
+
+    // Two-pass: measure item heights at X-track widths, then resolve Y-tracks & align vertically.
+    let item_min_hs: Vec<f32> = Vec.with_capacity(n)
+    let item_outer_hs: Vec<f32> = Vec.with_capacity(n)
+    let abs_starts: Vec<u64> = Vec.with_capacity(n)
+    let abs_ends: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let cid = inflow[i]
+        let cidx = cid.index()
+        let cst = blocks[cidx].style.clone()
+        let ctag = blocks[cidx].tag.clone()
+        let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+        let chints = get_inline_hints(extras, blocks[cidx].dom_id)
+        let xs0 = x_starts[i]
+        let xs1 = xs0 + x_spans[i] - 1
+        let area_x = f32_min(col_axis.starts[xs0], col_axis.starts[xs1])
+        let area_x_end = f32_max(col_axis.ends[xs0], col_axis.ends[xs1])
+        let area_w = f32_max(area_x_end - area_x, 0.0)
+        let ml = cst.margin.left
+        let mr = cst.margin.right
+        let mt = cst.margin.top
+        let mb = cst.margin.bottom
+        let auto_ml = chints.margin_left_auto || cex.margin_left_auto
+        let auto_mr = chints.margin_right_auto || cex.margin_right_auto
+        let eff_j_raw = match cex.justify_self {
+            .Some(js) => align_self_to_items(js) ?? parent_ji
+            .None => parent_ji
+        }
+        let eff_a_raw = align_self_to_items(cst.align_self) ?? (chints.align_self ?? parent_ai)
+        let eff_j = if is_vert_wm {
+            if is_vert_rl { flip_align_items(eff_a_raw) } else { eff_a_raw }
+        } else {
+            eff_j_raw
+        }
+        let has_exp_w = cst.width.is_some() || cst.width_mode != .Auto || chints.width_pct.is_some() || chints.width_intrinsic != .None || cex.has_width_str
+        let forced_w: Option<f32> = if has_exp_w {
+            .None
+        } else if eff_j == .Stretch && !auto_ml && !auto_mr {
+            let sw = f32_max(area_w - ml - mr, 0.0)
+            if cst.max_width is .Some(mw) && mw > 0.0 { sw = f32_min(sw, resolve_box_width(ctag, cst, mw)) }
+            if cst.min_width is .Some(mnw) && mnw > 0.0 { sw = f32_max(sw, resolve_box_width(ctag, cst, mnw)) }
+            .Some(sw)
+        } else {
+            let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
+            let stf = f32_min(f32_max(ci.max_w - ml - mr, style_h_extras(cst)), f32_max(area_w - ml - mr, 0.0))
+            .Some(stf)
+        }
+
+        let abs_s = abs_queue.len()
+        let pushed_col_sub = !is_vert_wm && child_is_col_sub[i]
+        if pushed_col_sub {
+            let inh_c = build_child_subgrid_inheritance(
+                blocks, extras, cid, true, false,
+                xs0, x_spans[i], col_axis.sizes, x_gap, col_tpl.named_lines,
+                y_starts[i], y_spans[i], [], y_gap, row_tpl.named_lines,
+                false, area_w, definite_inner_h,
+            )
+            cache.subgrid_stack.push(move inh_c)
+        }
+        let res = solve_block_at_opts_ex(
+            mut blocks,
+            dom,
+            extras,
+            cid,
+            area_x,
+            start_y + mt,
+            area_w,
+            forced_w,
+            .None,
+            area_w,
+            definite_inner_h,
+            true,
+            metrics,
+            mut cache,
+            mut abs_queue,
+            mut fixed_queue,
+        )
+        if pushed_col_sub && !cache.subgrid_stack.is_empty() {
+            cache.subgrid_stack.truncate(cache.subgrid_stack.len() - 1)
+        }
+        let abs_e = abs_queue.len()
+        abs_starts.push(abs_s)
+        abs_ends.push(abs_e)
+
+        let item_outer_w = blocks[cidx].rect.width + ml + mr
+        let rem_x = f32_max(area_w - item_outer_w, 0.0)
+        let dx: f32 = if auto_ml && auto_mr {
+            rem_x * 0.5
+        } else if auto_ml {
+            rem_x
+        } else if auto_mr {
+            0.0
+        } else if eff_j == .Center {
+            rem_x * 0.5
+        } else if eff_j == .End {
+            rem_x
+        } else {
+            0.0
+        }
+        if dx > 0.001 || dx < -0.001 {
+            offset_block_subtree(mut blocks, cid, dx, 0.0)
+            for k in abs_s..abs_e {
+                abs_queue[k].static_x += dx
+                abs_queue[k].flex_x += dx
+            }
+        }
+        let outer_h = f32_max((res.bottom + mb) - start_y, 0.0)
+        item_outer_hs.push(outer_h)
+        let min_h = match cst.min_height {
+            .Some(mnh) => f32_max(resolve_box_height(ctag, cst, f32_max(mnh, 0.0)) + mt + mb, 0.0)
+            .None => if cst.overflow != .Visible {
+                0.0
+            } else if y_spans[i] == 1 && y_starts[i] < y_tracks.len() && cst.height.is_none() && cst.height_percent.is_none() {
+                let tr = y_tracks[y_starts[i]]
+                let fmax_opt: Option<f32> = match tr.kind {
+                    .Px => .Some(f32_max(tr.value, 0.0))
+                    .MinMax => match tr.max_kind {
+                        .Px => .Some(f32_max(tr.max_value, 0.0))
+                        _ => .None
+                    }
+                    _ => .None
+                }
+                match fmax_opt {
+                    .Some(fmax) => f32_max(style_v_extras(cst) + mt + mb, f32_min(outer_h, fmax))
+                    .None => outer_h
+                }
+            } else {
+                outer_h
+            }
+        }
+        item_min_hs.push(min_h)
+    }
+
+    // CSS Grid §11.5: add baseline-alignment shims to row track contributions before sizing Y tracks!
+    if !is_vert_wm && n > 1 {
+        let r_cnt = y_tracks.len()
+        for tk in 0..r_cnt {
+            let max_s_asc: f32 = 0.0
+            let any_bl = false
+            let item_ascs: Vec<f32> = Vec.with_capacity(n)
+            let item_in_bl: Vec<bool> = Vec.with_capacity(n)
+            for i in 0..n {
+                let matches_t = y_starts[i] == tk && y_spans[i] == 1
+                if matches_t {
+                    let cid = inflow[i]
+                    let cidx = cid.index()
+                    let cst = blocks[cidx].style
+                    let ckw = effective_flex_align_kw(cst, grid_st, .None)
+                    if ckw == 9 {
+                        any_bl = true
+                        let bl_off = compute_block_baseline_offset(blocks, extras, cid, false, false, 0)
+                        let asc = cst.margin.top + bl_off
+                        if asc > max_s_asc { max_s_asc = asc }
+                        item_ascs.push(asc)
+                        item_in_bl.push(true)
+                    } else {
+                        item_ascs.push(0.0)
+                        item_in_bl.push(false)
+                    }
+                } else {
+                    item_ascs.push(0.0)
+                    item_in_bl.push(false)
+                }
+            }
+            if any_bl {
+                let tr = y_tracks[tk]
+                let fixed_max_opt: Option<f32> = match tr.kind {
+                    .MinMax => match tr.max_kind {
+                        .Px => .Some(f32_max(tr.max_value, 0.0))
+                        _ => .None
+                    }
+                    _ => .None
+                }
+                for i in 0..n {
+                    if item_in_bl[i] {
+                        let shim = f32_max(max_s_asc - item_ascs[i], 0.0)
+                        if shim > 0.001 {
+                            let cidx = inflow[i].index()
+                            let cst = blocks[cidx].style
+                            let pad_bdr_m = style_v_extras(cst) + cst.margin.top + cst.margin.bottom
+                            item_outer_hs[i] = item_outer_hs[i] + shim
+                            item_min_hs[i] = match fixed_max_opt {
+                                .Some(fmax) => f32_max(pad_bdr_m + shim, f32_min(item_outer_hs[i], fmax))
+                                .None => item_min_hs[i] + shim
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let row_axis = if any_row_sub_child && !is_vert_wm {
+        let sy_starts: Vec<u64> = Vec.with_capacity(n * 2)
+        let sy_spans: Vec<u64> = Vec.with_capacity(n * 2)
+        let sy_mins: Vec<f32> = Vec.with_capacity(n * 2)
+        let sy_outers: Vec<f32> = Vec.with_capacity(n * 2)
+        for i in 0..n {
+            if child_is_row_sub[i] {
+                let xs0 = x_starts[i]
+                let xs1 = xs0 + x_spans[i] - 1
+                let aw = f32_max(f32_max(col_axis.ends[xs0], col_axis.ends[xs1]) - f32_min(col_axis.starts[xs0], col_axis.starts[xs1]), 0.0)
+                contribute_row_subgrid_heights(
+                    blocks, extras, inflow[i], y_starts[i], y_spans[i], xs0, x_spans[i],
+                    child_is_col_sub[i], col_tpl.named_lines, row_tpl.named_lines, aw,
+                    mut sy_starts, mut sy_spans, mut sy_mins, mut sy_outers,
+                )
+            } else {
+                sy_starts.push(y_starts[i])
+                sy_spans.push(y_spans[i])
+                sy_mins.push(item_min_hs[i])
+                sy_outers.push(item_outer_hs[i])
+            }
+        }
+        size_and_position_grid_axis(
+            y_tracks,
+            y_afit,
+            y_fc,
+            sy_starts,
+            sy_spans,
+            sy_mins,
+            sy_outers,
+            row_avail,
+            start_y,
+            y_gap,
+            row_stretch_auto,
+            row_content_align,
+        )
+    } else {
+        size_and_position_grid_axis(
+            y_tracks,
+            y_afit,
+            y_fc,
+            y_starts,
+            y_spans,
+            item_min_hs,
+            item_outer_hs,
+            row_avail,
+            start_y,
+            y_gap,
+            row_stretch_auto,
+            row_content_align,
+        )
+    }
+    if !has_def_h {
+        if max_inner_h_opt is .Some(mxih) {
+            if row_axis.total_size > mxih + 0.001 {
+                let clamped_h = f32_max(mxih, min_inner_h)
+                row_axis = size_and_position_grid_axis(
+                    y_tracks,
+                    y_afit,
+                    y_fc,
+                    y_starts,
+                    y_spans,
+                    item_min_hs,
+                    item_outer_hs,
+                    .Some(clamped_h),
+                    start_y,
+                    y_gap,
+                    row_stretch_auto,
+                    row_content_align,
+                )
+            }
+        }
+    }
+
+    for i in 0..n {
+        let cid = inflow[i]
+        let cidx = cid.index()
+        let cst = blocks[cidx].style.clone()
+        let ctag = blocks[cidx].tag.clone()
+        let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+        let chints = get_inline_hints(extras, blocks[cidx].dom_id)
+        let xs0 = x_starts[i]
+        let xs1 = xs0 + x_spans[i] - 1
+        let area_x = f32_min(col_axis.starts[xs0], col_axis.starts[xs1])
+        let area_x_end = f32_max(col_axis.ends[xs0], col_axis.ends[xs1])
+        let area_w = f32_max(area_x_end - area_x, 0.0)
+        let ys0 = y_starts[i]
+        let ys1 = ys0 + y_spans[i] - 1
+        let area_y = row_axis.starts[ys0]
+        let area_h = f32_max(row_axis.ends[ys1] - area_y, 0.0)
+        let mt = cst.margin.top
+        let mb = cst.margin.bottom
+        let auto_mt = chints.margin_top_auto || cex.margin_top_auto
+        let auto_mb = chints.margin_bottom_auto || cex.margin_bottom_auto
+        let eff_j_raw = match cex.justify_self {
+            .Some(js) => align_self_to_items(js) ?? parent_ji
+            .None => parent_ji
+        }
+        let eff_a_raw = align_self_to_items(cst.align_self) ?? (chints.align_self ?? parent_ai)
+        let eff_a = if is_vert_wm { eff_j_raw } else { eff_a_raw }
+        let has_exp_h = cst.height.is_some() || cst.height_mode != .Auto || chints.height_pct.is_some() || cst.aspect_ratio.is_some()
+
+        // Re-solve row-subgrid (or 2D subgrid) child once parent row tracks are finalized!
+        if !is_vert_wm && child_is_row_sub[i] {
+            let item_x = blocks[cidx].rect.x - cst.margin.left
+            let item_bw = blocks[cidx].rect.width
+            let sub_h = f32_max(area_h - mt - mb, 0.0)
+            let inh_final = build_child_subgrid_inheritance(
+                blocks, extras, cid, child_is_col_sub[i], true,
+                xs0, x_spans[i], col_axis.sizes, x_gap, col_tpl.named_lines,
+                ys0, y_spans[i], row_axis.sizes, y_gap, row_tpl.named_lines,
+                true, area_w, .Some(area_h),
+            )
+            cache.subgrid_stack.push(move inh_final)
+            let da_s: Vec<DeferredPos> = []
+            let df_s: Vec<DeferredPos> = []
+            let _ = solve_block_at_opts_ex(
+                mut blocks,
+                dom,
+                extras,
+                cid,
+                item_x,
+                area_y + mt,
+                area_w,
+                .Some(item_bw),
+                .Some(sub_h),
+                area_w,
+                .Some(area_h),
+                true,
+                metrics,
+                mut cache,
+                mut da_s,
+                mut df_s,
+            )
+            if !cache.subgrid_stack.is_empty() {
+                cache.subgrid_stack.truncate(cache.subgrid_stack.len() - 1)
+            }
+            continue
+        }
+
+        if !has_exp_h && eff_a == .Stretch && !auto_mt && !auto_mb {
+            let target_h = f32_max(area_h - mt - mb, 0.0)
+            if cst.max_height is .Some(mxh) && mxh > 0.0 {
+                target_h = f32_min(target_h, resolve_box_height(ctag, cst, mxh))
+            }
+            if cst.min_height is .Some(mnh) && mnh > 0.0 {
+                target_h = f32_max(target_h, resolve_box_height(ctag, cst, mnh))
+            }
+            let spans_fixed_max = true
+            let r1 = std.num.min(ys0 + y_spans[i], y_tracks.len())
+            for rt in ys0..r1 {
+                let tr = y_tracks[rt]
+                let is_fixed_max = match tr.kind {
+                    .Px => true
+                    .Percent => has_def_h
+                    .MinMax => match tr.max_kind {
+                        .Px => true
+                        .Percent => has_def_h
+                        _ => false
+                    }
+                    _ => false
+                }
+                if !is_fixed_max { spans_fixed_max = false }
+            }
+            if target_h > blocks[cidx].rect.height + 0.001
+                || ((spans_fixed_max || cst.min_height.is_some()) && target_h < blocks[cidx].rect.height - 0.001)
+            {
+                blocks[cidx].rect.height = target_h
+            }
+            // CSS Grid §11: stretched grid item's size is definite for percentage-height descendants.
+            if subtree_has_pct_height(blocks, extras, cid) {
+                let item_x = blocks[cidx].rect.x - cst.margin.left
+                let item_y = blocks[cidx].rect.y
+                let item_bw = blocks[cidx].rect.width
+                let da: Vec<DeferredPos> = []
+                let df: Vec<DeferredPos> = []
+                let _ = solve_block_at_opts_ex(
+                    mut blocks,
+                    dom,
+                    extras,
+                    cid,
+                    item_x,
+                    item_y,
+                    area_w,
+                    .Some(item_bw),
+                    .Some(blocks[cidx].rect.height),
+                    area_w,
+                    .Some(area_h),
+                    true,
+                    metrics,
+                    mut cache,
+                    mut da,
+                    mut df,
+                )
+            }
+        }
+        let item_outer_h = blocks[cidx].rect.height + mt + mb
+        let rem_y = f32_max(area_h - item_outer_h, 0.0)
+        let align_dy: f32 = if auto_mt && auto_mb {
+            rem_y * 0.5
+        } else if auto_mt {
+            rem_y
+        } else if auto_mb {
+            0.0
+        } else if eff_a == .Center {
+            rem_y * 0.5
+        } else if eff_a == .End {
+            rem_y
+        } else {
+            0.0
+        }
+        let target_y = area_y + mt + align_dy
+        let dy = target_y - blocks[cidx].rect.y
+        if dy > 0.001 || dy < -0.001 {
+            offset_block_subtree(mut blocks, cid, 0.0, dy)
+            for k in abs_starts[i]..abs_ends[i] {
+                abs_queue[k].static_y += dy
+                abs_queue[k].flex_y += dy
+            }
+        }
+    }
+
+    align_grid_track_baselines(
+        mut blocks, extras, grid_st, extra, is_vert_wm, inflow, x_starts, x_spans, y_starts, y_spans,
+        col_axis, row_axis, abs_starts, abs_ends, mut abs_queue,
+    )
+    push_grid_abspos(
+        blocks, extras, abs_children, is_vert_wm, col_tpl, row_tpl, areas,
+        col_axis, row_axis, start_x, start_y, inner_w, mut abs_queue,
+    )
+    if cache.record_grid_tracks {
+        cache.grid_tracks.push(GridTrackMetrics {
+            dom_id: grid_dom_id
+            columns: if is_vert_wm { row_axis.sizes.clone() } else { col_axis.sizes.clone() }
+            rows: if is_vert_wm { col_axis.sizes.clone() } else { row_axis.sizes.clone() }
+        })
+    }
+
+    row_axis.total_size
+}
+
+priv fn push_grid_abspos(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    abs_children: Vec<BlockId>,
+    is_vert_wm: bool,
+    col_tpl: ParsedAxisTemplate,
+    row_tpl: ParsedAxisTemplate,
+    areas: Vec<NamedAreaEntry>,
+    col_axis: SizedAxisResult,
+    row_axis: SizedAxisResult,
+    start_x: f32,
+    start_y: f32,
+    inner_w: f32,
+    mut abs_queue: Vec<DeferredPos>,
+) {
+    if abs_children.is_empty() { return }
+    let explicit_cols = col_tpl.tracks.len()
+    let explicit_rows = row_tpl.tracks.len()
+    let x_cnt = col_axis.starts.len()
+    let y_cnt = row_axis.starts.len()
+    for cid in abs_children {
+        let cidx = cid.index()
+        let cst = blocks[cidx].style
+        let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+        let cex_area: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_area.clone() } else { .None }
+        let cex_cs: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_col_start.clone() } else { .None }
+        let cex_ce: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_col_end.clone() } else { .None }
+        let cex_rs: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_row_start.clone() } else { .None }
+        let cex_re: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_grid_row_end.clone() } else { .None }
+        let has_grid_pos = cex_area.is_some()
+            || cex_cs.is_some() || cex_ce.is_some()
+            || cex_rs.is_some() || cex_re.is_some()
+            || cst.grid_col_start > 0 || cst.grid_col_end > 0
+            || cst.grid_row_start > 0 || cst.grid_row_end > 0
+        if !has_grid_pos || x_cnt == 0 || y_cnt == 0 {
+            abs_queue.push(DeferredPos { bid: cid, static_x: start_x, static_y: start_y })
+            continue
+        }
+        let col_r = resolve_item_axis(
+            cex_cs, cex_ce, cst.grid_col_start, cst.grid_col_end, cst.grid_col_span,
+            if explicit_cols > 0 { explicit_cols } else { 1 }, col_tpl.named_lines, areas, true,
+        )
+        let row_r = resolve_item_axis(
+            cex_rs, cex_re, cst.grid_row_start, cst.grid_row_end, cst.grid_row_span,
+            if explicit_rows > 0 { explicit_rows } else { 1 }, row_tpl.named_lines, areas, false,
+        )
+        let x_r = if is_vert_wm { row_r } else { col_r }
+        let y_r = if is_vert_wm { col_r } else { row_r }
+        let gx0: f32 = start_x
+        let gx1: f32 = start_x + inner_w
+        if x_r.definite_start is .Some(xs) && xs < x_cnt {
+            let xe = std.num.min(xs + std.num.max(x_r.span, 1) - 1, x_cnt - 1)
+            gx0 = f32_min(col_axis.starts[xs], col_axis.starts[xe])
+            gx1 = f32_max(col_axis.ends[xs], col_axis.ends[xe])
+        }
+        let gy0: f32 = start_y
+        let gy1: f32 = start_y + row_axis.total_size
+        if y_r.definite_start is .Some(ys) && ys < y_cnt {
+            let ye = std.num.min(ys + std.num.max(y_r.span, 1) - 1, y_cnt - 1)
+            gy0 = f32_min(row_axis.starts[ys], row_axis.starts[ye])
+            gy1 = f32_max(row_axis.ends[ys], row_axis.ends[ye])
+        }
+        abs_queue.push(DeferredPos {
+            bid: cid
+            static_x: gx0
+            static_y: gy0
+            has_grid_area: true
+            grid_x: gx0
+            grid_y: gy0
+            grid_w: f32_max(gx1 - gx0, 0.0)
+            grid_h: f32_max(gy1 - gy0, 0.0)
+        })
+    }
+}
+
+priv fn align_grid_track_baselines(
+    mut blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    grid_st: css.ComputedStyle,
+    grid_extra: LayoutExtra,
+    is_vert_wm: bool,
+    inflow: Vec<BlockId>,
+    x_starts: Vec<u64>,
+    x_spans: Vec<u64>,
+    y_starts: Vec<u64>,
+    y_spans: Vec<u64>,
+    col_axis: SizedAxisResult,
+    row_axis: SizedAxisResult,
+    abs_starts: Vec<u64>,
+    abs_ends: Vec<u64>,
+    mut abs_queue: Vec<DeferredPos>,
+) {
+    let n = inflow.len()
+    if n <= 1 { return }
+    let track_count = if is_vert_wm { col_axis.starts.len() } else { row_axis.starts.len() }
+    for tk in 0..track_count {
+        let bl_items: Vec<u64> = []
+        let bl_is_end: Vec<bool> = []
+        let bl_ascs: Vec<f32> = []
+        let bl_descs: Vec<f32> = []
+        let max_s_asc: f32 = 0.0
+        let max_e_desc: f32 = 0.0
+        let track_start = if is_vert_wm { col_axis.starts[tk] } else { row_axis.starts[tk] }
+        let track_size = if is_vert_wm {
+            f32_max(col_axis.ends[tk] - col_axis.starts[tk], 0.0)
+        } else {
+            f32_max(row_axis.ends[tk] - row_axis.starts[tk], 0.0)
+        }
+        for i in 0..n {
+            let matches_track = if is_vert_wm {
+                x_starts[i] == tk && x_spans[i] == 1
+            } else {
+                y_starts[i] == tk && y_spans[i] == 1
+            }
+            if !matches_track { continue }
+            let cid = inflow[i]
+            let cidx = cid.index()
+            let cst = blocks[cidx].style
+            let ckw = effective_flex_align_kw(cst, grid_st, .None)
+            if ckw != 9 && ckw != 10 { continue }
+            let is_last_kw = ckw == 10
+            let bl_off = compute_block_baseline_offset(blocks, extras, cid, is_last_kw, is_vert_wm, 0)
+            let item_m_start = if is_vert_wm { cst.margin.left } else { cst.margin.top }
+            let item_m_end = if is_vert_wm { cst.margin.right } else { cst.margin.bottom }
+            let item_size = if is_vert_wm { blocks[cidx].rect.width } else { blocks[cidx].rect.height }
+            let asc = item_m_start + bl_off
+            let desc = (item_size - bl_off) + item_m_end
+            let use_end = if is_vert_wm {
+                (grid_st.writing_mode == .VerticalRl) != is_last_kw
+            } else {
+                is_last_kw
+            }
+            bl_items.push(i)
+            bl_is_end.push(use_end)
+            bl_ascs.push(asc)
+            bl_descs.push(desc)
+            if !use_end {
+                if asc > max_s_asc { max_s_asc = asc }
+            } else {
+                if desc > max_e_desc { max_e_desc = desc }
+            }
+        }
+        for bi in 0..bl_items.len() {
+            let i = bl_items[bi]
+            let cid = inflow[i]
+            let cidx = cid.index()
+            let cst = blocks[cidx].style
+            let item_m_start = if is_vert_wm { cst.margin.left } else { cst.margin.top }
+            let target_margin_edge = if !bl_is_end[bi] {
+                track_start + (max_s_asc - bl_ascs[bi])
+            } else {
+                track_start + (track_size - max_e_desc - bl_ascs[bi])
+            }
+            let target_border_edge = target_margin_edge + item_m_start
+            if is_vert_wm {
+                let dx = target_border_edge - blocks[cidx].rect.x
+                if dx > 0.001 || dx < -0.001 {
+                    offset_block_subtree(mut blocks, cid, dx, 0.0)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_x += dx
+                        abs_queue[k].flex_x += dx
+                    }
+                }
+            } else {
+                let dy = target_border_edge - blocks[cidx].rect.y
+                if dy > 0.001 || dy < -0.001 {
+                    offset_block_subtree(mut blocks, cid, 0.0, dy)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_y += dy
+                        abs_queue[k].flex_y += dy
+                    }
+                }
+            }
+        }
+    }
+    // Column-axis justify-items / justify-self baseline alignment for orthogonal items in horizontal grid!
+    if !is_vert_wm {
+        let col_cnt = col_axis.starts.len()
+        for tk in 0..col_cnt {
+            let bl_items: Vec<u64> = []
+            let bl_is_end: Vec<bool> = []
+            let bl_ascs: Vec<f32> = []
+            let max_s_asc: f32 = 0.0
+            let max_e_desc: f32 = 0.0
+            let track_start = col_axis.starts[tk]
+            let track_size = f32_max(col_axis.ends[tk] - col_axis.starts[tk], 0.0)
+            for i in 0..n {
+                if x_starts[i] != tk || x_spans[i] != 1 { continue }
+                let cid = inflow[i]
+                let cidx = cid.index()
+                let cst = blocks[cidx].style
+                if cst.writing_mode == .HorizontalTb { continue }
+                let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+                let eff_jbl = if cex.justify_self_baseline != 0 { cex.justify_self_baseline } else { grid_extra.justify_items_baseline }
+                if eff_jbl == 0 { continue }
+                let is_last_kw = eff_jbl == 2
+                let bl_off = compute_block_baseline_offset(blocks, extras, cid, is_last_kw, true, 0)
+                let asc = cst.margin.left + bl_off
+                let desc = (blocks[cidx].rect.width - bl_off) + cst.margin.right
+                let use_end = (cst.writing_mode == .VerticalRl) != is_last_kw
+                bl_items.push(i)
+                bl_is_end.push(use_end)
+                bl_ascs.push(asc)
+                if !use_end {
+                    if asc > max_s_asc { max_s_asc = asc }
+                } else {
+                    if desc > max_e_desc { max_e_desc = desc }
+                }
+            }
+            for bi in 0..bl_items.len() {
+                let i = bl_items[bi]
+                let cid = inflow[i]
+                let cidx = cid.index()
+                let cst = blocks[cidx].style
+                let target_margin_edge = if !bl_is_end[bi] {
+                    track_start + (max_s_asc - bl_ascs[bi])
+                } else {
+                    track_start + (track_size - max_e_desc - bl_ascs[bi])
+                }
+                let target_border_edge = target_margin_edge + cst.margin.left
+                let dx = target_border_edge - blocks[cidx].rect.x
+                if dx > 0.001 || dx < -0.001 {
+                    offset_block_subtree(mut blocks, cid, dx, 0.0)
+                    for k in abs_starts[i]..abs_ends[i] {
+                        abs_queue[k].static_x += dx
+                        abs_queue[k].flex_x += dx
+                    }
+                }
+            }
+        }
+    }
+}
+

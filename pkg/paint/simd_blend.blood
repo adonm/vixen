@@ -1,0 +1,1406 @@
+namespace paint
+
+// ---------------------------------------------------------------------------
+// `std.simd` Accelerated RGBA8 Span Fill, Porter-Duff Source-Over Blend,
+// Separable Box Blur, and DisplayList Software Rasterizer (`caps: []`, zero `unsafe`).
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(trap)
+priv fn clamp_span_bounds(buf_len: u64, x0: i32, x1: i32, row_offset: u64) -> (u64, u64) {
+    if x1 <= x0 || x1 <= 0 || row_offset >= buf_len {
+        return (0, 0)
+    }
+    let sx0: u64 = if x0 < 0 { 0 } else { x0.to_u64() }
+    let sx1: u64 = x1.to_u64()
+    if sx1 <= sx0 {
+        return (0, 0)
+    }
+    let start = row_offset + sx0 * 4
+    if start >= buf_len {
+        return (0, 0)
+    }
+    let raw_end = row_offset + sx1 * 4
+    let end = if raw_end > buf_len {
+        // Align down to whole 4-byte pixels within `buf_len`.
+        row_offset + ((buf_len - row_offset) / 4) * 4
+    } else {
+        raw_end
+    }
+    if end <= start { (0, 0) } else { (start, end) }
+}
+
+/// Scalar reference opaque RGBA span fill for `[x0, x1)` at `row_offset` (in bytes).
+pub fn fill_span_opaque_scalar(
+    mut buf: [u8],
+    x0: i32,
+    x1: i32,
+    row_offset: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let (start, end) = clamp_span_bounds(buf.len, x0, x1, row_offset)
+    let pos = start
+    while pos + 4 <= end {
+        buf[pos] = r
+        buf[pos + 1] = g
+        buf[pos + 2] = b
+        buf[pos + 3] = a
+        pos += 4
+    }
+}
+
+/// `std.simd`-accelerated opaque RGBA span fill for `[x0, x1)` at `row_offset` (in bytes).
+/// Writes 16 pixels (64 bytes, 2× `u8x32`) / 8 pixels (32 bytes, `u8x32`) / 4 pixels (16 bytes,
+/// `u8x16`) per iteration, with an exact scalar tail for remaining 0..3 pixels.
+@overflow(wrap)
+pub fn fill_span_opaque_simd(
+    mut buf: [u8],
+    x0: i32,
+    x1: i32,
+    row_offset: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let (start, end) = clamp_span_bounds(buf.len, x0, x1, row_offset)
+    if end <= start { return }
+    let pos = start
+    let span_bytes = end - start
+
+    if span_bytes >= 32 {
+        let v32 = std.simd.u8x32.from_array([
+            r, g, b, a, r, g, b, a,
+            r, g, b, a, r, g, b, a,
+            r, g, b, a, r, g, b, a,
+            r, g, b, a, r, g, b, a,
+        ])
+        while pos + 64 <= end {
+            std.simd.u8x32.store_slice(v32, mut buf, pos)
+            std.simd.u8x32.store_slice(v32, mut buf, pos + 32)
+            pos += 64
+        }
+        while pos + 32 <= end {
+            std.simd.u8x32.store_slice(v32, mut buf, pos)
+            pos += 32
+        }
+    }
+    if pos + 16 <= end {
+        let v16 = std.simd.u8x16.from_array([
+            r, g, b, a, r, g, b, a,
+            r, g, b, a, r, g, b, a,
+        ])
+        std.simd.u8x16.store_slice(v16, mut buf, pos)
+        pos += 16
+    }
+    while pos + 4 <= end {
+        buf[pos] = r
+        buf[pos + 1] = g
+        buf[pos + 2] = b
+        buf[pos + 3] = a
+        pos += 4
+    }
+}
+
+/// Fast `std.simd` byte-span copy (`u8x32` 2× unrolled + `u8x16` + scalar tail).
+@overflow(wrap)
+pub fn copy_span_simd(
+    mut dst: [u8],
+    dst_offset: u64,
+    src: [u8],
+    src_offset: u64,
+    byte_len: u64,
+) {
+    if byte_len == 0 || dst_offset >= dst.len || src_offset >= src.len { return }
+    let avail_dst = dst.len - dst_offset
+    let avail_src = src.len - src_offset
+    let n = std.num.min(byte_len, std.num.min(avail_dst, avail_src))
+    let i: u64 = 0
+    while i + 64 <= n {
+        let v0 = std.simd.u8x32.load_slice(src, src_offset + i)
+        let v1 = std.simd.u8x32.load_slice(src, src_offset + i + 32)
+        std.simd.u8x32.store_slice(v0, mut dst, dst_offset + i)
+        std.simd.u8x32.store_slice(v1, mut dst, dst_offset + i + 32)
+        i += 64
+    }
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load_slice(src, src_offset + i)
+        std.simd.u8x32.store_slice(v, mut dst, dst_offset + i)
+        i += 32
+    }
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load_slice(src, src_offset + i)
+        std.simd.u8x16.store_slice(v, mut dst, dst_offset + i)
+        i += 16
+    }
+    while i < n {
+        dst[dst_offset + i] = src[src_offset + i]
+        i += 1
+    }
+}
+
+/// Scalar Porter-Duff source-over channel blend with exact integer rounding:
+/// `(src * sa + dst * (255 - sa) + 127) / 255`.
+@inline
+pub fn blend_channel_exact(src: u8, dst: u8, sa: u8) -> u8 {
+    let a = sa.to_u32()
+    let inv = 255u32 - a
+    ((src.to_u32() * a + dst.to_u32() * inv + 127u32) / 255u32).to_u8()
+}
+
+/// Scalar reference Porter-Duff source-over RGBA span blend for `[x0, x1)` at `row_offset`.
+/// Matches `(src * sa + dst * (255 - sa) + 127) / 255` on RGB and
+/// `(255 * sa + dst_a * (255 - sa) + 127) / 255` on A.
+pub fn blend_span_src_over_scalar(
+    mut buf: [u8],
+    x0: i32,
+    x1: i32,
+    row_offset: u64,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+) {
+    if sa == 0 { return }
+    if sa == 255 {
+        fill_span_opaque_scalar(mut buf, x0, x1, row_offset, sr, sg, sb, 255)
+        return
+    }
+    let (start, end) = clamp_span_bounds(buf.len, x0, x1, row_offset)
+    let a = sa.to_u32()
+    let inv = 255u32 - a
+    let sr_a = sr.to_u32() * a + 127u32
+    let sg_a = sg.to_u32() * a + 127u32
+    let sb_a = sb.to_u32() * a + 127u32
+    let sa_a = 255u32 * a + 127u32
+    let pos = start
+    while pos + 4 <= end {
+        buf[pos] = ((sr_a + buf[pos].to_u32() * inv) / 255u32).to_u8()
+        buf[pos + 1] = ((sg_a + buf[pos + 1].to_u32() * inv) / 255u32).to_u8()
+        buf[pos + 2] = ((sb_a + buf[pos + 2].to_u32() * inv) / 255u32).to_u8()
+        buf[pos + 3] = ((sa_a + buf[pos + 3].to_u32() * inv) / 255u32).to_u8()
+        pos += 4
+    }
+}
+
+/// `std.simd`-accelerated Porter-Duff source-over RGBA span blend for `[x0, x1)` at `row_offset`.
+/// Processes 8 pixels (32 bytes) per iteration via widened `u16x16` lane math (and 4 pixels via
+/// `u32x4` SWAR-in-SIMD tail), using the exact division-by-255 identity `(x + 1 + (x >> 8)) >> 8`
+/// for bit-exact parity with `(src * sa + dst * (255 - sa) + 127) / 255` across all `u8` inputs.
+@overflow(wrap)
+pub fn blend_span_src_over_simd(
+    mut buf: [u8],
+    x0: i32,
+    x1: i32,
+    row_offset: u64,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+) {
+    if sa == 0 { return }
+    if sa == 255 {
+        fill_span_opaque_simd(mut buf, x0, x1, row_offset, sr, sg, sb, 255)
+        return
+    }
+    let (start, end) = clamp_span_bounds(buf.len, x0, x1, row_offset)
+    if end <= start { return }
+
+    let sa16 = sa.to_u16()
+    let inv16 = 255u16 - sa16
+    let sr_t = sr.to_u16() * sa16 + 127u16
+    let sg_t = sg.to_u16() * sa16 + 127u16
+    let sb_t = sb.to_u16() * sa16 + 127u16
+    let sa_t = 255u16 * sa16 + 127u16
+
+    let pos = start
+
+    // 8 pixels (32 bytes) per iteration in native `simd<u16, 16>`.
+    // Little-endian u16 lanes hold `(G << 8) | R` and `(A << 8) | B` so `& 0x00FF` extracts
+    // R/B lanes and `>> 8` extracts G/A lanes with zero shuffles or stack spills.
+    if pos + 32 <= end {
+        let v_src_rb = std.simd.u16x16.from_array([
+            sr_t, sb_t, sr_t, sb_t, sr_t, sb_t, sr_t, sb_t,
+            sr_t, sb_t, sr_t, sb_t, sr_t, sb_t, sr_t, sb_t,
+        ])
+        let v_src_ga = std.simd.u16x16.from_array([
+            sg_t, sa_t, sg_t, sa_t, sg_t, sa_t, sg_t, sa_t,
+            sg_t, sa_t, sg_t, sa_t, sg_t, sa_t, sg_t, sa_t,
+        ])
+        let v_inv = std.simd.u16x16.splat(inv16)
+        let v_one = std.simd.u16x16.splat(1u16)
+        let v_ff = std.simd.u16x16.splat(0x00FFu16)
+        let v_sh8 = std.simd.u16x16.splat(8u16)
+
+        while pos + 32 <= end {
+            let packed = std.simd.u16x16.load(buf, pos)
+            let d_rb = packed & v_ff
+            let d_ga = packed >> v_sh8
+
+            let x_rb = v_src_rb + d_rb * v_inv
+            let o_rb = (x_rb + v_one + (x_rb >> v_sh8)) >> v_sh8
+
+            let x_ga = v_src_ga + d_ga * v_inv
+            let o_ga = (x_ga + v_one + (x_ga >> v_sh8)) >> v_sh8
+
+            std.simd.u16x16.store(o_rb | (o_ga << v_sh8), mut buf, pos)
+            pos += 32
+        }
+    }
+
+    // 4-pixel (16-byte) SIMD tail via `simd<u32, 4>` SWAR-in-SIMD (max 16-bit half = 65407 <= 65535, zero carry).
+    if pos + 16 <= end {
+        let rb_term32 = (sb_t.to_u32() << 16u32) | sr_t.to_u32()
+        let ga_term32 = (sa_t.to_u32() << 16u32) | sg_t.to_u32()
+        let v_src_rb4 = std.simd.u32x4.splat(rb_term32)
+        let v_src_ga4 = std.simd.u32x4.splat(ga_term32)
+        let v_inv4 = std.simd.u32x4.splat(inv16.to_u32())
+        let v_mask4 = std.simd.u32x4.splat(0x00FF_00FFu32)
+        let v_one4 = std.simd.u32x4.splat(0x0001_0001u32)
+        let v_sh8_4 = std.simd.u32x4.splat(8u32)
+
+        let packed4 = std.simd.u32x4.load(buf, pos)
+        let d_rb4 = packed4 & v_mask4
+        let d_ga4 = (packed4 >> v_sh8_4) & v_mask4
+
+        let x_rb4 = v_src_rb4 + d_rb4 * v_inv4
+        let o_rb4 = ((x_rb4 + v_one4 + ((x_rb4 >> v_sh8_4) & v_mask4)) >> v_sh8_4) & v_mask4
+
+        let x_ga4 = v_src_ga4 + d_ga4 * v_inv4
+        let o_ga4 = ((x_ga4 + v_one4 + ((x_ga4 >> v_sh8_4) & v_mask4)) >> v_sh8_4) & v_mask4
+
+        std.simd.u32x4.store(o_rb4 | (o_ga4 << v_sh8_4), mut buf, pos)
+        pos += 16
+    }
+
+    // 0..3 pixel exact scalar tail.
+    let inv32 = inv16.to_u32()
+    let sr32 = sr_t.to_u32()
+    let sg32 = sg_t.to_u32()
+    let sb32 = sb_t.to_u32()
+    let sa32 = sa_t.to_u32()
+    while pos + 4 <= end {
+        let xr = sr32 + buf[pos].to_u32() * inv32
+        let xg = sg32 + buf[pos + 1].to_u32() * inv32
+        let xb = sb32 + buf[pos + 2].to_u32() * inv32
+        let xa = sa32 + buf[pos + 3].to_u32() * inv32
+        buf[pos] = ((xr + 1u32 + (xr >> 8u32)) >> 8u32).to_u8()
+        buf[pos + 1] = ((xg + 1u32 + (xg >> 8u32)) >> 8u32).to_u8()
+        buf[pos + 2] = ((xb + 1u32 + (xb >> 8u32)) >> 8u32).to_u8()
+        buf[pos + 3] = ((xa + 1u32 + (xa >> 8u32)) >> 8u32).to_u8()
+        pos += 4
+    }
+}
+
+/// Composite a per-pixel RGBA8 source span over a destination RGBA8 span using `std.simd`
+/// fast-skip (all-zero alpha) and fast-copy (all-opaque alpha) plus widened `u16x16` per-pixel blend.
+@overflow(wrap)
+pub fn blend_rgba_span_over_simd(
+    mut dst: [u8],
+    dst_offset: u64,
+    src: [u8],
+    src_offset: u64,
+    pixel_count: u64,
+) {
+    let byte_len = pixel_count * 4
+    if byte_len == 0 || dst_offset + byte_len > dst.len || src_offset + byte_len > src.len {
+        return
+    }
+    let i: u64 = 0
+    let v_ff = std.simd.u16x16.splat(0x00FFu16)
+    let v_255 = std.simd.u16x16.splat(255u16)
+    let v_127 = std.simd.u16x16.splat(127u16)
+    let v_one = std.simd.u16x16.splat(1u16)
+    let v_sh8 = std.simd.u16x16.splat(8u16)
+    let v_alpha_mask32 = std.simd.u32x8.splat(0xFF00_0000u32)
+    let v_zero32 = std.simd.u32x8.splat(0u32)
+
+    while i + 32 <= byte_len {
+        let s32 = std.simd.u32x8.load(src, src_offset + i)
+        let a_only = s32 & v_alpha_mask32
+        // Fast skip 8 completely transparent pixels.
+        if (a_only == v_zero32).all() {
+            i += 32
+            continue
+        }
+        // Fast copy 8 completely opaque pixels.
+        if (a_only == v_alpha_mask32).all() {
+            let v = std.simd.u8x32.load_slice(src, src_offset + i)
+            std.simd.u8x32.store_slice(v, mut dst, dst_offset + i)
+            i += 32
+            continue
+        }
+
+        // Per-pixel widened u16x16 alpha blend for 8 pixels.
+        let sp = std.simd.u16x16.load(src, src_offset + i)
+        let dp = std.simd.u16x16.load(dst, dst_offset + i)
+
+        // Extract per-pixel alpha into all 16 lanes (each pixel occupies 2 u16 lanes: RB and GA).
+        let a0 = src[src_offset + i + 3].to_u16()
+        let a1 = src[src_offset + i + 7].to_u16()
+        let a2 = src[src_offset + i + 11].to_u16()
+        let a3 = src[src_offset + i + 15].to_u16()
+        let a4 = src[src_offset + i + 19].to_u16()
+        let a5 = src[src_offset + i + 23].to_u16()
+        let a6 = src[src_offset + i + 27].to_u16()
+        let a7 = src[src_offset + i + 31].to_u16()
+        let v_sa = std.simd.u16x16.from_array([
+            a0, a0, a1, a1, a2, a2, a3, a3,
+            a4, a4, a5, a5, a6, a6, a7, a7,
+        ])
+        let v_inv = v_255 - v_sa
+
+        let s_rb = sp & v_ff
+        // For GA lanes: odd lanes are alpha, whose source effective value for Porter-Duff is 255.
+        let s_ga_raw = sp >> v_sh8
+        let s_ga = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(s_ga_raw, 0), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 2), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 4), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 6), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 8), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 10), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 12), 255u16,
+            std.simd.u16x16.lane(s_ga_raw, 14), 255u16,
+        ])
+
+        let d_rb = dp & v_ff
+        let d_ga = dp >> v_sh8
+
+        let x_rb = s_rb * v_sa + d_rb * v_inv + v_127
+        let o_rb = (x_rb + v_one + (x_rb >> v_sh8)) >> v_sh8
+
+        let x_ga = s_ga * v_sa + d_ga * v_inv + v_127
+        let o_ga = (x_ga + v_one + (x_ga >> v_sh8)) >> v_sh8
+
+        std.simd.u16x16.store(o_rb | (o_ga << v_sh8), mut dst, dst_offset + i)
+        i += 32
+    }
+
+    while i + 4 <= byte_len {
+        let sa = src[src_offset + i + 3]
+        if sa == 255 {
+            dst[dst_offset + i] = src[src_offset + i]
+            dst[dst_offset + i + 1] = src[src_offset + i + 1]
+            dst[dst_offset + i + 2] = src[src_offset + i + 2]
+            dst[dst_offset + i + 3] = 255
+        } else if sa > 0 {
+            let a = sa.to_u32()
+            let inv = 255u32 - a
+            let xr = src[src_offset + i].to_u32() * a + dst[dst_offset + i].to_u32() * inv + 127u32
+            let xg = src[src_offset + i + 1].to_u32() * a + dst[dst_offset + i + 1].to_u32() * inv + 127u32
+            let xb = src[src_offset + i + 2].to_u32() * a + dst[dst_offset + i + 2].to_u32() * inv + 127u32
+            let xa = 255u32 * a + dst[dst_offset + i + 3].to_u32() * inv + 127u32
+            dst[dst_offset + i] = ((xr + 1u32 + (xr >> 8u32)) >> 8u32).to_u8()
+            dst[dst_offset + i + 1] = ((xg + 1u32 + (xg >> 8u32)) >> 8u32).to_u8()
+            dst[dst_offset + i + 2] = ((xb + 1u32 + (xb >> 8u32)) >> 8u32).to_u8()
+            dst[dst_offset + i + 3] = ((xa + 1u32 + (xa >> 8u32)) >> 8u32).to_u8()
+        }
+        i += 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Separable Box Blur (`box_blur_horizontal_simd` / `box_blur_vertical_simd`)
+// ---------------------------------------------------------------------------
+
+/// Scalar reference horizontal separable box blur (clamped edges, exact `(sum + k/2) / k`).
+pub fn box_blur_horizontal_scalar(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h * 4
+    if w == 0 || h == 0 || src.len < total || dst.len < total { return }
+    if radius == 0 {
+        copy_span_simd(mut dst, 0, src, 0, total)
+        return
+    }
+    let r = radius.to_u64()
+    let k = (2 * r + 1).to_u32()
+    let half = k >> 1u32
+    let stride = w * 4
+
+    for y in 0..h {
+        let row = y * stride
+        let sum_r: u32 = src[row].to_u32() * (r + 1).to_u32()
+        let sum_g: u32 = src[row + 1].to_u32() * (r + 1).to_u32()
+        let sum_b: u32 = src[row + 2].to_u32() * (r + 1).to_u32()
+        let sum_a: u32 = src[row + 3].to_u32() * (r + 1).to_u32()
+        for dx in 1..=r {
+            let cx = if dx >= w { w - 1 } else { dx }
+            let p = row + cx * 4
+            sum_r += src[p].to_u32()
+            sum_g += src[p + 1].to_u32()
+            sum_b += src[p + 2].to_u32()
+            sum_a += src[p + 3].to_u32()
+        }
+        for x in 0..w {
+            let out_p = row + x * 4
+            dst[out_p] = ((sum_r + half) / k).to_u8()
+            dst[out_p + 1] = ((sum_g + half) / k).to_u8()
+            dst[out_p + 2] = ((sum_b + half) / k).to_u8()
+            dst[out_p + 3] = ((sum_a + half) / k).to_u8()
+
+            let add_x = if x + r + 1 < w { x + r + 1 } else { w - 1 }
+            let sub_x = if x > r { x - r } else { 0 }
+            let ap = row + add_x * 4
+            let sp = row + sub_x * 4
+            sum_r = sum_r + src[ap].to_u32() - src[sp].to_u32()
+            sum_g = sum_g + src[ap + 1].to_u32() - src[sp + 1].to_u32()
+            sum_b = sum_b + src[ap + 2].to_u32() - src[sp + 2].to_u32()
+            sum_a = sum_a + src[ap + 3].to_u32() - src[sp + 3].to_u32()
+        }
+    }
+}
+
+/// Scalar reference vertical separable box blur (clamped edges, exact `(sum + k/2) / k`).
+pub fn box_blur_vertical_scalar(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h * 4
+    if w == 0 || h == 0 || src.len < total || dst.len < total { return }
+    if radius == 0 {
+        copy_span_simd(mut dst, 0, src, 0, total)
+        return
+    }
+    let r = radius.to_u64()
+    let k = (2 * r + 1).to_u32()
+    let half = k >> 1u32
+    let stride = w * 4
+
+    for x in 0..w {
+        let col = x * 4
+        let sum_r: u32 = src[col].to_u32() * (r + 1).to_u32()
+        let sum_g: u32 = src[col + 1].to_u32() * (r + 1).to_u32()
+        let sum_b: u32 = src[col + 2].to_u32() * (r + 1).to_u32()
+        let sum_a: u32 = src[col + 3].to_u32() * (r + 1).to_u32()
+        for dy in 1..=r {
+            let cy = if dy >= h { h - 1 } else { dy }
+            let p = cy * stride + col
+            sum_r += src[p].to_u32()
+            sum_g += src[p + 1].to_u32()
+            sum_b += src[p + 2].to_u32()
+            sum_a += src[p + 3].to_u32()
+        }
+        for y in 0..h {
+            let out_p = y * stride + col
+            dst[out_p] = ((sum_r + half) / k).to_u8()
+            dst[out_p + 1] = ((sum_g + half) / k).to_u8()
+            dst[out_p + 2] = ((sum_b + half) / k).to_u8()
+            dst[out_p + 3] = ((sum_a + half) / k).to_u8()
+
+            let add_y = if y + r + 1 < h { y + r + 1 } else { h - 1 }
+            let sub_y = if y > r { y - r } else { 0 }
+            let ap = add_y * stride + col
+            let sp = sub_y * stride + col
+            sum_r = sum_r + src[ap].to_u32() - src[sp].to_u32()
+            sum_g = sum_g + src[ap + 1].to_u32() - src[sp + 1].to_u32()
+            sum_b = sum_b + src[ap + 2].to_u32() - src[sp + 2].to_u32()
+            sum_a = sum_a + src[ap + 3].to_u32() - src[sp + 3].to_u32()
+        }
+    }
+}
+
+@inline
+priv fn load_pixel_u32x4(src: [u8], at: u64) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        src[at].to_u32(),
+        src[at + 1].to_u32(),
+        src[at + 2].to_u32(),
+        src[at + 3].to_u32(),
+    ])
+}
+
+/// `std.simd`-accelerated horizontal separable box blur using `u32x4` running RGBA accumulators
+/// and exact Barrett reciprocal multiply `(sum + k/2) * ceil(2^24 / k) >> 24` for `k <= 255`
+/// (bit-exact parity with scalar `(sum + k/2) / k`).
+@overflow(wrap)
+pub fn box_blur_horizontal_simd(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h * 4
+    if w == 0 || h == 0 || src.len < total || dst.len < total { return }
+    if radius == 0 {
+        copy_span_simd(mut dst, 0, src, 0, total)
+        return
+    }
+    let r = radius.to_u64()
+    let k = (2 * r + 1).to_u32()
+    if k > 255u32 {
+        box_blur_horizontal_scalar(src, mut dst, width, height, radius)
+        return
+    }
+    let half = k >> 1u32
+    let recip: u32 = ((1u32 << 24u32) + k - 1u32) / k
+    let v_half = std.simd.u32x4.splat(half)
+    let v_recip = std.simd.u32x4.splat(recip)
+    let v_sh24 = std.simd.u32x4.splat(24u32)
+    let v_r1 = std.simd.u32x4.splat((r + 1).to_u32())
+    let stride = w * 4
+
+    for y in 0..h {
+        let row = y * stride
+        let sum = load_pixel_u32x4(src, row) * v_r1
+        for dx in 1..=r {
+            let cx = if dx >= w { w - 1 } else { dx }
+            sum = sum + load_pixel_u32x4(src, row + cx * 4)
+        }
+        // Split into left border (clamped sub_x = 0), interior (unclamped), and right border.
+        let x: u64 = 0
+        let left_end = std.num.min(r + 1, w)
+        while x < left_end {
+            let q = ((sum + v_half) * v_recip) >> v_sh24
+            let out_p = row + x * 4
+            dst[out_p] = std.simd.u32x4.lane(q, 0).to_u8()
+            dst[out_p + 1] = std.simd.u32x4.lane(q, 1).to_u8()
+            dst[out_p + 2] = std.simd.u32x4.lane(q, 2).to_u8()
+            dst[out_p + 3] = std.simd.u32x4.lane(q, 3).to_u8()
+            let add_x = if x + r + 1 < w { x + r + 1 } else { w - 1 }
+            sum = sum + load_pixel_u32x4(src, row + add_x * 4) - load_pixel_u32x4(src, row)
+            x += 1
+        }
+        if w > 2 * r + 1 {
+            let mid_end = w - r - 1
+            while x < mid_end {
+                let q = ((sum + v_half) * v_recip) >> v_sh24
+                let out_p = row + x * 4
+                dst[out_p] = std.simd.u32x4.lane(q, 0).to_u8()
+                dst[out_p + 1] = std.simd.u32x4.lane(q, 1).to_u8()
+                dst[out_p + 2] = std.simd.u32x4.lane(q, 2).to_u8()
+                dst[out_p + 3] = std.simd.u32x4.lane(q, 3).to_u8()
+                sum = sum + load_pixel_u32x4(src, row + (x + r + 1) * 4) - load_pixel_u32x4(src, row + (x - r) * 4)
+                x += 1
+            }
+        }
+        let last_p = row + (w - 1) * 4
+        let v_last = load_pixel_u32x4(src, last_p)
+        while x < w {
+            let q = ((sum + v_half) * v_recip) >> v_sh24
+            let out_p = row + x * 4
+            dst[out_p] = std.simd.u32x4.lane(q, 0).to_u8()
+            dst[out_p + 1] = std.simd.u32x4.lane(q, 1).to_u8()
+            dst[out_p + 2] = std.simd.u32x4.lane(q, 2).to_u8()
+            dst[out_p + 3] = std.simd.u32x4.lane(q, 3).to_u8()
+            let sub_x = if x > r { x - r } else { 0 }
+            sum = sum + v_last - load_pixel_u32x4(src, row + sub_x * 4)
+            x += 1
+        }
+    }
+}
+
+/// `std.simd`-accelerated vertical separable box blur processing 8 contiguous channels per
+/// `u32x8` vector (cache-friendly row-major sweep with running column accumulators) and exact
+/// Barrett reciprocal multiply matching scalar `(sum + k/2) / k` bit-for-bit.
+@overflow(wrap)
+pub fn box_blur_vertical_simd(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h * 4
+    if w == 0 || h == 0 || src.len < total || dst.len < total { return }
+    if radius == 0 {
+        copy_span_simd(mut dst, 0, src, 0, total)
+        return
+    }
+    let r = radius.to_u64()
+    let k = (2 * r + 1).to_u32()
+    if k > 255u32 {
+        box_blur_vertical_scalar(src, mut dst, width, height, radius)
+        return
+    }
+    let half = k >> 1u32
+    let recip: u32 = ((1u32 << 24u32) + k - 1u32) / k
+    let stride = w * 4
+
+    // Running column sums across all `stride` channels (row-major -> L1 cache friendly!).
+    let col_sum: Vec<u32> = Vec.with_capacity(stride)
+    let r1 = (r + 1).to_u32()
+    for c in 0..stride {
+        col_sum.push(src[c].to_u32() * r1)
+    }
+    for dy in 1..=r {
+        let cy = if dy >= h { h - 1 } else { dy }
+        let row_off = cy * stride
+        let c: u64 = 0
+        while c + 8 <= stride {
+            let cur = std.simd.u32x8.load_slice(col_sum.view_of(), c)
+            let add_v = std.simd.u32x8.from_array([
+                src[row_off + c].to_u32(),
+                src[row_off + c + 1].to_u32(),
+                src[row_off + c + 2].to_u32(),
+                src[row_off + c + 3].to_u32(),
+                src[row_off + c + 4].to_u32(),
+                src[row_off + c + 5].to_u32(),
+                src[row_off + c + 6].to_u32(),
+                src[row_off + c + 7].to_u32(),
+            ])
+            std.simd.u32x8.store_slice(cur + add_v, mut col_sum, c)
+            c += 8
+        }
+        while c < stride {
+            col_sum[c] = col_sum[c] + src[row_off + c].to_u32()
+            c += 1
+        }
+    }
+
+    let v_half = std.simd.u32x8.splat(half)
+    let v_recip = std.simd.u32x8.splat(recip)
+    let v_sh24 = std.simd.u32x8.splat(24u32)
+
+    for y in 0..h {
+        let out_row = y * stride
+        let add_y = if y + r + 1 < h { y + r + 1 } else { h - 1 }
+        let sub_y = if y > r { y - r } else { 0 }
+        let add_row = add_y * stride
+        let sub_row = sub_y * stride
+
+        let c: u64 = 0
+        while c + 8 <= stride {
+            let cur = std.simd.u32x8.load_slice(col_sum.view_of(), c)
+            let q = ((cur + v_half) * v_recip) >> v_sh24
+            dst[out_row + c] = std.simd.u32x8.lane(q, 0).to_u8()
+            dst[out_row + c + 1] = std.simd.u32x8.lane(q, 1).to_u8()
+            dst[out_row + c + 2] = std.simd.u32x8.lane(q, 2).to_u8()
+            dst[out_row + c + 3] = std.simd.u32x8.lane(q, 3).to_u8()
+            dst[out_row + c + 4] = std.simd.u32x8.lane(q, 4).to_u8()
+            dst[out_row + c + 5] = std.simd.u32x8.lane(q, 5).to_u8()
+            dst[out_row + c + 6] = std.simd.u32x8.lane(q, 6).to_u8()
+            dst[out_row + c + 7] = std.simd.u32x8.lane(q, 7).to_u8()
+
+            let add_v = std.simd.u32x8.from_array([
+                src[add_row + c].to_u32(),
+                src[add_row + c + 1].to_u32(),
+                src[add_row + c + 2].to_u32(),
+                src[add_row + c + 3].to_u32(),
+                src[add_row + c + 4].to_u32(),
+                src[add_row + c + 5].to_u32(),
+                src[add_row + c + 6].to_u32(),
+                src[add_row + c + 7].to_u32(),
+            ])
+            let sub_v = std.simd.u32x8.from_array([
+                src[sub_row + c].to_u32(),
+                src[sub_row + c + 1].to_u32(),
+                src[sub_row + c + 2].to_u32(),
+                src[sub_row + c + 3].to_u32(),
+                src[sub_row + c + 4].to_u32(),
+                src[sub_row + c + 5].to_u32(),
+                src[sub_row + c + 6].to_u32(),
+                src[sub_row + c + 7].to_u32(),
+            ])
+            std.simd.u32x8.store_slice(cur + add_v - sub_v, mut col_sum, c)
+            c += 8
+        }
+        while c < stride {
+            let cur = col_sum[c]
+            dst[out_row + c] = (((cur + half) * recip) >> 24u32).to_u8()
+            col_sum[c] = cur + src[add_row + c].to_u32() - src[sub_row + c].to_u32()
+            c += 1
+        }
+    }
+}
+
+/// Apply `passes` iterations of separable horizontal + vertical SIMD box blur to an RGBA8 buffer.
+pub fn box_blur_rgba_simd(
+    src: [u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+    passes: u32,
+) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64() * 4
+    let cur: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { cur.push(0u8) }
+    if total == 0 || src.len < total { return cur }
+    copy_span_simd(mut cur, 0, src, 0, total)
+    if radius == 0 || passes == 0 { return cur }
+
+    let tmp: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { tmp.push(0u8) }
+    for _ in 0..passes {
+        box_blur_horizontal_simd(cur.view_of(), mut tmp, width, height, radius)
+        box_blur_vertical_simd(tmp.view_of(), mut cur, width, height, radius)
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Software DisplayList Rasterizer wired to `std.simd` Span Primitives
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct ClipI32 {
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+}
+
+@derive(Copy, Eq)
+priv struct TransformState {
+    tx: f32
+    ty: f32
+    sx: f32
+    sy: f32
+}
+
+@inline
+priv fn floor_i32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f32() { i - 1 } else { i }
+}
+
+@inline
+priv fn ceil_i32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v > i.to_f32() { i + 1 } else { i }
+}
+
+@inline
+priv fn i32_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn i32_min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn intersect_clip(a: ClipI32, b: ClipI32) -> ClipI32 {
+    let x0 = i32_max(a.x0, b.x0)
+    let y0 = i32_max(a.y0, b.y0)
+    let x1 = i32_min(a.x1, b.x1)
+    let y1 = i32_min(a.y1, b.y1)
+    if x1 <= x0 || y1 <= y0 {
+        ClipI32 { x0: 0, y0: 0, x1: 0, y1: 0 }
+    } else {
+        ClipI32 { x0, y0, x1, y1 }
+    }
+}
+
+@inline
+priv fn apply_transform_rect(r: layout.Rect, tf: TransformState) -> layout.Rect {
+    layout.Rect {
+        x: r.x * tf.sx + tf.tx
+        y: r.y * tf.sy + tf.ty
+        width: r.width * tf.sx
+        height: r.height * tf.sy
+    }
+}
+
+@inline
+priv fn modulate_alpha(a: u8, opacity: f32) -> u8 {
+    if opacity >= 0.999 { return a }
+    if opacity <= 0.0 { return 0 }
+    let scaled = (a.to_f32() * opacity + 0.5).to_i32()
+    if scaled <= 0 { 0u8 } else if scaled >= 255 { 255u8 } else { scaled.to_u8() }
+}
+
+@inline
+priv fn raster_span(
+    mut buf: [u8],
+    x0: i32,
+    x1: i32,
+    row_offset: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    use_simd: bool,
+) {
+    if a == 0 || x1 <= x0 { return }
+    if use_simd {
+        if a == 255 {
+            fill_span_opaque_simd(mut buf, x0, x1, row_offset, r, g, b, 255)
+        } else {
+            blend_span_src_over_simd(mut buf, x0, x1, row_offset, r, g, b, a)
+        }
+    } else {
+        if a == 255 {
+            fill_span_opaque_scalar(mut buf, x0, x1, row_offset, r, g, b, 255)
+        } else {
+            blend_span_src_over_scalar(mut buf, x0, x1, row_offset, r, g, b, a)
+        }
+    }
+}
+
+/// Compute horizontal inset (in integer pixels) for a circular corner of radius `rad`
+/// at vertical distance `dy` from the corner's horizontal arc center.
+@inline
+priv fn rounded_corner_inset(rad: f32, dy: f32) -> i32 {
+    if rad <= 0.5 { return 0 }
+    if dy <= 0.0 { return 0 }
+    if dy >= rad { return ceil_i32(rad) }
+    let dx = (rad * rad - dy * dy).sqrt()
+    let inset = rad - dx
+    if inset <= 0.0 { 0 } else { floor_i32(inset + 0.5) }
+}
+
+/// Rasterize an axis-aligned or rounded rectangle in document coordinates `(doc_x, doc_y)`
+/// into a buffer whose top-left pixel corresponds to `(origin_x, origin_y)`.
+priv fn rasterize_rect_region(
+    mut buf: [u8],
+    stride: u64,
+    origin_x: i32,
+    origin_y: i32,
+    clip: ClipI32,
+    rect: layout.Rect,
+    color: css.Rgba,
+    opacity: f32,
+    radius: f32,
+    use_simd: bool,
+) {
+    let a = modulate_alpha(color.a, opacity)
+    if a == 0 || rect.width <= 0.0 || rect.height <= 0.0 { return }
+
+    let rx0 = floor_i32(rect.x)
+    let ry0 = floor_i32(rect.y)
+    let rx1 = ceil_i32(rect.x + rect.width)
+    let ry1 = ceil_i32(rect.y + rect.height)
+
+    let cy0 = i32_max(ry0, clip.y0)
+    let cy1 = i32_min(ry1, clip.y1)
+    if cy1 <= cy0 { return }
+
+    let max_rad = f32_min(rect.width, rect.height) * 0.5
+    let rad = f32_min(nonneg_f32(radius), max_rad)
+
+    if rad <= 0.5 {
+        let cx0 = i32_max(rx0, clip.x0)
+        let cx1 = i32_min(rx1, clip.x1)
+        if cx1 <= cx0 { return }
+        let lx0 = cx0 - origin_x
+        let lx1 = cx1 - origin_x
+        let y = cy0
+        while y < cy1 {
+            let row_offset = (y - origin_y).to_u64() * stride
+            raster_span(mut buf, lx0, lx1, row_offset, color.r, color.g, color.b, a, use_simd)
+            y += 1
+        }
+        return
+    }
+
+    let top_arc_y = rect.y + rad
+    let bot_arc_y = rect.y + rect.height - rad
+    let y = cy0
+    while y < cy1 {
+        let py = y.to_f32() + 0.5
+        let inset = if py < top_arc_y {
+            rounded_corner_inset(rad, top_arc_y - py)
+        } else if py > bot_arc_y {
+            rounded_corner_inset(rad, py - bot_arc_y)
+        } else {
+            0
+        }
+        let cx0 = i32_max(rx0 + inset, clip.x0)
+        let cx1 = i32_min(rx1 - inset, clip.x1)
+        if cx1 > cx0 {
+            let row_offset = (y - origin_y).to_u64() * stride
+            raster_span(mut buf, cx0 - origin_x, cx1 - origin_x, row_offset, color.r, color.g, color.b, a, use_simd)
+        }
+        y += 1
+    }
+}
+
+/// Rasterize a rectangular border (solid, dashed, or dotted) into the target region.
+priv fn rasterize_border_region(
+    mut buf: [u8],
+    stride: u64,
+    origin_x: i32,
+    origin_y: i32,
+    clip: ClipI32,
+    rect: layout.Rect,
+    color: css.Rgba,
+    opacity: f32,
+    width: f32,
+    style: css.BorderStyle,
+    use_simd: bool,
+) {
+    let a = modulate_alpha(color.a, opacity)
+    if a == 0 || width <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 { return }
+    if style == .None || style == .Hidden { return }
+
+    let bw = f32_min(width, f32_min(rect.width, rect.height) * 0.5)
+    let top_r = layout.Rect { x: rect.x, y: rect.y, width: rect.width, height: bw }
+    let bot_r = layout.Rect { x: rect.x, y: rect.y + rect.height - bw, width: rect.width, height: bw }
+    let mid_h = nonneg_f32(rect.height - bw * 2.0)
+    let left_r = layout.Rect { x: rect.x, y: rect.y + bw, width: bw, height: mid_h }
+    let right_r = layout.Rect { x: rect.x + rect.width - bw, y: rect.y + bw, width: bw, height: mid_h }
+
+    let c_eff = css.Rgba { r: color.r, g: color.g, b: color.b, a }
+    rasterize_rect_region(mut buf, stride, origin_x, origin_y, clip, top_r, c_eff, 1.0, 0.0, use_simd)
+    rasterize_rect_region(mut buf, stride, origin_x, origin_y, clip, bot_r, c_eff, 1.0, 0.0, use_simd)
+    if mid_h > 0.0 {
+        rasterize_rect_region(mut buf, stride, origin_x, origin_y, clip, left_r, c_eff, 1.0, 0.0, use_simd)
+        rasterize_rect_region(mut buf, stride, origin_x, origin_y, clip, right_r, c_eff, 1.0, 0.0, use_simd)
+    }
+}
+
+/// Rasterize a linear gradient rectangle into the target region (evaluated purely in document coords).
+priv fn rasterize_linear_gradient_region(
+    mut buf: [u8],
+    stride: u64,
+    origin_x: i32,
+    origin_y: i32,
+    clip: ClipI32,
+    rect: layout.Rect,
+    angle_deg: f32,
+    stops: Vec<GradientStop>,
+    opacity: f32,
+    use_simd: bool,
+) {
+    if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 { return }
+    let rx0 = floor_i32(rect.x)
+    let ry0 = floor_i32(rect.y)
+    let rx1 = ceil_i32(rect.x + rect.width)
+    let ry1 = ceil_i32(rect.y + rect.height)
+    let cx0 = i32_max(rx0, clip.x0)
+    let cy0 = i32_max(ry0, clip.y0)
+    let cx1 = i32_min(rx1, clip.x1)
+    let cy1 = i32_min(ry1, clip.y1)
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+
+    // Normalize angle to [0, 360).
+    let norm = angle_deg % 360.0
+    let a_deg = if norm < 0.0 { norm + 360.0 } else { norm }
+    let is_vertical = (a_deg - 180.0).abs() < 1.0 || a_deg < 1.0 || (360.0 - a_deg) < 1.0
+    if is_vertical {
+        let top_to_bot = (a_deg - 180.0).abs() < 1.0
+        let inv_h = 1.0 / rect.height
+        let y = cy0
+        while y < cy1 {
+            let ty = (y.to_f32() + 0.5 - rect.y) * inv_h
+            let t = if top_to_bot { ty } else { 1.0 - ty }
+            let c = sample_gradient_stops(stops, t, false)
+            let a = modulate_alpha(c.a, opacity)
+            let row_offset = (y - origin_y).to_u64() * stride
+            raster_span(mut buf, cx0 - origin_x, cx1 - origin_x, row_offset, c.r, c.g, c.b, a, use_simd)
+            y += 1
+        }
+        return
+    }
+
+    // General angle: evaluate per-pixel in document coordinates.
+    let rad = (a_deg - 90.0) * 0.0174532925
+    let dx = rad.cos()
+    let dy = rad.sin()
+    let inv_w = 1.0 / rect.width
+    let inv_h = 1.0 / rect.height
+    let y = cy0
+    while y < cy1 {
+        let ny = (y.to_f32() + 0.5 - rect.y) * inv_h - 0.5
+        let row_offset = (y - origin_y).to_u64() * stride
+        let x = cx0
+        while x < cx1 {
+            let nx = (x.to_f32() + 0.5 - rect.x) * inv_w - 0.5
+            let t = 0.5 + nx * dx + ny * dy
+            let c = sample_gradient_stops(stops, t, false)
+            let a = modulate_alpha(c.a, opacity)
+            if a > 0 {
+                let p = row_offset + (x - origin_x).to_u64() * 4
+                if a == 255 {
+                    buf[p] = c.r
+                    buf[p + 1] = c.g
+                    buf[p + 2] = c.b
+                    buf[p + 3] = 255
+                } else {
+                    buf[p] = blend_channel_exact(c.r, buf[p], a)
+                    buf[p + 1] = blend_channel_exact(c.g, buf[p + 1], a)
+                    buf[p + 2] = blend_channel_exact(c.b, buf[p + 2], a)
+                    buf[p + 3] = blend_channel_exact(255u8, buf[p + 3], a)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Rasterize a CSS `BoxShadow` using separable `box_blur_horizontal_simd` + `box_blur_vertical_simd`
+/// in document coordinates, compositing only the clipped intersection into the target region.
+priv fn rasterize_box_shadow_region(
+    mut buf: [u8],
+    stride: u64,
+    origin_x: i32,
+    origin_y: i32,
+    clip: ClipI32,
+    rect: layout.Rect,
+    offset_x: f32,
+    offset_y: f32,
+    blur_radius: f32,
+    spread_radius: f32,
+    color: css.Rgba,
+    opacity: f32,
+    radius: f32,
+    inset: bool,
+    use_simd: bool,
+) {
+    let a = modulate_alpha(color.a, opacity)
+    if a == 0 || inset { return }
+
+    let sx = rect.x + offset_x - spread_radius
+    let sy = rect.y + offset_y - spread_radius
+    let sw = rect.width + spread_radius * 2.0
+    let sh = rect.height + spread_radius * 2.0
+    if sw <= 0.0 || sh <= 0.0 { return }
+
+    let shadow_rect = layout.Rect { x: sx, y: sy, width: sw, height: sh }
+    let blur_px = if blur_radius > 0.5 { ceil_i32(blur_radius * 0.5) } else { 0 }
+    if blur_px <= 0 {
+        rasterize_rect_region(
+            mut buf, stride, origin_x, origin_y, clip,
+            shadow_rect, css.Rgba { r: color.r, g: color.g, b: color.b, a }, 1.0, radius, use_simd,
+        )
+        return
+    }
+
+    // Clamp blur radius to keep scratch buffers bounded and exact within Barrett k <= 255.
+    let rad_clamped = i32_min(blur_px, 32)
+    let pad = rad_clamped * 2
+    let bx0 = floor_i32(sx) - pad
+    let by0 = floor_i32(sy) - pad
+    let bx1 = ceil_i32(sx + sw) + pad
+    let by1 = ceil_i32(sy + sh) + pad
+
+    // Reject quickly if shadow bounds do not intersect `clip`.
+    let ix0 = i32_max(bx0, clip.x0)
+    let iy0 = i32_max(by0, clip.y0)
+    let ix1 = i32_min(bx1, clip.x1)
+    let iy1 = i32_min(by1, clip.y1)
+    if ix1 <= ix0 || iy1 <= iy0 { return }
+
+    let bw = (bx1 - bx0).to_u32()
+    let bh = (by1 - by0).to_u32()
+    let b_total = bw.to_u64() * bh.to_u64() * 4
+    // Guard against absurdly huge shadow scratch allocations.
+    if b_total == 0 || b_total > 16_777_216 {
+        rasterize_rect_region(
+            mut buf, stride, origin_x, origin_y, clip,
+            shadow_rect, css.Rgba { r: color.r, g: color.g, b: color.b, a }, 1.0, radius, use_simd,
+        )
+        return
+    }
+
+    let scratch: Vec<u8> = Vec.with_capacity(b_total)
+    for _ in 0..b_total { scratch.push(0u8) }
+    let b_stride = bw.to_u64() * 4
+    let s_clip = ClipI32 { x0: bx0, y0: by0, x1: bx1, y1: by1 }
+    rasterize_rect_region(
+        mut scratch, b_stride, bx0, by0, s_clip,
+        shadow_rect, css.Rgba { r: color.r, g: color.g, b: color.b, a }, 1.0, radius, use_simd,
+    )
+
+    let tmp: Vec<u8> = Vec.with_capacity(b_total)
+    for _ in 0..b_total { tmp.push(0u8) }
+    let r_u32 = rad_clamped.to_u32()
+    if use_simd {
+        box_blur_horizontal_simd(scratch.view_of(), mut tmp, bw, bh, r_u32)
+        box_blur_vertical_simd(tmp.view_of(), mut scratch, bw, bh, r_u32)
+    } else {
+        box_blur_horizontal_scalar(scratch.view_of(), mut tmp, bw, bh, r_u32)
+        box_blur_vertical_scalar(tmp.view_of(), mut scratch, bw, bh, r_u32)
+    }
+
+    // Composite only the clipped intersection `[ix0..ix1, iy0..iy1)` onto target `buf`.
+    let span_px = (ix1 - ix0).to_u64()
+    let y = iy0
+    while y < iy1 {
+        let dst_off = (y - origin_y).to_u64() * stride + (ix0 - origin_x).to_u64() * 4
+        let src_off = (y - by0).to_u64() * b_stride + (ix0 - bx0).to_u64() * 4
+        if use_simd {
+            blend_rgba_span_over_simd(mut buf, dst_off, scratch.view_of(), src_off, span_px)
+        } else {
+            for px in 0..span_px {
+                let sp = src_off + px * 4
+                let dp = dst_off + px * 4
+                let sa = scratch[sp + 3]
+                if sa == 255 {
+                    buf[dp] = scratch[sp]
+                    buf[dp + 1] = scratch[sp + 1]
+                    buf[dp + 2] = scratch[sp + 2]
+                    buf[dp + 3] = 255
+                } else if sa > 0 {
+                    buf[dp] = blend_channel_exact(scratch[sp], buf[dp], sa)
+                    buf[dp + 1] = blend_channel_exact(scratch[sp + 1], buf[dp + 1], sa)
+                    buf[dp + 2] = blend_channel_exact(scratch[sp + 2], buf[dp + 2], sa)
+                    buf[dp + 3] = blend_channel_exact(255u8, buf[dp + 3], sa)
+                }
+            }
+        }
+        y += 1
+    }
+}
+
+/// Rasterize a single drawable `Op` (non-scope) with pre-resolved `cur_clip`, `cur_opacity`,
+/// and `cur_tf` into `buf` anchored at `(origin_x, origin_y)`.
+priv fn rasterize_drawable_op_region(
+    op: Op,
+    dl_bg: css.Rgba,
+    mut buf: [u8],
+    stride: u64,
+    origin_x: i32,
+    origin_y: i32,
+    cur_clip: ClipI32,
+    cur_opacity: f32,
+    cur_tf: TransformState,
+    use_simd: bool,
+) {
+    if cur_clip.x1 <= cur_clip.x0 || cur_clip.y1 <= cur_clip.y0 || cur_opacity <= 0.0 {
+        return
+    }
+    match op {
+        .FillRect { rect, color, radius } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            rasterize_rect_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, color, cur_opacity, radius, use_simd)
+        }
+        .Rule { rect, color } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            rasterize_rect_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, color, cur_opacity, 0.0, use_simd)
+        }
+        .BorderRect { rect, color, width: bw, .. } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            rasterize_border_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, color, cur_opacity, bw, .Solid, use_simd)
+        }
+        .StyledBorderRect { rect, color, width: bw, style, .. } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            rasterize_border_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, color, cur_opacity, bw, style, use_simd)
+        }
+        .OutlineRect { rect, color, width: ow, offset, style, .. } => {
+            let expand = offset + ow
+            let out_rect = layout.Rect {
+                x: rect.x - expand
+                y: rect.y - expand
+                width: rect.width + expand * 2.0
+                height: rect.height + expand * 2.0
+            }
+            let tr = apply_transform_rect(out_rect, cur_tf)
+            rasterize_border_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, color, cur_opacity, ow, style, use_simd)
+        }
+        .LinearGradientRect { rect, angle_deg, stops, .. } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            rasterize_linear_gradient_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, angle_deg, stops, cur_opacity, use_simd)
+        }
+        .RadialGradientRect { rect, stops, radius, .. } => {
+            if !stops.is_empty() {
+                let tr = apply_transform_rect(rect, cur_tf)
+                rasterize_rect_region(mut buf, stride, origin_x, origin_y, cur_clip, tr, stops[0].color, cur_opacity, radius, use_simd)
+            }
+        }
+        .BoxShadow { rect, offset_x, offset_y, blur_radius, spread_radius, color, radius, inset } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            rasterize_box_shadow_region(
+                mut buf, stride, origin_x, origin_y, cur_clip,
+                tr, offset_x * cur_tf.sx, offset_y * cur_tf.sy, blur_radius, spread_radius,
+                color, cur_opacity, radius, inset, use_simd,
+            )
+        }
+        .Text { rect, text, color, font_size, .. } => {
+            if !text.is_empty() {
+                let tr = apply_transform_rect(rect, cur_tf)
+                let glyph_h = f32_max(1.0, f32_min(tr.height, font_size * 0.65))
+                let glyph_y = tr.y + (tr.height - glyph_h) * 0.5
+                let bar = layout.Rect { x: tr.x, y: glyph_y, width: tr.width, height: glyph_h }
+                rasterize_rect_region(mut buf, stride, origin_x, origin_y, cur_clip, bar, color, cur_opacity, 0.0, use_simd)
+            }
+        }
+        .CanvasDraw { rect, cmds, .. } => {
+            let tr = apply_transform_rect(rect, cur_tf)
+            let c_clip = intersect_clip(cur_clip, ClipI32 {
+                x0: floor_i32(tr.x)
+                y0: floor_i32(tr.y)
+                x1: ceil_i32(tr.x + tr.width)
+                y1: ceil_i32(tr.y + tr.height)
+            })
+            if c_clip.x1 > c_clip.x0 && c_clip.y1 > c_clip.y0 {
+                let c_alpha: f32 = 1.0
+                let saved_alpha: Vec<f32> = []
+                for cmd in cmds {
+                    match cmd {
+                        .Save => saved_alpha.push(c_alpha)
+                        .Restore => {
+                            if (try saved_alpha.pop()).ok() is .Some(pa) { c_alpha = pa }
+                        }
+                        .GlobalAlpha { alpha } => c_alpha = std.num.clamp(alpha, 0.0, 1.0)
+                        .FillRect { rect: cr, color } => {
+                            let r = layout.Rect { x: tr.x + cr.x, y: tr.y + cr.y, width: cr.width, height: cr.height }
+                            rasterize_rect_region(mut buf, stride, origin_x, origin_y, c_clip, r, color, cur_opacity * c_alpha, 0.0, use_simd)
+                        }
+                        .StrokeRect { rect: cr, color, line_width } => {
+                            let r = layout.Rect { x: tr.x + cr.x, y: tr.y + cr.y, width: cr.width, height: cr.height }
+                            rasterize_border_region(mut buf, stride, origin_x, origin_y, c_clip, r, color, cur_opacity * c_alpha, line_width, .Solid, use_simd)
+                        }
+                        .ClearRect { rect: cr } => {
+                            let r = layout.Rect { x: tr.x + cr.x, y: tr.y + cr.y, width: cr.width, height: cr.height }
+                            rasterize_rect_region(mut buf, stride, origin_x, origin_y, c_clip, r, dl_bg, 1.0, 0.0, use_simd)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Core clipped DisplayList rasterizer into a region buffer `(width × height)` anchored at
+/// document coordinates `(origin_x, origin_y)`. Both full-frame rasterization and incremental
+/// 64×64 `TileCache` rendering invoke this exact path, ensuring 100% bit-exact RGBA parity.
+priv fn rasterize_display_list_region_mode(
+    dl: DisplayList,
+    mut buf: [u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    clear_bg: bool,
+    use_simd: bool,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * 4
+    if w == 0 || h == 0 || buf.len < stride * h { return }
+
+    if clear_bg {
+        let bg = dl.background
+        let w_i32 = width.to_i32()
+        for y in 0..h {
+            let row_offset = y * stride
+            if use_simd {
+                fill_span_opaque_simd(mut buf, 0, w_i32, row_offset, bg.r, bg.g, bg.b, bg.a)
+            } else {
+                fill_span_opaque_scalar(mut buf, 0, w_i32, row_offset, bg.r, bg.g, bg.b, bg.a)
+            }
+        }
+    }
+
+    let root_clip = ClipI32 {
+        x0: origin_x
+        y0: origin_y
+        x1: origin_x + width.to_i32()
+        y1: origin_y + height.to_i32()
+    }
+    let clip_stack: Vec<ClipI32> = []
+    let cur_clip = root_clip
+
+    let opacity_stack: Vec<f32> = []
+    let cur_opacity: f32 = 1.0
+
+    let tf_stack: Vec<TransformState> = []
+    let cur_tf = TransformState { tx: 0.0, ty: 0.0, sx: 1.0, sy: 1.0 }
+
+    for op in dl.ops {
+        match op {
+            .PushClip { rect, .. } => {
+                clip_stack.push(cur_clip)
+                let tr = apply_transform_rect(rect, cur_tf)
+                let op_clip = ClipI32 {
+                    x0: floor_i32(tr.x)
+                    y0: floor_i32(tr.y)
+                    x1: ceil_i32(tr.x + tr.width)
+                    y1: ceil_i32(tr.y + tr.height)
+                }
+                cur_clip = intersect_clip(cur_clip, op_clip)
+            }
+            .PopClip => {
+                if (try clip_stack.pop()).ok() is .Some(prev) {
+                    cur_clip = prev
+                }
+            }
+            .PushScroll { rect, .. } => {
+                clip_stack.push(cur_clip)
+                let tr = apply_transform_rect(rect, cur_tf)
+                let op_clip = ClipI32 {
+                    x0: floor_i32(tr.x)
+                    y0: floor_i32(tr.y)
+                    x1: ceil_i32(tr.x + tr.width)
+                    y1: ceil_i32(tr.y + tr.height)
+                }
+                cur_clip = intersect_clip(cur_clip, op_clip)
+            }
+            .PopScroll => {
+                if (try clip_stack.pop()).ok() is .Some(prev) {
+                    cur_clip = prev
+                }
+            }
+            .PushOpacity { alpha } => {
+                opacity_stack.push(cur_opacity)
+                cur_opacity = cur_opacity * std.num.clamp(alpha, 0.0, 1.0)
+            }
+            .PopOpacity => {
+                if (try opacity_stack.pop()).ok() is .Some(prev) {
+                    cur_opacity = prev
+                }
+            }
+            .PushTransform { tx, ty, sx, sy } => {
+                tf_stack.push(cur_tf)
+                cur_tf = TransformState {
+                    tx: cur_tf.tx + tx * cur_tf.sx
+                    ty: cur_tf.ty + ty * cur_tf.sy
+                    sx: cur_tf.sx * sx
+                    sy: cur_tf.sy * sy
+                }
+            }
+            .PopTransform => {
+                if (try tf_stack.pop()).ok() is .Some(prev) {
+                    cur_tf = prev
+                }
+            }
+            _ => {
+                rasterize_drawable_op_region(
+                    op, dl.background, mut buf, stride, origin_x, origin_y,
+                    cur_clip, cur_opacity, cur_tf, use_simd,
+                )
+            }
+        }
+    }
+}
+
+/// Rasterize `dl` into an existing `RasterBuffer` using `std.simd` span primitives.
+pub fn rasterize_display_list_into(dl: DisplayList, mut fb: RasterBuffer) {
+    rasterize_display_list_region_mode(dl, mut fb.rgba, fb.width, fb.height, 0, 0, true, true)
+}
+
+/// Rasterize `dl` into a newly allocated `width × height` RGBA8 `RasterBuffer` using `std.simd`.
+pub fn rasterize_display_list(dl: DisplayList, width: u32, height: u32) -> RasterBuffer {
+    let total = width.to_u64() * height.to_u64() * 4
+    let rgba: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { rgba.push(0u8) }
+    let fb = RasterBuffer { width, height, rgba: move rgba }
+    rasterize_display_list_into(dl, mut fb)
+    fb
+}
+
+/// Rasterize `dl` using scalar span primitives (reference baseline for parity & benchmarks).
+pub fn rasterize_display_list_scalar(dl: DisplayList, width: u32, height: u32) -> RasterBuffer {
+    let total = width.to_u64() * height.to_u64() * 4
+    let rgba: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { rgba.push(0u8) }
+    let fb = RasterBuffer { width, height, rgba: move rgba }
+    rasterize_display_list_region_mode(dl, mut fb.rgba, fb.width, fb.height, 0, 0, true, false)
+    fb
+}

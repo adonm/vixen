@@ -1,0 +1,700 @@
+namespace paint
+
+// ============================================================================
+// Compact Zero-JSON Binary `DisplayList` Codec (`caps: []`, zero `unsafe`)
+//
+// Layout:
+//   magic "BDLS" (4 bytes) | version u16_le = 1 | flags u16_le = 0
+//   viewport_width f32_le | content_height f32_le | background RGBA (4 bytes)
+//   svg_count varint | image_count varint | op_count varint
+//   op_count * encoded Op (tag u8 + compact fields; strings/vecs are varint-length)
+//
+// Fidelity is 100% lossless (f32 bit-exact, RGBA bytes, UTF-8 strings, all rich ops).
+// ============================================================================
+
+/// Typed decode errors for the binary `DisplayList` wire codec.
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    Truncated
+    BadMagic
+    UnsupportedVersion(u32)
+    InvalidTag(u32)
+    InvalidUtf8
+    TrailingBytes
+}
+
+pub const DISPLAY_LIST_BINARY_MAGIC: [u8; 4] = [0x42u8, 0x44u8, 0x4Cu8, 0x53u8]
+pub const DISPLAY_LIST_BINARY_VERSION: u16 = 1u16
+
+@derive(Copy)
+priv struct BinReader {
+    pos: u64 = 0
+}
+
+// --- Encoder helpers --------------------------------------------------------
+
+priv fn bin_write_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    loop {
+        let lo = (x & 0x7Fu64).to_u8()
+        x = x >> 7u64
+        if x == 0u64 {
+            out.push_byte(lo)
+            break
+        }
+        out.push_byte(lo | 0x80u8)
+    }
+}
+
+priv fn bin_write_str(mut out: std.bytes.Bytes, s: str) {
+    bin_write_varint(mut out, s.len())
+    out.push_str(s)
+}
+
+priv fn bin_write_bool(mut out: std.bytes.Bytes, b: bool) {
+    out.push_byte(if b { 1u8 } else { 0u8 })
+}
+
+priv fn bin_write_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+priv fn bin_write_rect(mut out: std.bytes.Bytes, r: layout.Rect) {
+    bin_write_f32(mut out, r.x)
+    bin_write_f32(mut out, r.y)
+    bin_write_f32(mut out, r.width)
+    bin_write_f32(mut out, r.height)
+}
+
+priv fn bin_write_color(mut out: std.bytes.Bytes, c: css.Rgba) {
+    out.push_byte(c.r)
+    out.push_byte(c.g)
+    out.push_byte(c.b)
+    out.push_byte(c.a)
+}
+
+priv fn bin_write_border_style(mut out: std.bytes.Bytes, st: css.BorderStyle) {
+    let tag: u8 = match st {
+        .None => 0u8
+        .Hidden => 1u8
+        .Solid => 2u8
+        .Dashed => 3u8
+        .Dotted => 4u8
+        .Double => 5u8
+        .Groove => 6u8
+        .Ridge => 7u8
+        .Inset => 8u8
+        .Outset => 9u8
+    }
+    out.push_byte(tag)
+}
+
+priv fn bin_write_corner_radii(mut out: std.bytes.Bytes, cr: CornerRadii) {
+    bin_write_f32(mut out, cr.top_left)
+    bin_write_f32(mut out, cr.top_right)
+    bin_write_f32(mut out, cr.bottom_right)
+    bin_write_f32(mut out, cr.bottom_left)
+}
+
+priv fn bin_write_stops(mut out: std.bytes.Bytes, stops: Vec<GradientStop>) {
+    bin_write_varint(mut out, stops.len())
+    for st in stops {
+        bin_write_color(mut out, st.color)
+        bin_write_f32(mut out, st.position)
+    }
+}
+
+priv fn bin_write_canvas_cmd(mut out: std.bytes.Bytes, cmd: CanvasDrawCmd) {
+    match cmd {
+        .FillRect { rect, color } => {
+            out.push_byte(1u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+        }
+        .StrokeRect { rect, color, line_width } => {
+            out.push_byte(2u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, line_width)
+        }
+        .Line { x1, y1, x2, y2, color, line_width } => {
+            out.push_byte(3u8)
+            bin_write_f32(mut out, x1)
+            bin_write_f32(mut out, y1)
+            bin_write_f32(mut out, x2)
+            bin_write_f32(mut out, y2)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, line_width)
+        }
+        .Arc { cx, cy, radius, start_angle, end_angle, color, fill, line_width } => {
+            out.push_byte(4u8)
+            bin_write_f32(mut out, cx)
+            bin_write_f32(mut out, cy)
+            bin_write_f32(mut out, radius)
+            bin_write_f32(mut out, start_angle)
+            bin_write_f32(mut out, end_angle)
+            bin_write_color(mut out, color)
+            bin_write_bool(mut out, fill)
+            bin_write_f32(mut out, line_width)
+        }
+        .FillText { text, x, y, color, font_size } => {
+            out.push_byte(5u8)
+            bin_write_str(mut out, text)
+            bin_write_f32(mut out, x)
+            bin_write_f32(mut out, y)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, font_size)
+        }
+        .ClearRect { rect } => {
+            out.push_byte(6u8)
+            bin_write_rect(mut out, rect)
+        }
+        .Save => out.push_byte(7u8)
+        .Restore => out.push_byte(8u8)
+        .Transform { a, b, c, d, e, f } => {
+            out.push_byte(9u8)
+            bin_write_f32(mut out, a)
+            bin_write_f32(mut out, b)
+            bin_write_f32(mut out, c)
+            bin_write_f32(mut out, d)
+            bin_write_f32(mut out, e)
+            bin_write_f32(mut out, f)
+        }
+        .GlobalAlpha { alpha } => {
+            out.push_byte(10u8)
+            bin_write_f32(mut out, alpha)
+        }
+    }
+}
+
+priv fn bin_write_op(mut out: std.bytes.Bytes, op: Op) {
+    match op {
+        .FillRect { rect, color, radius } => {
+            out.push_byte(1u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, radius)
+        }
+        .BorderRect { rect, color, width, radius } => {
+            out.push_byte(2u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, width)
+            bin_write_f32(mut out, radius)
+        }
+        .Text { rect, text, color, font_size, bold, monospace } => {
+            out.push_byte(3u8)
+            bin_write_rect(mut out, rect)
+            bin_write_str(mut out, text)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, font_size)
+            let flags: u8 = (if bold { 1u8 } else { 0u8 }) | (if monospace { 2u8 } else { 0u8 })
+            out.push_byte(flags)
+        }
+        .Rule { rect, color } => {
+            out.push_byte(4u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+        }
+        .Image { rect, src, alt } => {
+            out.push_byte(5u8)
+            bin_write_rect(mut out, rect)
+            bin_write_str(mut out, src)
+            bin_write_str(mut out, alt)
+        }
+        .Svg { rect, markup } => {
+            out.push_byte(6u8)
+            bin_write_rect(mut out, rect)
+            bin_write_str(mut out, markup)
+        }
+        .LinkOverlay { rect, href } => {
+            out.push_byte(7u8)
+            bin_write_rect(mut out, rect)
+            bin_write_str(mut out, href)
+        }
+        .FormControl { rect, control } => {
+            out.push_byte(8u8)
+            bin_write_rect(mut out, rect)
+            bin_write_str(mut out, control.tag)
+            bin_write_str(mut out, control.input_type)
+            bin_write_str(mut out, control.name)
+            bin_write_str(mut out, control.value)
+            bin_write_str(mut out, control.placeholder)
+        }
+        .CanvasDraw { rect, dom_id, cmds } => {
+            out.push_byte(9u8)
+            bin_write_rect(mut out, rect)
+            out.push_u32_le(dom_id)
+            bin_write_varint(mut out, cmds.len())
+            for cmd in cmds {
+                bin_write_canvas_cmd(mut out, cmd)
+            }
+        }
+        .HitRegion { rect, dom_id, tag } => {
+            out.push_byte(10u8)
+            bin_write_rect(mut out, rect)
+            out.push_u32_le(dom_id)
+            bin_write_str(mut out, tag)
+        }
+        .PushClip { rect, radius } => {
+            out.push_byte(11u8)
+            bin_write_rect(mut out, rect)
+            bin_write_f32(mut out, radius)
+        }
+        .PopClip => out.push_byte(12u8)
+        .PushScroll { rect, content_height, dom_id, radius } => {
+            out.push_byte(13u8)
+            bin_write_rect(mut out, rect)
+            bin_write_f32(mut out, content_height)
+            out.push_u32_le(dom_id)
+            bin_write_f32(mut out, radius)
+        }
+        .PopScroll => out.push_byte(14u8)
+        .PushOpacity { alpha } => {
+            out.push_byte(15u8)
+            bin_write_f32(mut out, alpha)
+        }
+        .PopOpacity => out.push_byte(16u8)
+        .LinearGradientRect { rect, angle_deg, stops, radius } => {
+            out.push_byte(17u8)
+            bin_write_rect(mut out, rect)
+            bin_write_f32(mut out, angle_deg)
+            bin_write_stops(mut out, stops)
+            bin_write_f32(mut out, radius)
+        }
+        .RadialGradientRect { rect, cx_pct, cy_pct, stops, radius } => {
+            out.push_byte(18u8)
+            bin_write_rect(mut out, rect)
+            bin_write_f32(mut out, cx_pct)
+            bin_write_f32(mut out, cy_pct)
+            bin_write_stops(mut out, stops)
+            bin_write_f32(mut out, radius)
+        }
+        .BoxShadow { rect, offset_x, offset_y, blur_radius, spread_radius, color, radius, inset } => {
+            out.push_byte(19u8)
+            bin_write_rect(mut out, rect)
+            bin_write_f32(mut out, offset_x)
+            bin_write_f32(mut out, offset_y)
+            bin_write_f32(mut out, blur_radius)
+            bin_write_f32(mut out, spread_radius)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, radius)
+            bin_write_bool(mut out, inset)
+        }
+        .StyledBorderRect { rect, color, width, radii, style } => {
+            out.push_byte(20u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, width)
+            bin_write_corner_radii(mut out, radii)
+            bin_write_border_style(mut out, style)
+        }
+        .OutlineRect { rect, color, width, offset, radius, style } => {
+            out.push_byte(21u8)
+            bin_write_rect(mut out, rect)
+            bin_write_color(mut out, color)
+            bin_write_f32(mut out, width)
+            bin_write_f32(mut out, offset)
+            bin_write_f32(mut out, radius)
+            bin_write_border_style(mut out, style)
+        }
+        .PushTransform { tx, ty, sx, sy } => {
+            out.push_byte(22u8)
+            bin_write_f32(mut out, tx)
+            bin_write_f32(mut out, ty)
+            bin_write_f32(mut out, sx)
+            bin_write_f32(mut out, sy)
+        }
+        .PopTransform => out.push_byte(23u8)
+    }
+}
+
+/// Encode `dl` into a compact, deterministic, zero-JSON binary buffer.
+pub fn DisplayList.to_binary(dl: DisplayList) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + dl.ops.len() * 40u64)
+    out.push_bytes(DISPLAY_LIST_BINARY_MAGIC)
+    out.push_u16_le(DISPLAY_LIST_BINARY_VERSION)
+    out.push_u16_le(0u16)
+    bin_write_f32(mut out, dl.viewport_width)
+    bin_write_f32(mut out, dl.content_height)
+    bin_write_color(mut out, dl.background)
+    bin_write_varint(mut out, dl.svg_count)
+    bin_write_varint(mut out, dl.image_count)
+    bin_write_varint(mut out, dl.ops.len())
+    for i in 0..dl.ops.len() {
+        bin_write_op(mut out, dl.ops[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Decoder helpers --------------------------------------------------------
+
+priv fn bin_read_u8(raw: [u8], mut st: BinReader) -> u8 fails { CodecError } {
+    if st.pos >= raw.len() { fail .Truncated }
+    let b = raw[st.pos]
+    st.pos += 1u64
+    b
+}
+
+priv fn bin_read_u16_le(raw: [u8], mut st: BinReader) -> u16 fails { CodecError } {
+    let b0 = bin_read_u8(raw, mut st)?.to_u16()
+    let b1 = bin_read_u8(raw, mut st)?.to_u16()
+    b0 | (b1 << 8u16)
+}
+
+priv fn bin_read_u32_le(raw: [u8], mut st: BinReader) -> u32 fails { CodecError } {
+    let b0 = bin_read_u8(raw, mut st)?.to_u32()
+    let b1 = bin_read_u8(raw, mut st)?.to_u32()
+    let b2 = bin_read_u8(raw, mut st)?.to_u32()
+    let b3 = bin_read_u8(raw, mut st)?.to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn bin_read_varint(raw: [u8], mut st: BinReader) -> u64 fails { CodecError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10 {
+        let b = bin_read_u8(raw, mut st)?
+        if shift == 63u64 && (b & 0xFEu8) != 0u8 {
+            fail .Truncated
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    fail .Truncated
+}
+
+priv fn bin_read_f32(raw: [u8], mut st: BinReader) -> f32 fails { CodecError } {
+    std.f32.from_bits(bin_read_u32_le(raw, mut st)?)
+}
+
+priv fn bin_read_bool(raw: [u8], mut st: BinReader) -> bool fails { CodecError } {
+    bin_read_u8(raw, mut st)? != 0u8
+}
+
+priv fn bin_read_str(raw: [u8], mut st: BinReader) -> str fails { CodecError } {
+    let n = bin_read_varint(raw, mut st)?
+    if st.pos > raw.len() || n > raw.len() - st.pos {
+        fail .Truncated
+    }
+    let p = st.pos
+    let s = try { std.text.from_utf8_slice(raw[p..(p + n)])? } catch {
+        _ => fail .InvalidUtf8
+    }
+    st.pos = p + n
+    s
+}
+
+priv fn bin_read_rect(raw: [u8], mut st: BinReader) -> layout.Rect fails { CodecError } {
+    layout.Rect {
+        x: bin_read_f32(raw, mut st)?
+        y: bin_read_f32(raw, mut st)?
+        width: bin_read_f32(raw, mut st)?
+        height: bin_read_f32(raw, mut st)?
+    }
+}
+
+priv fn bin_read_color(raw: [u8], mut st: BinReader) -> css.Rgba fails { CodecError } {
+    css.Rgba {
+        r: bin_read_u8(raw, mut st)?
+        g: bin_read_u8(raw, mut st)?
+        b: bin_read_u8(raw, mut st)?
+        a: bin_read_u8(raw, mut st)?
+    }
+}
+
+priv fn bin_read_border_style(raw: [u8], mut st: BinReader) -> css.BorderStyle fails { CodecError } {
+    let tag = bin_read_u8(raw, mut st)?
+    match tag {
+        0u8 => .None
+        1u8 => .Hidden
+        2u8 => .Solid
+        3u8 => .Dashed
+        4u8 => .Dotted
+        5u8 => .Double
+        6u8 => .Groove
+        7u8 => .Ridge
+        8u8 => .Inset
+        9u8 => .Outset
+        _ => fail .InvalidTag(tag.to_u32())
+    }
+}
+
+priv fn bin_read_corner_radii(raw: [u8], mut st: BinReader) -> CornerRadii fails { CodecError } {
+    CornerRadii {
+        top_left: bin_read_f32(raw, mut st)?
+        top_right: bin_read_f32(raw, mut st)?
+        bottom_right: bin_read_f32(raw, mut st)?
+        bottom_left: bin_read_f32(raw, mut st)?
+    }
+}
+
+priv fn bin_read_stops(raw: [u8], mut st: BinReader) -> Vec<GradientStop> fails { CodecError } {
+    let n = bin_read_varint(raw, mut st)?
+    if n > raw.len() { fail .Truncated }
+    let out: Vec<GradientStop> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let color = bin_read_color(raw, mut st)?
+        let position = bin_read_f32(raw, mut st)?
+        out.push(GradientStop { color, position })
+    }
+    out
+}
+
+priv fn bin_read_canvas_cmd(raw: [u8], mut st: BinReader) -> CanvasDrawCmd fails { CodecError } {
+    let tag = bin_read_u8(raw, mut st)?
+    if tag == 1u8 {
+        return .FillRect { rect: bin_read_rect(raw, mut st)?, color: bin_read_color(raw, mut st)? }
+    }
+    if tag == 2u8 {
+        return .StrokeRect {
+            rect: bin_read_rect(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            line_width: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 3u8 {
+        return .Line {
+            x1: bin_read_f32(raw, mut st)?
+            y1: bin_read_f32(raw, mut st)?
+            x2: bin_read_f32(raw, mut st)?
+            y2: bin_read_f32(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            line_width: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 4u8 {
+        return .Arc {
+            cx: bin_read_f32(raw, mut st)?
+            cy: bin_read_f32(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+            start_angle: bin_read_f32(raw, mut st)?
+            end_angle: bin_read_f32(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            fill: bin_read_bool(raw, mut st)?
+            line_width: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 5u8 {
+        return .FillText {
+            text: bin_read_str(raw, mut st)?
+            x: bin_read_f32(raw, mut st)?
+            y: bin_read_f32(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            font_size: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 6u8 {
+        return .ClearRect { rect: bin_read_rect(raw, mut st)? }
+    }
+    if tag == 7u8 { return .Save }
+    if tag == 8u8 { return .Restore }
+    if tag == 9u8 {
+        return .Transform {
+            a: bin_read_f32(raw, mut st)?
+            b: bin_read_f32(raw, mut st)?
+            c: bin_read_f32(raw, mut st)?
+            d: bin_read_f32(raw, mut st)?
+            e: bin_read_f32(raw, mut st)?
+            f: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 10u8 {
+        return .GlobalAlpha { alpha: bin_read_f32(raw, mut st)? }
+    }
+    fail .InvalidTag(tag.to_u32())
+}
+
+priv fn bin_read_op(raw: [u8], mut st: BinReader) -> Op fails { CodecError } {
+    let tag = bin_read_u8(raw, mut st)?
+    if tag == 1u8 {
+        return .FillRect {
+            rect: bin_read_rect(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 2u8 {
+        return .BorderRect {
+            rect: bin_read_rect(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            width: bin_read_f32(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 3u8 {
+        let rect = bin_read_rect(raw, mut st)?
+        let text = bin_read_str(raw, mut st)?
+        let color = bin_read_color(raw, mut st)?
+        let font_size = bin_read_f32(raw, mut st)?
+        let flags = bin_read_u8(raw, mut st)?
+        return .Text {
+            rect
+            text
+            color
+            font_size
+            bold: (flags & 1u8) != 0u8
+            monospace: (flags & 2u8) != 0u8
+        }
+    }
+    if tag == 4u8 {
+        return .Rule { rect: bin_read_rect(raw, mut st)?, color: bin_read_color(raw, mut st)? }
+    }
+    if tag == 5u8 {
+        return .Image {
+            rect: bin_read_rect(raw, mut st)?
+            src: bin_read_str(raw, mut st)?
+            alt: bin_read_str(raw, mut st)?
+        }
+    }
+    if tag == 6u8 {
+        return .Svg { rect: bin_read_rect(raw, mut st)?, markup: bin_read_str(raw, mut st)? }
+    }
+    if tag == 7u8 {
+        return .LinkOverlay { rect: bin_read_rect(raw, mut st)?, href: bin_read_str(raw, mut st)? }
+    }
+    if tag == 8u8 {
+        let rect = bin_read_rect(raw, mut st)?
+        let tag_str = bin_read_str(raw, mut st)?
+        let input_type = bin_read_str(raw, mut st)?
+        let name = bin_read_str(raw, mut st)?
+        let value = bin_read_str(raw, mut st)?
+        let placeholder = bin_read_str(raw, mut st)?
+        return .FormControl {
+            rect
+            control: layout.FormControlMeta { tag: tag_str, input_type, name, value, placeholder }
+        }
+    }
+    if tag == 9u8 {
+        let rect = bin_read_rect(raw, mut st)?
+        let dom_id = bin_read_u32_le(raw, mut st)?
+        let n_cmds = bin_read_varint(raw, mut st)?
+        if n_cmds > raw.len() { fail .Truncated }
+        let cmds: Vec<CanvasDrawCmd> = Vec.with_capacity(n_cmds)
+        for _ in 0..n_cmds {
+            cmds.push(bin_read_canvas_cmd(raw, mut st)?)
+        }
+        return .CanvasDraw { rect, dom_id, cmds }
+    }
+    if tag == 10u8 {
+        return .HitRegion {
+            rect: bin_read_rect(raw, mut st)?
+            dom_id: bin_read_u32_le(raw, mut st)?
+            tag: bin_read_str(raw, mut st)?
+        }
+    }
+    if tag == 11u8 {
+        return .PushClip {
+            rect: bin_read_rect(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 12u8 { return .PopClip }
+    if tag == 13u8 {
+        return .PushScroll {
+            rect: bin_read_rect(raw, mut st)?
+            content_height: bin_read_f32(raw, mut st)?
+            dom_id: bin_read_u32_le(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 14u8 { return .PopScroll }
+    if tag == 15u8 { return .PushOpacity { alpha: bin_read_f32(raw, mut st)? } }
+    if tag == 16u8 { return .PopOpacity }
+    if tag == 17u8 {
+        return .LinearGradientRect {
+            rect: bin_read_rect(raw, mut st)?
+            angle_deg: bin_read_f32(raw, mut st)?
+            stops: bin_read_stops(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 18u8 {
+        return .RadialGradientRect {
+            rect: bin_read_rect(raw, mut st)?
+            cx_pct: bin_read_f32(raw, mut st)?
+            cy_pct: bin_read_f32(raw, mut st)?
+            stops: bin_read_stops(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 19u8 {
+        return .BoxShadow {
+            rect: bin_read_rect(raw, mut st)?
+            offset_x: bin_read_f32(raw, mut st)?
+            offset_y: bin_read_f32(raw, mut st)?
+            blur_radius: bin_read_f32(raw, mut st)?
+            spread_radius: bin_read_f32(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+            inset: bin_read_bool(raw, mut st)?
+        }
+    }
+    if tag == 20u8 {
+        return .StyledBorderRect {
+            rect: bin_read_rect(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            width: bin_read_f32(raw, mut st)?
+            radii: bin_read_corner_radii(raw, mut st)?
+            style: bin_read_border_style(raw, mut st)?
+        }
+    }
+    if tag == 21u8 {
+        return .OutlineRect {
+            rect: bin_read_rect(raw, mut st)?
+            color: bin_read_color(raw, mut st)?
+            width: bin_read_f32(raw, mut st)?
+            offset: bin_read_f32(raw, mut st)?
+            radius: bin_read_f32(raw, mut st)?
+            style: bin_read_border_style(raw, mut st)?
+        }
+    }
+    if tag == 22u8 {
+        return .PushTransform {
+            tx: bin_read_f32(raw, mut st)?
+            ty: bin_read_f32(raw, mut st)?
+            sx: bin_read_f32(raw, mut st)?
+            sy: bin_read_f32(raw, mut st)?
+        }
+    }
+    if tag == 23u8 { return .PopTransform }
+    fail .InvalidTag(tag.to_u32())
+}
+
+/// Decode a compact binary `DisplayList` produced by `DisplayList.to_binary()` with 100% fidelity.
+pub fn DisplayList.from_binary(view: [u8]) -> DisplayList fails { CodecError } {
+    let raw = view
+    if raw.len() < 4u64 { fail .Truncated }
+    if raw[0] != 0x42u8 || raw[1] != 0x44u8 || raw[2] != 0x4Cu8 || raw[3] != 0x53u8 {
+        fail .BadMagic
+    }
+    let st = BinReader { pos: 4u64 }
+    let version_u16 = bin_read_u16_le(raw, mut st)?
+    if version_u16 != DISPLAY_LIST_BINARY_VERSION {
+        fail .UnsupportedVersion(version_u16.to_u32())
+    }
+    let _flags = bin_read_u16_le(raw, mut st)?
+    let viewport_width = bin_read_f32(raw, mut st)?
+    let content_height = bin_read_f32(raw, mut st)?
+    let background = bin_read_color(raw, mut st)?
+    let svg_count = bin_read_varint(raw, mut st)?
+    let image_count = bin_read_varint(raw, mut st)?
+    let op_count = bin_read_varint(raw, mut st)?
+    if op_count > raw.len() { fail .Truncated }
+    let ops: Vec<Op> = Vec.with_capacity(op_count)
+    for _ in 0..op_count {
+        ops.push(bin_read_op(raw, mut st)?)
+    }
+    if st.pos != raw.len() { fail .TrailingBytes }
+    DisplayList {
+        viewport_width
+        content_height
+        background
+        ops
+        svg_count
+        image_count
+    }
+}

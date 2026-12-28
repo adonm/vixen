@@ -1,0 +1,4406 @@
+namespace browser
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TabId {
+    pub raw: u32
+}
+
+pub const DEFAULT_USER_AGENT: str = "BloodBrowser/0.1 (Blood)"
+pub const BLANK_PAGE_HTML: str = "<!doctype html><html><head><title></title></head><body></body></html>"
+pub const MAX_EXTERNAL_STYLESHEETS: u64 = 40
+pub const MAX_EXTERNAL_SCRIPTS: u64 = 16
+pub const MAX_CSS_IMPORT_DEPTH: u32 = 5u32
+pub const MAX_META_REFRESH_HOPS: u32 = 5u32
+
+pub struct PageMetrics {
+    pub dom_nodes: u64 = 0
+    pub layout_blocks: u64 = 0
+    pub links: u64 = 0
+    pub stylesheets_loaded: u64 = 0
+    pub scripts_loaded: u64 = 0
+    pub images_found: u64 = 0
+    pub js_instructions: u64 = 0
+    pub js_live_objects: u64 = 0
+    pub js_reclaimed_objects: u64 = 0
+    pub js_logs: Vec<str> = []
+    pub js_errors: Vec<str> = []
+    pub load_ms: u64 = 0
+}
+
+/// Resolved CSS `@font-face` rule with an absolute fetchable URL (`http://`, `https://`, or `file://`).
+@derive(Eq, Show)
+pub struct ResolvedFontFace {
+    pub family: str
+    pub bold: bool
+    pub italic: bool
+    pub url: str
+}
+
+/// Telemetry from the most recent tab render or incremental restyle/relayout pass.
+@derive(Copy, Eq, Show)
+pub struct RenderStats {
+    pub incremental_style: bool = false
+    pub incremental_layout: bool = false
+    pub full_rebuilds: u64 = 0
+    pub dirty_nodes: u64 = 0
+    pub reused_subtrees: u64 = 0
+    pub relaid_out_blocks: u64 = 0
+    pub paint_only_skips: u64 = 0
+    pub restyle_ms: f64 = 0.0
+    pub layout_ms: f64 = 0.0
+    pub paint_mode: paint.Mode = .Full
+}
+
+/// Describes a localized DOM mutation on a single node so `browser` can compute the exact
+/// Stylo `css.InvalidationSet` and incrementally restyle + relayout only affected boxes.
+@derive(Eq)
+pub enum DomMutation {
+    Class { node: web_html.NodeId, class_name: str }
+    Attr { node: web_html.NodeId, attr_name: str }
+    Id { node: web_html.NodeId, id_value: str }
+    Pseudo { node: web_html.NodeId, pseudo_name: str }
+    Invalidation { node: web_html.NodeId, inv: css.InvalidationSet }
+    DirtyNode { node: web_html.NodeId }
+}
+
+priv struct DomNodeSnapshot {
+    node_hash: u64 = 0
+    class_val: str = ""
+    id_val: str = ""
+    style_hash: u64 = 0
+    other_attr_hash: u64 = 0
+    attr_count: u32 = 0
+}
+
+pub struct TabState {
+    pub id: TabId
+    pub url: web_cap.Url
+    pub title: str
+    pub raw_html: str
+    pub external_sheets: Vec<str> = []
+    pub external_scripts: Map<str, str> = Map.new()
+    pub dom: web_html.Arena = web_html.Arena.new()
+    pub vm: Option<web_runtime.WebRuntime> = .None
+    pub last_tick_ms: u64 = 0
+    pub styles: css.Tree = css.Tree { styles: [] }
+    pub parsed_sheets: Vec<css.Stylesheet> = []
+    pub rule_index: Option<css.RuleIndex> = .None
+    pub layout_state: layout.IncrementalLayoutState = layout.IncrementalLayoutState.new()
+    pub doc: layout.DisplayDoc
+    pub display_list: paint.DisplayList
+    pub paint_mode: paint.Mode = .Full
+    pub headless_no_paint: bool = false
+    pub last_render_stats: RenderStats = RenderStats {}
+    pub canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    pub forms: Vec<web_storage.FormInfo> = []
+    pub font_faces: Vec<ResolvedFontFace> = []
+    pub meta_refresh: Option<MetaRefresh> = .None
+    pub metrics: PageMetrics
+    pub history: Vec<web_cap.Url>
+    pub history_index: u64 = 0
+    pub loading: bool = false
+    pub error: Option<str> = .None
+    pub zoom: f32 = 1.0
+    priv cache_viewport_width: f32 = 0.0
+    priv cache_viewport_height: f32 = 0.0
+    priv cache_dark_mode: bool = true
+    priv cache_style_hash: u64 = 0
+    priv cache_font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
+    priv cache_has_shadow: bool = false
+    priv cache_has_custom_props: bool = false
+    priv cache_has_container_queries: bool = false
+    priv tick_snapshot_valid: bool = false
+    priv tick_snapshot_epoch: u64 = 0
+    priv tick_snapshots: Vec<DomNodeSnapshot> = []
+    priv patched_para_blocks: Vec<u64> = []
+}
+
+pub struct FetchedPage {
+    pub final_url: web_cap.Url
+    pub html: str
+    pub external_sheets: Vec<str> = []
+    pub external_scripts: Map<str, str> = Map.new()
+    pub load_ms: u64 = 0
+}
+
+pub fn TabState.can_back(t: TabState) -> bool {
+    t.history_index > 0
+}
+
+pub fn TabState.can_forward(t: TabState) -> bool {
+    t.history_index + 1 < t.history.len()
+}
+
+/// Return the resolved `@font-face` entries (`http://`, `https://`, `file://`) for this tab.
+pub fn TabState.font_face_urls(t: TabState) -> Vec<ResolvedFontFace> {
+    t.font_faces.clone()
+}
+
+/// O(1) DOM-node bounding box query via the tab's retained `IncrementalLayoutState` (works in `HeadlessNoPaint` mode).
+pub fn TabState.bounding_box(t: TabState, nid: web_html.NodeId) -> Option<layout.Rect> {
+    if t.layout_state.bounding_box(nid) is .Some(r) {
+        return .Some(r)
+    }
+    for blk in t.doc.blocks {
+        if blk.dom_id == nid {
+            return .Some(blk.rect)
+        }
+    }
+    .None
+}
+
+/// O(1) DOM-node `Fragment` query via the tab's retained `IncrementalLayoutState`.
+pub fn TabState.fragment_for_node(t: TabState, nid: web_html.NodeId) -> Option<layout.Fragment> {
+    t.layout_state.fragment_for_node(nid)
+}
+
+/// O(1) CSSOM View `ElementBoxMetrics` query via the tab's retained `IncrementalLayoutState`.
+pub fn TabState.element_box_metrics(t: TabState, nid: web_html.NodeId) -> Option<layout.ElementBoxMetrics> {
+    t.layout_state.cache.element_box_metrics(nid)
+}
+
+/// Hit-test a viewport point `(x, y)` against the tab's `IncrementalLayoutState` (with `DisplayList` fallback),
+/// preserving full hit-testing even in zero-paint `HeadlessNoPaint` mode.
+pub fn TabState.hit_test(t: TabState, x: f32, y: f32) -> Option<web_html.NodeId> {
+    if t.layout_state.hit_test(x, y) is .Some(nid) {
+        return .Some(nid)
+    }
+    if t.display_list.hit_test_dom_id(x, y) is .Some(raw) {
+        return .Some(web_html.NodeId { raw })
+    }
+    .None
+}
+
+/// Telemetry from the most recent frame / incremental restyle+relayout on this tab.
+pub fn TabState.last_frame_stats(t: TabState) -> RenderStats {
+    t.last_render_stats
+}
+
+@derive(Eq, Show)
+pub struct Bookmark {
+    pub title: str
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct OmniboxSuggestion {
+    pub title: str
+    pub url: str
+    pub kind: str
+    pub score: i64
+}
+
+pub struct PipelineResult {
+    pub dom: web_html.Arena = web_html.Arena.new()
+    pub vm: Option<web_runtime.WebRuntime> = .None
+    pub styles: css.Tree = css.Tree { styles: [] }
+    pub parsed_sheets: Vec<css.Stylesheet> = []
+    pub rule_index: Option<css.RuleIndex> = .None
+    pub layout_state: layout.IncrementalLayoutState = layout.IncrementalLayoutState.new()
+    pub doc: layout.DisplayDoc
+    pub display_list: paint.DisplayList
+    pub paint_mode: paint.Mode = .Full
+    pub render_stats: RenderStats = RenderStats {}
+    pub canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    pub forms: Vec<web_storage.FormInfo> = []
+    pub font_faces: Vec<ResolvedFontFace> = []
+    pub meta_refresh: Option<MetaRefresh> = .None
+    pub metrics: PageMetrics
+    priv cache_viewport_width: f32 = 0.0
+    priv cache_viewport_height: f32 = 0.0
+    priv cache_dark_mode: bool = true
+    priv cache_style_hash: u64 = 0
+    priv cache_font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
+    priv cache_has_shadow: bool = false
+    priv cache_has_custom_props: bool = false
+    priv cache_has_container_queries: bool = false
+}
+
+/// Return default browser settings (`homepage = "about:blank"`).
+pub fn default_settings() -> web_storage.Settings {
+    web_storage.Settings.default()
+}
+
+priv fn blank_url() -> web_cap.Url {
+    (try web_cap.Url.parse("about:blank")).ok() ?? web_cap.Url {
+        scheme: "about"
+        host: ""
+        has_host: false
+        path: "blank"
+    }
+}
+
+priv fn effective_paint_mode(
+    state_no_paint: bool,
+    state_mode: paint.Mode,
+    tab_no_paint: bool,
+    tab_mode: paint.Mode,
+) -> paint.Mode {
+    if state_no_paint || tab_no_paint {
+        .HeadlessNoPaint
+    } else if tab_mode != .Full {
+        tab_mode
+    } else {
+        state_mode
+    }
+}
+
+priv fn tab_from_built(
+    id: TabId,
+    url: web_cap.Url,
+    move raw_html: str,
+    move built: PipelineResult,
+    paint_mode: paint.Mode,
+    zoom: f32,
+) -> TabState {
+    TabState {
+        id
+        url: url.clone()
+        title: built.doc.title.clone()
+        raw_html: move raw_html
+        dom: move built.dom
+        vm: move built.vm
+        last_tick_ms: 0
+        styles: move built.styles
+        parsed_sheets: move built.parsed_sheets
+        rule_index: move built.rule_index
+        layout_state: move built.layout_state
+        doc: move built.doc
+        display_list: move built.display_list
+        paint_mode
+        headless_no_paint: paint_mode == .HeadlessNoPaint
+        last_render_stats: built.render_stats
+        canvas_cmds: move built.canvas_cmds
+        forms: move built.forms
+        font_faces: move built.font_faces
+        meta_refresh: move built.meta_refresh
+        metrics: move built.metrics
+        history: [url.clone()]
+        zoom
+        cache_viewport_width: built.cache_viewport_width
+        cache_viewport_height: built.cache_viewport_height
+        cache_dark_mode: built.cache_dark_mode
+        cache_style_hash: built.cache_style_hash
+        cache_font_metrics: built.cache_font_metrics
+        cache_has_shadow: built.cache_has_shadow
+        cache_has_custom_props: built.cache_has_custom_props
+        cache_has_container_queries: built.cache_has_container_queries
+    }
+}
+
+/// Complete pure browser state (flat Vec of tabs, explicit policy, zero globals).
+pub struct State {
+    pub tabs: Vec<TabState>
+    pub active_tab: u64 = 0
+    pub next_tab_id: u32 = 2
+    pub dark_mode: bool = true
+    pub viewport_width: f32 = 860.0
+    pub viewport_height: f32 = 0.0
+    pub font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
+    pub user_agent: str = DEFAULT_USER_AGENT
+    pub internal_scheme: str = ""
+    pub bookmarks: Vec<Bookmark> = []
+    pub builtin_suggestions: Vec<Bookmark> = []
+    pub policy: web_cap.PermissionPolicy
+    pub cookies: web_storage.CookieJar = web_storage.CookieJar.new()
+    pub origin_storage: Map<str, Map<str, str>> = Map.new()
+    pub process_table: browser_ipc.ProcessTable = browser_ipc.ProcessTable.new()
+    pub find_query: str = ""
+    pub find_open: bool = false
+    pub inspector_open: bool = false
+    pub settings: web_storage.Settings = default_settings()
+    pub tz_name: str = "UTC"
+    pub tz_offset_minutes: i32 = 0
+    pub headless_no_paint: bool = false
+    pub paint_mode: paint.Mode = .Full
+}
+
+/// Create a new headless browser state starting on `about:blank`.
+pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
+    State.new_with_page(
+        viewport_width,
+        dark_mode,
+        blank_url(),
+        BLANK_PAGE_HTML.clone(),
+        DEFAULT_USER_AGENT,
+    )
+}
+
+/// Create a zero-paint headless browser state (`paint.Mode.HeadlessNoPaint`) starting on `about:blank`.
+/// Skips `DisplayList` recording completely while preserving full DOM, CSSOM, JS, and `FragmentTree` geometry/hit-testing.
+pub fn State.new_headless(viewport_width: f32, dark_mode: bool) -> State {
+    State.new_with_page_mode(
+        viewport_width,
+        dark_mode,
+        blank_url(),
+        BLANK_PAGE_HTML.clone(),
+        DEFAULT_USER_AGENT,
+        .HeadlessNoPaint,
+    )
+}
+
+/// Create a new browser state starting directly on a host-supplied page and User-Agent.
+pub fn State.new_with_page(
+    viewport_width: f32,
+    dark_mode: bool,
+    initial_url: web_cap.Url,
+    move initial_html: str,
+    user_agent: str,
+) -> State {
+    State.new_with_page_mode(
+        viewport_width,
+        dark_mode,
+        initial_url,
+        move initial_html,
+        user_agent,
+        .Full,
+    )
+}
+
+/// Create a new browser state starting directly on a host-supplied page, User-Agent, and `paint.Mode`.
+pub fn State.new_with_page_mode(
+    viewport_width: f32,
+    dark_mode: bool,
+    initial_url: web_cap.Url,
+    move initial_html: str,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> State {
+    let policy = web_cap.PermissionPolicy.reading_default()
+    let settings = default_settings()
+    settings.dark_mode = dark_mode
+    settings.default_scripting = policy.default_scripting
+    let origin_storage: Map<str, Map<str, str>> = Map.new()
+    let eff_ua = if user_agent.trim().is_empty() {
+        DEFAULT_USER_AGENT
+    } else {
+        user_agent.clone()
+    }
+    let built = run_pipeline_with_resources_tz_mode(
+        initial_url,
+        initial_html,
+        [],
+        Map.new(),
+        viewport_width,
+        dark_mode,
+        layout.FontMetricsSpec {},
+        mut policy,
+        mut origin_storage,
+        0,
+        "UTC",
+        0,
+        eff_ua,
+        paint_mode,
+    )
+    let tab = tab_from_built(TabId { raw: 1 }, initial_url, move initial_html, move built, paint_mode, 1.0)
+    State {
+        tabs: [move tab]
+        viewport_width
+        dark_mode
+        user_agent: move eff_ua
+        policy
+        origin_storage
+        settings
+        headless_no_paint: paint_mode == .HeadlessNoPaint
+        paint_mode
+    }
+}
+
+/// Configure `paint.Mode` (`Full`, `HeadlessNoPaint`, or `HitTestOnly`) on `State` and the active tab,
+/// re-recording only the active tab's `DisplayList` without re-running CSS or Layout.
+pub fn State.set_paint_mode(mut s: State, mode: paint.Mode) {
+    s.paint_mode = mode
+    s.headless_no_paint = mode == .HeadlessNoPaint
+    let idx = s.active_tab
+    if idx < s.tabs.len() {
+        s.tabs[idx].paint_mode = mode
+        s.tabs[idx].headless_no_paint = mode == .HeadlessNoPaint
+        let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+        let dl = std.mem.replace(
+            mut s.tabs[idx].display_list,
+            paint.DisplayList {
+                viewport_width: s.viewport_width
+                content_height: 0.0
+                background: palette.bg
+                ops: []
+            },
+        )
+        paint.record_display_list_rich_into_with_mode(
+            s.tabs[idx].dom,
+            s.tabs[idx].styles,
+            s.tabs[idx].doc,
+            palette,
+            s.tabs[idx].canvas_cmds,
+            s.dark_mode,
+            mode,
+            mut dl,
+        )
+        s.tabs[idx].display_list = move dl
+        s.tabs[idx].last_render_stats.paint_mode = mode
+    }
+}
+
+/// Toggle zero-paint headless mode (`paint.Mode.HeadlessNoPaint`) on `State` and the active tab.
+pub fn State.set_headless_no_paint(mut s: State, enabled: bool) {
+    let mode = if enabled { paint.Mode.HeadlessNoPaint } else { paint.Mode.Full }
+    s.set_paint_mode(mode)
+}
+
+pub fn State.palette(s: State) -> css.Palette {
+    if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+}
+
+pub fn State.set_timezone(mut s: State, name: str, offset_minutes: i32) {
+    s.tz_name = name.clone()
+    s.tz_offset_minutes = offset_minutes
+    let idx = s.active_tab
+    if idx < s.tabs.len() {
+        if std.mem.replace(mut s.tabs[idx].vm, .None) is .Some(vm) {
+            vm.set_timezone(name, offset_minutes)
+            s.tabs[idx].vm = .Some(move vm)
+        }
+    }
+}
+
+pub fn State.apply_settings_with(
+    mut s: State,
+    next: web_storage.Settings,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    let scripting_changed = s.policy.default_scripting != next.default_scripting
+    let clamped_zoom = if std.f32.is_nan(next.default_zoom) {
+        1.0
+    } else {
+        std.num.clamp(next.default_zoom, 0.75, 1.75)
+    }
+    let stored = next.clone()
+    stored.default_zoom = clamped_zoom
+    s.settings = move stored
+    s.dark_mode = s.settings.dark_mode
+    s.policy.default_scripting = s.settings.default_scripting
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab].zoom = clamped_zoom
+    }
+    if scripting_changed {
+        s.reparse_active_with(resolve_internal)
+    } else {
+        s.relayout_active_with(resolve_internal)
+    }
+}
+
+pub fn State.apply_settings(mut s: State, next: web_storage.Settings) {
+    s.apply_settings_with(next, { _ => .None })
+}
+
+/// Open a new tab directly with the given URL and HTML document.
+pub fn State.new_tab_with_page(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+) -> TabId {
+    let id = TabId { raw: s.next_tab_id }
+    s.next_tab_id += 1
+    let eff_mode = effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    let built = run_pipeline_with_resources_tz_mode(
+        url,
+        html,
+        [],
+        Map.new(),
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        0,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    let tab = tab_from_built(id, url, move html, move built, eff_mode, s.settings.default_zoom)
+    s.tabs.push(move tab)
+    s.active_tab = s.tabs.len() - 1
+    id
+}
+
+/// Open a new tab starting on `about:blank`.
+pub fn State.new_tab(mut s: State) -> TabId {
+    s.new_tab_with_page(blank_url(), BLANK_PAGE_HTML.clone())
+}
+
+pub fn State.close_tab(mut s: State, index: u64) {
+    if s.tabs.len() <= 1 || index >= s.tabs.len() { return }
+    let old_tabs = std.mem.replace(mut s.tabs, [])
+    let next: Vec<TabState> = Vec.with_capacity(old_tabs.len() - 1)
+    let i: u64 = 0
+    for tab in move old_tabs {
+        if i != index {
+            next.push(move tab)
+        }
+        i += 1
+    }
+    s.tabs = move next
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1
+    }
+}
+
+pub fn State.select_tab(mut s: State, index: u64) {
+    if index < s.tabs.len() {
+        s.active_tab = index
+    }
+}
+
+pub fn State.toggle_theme_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    s.dark_mode = !s.dark_mode
+    s.settings.dark_mode = s.dark_mode
+    s.relayout_active_with(resolve_internal)
+}
+
+pub fn State.toggle_theme(mut s: State) {
+    s.toggle_theme_with({ _ => .None })
+}
+
+pub fn State.toggle_scripting_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    s.policy.default_scripting = !s.policy.default_scripting
+    s.settings.default_scripting = s.policy.default_scripting
+    s.reparse_active_with(resolve_internal)
+}
+
+pub fn State.toggle_scripting(mut s: State) {
+    s.toggle_scripting_with({ _ => .None })
+}
+
+pub fn State.adjust_zoom(mut s: State, delta: f32) {
+    let cur = s.tabs[s.active_tab].zoom + delta
+    let clamped = std.num.clamp(cur, 0.75, 1.75)
+    s.tabs[s.active_tab].zoom = clamped
+    s.settings.default_zoom = clamped
+}
+
+pub fn State.reset_zoom(mut s: State) {
+    s.tabs[s.active_tab].zoom = 1.0
+    s.settings.default_zoom = 1.0
+}
+
+@overflow(wrap)
+@inline
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001B3u64
+}
+
+@overflow(wrap)
+priv fn fnv_mix_str(h: u64, s: str) -> u64 {
+    let acc = fnv_mix_u64(h, s.len())
+    let b: [u8] = s
+    for i in 0..b.len() {
+        acc = (acc ^ b[i].to_u64()) * 0x100000001B3u64
+    }
+    acc
+}
+
+priv fn collect_inline_style_sheets_and_shadow(dom: web_html.Arena) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let has_shadow = false
+    if dom.nodes.is_empty() { return (out, false) }
+    let stack: Vec<web_html.NodeId> = [web_html.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if dom.nodes[id.index()].shadow_root.is_some() {
+            has_shadow = true
+        }
+        if id != web_html.ROOT_NODE {
+            if dom.nodes[id.index()].kind is .Element(el) {
+                if el.tag == "style" {
+                    out.push(dom.text_content(id))
+                }
+            }
+        }
+        let ccur = dom.nodes[id.index()].last_child
+        while ccur is .Some(cid) {
+            stack.push(cid)
+            ccur = dom.nodes[cid.index()].prev_sibling
+        }
+    }
+    (out, has_shadow)
+}
+
+@overflow(wrap)
+priv fn hash_raw_stylesheets(external_sheets: Vec<str>, inline_sheets: Vec<str>) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = fnv_mix_u64(h, external_sheets.len())
+    for raw in external_sheets {
+        h = fnv_mix_str(h, raw)
+    }
+    h = fnv_mix_u64(h, inline_sheets.len())
+    for raw in inline_sheets {
+        h = fnv_mix_str(h, raw)
+    }
+    h
+}
+
+priv fn scan_sheets_features(sheets: Vec<css.Stylesheet>) -> (bool, bool) {
+    let has_custom_props = false
+    let has_container_queries = false
+    for sh in sheets {
+        for r in sh.rules {
+            for d in r.declarations {
+                if !has_custom_props && d.property.starts_with("--") {
+                    has_custom_props = true
+                }
+                if !has_container_queries && (d.property == "container-type" || d.property == "container") {
+                    has_container_queries = true
+                }
+                if has_custom_props && has_container_queries {
+                    return (true, true)
+                }
+            }
+        }
+    }
+    (has_custom_props, has_container_queries)
+}
+
+priv fn build_tab_style_index(
+    dom: web_html.Arena,
+    external_sheets: Vec<str>,
+    media: css.MediaContext,
+) -> (Vec<css.Stylesheet>, css.RuleIndex, u64, bool, bool, bool) {
+    let inline_info = collect_inline_style_sheets_and_shadow(dom)
+    let inline_sheets = move inline_info.0
+    let has_shadow = inline_info.1
+    let style_hash = hash_raw_stylesheets(external_sheets, inline_sheets)
+    let parsed: Vec<css.Stylesheet> = Vec.with_capacity(external_sheets.len() + inline_sheets.len())
+    for raw in external_sheets {
+        parsed.push(css.parse_stylesheet_with_context(raw, media))
+    }
+    for raw in inline_sheets {
+        parsed.push(css.parse_stylesheet_with_context(raw, media))
+    }
+    let feats = scan_sheets_features(parsed)
+    let index = css.RuleIndex.build(parsed)
+    (move parsed, move index, style_hash, has_shadow, feats.0, feats.1)
+}
+
+priv fn record_display_list_for_mode(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>>,
+    dark_mode: bool,
+    mode: paint.Mode,
+) -> paint.DisplayList {
+    paint.record_display_list_rich_with_mode(dom, styles, doc, palette, canvas_cmds, dark_mode, mode)
+}
+
+priv fn inherited_style_changed(a: css.ComputedStyle, b: css.ComputedStyle) -> bool {
+    a.color != b.color
+        || a.font_size != b.font_size
+        || a.line_height != b.line_height
+        || a.font_weight != b.font_weight
+        || a.italic != b.italic
+        || a.underline != b.underline
+        || a.line_through != b.line_through
+        || a.monospace != b.monospace
+        || a.ahem != b.ahem
+        || a.preserve_ws != b.preserve_ws
+        || a.nowrap != b.nowrap
+        || a.text_align != b.text_align
+        || a.text_transform != b.text_transform
+        || a.visibility_hidden != b.visibility_hidden
+        || a.visibility_collapse != b.visibility_collapse
+        || a.cursor_pointer != b.cursor_pointer
+        || a.break_word != b.break_word
+        || a.break_all != b.break_all
+        || a.direction != b.direction
+        || a.writing_mode != b.writing_mode
+        || a.zoom != b.zoom
+        || a.border_collapse != b.border_collapse
+        || a.caption_side_bottom != b.caption_side_bottom
+        || a.border_spacing_h != b.border_spacing_h
+        || a.border_spacing_v != b.border_spacing_v
+}
+
+priv fn push_unique_str_vec(mut dst: Vec<str>, s: str) {
+    if !dst.contains(s) {
+        dst.push(s.clone())
+    }
+}
+
+priv fn union_invalidation(mut dst: css.InvalidationSet, src: css.InvalidationSet) {
+    if src.affects_self { dst.affects_self = true }
+    if src.affects_descendants {
+        dst.affects_descendants = true
+        if src.affects_all_descendants { dst.affects_all_descendants = true }
+    }
+    if src.affects_siblings {
+        dst.affects_siblings = true
+        if src.affects_all_siblings { dst.affects_all_siblings = true }
+    }
+    if src.affects_whole_doc { dst.affects_whole_doc = true }
+    for tc in src.target_classes { push_unique_str_vec(mut dst.target_classes, tc) }
+    for tt in src.target_tags { push_unique_str_vec(mut dst.target_tags, tt) }
+    for ti in src.target_ids { push_unique_str_vec(mut dst.target_ids, ti) }
+}
+
+priv fn split_ascii_ws_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r' || raw.byte(i) == 0x0Cu8) {
+            i += 1
+        }
+        let start = i
+        while i < n && !(raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r' || raw.byte(i) == 0x0Cu8) {
+            i += 1
+        }
+        if i > start {
+            let tok_v: view str = raw[start..i]
+            out.push(tok_v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn diff_class_tokens_invalidation(
+    index: css.RuleIndex,
+    old_cls: str,
+    new_cls: str,
+    mut out: css.InvalidationSet,
+) {
+    let old_toks = split_ascii_ws_tokens(old_cls)
+    let new_toks = split_ascii_ws_tokens(new_cls)
+    for t in old_toks {
+        if !new_toks.contains(t) {
+            union_invalidation(mut out, index.invalidation_for_class(t))
+        }
+    }
+    for t in new_toks {
+        if !old_toks.contains(t) {
+            union_invalidation(mut out, index.invalidation_for_class(t))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn snapshot_dom_node(dom: web_html.Arena, idx: u64) -> DomNodeSnapshot {
+    let node = dom.nodes[idx]
+    let h: u64 = 0xCBF29CE484222325u64
+    let p_raw: u64 = match node.parent {
+        .Some(p) => p.raw.to_u64() + 1
+        .None => 0
+    }
+    let fc_raw: u64 = match node.first_child {
+        .Some(fc) => fc.raw.to_u64() + 1
+        .None => 0
+    }
+    let ns_raw: u64 = match node.next_sibling {
+        .Some(ns) => ns.raw.to_u64() + 1
+        .None => 0
+    }
+    h = fnv_mix_u64(h, p_raw)
+    h = fnv_mix_u64(h, fc_raw)
+    h = fnv_mix_u64(h, ns_raw)
+    match node.kind {
+        .Document => DomNodeSnapshot { node_hash: fnv_mix_u64(h, 1u64) }
+        .Text(t) => DomNodeSnapshot { node_hash: fnv_mix_str(fnv_mix_u64(h, 2u64), t) }
+        .Comment(c) => DomNodeSnapshot { node_hash: fnv_mix_str(fnv_mix_u64(h, 3u64), c) }
+        .Element(el) => {
+            h = fnv_mix_str(fnv_mix_u64(h, 4u64), el.tag)
+            let class_val = ""
+            let id_val = ""
+            let style_hash: u64 = 0
+            let other_hash: u64 = 0xCBF29CE484222325u64
+            for a in el.attrs {
+                h = fnv_mix_str(h, a.name)
+                h = fnv_mix_str(h, a.value)
+                if a.name == "class" || web_cap.eq_ignore_ascii_case(a.name, "class") {
+                    class_val = a.value.clone()
+                } else if a.name == "id" || web_cap.eq_ignore_ascii_case(a.name, "id") {
+                    id_val = a.value.clone()
+                } else if a.name == "style" || web_cap.eq_ignore_ascii_case(a.name, "style") {
+                    style_hash = fnv_mix_str(0xCBF29CE484222325u64, a.value)
+                } else {
+                    other_hash = fnv_mix_str(fnv_mix_str(other_hash, a.name), a.value)
+                }
+            }
+            DomNodeSnapshot {
+                node_hash: h
+                class_val
+                id_val
+                style_hash
+                other_attr_hash: other_hash
+                attr_count: el.attrs.len().to_u32()
+            }
+        }
+    }
+}
+
+priv fn build_dom_snapshots(dom: web_html.Arena) -> Vec<DomNodeSnapshot> {
+    let n = dom.nodes.len()
+    let out: Vec<DomNodeSnapshot> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(snapshot_dom_node(dom, i))
+    }
+    out
+}
+
+/// Sentinel epoch meaning the tab's DOM snapshot cannot be trusted to match the VM mutation
+/// epoch (e.g. direct host-side DOM writes happened outside the JS VM).
+priv const NO_TRUSTED_DOM_EPOCH: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn State.vm_dom_mutation_epoch(s: State, idx: u64) -> u64 {
+    if idx >= s.tabs.len() { return 0u64 }
+    match s.tabs[idx].vm {
+        .Some(vm) => vm.web.dom_mutation_epoch
+        .None => 0u64
+    }
+}
+
+/// Ensure the tab's pre-mutation DOM snapshot is populated and tagged with the VM mutation
+/// epoch at capture time so unchanged ticks can skip the O(N) `snapshot_dom_node` diff scan.
+priv fn State.ensure_tick_snapshot(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    if !s.tabs[idx].tick_snapshot_valid {
+        let ep = s.vm_dom_mutation_epoch(idx)
+        s.tabs[idx].tick_snapshots = build_dom_snapshots(s.tabs[idx].dom)
+        s.tabs[idx].tick_snapshot_valid = true
+        s.tabs[idx].tick_snapshot_epoch = ep
+    }
+}
+
+/// Re-tag the live DOM snapshot with the VM's current mutation epoch after an incremental diff.
+priv fn State.retag_tick_snapshot_epoch(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    if s.tabs[idx].tick_snapshot_valid {
+        s.tabs[idx].tick_snapshot_epoch = s.vm_dom_mutation_epoch(idx)
+    }
+}
+
+priv fn collect_small_element_descendants(
+    dom: web_html.Arena,
+    roots: Vec<web_html.NodeId>,
+    max_nodes: u64,
+) -> Option<Vec<web_html.NodeId>> {
+    let out: Vec<web_html.NodeId> = []
+    let seen: Set<u64> = Set.new()
+    for r in roots {
+        let _ = seen.insert(r.index())
+    }
+    let stack: Vec<web_html.NodeId> = []
+    for r in roots {
+        let ccur = dom.nodes[r.index()].last_child
+        while ccur is .Some(cid) {
+            stack.push(cid)
+            ccur = dom.nodes[cid.index()].prev_sibling
+        }
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let nid = stack[last]
+        stack.truncate(last)
+        let nidx = nid.index()
+        if dom.nodes[nidx].kind is .Element(_) {
+            if !seen.contains(nidx) {
+                let _ = seen.insert(nidx)
+                out.push(nid)
+                if out.len() > max_nodes {
+                    return .None
+                }
+            }
+        }
+        let kcur = dom.nodes[nidx].last_child
+        while kcur is .Some(kid) {
+            stack.push(kid)
+            kcur = dom.nodes[kid.index()].prev_sibling
+        }
+    }
+    .Some(move out)
+}
+
+priv fn append_element_descendants(
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    mut seen: Set<u64>,
+    mut out: Vec<web_html.NodeId>,
+) {
+    let stack: Vec<web_html.NodeId> = []
+    let ccur = dom.nodes[root.index()].last_child
+    while ccur is .Some(cid) {
+        stack.push(cid)
+        ccur = dom.nodes[cid.index()].prev_sibling
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let nid = stack[last]
+        stack.truncate(last)
+        let nidx = nid.index()
+        if dom.nodes[nidx].kind is .Element(_) {
+            if !seen.contains(nidx) {
+                let _ = seen.insert(nidx)
+                out.push(nid)
+            }
+        }
+        let kcur = dom.nodes[nidx].last_child
+        while kcur is .Some(kid) {
+            stack.push(kid)
+            kcur = dom.nodes[kid.index()].prev_sibling
+        }
+    }
+}
+
+priv fn has_only_text_children(dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    let ccur = dom.nodes[nid.index()].first_child
+    while ccur is .Some(cid) {
+        if dom.nodes[cid.index()].kind is .Element(_) {
+            return false
+        }
+        ccur = dom.nodes[cid.index()].next_sibling
+    }
+    true
+}
+
+priv fn sync_paragraph_runs_for_block(mut doc: layout.DisplayDoc, bi: u64) {
+    if bi >= doc.blocks.len() { return }
+    let st = doc.blocks[bi].style
+    let old_kind = std.mem.replace(mut doc.blocks[bi].kind, .Rule)
+    match move old_kind {
+        .Paragraph { text, runs, links, list_marker } => {
+            for run in mut runs {
+                run.color = st.color
+                run.bold = st.font_weight == .Bold
+                run.italic = st.italic
+                run.underline = st.underline
+                run.monospace = st.monospace
+                run.ahem = st.ahem
+                run.font_size = st.font_size
+            }
+            doc.blocks[bi].kind = .Paragraph {
+                text: move text
+                runs: move runs
+                links: move links
+                list_marker: move list_marker
+            }
+        }
+        other => {
+            doc.blocks[bi].kind = move other
+        }
+    }
+}
+
+priv fn is_full_fallback_tag(tag: str) -> bool {
+    tag == "style" || tag == "meta" || tag == "base" || tag == "img" || tag == "picture" || tag == "source" || tag == "title"
+}
+
+priv fn is_form_tag(tag: str) -> bool {
+    tag == "form" || tag == "input" || tag == "select" || tag == "textarea" || tag == "button" || tag == "option"
+}
+
+priv fn root_or_body_requires_full_fallback(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    old_st: css.ComputedStyle,
+    new_st: css.ComputedStyle,
+) -> bool {
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        if el.tag == "html" {
+            return old_st.font_size != new_st.font_size
+                || old_st.line_height != new_st.line_height
+                || old_st.background != new_st.background
+                || old_st.direction != new_st.direction
+                || old_st.writing_mode != new_st.writing_mode
+        }
+        if el.tag == "body" {
+            return old_st.background != new_st.background
+                || old_st.direction != new_st.direction
+                || old_st.writing_mode != new_st.writing_mode
+        }
+    }
+    false
+}
+
+priv fn node_may_propagate_vars_or_container(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    has_custom_props: bool,
+    has_container_queries: bool,
+) -> bool {
+    if has_custom_props || has_container_queries {
+        return true
+    }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        if el.attr("style") is .Some(raw_style) {
+            if raw_style.contains("--") || raw_style.contains("container") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn build_layout_doc_with_state(
+    mut layout_state: layout.IncrementalLayoutState,
+    dom: web_html.Arena,
+    styles: css.Tree,
+    base_url: web_cap.Url,
+    viewport_width: f32,
+    viewport_height: f32,
+    font_metrics: layout.FontMetricsSpec,
+) -> (layout.DisplayDoc, layout.PassStats, bool) {
+    // Custom calibrated host font metrics are first-class in `IncrementalLayoutState`;
+    // changing them invalidates the retained cache inside `layout(...)` / relayout.
+    layout_state.url = base_url.to_std_url()
+    let _ = layout_state.set_font_metrics(font_metrics)
+    let pass = layout_state.layout(
+        dom,
+        styles,
+        layout.Viewport { width: viewport_width, height: viewport_height },
+    )
+    let doc = layout_state.to_display_doc()
+    (move doc, pass, true)
+}
+
+priv fn State.tab_incremental_cache_ready(s: State, idx: u64) -> bool {
+    if idx >= s.tabs.len() { return false }
+    s.tabs[idx].rule_index.is_some()
+        && !s.tabs[idx].cache_has_shadow
+        && s.tabs[idx].styles.styles.len() == s.tabs[idx].dom.nodes.len()
+        && s.tabs[idx].cache_viewport_width == s.viewport_width
+        && s.tabs[idx].cache_viewport_height == s.viewport_height
+        && s.tabs[idx].cache_dark_mode == s.dark_mode
+        && s.tabs[idx].layout_state.font_metrics == s.font_metrics
+        && s.tabs[idx].cache_font_metrics == s.font_metrics
+}
+
+priv fn State.rerender_tab_canvas_only(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let eff_mode = effective_paint_mode(
+        s.headless_no_paint,
+        s.paint_mode,
+        s.tabs[idx].headless_no_paint,
+        s.tabs[idx].paint_mode,
+    )
+    let canvas_cmds = if s.tabs[idx].vm is .Some(vm) {
+        convert_canvas_cmds(vm.web.canvas_cmds, palette)
+    } else {
+        Map.new()
+    }
+    let dl = std.mem.replace(
+        mut s.tabs[idx].display_list,
+        paint.DisplayList {
+            viewport_width: s.viewport_width
+            content_height: 0.0
+            background: palette.bg
+            ops: []
+        },
+    )
+    paint.record_display_list_rich_into_with_mode(
+        s.tabs[idx].dom,
+        s.tabs[idx].styles,
+        s.tabs[idx].doc,
+        palette,
+        canvas_cmds,
+        s.dark_mode,
+        eff_mode,
+        mut dl,
+    )
+    if s.tabs[idx].vm is .Some(vm) {
+        s.tabs[idx].metrics.js_instructions = vm.vm.instructions
+        s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
+    }
+    s.tabs[idx].canvas_cmds = move canvas_cmds
+    s.tabs[idx].display_list = move dl
+    s.tabs[idx].last_render_stats = RenderStats {
+        incremental_style: true
+        incremental_layout: true
+        full_rebuilds: 0
+        dirty_nodes: 0
+        reused_subtrees: s.tabs[idx].layout_state.cache.tree.root_frags.len()
+        relaid_out_blocks: 0
+        paint_only_skips: 0
+        paint_mode: eff_mode
+    }
+}
+
+priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let eff_mode = effective_paint_mode(
+        s.headless_no_paint,
+        s.paint_mode,
+        s.tabs[idx].headless_no_paint,
+        s.tabs[idx].paint_mode,
+    )
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    resolve_responsive_images(mut s.tabs[idx].dom, media, 1.0)
+
+    let inline_info = collect_inline_style_sheets_and_shadow(s.tabs[idx].dom)
+    let inline_sheets = move inline_info.0
+    let has_shadow = inline_info.1
+    let style_hash = hash_raw_stylesheets(s.tabs[idx].external_sheets, inline_sheets)
+
+    let reuse_sheets = s.tabs[idx].rule_index.is_some()
+        && s.tabs[idx].cache_viewport_width == s.viewport_width
+        && s.tabs[idx].cache_dark_mode == s.dark_mode
+        && s.tabs[idx].cache_style_hash == style_hash
+
+    let parsed_sheets: Vec<css.Stylesheet> = []
+    let rule_index_opt: Option<css.RuleIndex> = .None
+    let has_custom_props = s.tabs[idx].cache_has_custom_props
+    let has_container_queries = s.tabs[idx].cache_has_container_queries
+    let font_faces: Vec<ResolvedFontFace> = []
+
+    if reuse_sheets {
+        parsed_sheets = std.mem.replace(mut s.tabs[idx].parsed_sheets, [])
+        rule_index_opt = std.mem.replace(mut s.tabs[idx].rule_index, .None)
+        font_faces = resolve_font_faces_from_parsed(parsed_sheets, base_url)
+    } else {
+        let built_idx = build_tab_style_index(s.tabs[idx].dom, s.tabs[idx].external_sheets, media)
+        parsed_sheets = move built_idx.0
+        rule_index_opt = .Some(move built_idx.1)
+        has_custom_props = built_idx.4
+        has_container_queries = built_idx.5
+        font_faces = resolve_font_faces_from_parsed(parsed_sheets, base_url)
+    }
+
+    let styles = css.Tree { styles: [] }
+    if rule_index_opt is .Some(index) {
+        if !s.tabs[idx].dom.nodes.is_empty() {
+            css.restyle_dirty_nodes_with_index(
+                mut styles,
+                s.tabs[idx].dom,
+                [web_html.ROOT_NODE],
+                mut parsed_sheets,
+                index,
+                palette,
+                media,
+            )
+        }
+    } else {
+        styles = css.resolve_styles_with_context(
+            s.tabs[idx].dom,
+            s.tabs[idx].external_sheets,
+            palette,
+            media,
+        )
+    }
+
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
+    let lay = build_layout_doc_with_state(
+        mut layout_state,
+        s.tabs[idx].dom,
+        styles,
+        base_url,
+        s.viewport_width,
+        s.viewport_height,
+        s.font_metrics,
+    )
+    let doc = move lay.0
+    let pass = lay.1
+    let used_cache = lay.2
+
+    let canvas_cmds = if s.tabs[idx].vm is .Some(vm) {
+        convert_canvas_cmds(vm.web.canvas_cmds, palette)
+    } else {
+        Map.new()
+    }
+    let dl = std.mem.replace(
+        mut s.tabs[idx].display_list,
+        paint.DisplayList {
+            viewport_width: s.viewport_width
+            content_height: 0.0
+            background: palette.bg
+            ops: []
+        },
+    )
+    paint.record_display_list_rich_into_with_mode(
+        s.tabs[idx].dom,
+        styles,
+        doc,
+        palette,
+        canvas_cmds,
+        s.dark_mode,
+        eff_mode,
+        mut dl,
+    )
+    let forms = web_storage.extract_forms(s.tabs[idx].dom)
+    let meta_refresh = parse_meta_refresh(s.tabs[idx].dom, base_url)
+
+    s.tabs[idx].title = doc.title.clone()
+    s.tabs[idx].metrics.dom_nodes = doc.dom_nodes
+    s.tabs[idx].metrics.layout_blocks = doc.blocks.len()
+    s.tabs[idx].metrics.links = doc.links.len()
+    s.tabs[idx].metrics.images_found = doc.images.len()
+    if s.tabs[idx].vm is .Some(vm) {
+        s.tabs[idx].metrics.js_instructions = vm.vm.instructions
+        s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
+    }
+    s.tabs[idx].styles = move styles
+    s.tabs[idx].parsed_sheets = move parsed_sheets
+    s.tabs[idx].rule_index = move rule_index_opt
+    s.tabs[idx].layout_state = move layout_state
+    s.tabs[idx].doc = move doc
+    s.tabs[idx].display_list = move dl
+    s.tabs[idx].canvas_cmds = move canvas_cmds
+    s.tabs[idx].forms = move forms
+    s.tabs[idx].font_faces = move font_faces
+    s.tabs[idx].meta_refresh = move meta_refresh
+    s.tabs[idx].cache_viewport_width = s.viewport_width
+    s.tabs[idx].cache_viewport_height = s.viewport_height
+    s.tabs[idx].cache_dark_mode = s.dark_mode
+    s.tabs[idx].cache_style_hash = style_hash
+    s.tabs[idx].cache_font_metrics = s.font_metrics
+    let _ = used_cache
+    s.tabs[idx].cache_has_shadow = has_shadow
+    s.tabs[idx].cache_has_custom_props = has_custom_props
+    s.tabs[idx].cache_has_container_queries = has_container_queries
+    s.tabs[idx].tick_snapshot_valid = false
+    s.tabs[idx].patched_para_blocks.clear()
+    s.tabs[idx].last_render_stats = RenderStats {
+        incremental_style: false
+        incremental_layout: false
+        full_rebuilds: pass.full_rebuilds
+        dirty_nodes: s.tabs[idx].dom.nodes.len()
+        reused_subtrees: pass.reused_subtrees
+        relaid_out_blocks: pass.relaid_out_blocks
+        paint_only_skips: pass.paint_only_skips
+        paint_mode: eff_mode
+    }
+}
+
+priv fn State.finish_incremental_layout_and_paint(
+    mut s: State,
+    idx: u64,
+    move styles: css.Tree,
+    move parsed_sheets: Vec<css.Stylesheet>,
+    move index: css.RuleIndex,
+    move layout_state: layout.IncrementalLayoutState,
+    layout_dirty: Vec<web_html.NodeId>,
+    dirty_count: u64,
+    any_form_dirty: bool,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let eff_mode = effective_paint_mode(
+        s.headless_no_paint,
+        s.paint_mode,
+        s.tabs[idx].headless_no_paint,
+        s.tabs[idx].paint_mode,
+    )
+    let pass = layout_state.relayout_dirty_subtrees(
+        s.tabs[idx].dom,
+        styles,
+        layout.Viewport { width: s.viewport_width, height: s.viewport_height },
+        layout_dirty,
+    )
+    let canvas_cmds = if s.tabs[idx].vm is .Some(vm) {
+        if vm.web.canvas_cmds.is_empty() && s.tabs[idx].canvas_cmds.is_empty() {
+            Map.new()
+        } else {
+            convert_canvas_cmds(vm.web.canvas_cmds, palette)
+        }
+    } else {
+        Map.new()
+    }
+    let dl = std.mem.replace(
+        mut s.tabs[idx].display_list,
+        paint.DisplayList {
+            viewport_width: s.viewport_width
+            content_height: 0.0
+            background: palette.bg
+            ops: []
+        },
+    )
+
+    if sync_doc {
+        if pass.full_rebuilds > 0 {
+            s.tabs[idx].patched_para_blocks.clear()
+        } else {
+            for dn in layout_dirty {
+                let ni = dn.index()
+                if ni < layout_state.cache.tree.node_to_frag.len() {
+                    let fraw = layout_state.cache.tree.node_to_frag[ni]
+                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
+                        let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
+                        if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
+                            s.tabs[idx].patched_para_blocks.push(bi)
+                        }
+                    }
+                }
+            }
+        }
+        if pass.relaid_out_blocks > 0 || pass.paint_only_skips > 0 || pass.full_rebuilds > 0 {
+            let next_doc = layout_state.to_display_doc()
+            for bi in s.tabs[idx].patched_para_blocks {
+                sync_paragraph_runs_for_block(mut next_doc, bi)
+            }
+            s.tabs[idx].title = next_doc.title.clone()
+            s.tabs[idx].metrics.dom_nodes = next_doc.dom_nodes
+            s.tabs[idx].metrics.layout_blocks = next_doc.blocks.len()
+            s.tabs[idx].metrics.links = next_doc.links.len()
+            s.tabs[idx].metrics.images_found = next_doc.images.len()
+            s.tabs[idx].doc = move next_doc
+        }
+        paint.record_display_list_rich_into_with_mode(
+            s.tabs[idx].dom,
+            styles,
+            s.tabs[idx].doc,
+            palette,
+            canvas_cmds,
+            s.dark_mode,
+            eff_mode,
+            mut dl,
+        )
+    } else {
+        if pass.full_rebuilds > 0 {
+            s.tabs[idx].patched_para_blocks.clear()
+        } else {
+            for dn in layout_dirty {
+                let ni = dn.index()
+                if ni < layout_state.cache.tree.node_to_frag.len() {
+                    let fraw = layout_state.cache.tree.node_to_frag[ni]
+                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
+                        let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
+                        if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
+                            s.tabs[idx].patched_para_blocks.push(bi)
+                        }
+                    }
+                }
+            }
+        }
+        dl.ops.clear()
+        dl.viewport_width = layout_state.cache.tree.viewport_width
+        dl.content_height = layout_state.cache.tree.content_height
+        dl.background = s.tabs[idx].doc.canvas_background ?? palette.bg
+        dl.svg_count = 0
+        dl.image_count = 0
+    }
+
+    if any_form_dirty {
+        s.tabs[idx].forms = web_storage.extract_forms(s.tabs[idx].dom)
+    }
+    s.tabs[idx].styles = move styles
+    s.tabs[idx].parsed_sheets = move parsed_sheets
+    s.tabs[idx].rule_index = .Some(move index)
+    s.tabs[idx].layout_state = move layout_state
+    s.tabs[idx].display_list = move dl
+    s.tabs[idx].canvas_cmds = move canvas_cmds
+    if !keep_snapshot {
+        s.tabs[idx].tick_snapshot_valid = false
+    }
+    let stats = RenderStats {
+        incremental_style: true
+        incremental_layout: pass.full_rebuilds == 0
+        full_rebuilds: pass.full_rebuilds
+        dirty_nodes: dirty_count
+        reused_subtrees: pass.reused_subtrees
+        relaid_out_blocks: pass.relaid_out_blocks
+        paint_only_skips: pass.paint_only_skips
+        restyle_ms: 0.0
+        layout_ms: 0.0
+        paint_mode: eff_mode
+    }
+    s.tabs[idx].last_render_stats = stats
+    stats
+}
+
+priv fn State.restyle_and_relayout_invalidation_core(
+    mut s: State,
+    idx: u64,
+    mutated_node: web_html.NodeId,
+    inv: css.InvalidationSet,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    if !s.tab_incremental_cache_ready(idx)
+        || mutated_node == web_html.ROOT_NODE
+        || mutated_node.index() >= s.tabs[idx].dom.nodes.len()
+        || inv.affects_whole_doc
+    {
+        s.rerender_tab_from_live_dom(idx)
+        return s.tabs[idx].last_render_stats
+    }
+    if s.tabs[idx].dom.nodes[mutated_node.index()].kind is .Element(mel) {
+        if is_full_fallback_tag(mel.tag) {
+            s.rerender_tab_from_live_dom(idx)
+            return s.tabs[idx].last_render_stats
+        }
+    }
+    if inv.is_empty() {
+        let eff_mode = effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+        let stats = RenderStats {
+            incremental_style: true
+            incremental_layout: true
+            full_rebuilds: 0
+            dirty_nodes: 0
+            reused_subtrees: s.tabs[idx].layout_state.cache.tree.root_frags.len()
+            relaid_out_blocks: 0
+            paint_only_skips: 0
+            paint_mode: eff_mode
+        }
+        s.tabs[idx].last_render_stats = stats
+        if !keep_snapshot {
+            s.tabs[idx].tick_snapshot_valid = false
+        }
+        return stats
+    }
+
+    let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let has_cp = s.tabs[idx].cache_has_custom_props
+    let has_cq = s.tabs[idx].cache_has_container_queries
+
+    let styles = std.mem.replace(mut s.tabs[idx].styles, css.Tree { styles: [] })
+    let parsed_sheets = std.mem.replace(mut s.tabs[idx].parsed_sheets, [])
+    let .Some(index) = std.mem.replace(mut s.tabs[idx].rule_index, .None) else {
+        s.tabs[idx].styles = move styles
+        s.tabs[idx].parsed_sheets = move parsed_sheets
+        s.rerender_tab_from_live_dom(idx)
+        return s.tabs[idx].last_render_stats
+    }
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
+
+    let dirty = index.collect_invalidated_nodes(s.tabs[idx].dom, mutated_node, inv)
+    let fallback = false
+    let any_form_dirty = false
+    for dn in dirty {
+        if dn == web_html.ROOT_NODE || dn.index() >= s.tabs[idx].dom.nodes.len() {
+            fallback = true
+            break
+        }
+        if s.tabs[idx].dom.nodes[dn.index()].kind is .Element(del) {
+            if is_full_fallback_tag(del.tag) {
+                fallback = true
+                break
+            }
+            if is_form_tag(del.tag) {
+                any_form_dirty = true
+            }
+        }
+    }
+    if fallback {
+        s.tabs[idx].styles = move styles
+        s.tabs[idx].parsed_sheets = move parsed_sheets
+        s.tabs[idx].rule_index = .Some(move index)
+        s.tabs[idx].layout_state = move layout_state
+        s.rerender_tab_from_live_dom(idx)
+        return s.tabs[idx].last_render_stats
+    }
+
+    let old_styles: Vec<css.ComputedStyle> = Vec.with_capacity(dirty.len())
+    for dn in dirty {
+        old_styles.push(styles.styles[dn.index()].clone())
+    }
+    let small_desc_opt = collect_small_element_descendants(s.tabs[idx].dom, dirty, 256)
+    let old_desc_styles: Vec<css.ComputedStyle> = []
+    if small_desc_opt is .Some(descs) {
+        old_desc_styles.reserve(descs.len())
+        for d in descs {
+            old_desc_styles.push(styles.styles[d.index()].clone())
+        }
+    }
+
+    css.restyle_for_invalidation_with_index(
+        mut styles,
+        s.tabs[idx].dom,
+        mutated_node,
+        inv,
+        mut parsed_sheets,
+        index,
+        palette,
+        media,
+    )
+
+    let seen: Set<u64> = Set.new()
+    let layout_dirty: Vec<web_html.NodeId> = Vec.with_capacity(dirty.len())
+    for i in 0..dirty.len() {
+        let dn = dirty[i]
+        let old_st = old_styles[i]
+        let new_st = styles.styles[dn.index()]
+        if root_or_body_requires_full_fallback(s.tabs[idx].dom, dn, old_st, new_st) {
+            s.tabs[idx].styles = move styles
+            s.tabs[idx].parsed_sheets = move parsed_sheets
+            s.tabs[idx].rule_index = .Some(move index)
+            s.tabs[idx].layout_state = move layout_state
+            s.rerender_tab_from_live_dom(idx)
+            return s.tabs[idx].last_render_stats
+        }
+        if new_st != old_st {
+            if !seen.contains(dn.index()) {
+                let _ = seen.insert(dn.index())
+                layout_dirty.push(dn)
+            }
+        } else if s.tabs[idx].dom.nodes[dn.index()].kind is .Element(del) {
+            if is_form_tag(del.tag) && !seen.contains(dn.index()) {
+                let _ = seen.insert(dn.index())
+                layout_dirty.push(dn)
+            }
+        }
+        if small_desc_opt.is_none() {
+            if inherited_style_changed(old_st, new_st)
+                || node_may_propagate_vars_or_container(s.tabs[idx].dom, dn, has_cp, has_cq)
+            {
+                append_element_descendants(s.tabs[idx].dom, dn, mut seen, mut layout_dirty)
+            }
+        }
+    }
+    if small_desc_opt is .Some(descs) {
+        for di in 0..descs.len() {
+            let kid = descs[di]
+            if styles.styles[kid.index()] != old_desc_styles[di] {
+                if !seen.contains(kid.index()) {
+                    let _ = seen.insert(kid.index())
+                    layout_dirty.push(kid)
+                }
+            }
+        }
+    }
+
+    let dirty_count = layout_dirty.len()
+    s.finish_incremental_layout_and_paint(
+        idx,
+        move styles,
+        move parsed_sheets,
+        move index,
+        move layout_state,
+        layout_dirty,
+        dirty_count,
+        any_form_dirty,
+        sync_doc,
+        keep_snapshot,
+    )
+}
+
+priv fn State.restyle_and_relayout_dirty_core(
+    mut s: State,
+    idx: u64,
+    dirty_nodes: Vec<web_html.NodeId>,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    if !s.tab_incremental_cache_ready(idx) {
+        s.rerender_tab_from_live_dom(idx)
+        return s.tabs[idx].last_render_stats
+    }
+    if dirty_nodes.is_empty() {
+        let eff_mode = effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+        let stats = RenderStats {
+            incremental_style: true
+            incremental_layout: true
+            full_rebuilds: 0
+            dirty_nodes: 0
+            reused_subtrees: s.tabs[idx].layout_state.cache.tree.root_frags.len()
+            relaid_out_blocks: 0
+            paint_only_skips: 0
+            paint_mode: eff_mode
+        }
+        s.tabs[idx].last_render_stats = stats
+        return stats
+    }
+
+    let any_form_dirty = false
+    for dn in dirty_nodes {
+        if dn == web_html.ROOT_NODE || dn.index() >= s.tabs[idx].dom.nodes.len() {
+            s.rerender_tab_from_live_dom(idx)
+            return s.tabs[idx].last_render_stats
+        }
+        if s.tabs[idx].dom.nodes[dn.index()].kind is .Element(del) {
+            if is_full_fallback_tag(del.tag) {
+                s.rerender_tab_from_live_dom(idx)
+                return s.tabs[idx].last_render_stats
+            }
+            if is_form_tag(del.tag) {
+                any_form_dirty = true
+            }
+        }
+    }
+
+    let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let styles = std.mem.replace(mut s.tabs[idx].styles, css.Tree { styles: [] })
+    let parsed_sheets = std.mem.replace(mut s.tabs[idx].parsed_sheets, [])
+    let .Some(index) = std.mem.replace(mut s.tabs[idx].rule_index, .None) else {
+        s.tabs[idx].styles = move styles
+        s.tabs[idx].parsed_sheets = move parsed_sheets
+        s.rerender_tab_from_live_dom(idx)
+        return s.tabs[idx].last_render_stats
+    }
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
+
+    let old_styles: Vec<css.ComputedStyle> = Vec.with_capacity(dirty_nodes.len())
+    for dn in dirty_nodes {
+        old_styles.push(styles.styles[dn.index()].clone())
+    }
+    let small_desc_opt = collect_small_element_descendants(s.tabs[idx].dom, dirty_nodes, 256)
+    let old_desc_styles: Vec<css.ComputedStyle> = []
+    if small_desc_opt is .Some(descs) {
+        old_desc_styles.reserve(descs.len())
+        for d in descs {
+            old_desc_styles.push(styles.styles[d.index()].clone())
+        }
+    }
+
+    css.restyle_dirty_nodes_with_index(
+        mut styles,
+        s.tabs[idx].dom,
+        dirty_nodes,
+        mut parsed_sheets,
+        index,
+        palette,
+        media,
+    )
+
+    let seen: Set<u64> = Set.new()
+    let layout_dirty: Vec<web_html.NodeId> = Vec.with_capacity(dirty_nodes.len())
+    for i in 0..dirty_nodes.len() {
+        let dn = dirty_nodes[i]
+        let old_st = old_styles[i]
+        let new_st = styles.styles[dn.index()]
+        if root_or_body_requires_full_fallback(s.tabs[idx].dom, dn, old_st, new_st) {
+            s.tabs[idx].styles = move styles
+            s.tabs[idx].parsed_sheets = move parsed_sheets
+            s.tabs[idx].rule_index = .Some(move index)
+            s.tabs[idx].layout_state = move layout_state
+            s.rerender_tab_from_live_dom(idx)
+            return s.tabs[idx].last_render_stats
+        }
+        if !seen.contains(dn.index()) {
+            let _ = seen.insert(dn.index())
+            layout_dirty.push(dn)
+        }
+        if small_desc_opt.is_none() {
+            append_element_descendants(s.tabs[idx].dom, dn, mut seen, mut layout_dirty)
+        }
+    }
+    if small_desc_opt is .Some(descs) {
+        for di in 0..descs.len() {
+            let kid = descs[di]
+            if styles.styles[kid.index()] != old_desc_styles[di] {
+                if !seen.contains(kid.index()) {
+                    let _ = seen.insert(kid.index())
+                    layout_dirty.push(kid)
+                }
+            }
+        }
+    }
+
+    let dirty_count = layout_dirty.len()
+    s.finish_incremental_layout_and_paint(
+        idx,
+        move styles,
+        move parsed_sheets,
+        move index,
+        move layout_state,
+        layout_dirty,
+        dirty_count,
+        any_form_dirty,
+        sync_doc,
+        keep_snapshot,
+    )
+}
+
+/// Incrementally restyle and relayout the active tab using a Stylo `css.InvalidationSet`
+/// (`css.restyle_for_invalidation_with_index` + `layout.relayout_incremental`), falling back
+/// seamlessly to full restyle/relayout on stylesheet changes, viewport resize, or structural changes.
+pub fn State.restyle_and_relayout_invalidation(
+    mut s: State,
+    mutated_node: web_html.NodeId,
+    inv: css.InvalidationSet,
+) -> RenderStats {
+    s.restyle_and_relayout_invalidation_core(s.active_tab, mutated_node, inv, true, false)
+}
+
+/// Ultra-fast zero-paint headless incremental update: updates `TabState.styles` and `TabState.layout_cache`
+/// (`FragmentTree` geometry + hit-testing) via `restyle_for_invalidation_with_index` + `relayout_incremental`
+/// without cloning `DisplayDoc` or recording display-list ops. Call `State.sync_active_doc` to materialize `doc`.
+pub fn State.restyle_and_relayout_headless_invalidation(
+    mut s: State,
+    mutated_node: web_html.NodeId,
+    inv: css.InvalidationSet,
+) -> RenderStats {
+    s.restyle_and_relayout_invalidation_core(s.active_tab, mutated_node, inv, false, false)
+}
+
+/// Materialize `TabState.doc` from the active tab's `layout_state` after headless fragment-only updates.
+pub fn State.sync_active_doc(mut s: State) {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return }
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
+    let next_doc = layout_state.to_display_doc()
+    for bi in s.tabs[idx].patched_para_blocks {
+        sync_paragraph_runs_for_block(mut next_doc, bi)
+    }
+    s.tabs[idx].title = next_doc.title.clone()
+    s.tabs[idx].metrics.dom_nodes = next_doc.dom_nodes
+    s.tabs[idx].metrics.layout_blocks = next_doc.blocks.len()
+    s.tabs[idx].metrics.links = next_doc.links.len()
+    s.tabs[idx].metrics.images_found = next_doc.images.len()
+    s.tabs[idx].doc = move next_doc
+    s.tabs[idx].layout_state = move layout_state
+}
+
+/// Telemetry from the most recent frame / incremental restyle+relayout on the active tab.
+pub fn State.last_frame_stats(s: State) -> RenderStats {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() {
+        return RenderStats {}
+    }
+    s.tabs[idx].last_render_stats
+}
+
+/// Incrementally restyle and relayout the active tab for a localized `DomMutation`
+/// (resolving the exact Stylo `css.InvalidationSet` from the tab's retained `css.RuleIndex`).
+pub fn State.restyle_and_relayout_mutation(mut s: State, mutation: DomMutation) -> RenderStats {
+    let idx = s.active_tab
+    if !s.tab_incremental_cache_ready(idx) {
+        s.rerender_tab_from_live_dom(idx)
+        return s.tabs[idx].last_render_stats
+    }
+    match mutation {
+        .Class { node, class_name } => {
+            let inv = match s.tabs[idx].rule_index {
+                .Some(index) => index.invalidation_for_class(class_name)
+                .None => css.InvalidationSet.empty()
+            }
+            s.restyle_and_relayout_invalidation_core(idx, node, inv, true, false)
+        }
+        .Attr { node, attr_name } => {
+            let inv = match s.tabs[idx].rule_index {
+                .Some(index) => index.invalidation_for_attr(attr_name)
+                .None => css.InvalidationSet.empty()
+            }
+            s.restyle_and_relayout_invalidation_core(idx, node, inv, true, false)
+        }
+        .Id { node, id_value } => {
+            let inv = match s.tabs[idx].rule_index {
+                .Some(index) => index.invalidation_for_id(id_value)
+                .None => css.InvalidationSet.empty()
+            }
+            s.restyle_and_relayout_invalidation_core(idx, node, inv, true, false)
+        }
+        .Pseudo { node, pseudo_name } => {
+            let inv = match s.tabs[idx].rule_index {
+                .Some(index) => index.invalidation_for_pseudo(pseudo_name)
+                .None => css.InvalidationSet.empty()
+            }
+            s.restyle_and_relayout_invalidation_core(idx, node, inv, true, false)
+        }
+        .Invalidation { node, inv } => {
+            s.restyle_and_relayout_invalidation_core(idx, node, inv, true, false)
+        }
+        .DirtyNode { node } => {
+            s.restyle_and_relayout_dirty_core(idx, [node], true, false)
+        }
+    }
+}
+
+/// Incrementally restyle and relayout only `dirty_nodes` (and their affected subtrees) on the active tab,
+/// using the tab's retained `css.RuleIndex`, `css.Tree`, and `layout.Cache`.
+pub fn State.restyle_and_relayout_dirty(mut s: State, dirty_nodes: Vec<web_html.NodeId>) -> RenderStats {
+    s.restyle_and_relayout_dirty_core(s.active_tab, dirty_nodes, true, false)
+}
+
+/// Reparse the active tab, refreshing its HTML via `resolve_internal` when the hook returns `.Some(html)`.
+pub fn State.reparse_active_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return }
+    let url = s.tabs[idx].url.clone()
+    let html = match resolve_internal(url) {
+        .Some(fresh) => move fresh
+        .None => s.tabs[idx].raw_html.clone()
+    }
+    let sheets = s.tabs[idx].external_sheets.clone()
+    let scripts = s.tabs[idx].external_scripts.clone()
+    let load_ms = s.tabs[idx].metrics.load_ms
+    let eff_mode = effective_paint_mode(
+        s.headless_no_paint,
+        s.paint_mode,
+        s.tabs[idx].headless_no_paint,
+        s.tabs[idx].paint_mode,
+    )
+    let built = run_pipeline_with_resources_tz_mode(
+        url,
+        html,
+        sheets,
+        scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.tabs[idx].raw_html = move html
+    s.tabs[idx].dom = move built.dom
+    s.tabs[idx].vm = move built.vm
+    s.tabs[idx].last_tick_ms = 0
+    s.tabs[idx].styles = move built.styles
+    s.tabs[idx].parsed_sheets = move built.parsed_sheets
+    s.tabs[idx].rule_index = move built.rule_index
+    s.tabs[idx].layout_state = move built.layout_state
+    s.tabs[idx].title = built.doc.title.clone()
+    s.tabs[idx].doc = move built.doc
+    s.tabs[idx].display_list = move built.display_list
+    s.tabs[idx].last_render_stats = built.render_stats
+    s.tabs[idx].canvas_cmds = move built.canvas_cmds
+    s.tabs[idx].forms = move built.forms
+    s.tabs[idx].font_faces = move built.font_faces
+    s.tabs[idx].meta_refresh = move built.meta_refresh
+    s.tabs[idx].metrics = move built.metrics
+    s.tabs[idx].cache_viewport_width = built.cache_viewport_width
+    s.tabs[idx].cache_viewport_height = built.cache_viewport_height
+    s.tabs[idx].cache_dark_mode = built.cache_dark_mode
+    s.tabs[idx].cache_style_hash = built.cache_style_hash
+    s.tabs[idx].cache_font_metrics = built.cache_font_metrics
+    s.tabs[idx].cache_has_shadow = built.cache_has_shadow
+    s.tabs[idx].cache_has_custom_props = built.cache_has_custom_props
+    s.tabs[idx].cache_has_container_queries = built.cache_has_container_queries
+    s.tabs[idx].tick_snapshot_valid = false
+    s.tabs[idx].tick_snapshot_epoch = 0
+    s.tabs[idx].patched_para_blocks.clear()
+}
+
+pub fn State.reparse_active(mut s: State) {
+    s.reparse_active_with({ _ => .None })
+}
+
+/// Re-layout the active tab; if `resolve_internal` returns `.Some(fresh_html)` (e.g. a dynamic
+/// host settings or processes page), reparses from that fresh HTML instead of keeping the old DOM.
+pub fn State.relayout_active_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return }
+    let url = s.tabs[idx].url.clone()
+    if resolve_internal(url) is .Some(fresh) {
+        s.commit_page_at(
+            idx,
+            url,
+            move fresh,
+            s.tabs[idx].external_sheets.clone(),
+            s.tabs[idx].external_scripts.clone(),
+            false,
+            s.tabs[idx].metrics.load_ms,
+        )
+        return
+    }
+    if s.tabs[idx].dom.nodes.is_empty() {
+        s.reparse_active()
+    } else {
+        s.rerender_tab_from_live_dom(idx)
+    }
+}
+
+pub fn State.relayout_active(mut s: State) {
+    s.relayout_active_with({ _ => .None })
+}
+
+pub fn State.set_viewport_width(mut s: State, width: f32) -> bool {
+    let clamped = std.f32.clamp(width, 320.0, 8192.0)
+    if std.f32.abs(clamped - s.viewport_width) < 1.0 {
+        return false
+    }
+    s.viewport_width = clamped
+    s.relayout_active()
+    true
+}
+
+/// Update both viewport width and height on `State`, re-laying out the active tab if changed.
+pub fn State.set_viewport(mut s: State, width: f32, height: f32) -> bool {
+    let clamped_w = std.f32.clamp(width, 320.0, 8192.0)
+    let clamped_h = if height <= 0.0 { 0.0 } else { std.f32.clamp(height, 200.0, 8192.0) }
+    if std.f32.abs(clamped_w - s.viewport_width) < 1.0
+        && std.f32.abs(clamped_h - s.viewport_height) < 1.0
+    {
+        return false
+    }
+    s.viewport_width = clamped_w
+    s.viewport_height = clamped_h
+    s.relayout_active()
+    true
+}
+
+pub fn State.active_tab_has_pending_work(s: State) -> bool {
+    if s.active_tab >= s.tabs.len() { return false }
+    if s.tabs[s.active_tab].vm is .Some(vm) {
+        return vm.has_pending_work()
+    }
+    false
+}
+
+priv fn maps_equal_str(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    let keys = a.keys_view()
+    for k in keys {
+        if a.lookup(k) != b.lookup(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sync_vm_storage(
+    origin: str,
+    vm_storage: Map<str, str>,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    now_ms: u64,
+) {
+    let unchanged = match origin_storage.get_view(origin) {
+        .Some(existing) => maps_equal_str(existing, vm_storage)
+        .None => vm_storage.is_empty()
+    }
+    if unchanged { return }
+    if policy.check(origin, .LocalStorage, now_ms) == .Allow {
+        if vm_storage.is_empty() {
+            let _ = origin_storage.remove(origin)
+        } else {
+            origin_storage.insert(origin.clone(), vm_storage.clone())
+        }
+    }
+}
+
+priv fn State.dispatch_dom_event_core(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool needs { web_runtime.Fetch } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    let dom = std.mem.replace(mut s.tabs[idx].dom, web_html.Arena.new())
+
+    let report = vm.dispatch_user_event_with_fetch(
+        mut dom,
+        web_html.NodeId { raw: dom_id },
+        event_type,
+        key,
+        value,
+    )
+
+    let origin = s.tabs[idx].url.origin()
+    let ts = s.tabs[idx].last_tick_ms
+    sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, ts)
+
+    s.tabs[idx].metrics.js_instructions = vm.vm.instructions
+    s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
+    for err in report.errors {
+        s.tabs[idx].metrics.js_errors.push(err.clone())
+    }
+
+    s.tabs[idx].dom = move dom
+    s.tabs[idx].vm = .Some(move vm)
+
+    let changed = report.dom_mutated || report.canvas_mutated
+    if report.dom_mutated {
+        s.rerender_tab_from_live_dom(idx)
+    } else if report.canvas_mutated {
+        s.rerender_tab_canvas_only(idx)
+    }
+    changed
+}
+
+pub fn State.dispatch_dom_event(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool {
+    provide { web_runtime.Fetch.Offline } {
+        s.dispatch_dom_event_core(dom_id, event_type, key, value)
+    }
+}
+
+pub fn State.dispatch_dom_event_live(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    let policy_snapshot = s.policy.clone()
+    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+        s.dispatch_dom_event_core(dom_id, event_type, key, value)
+    }
+}
+
+pub fn State.dispatch_dom_click_at(mut s: State, x: f32, y: f32) -> bool {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let dom_id = match s.tabs[idx].display_list.hit_test_dom_id(x, y) {
+        .Some(raw) => raw
+        .None => match s.tabs[idx].layout_state.hit_test(x, y) {
+            .Some(nid) => nid.raw
+            .None => return false
+        }
+    }
+    s.dispatch_dom_event(dom_id, "click", "", "")
+}
+
+priv fn State.tick_active_tab_core(
+    mut s: State,
+    now_ms: u64,
+) -> bool needs { web_runtime.Fetch } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    if !vm.has_pending_work() {
+        s.tabs[idx].vm = .Some(move vm)
+        return false
+    }
+    let dom = std.mem.replace(mut s.tabs[idx].dom, web_html.Arena.new())
+
+    let tick = vm.tick_with_fetch(mut dom, now_ms)
+
+    let origin = s.tabs[idx].url.origin()
+    sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, now_ms)
+
+    s.tabs[idx].last_tick_ms = now_ms
+    s.tabs[idx].metrics.js_instructions = vm.vm.instructions
+    s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
+    for err in tick.errors {
+        s.tabs[idx].metrics.js_errors.push(err.clone())
+    }
+
+    s.tabs[idx].dom = move dom
+    s.tabs[idx].vm = .Some(move vm)
+
+    let changed = tick.dom_mutated || tick.canvas_mutated
+    if tick.dom_mutated {
+        s.rerender_tab_from_live_dom(idx)
+    } else if tick.canvas_mutated {
+        s.rerender_tab_canvas_only(idx)
+    }
+    changed
+}
+
+pub fn State.tick_active_tab(mut s: State, now_ms: u64) -> bool {
+    provide { web_runtime.Fetch.Offline } {
+        s.tick_active_tab_core(now_ms)
+    }
+}
+
+pub fn State.tick_active_tab_live(
+    mut s: State,
+    now_ms: u64,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    if !s.active_tab_has_pending_work() { return false }
+    let idx = s.active_tab
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    let policy_snapshot = s.policy.clone()
+    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+        s.tick_active_tab_core(now_ms)
+    }
+}
+
+priv fn State.tick_incremental_core(
+    mut s: State,
+    now_ms: u64,
+) -> bool needs { web_runtime.Fetch } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    if s.tabs[idx].vm.is_none() { return false }
+    s.ensure_tick_snapshot(idx)
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    if !vm.has_pending_work() {
+        s.tabs[idx].vm = .Some(move vm)
+        return false
+    }
+    let dom = std.mem.replace(mut s.tabs[idx].dom, web_html.Arena.new())
+
+    let tick = vm.tick_with_fetch(mut dom, now_ms)
+
+    let origin = s.tabs[idx].url.origin()
+    sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, now_ms)
+
+    s.tabs[idx].last_tick_ms = now_ms
+    s.tabs[idx].metrics.js_instructions = vm.vm.instructions
+    s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
+    for err in tick.errors {
+        s.tabs[idx].metrics.js_errors.push(err.clone())
+    }
+
+    s.tabs[idx].dom = move dom
+    s.tabs[idx].vm = .Some(move vm)
+
+    let changed = tick.dom_mutated || tick.canvas_mutated
+    if !changed {
+        s.tabs[idx].tick_snapshot_epoch = NO_TRUSTED_DOM_EPOCH
+        return false
+    }
+    if !tick.dom_mutated {
+        s.rerender_tab_canvas_only(idx)
+        return true
+    }
+    let _ = rerender_tab_incremental_diff(mut s, idx, tick.canvas_mutated, true)
+    s.retag_tick_snapshot_epoch(idx)
+    true
+}
+
+priv fn state_tab_incremental_cache_ready(s: State, idx: u64) -> bool {
+    s.tab_incremental_cache_ready(idx)
+}
+
+priv fn state_ensure_tick_snapshot(mut s: State, idx: u64) {
+    s.ensure_tick_snapshot(idx)
+}
+
+priv fn state_retag_tick_snapshot_epoch(mut s: State, idx: u64) {
+    s.retag_tick_snapshot_epoch(idx)
+}
+
+priv fn state_vm_dom_mutation_epoch(s: State, idx: u64) -> u64 {
+    s.vm_dom_mutation_epoch(idx)
+}
+
+priv fn state_mark_dom_epoch_untrusted(mut s: State, idx: u64) {
+    if idx < s.tabs.len() {
+        s.tabs[idx].tick_snapshot_epoch = NO_TRUSTED_DOM_EPOCH
+    }
+}
+
+priv fn state_rerender_tab_canvas_only(mut s: State, idx: u64) {
+    s.rerender_tab_canvas_only(idx)
+}
+
+priv fn state_rerender_tab_from_live_dom(mut s: State, idx: u64) {
+    s.rerender_tab_from_live_dom(idx)
+}
+
+priv fn state_finish_incremental_layout_and_paint(
+    mut s: State,
+    idx: u64,
+    move styles: css.Tree,
+    move parsed_sheets: Vec<css.Stylesheet>,
+    move index: css.RuleIndex,
+    move layout_state: layout.IncrementalLayoutState,
+    layout_dirty: Vec<web_html.NodeId>,
+    dirty_count: u64,
+    any_form_dirty: bool,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    s.finish_incremental_layout_and_paint(
+        idx,
+        move styles,
+        move parsed_sheets,
+        move index,
+        move layout_state,
+        layout_dirty,
+        dirty_count,
+        any_form_dirty,
+        sync_doc,
+        keep_snapshot,
+    )
+}
+
+priv fn state_restyle_and_relayout_invalidation_core(
+    mut s: State,
+    idx: u64,
+    mutated_node: web_html.NodeId,
+    inv: css.InvalidationSet,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    s.restyle_and_relayout_invalidation_core(idx, mutated_node, inv, sync_doc, keep_snapshot)
+}
+
+priv fn state_restyle_and_relayout_dirty_core(
+    mut s: State,
+    idx: u64,
+    dirty_nodes: Vec<web_html.NodeId>,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    s.restyle_and_relayout_dirty_core(idx, dirty_nodes, sync_doc, keep_snapshot)
+}
+
+/// Advance the active tab's JS event loop (offline `Fetch.Offline`) and incrementally restyle + relayout
+/// ONLY the localized DOM nodes mutated by timers / `requestAnimationFrame` / observers, falling back
+/// seamlessly to full restyle/relayout on structural or stylesheet changes.
+pub fn State.tick_incremental(mut s: State, now_ms: u64) -> bool {
+    provide { web_runtime.Fetch.Offline } {
+        s.tick_incremental_core(now_ms)
+    }
+}
+
+/// Advance the active tab's JS event loop with live `BrowserJsFetch` and incremental restyle + relayout.
+pub fn State.tick_incremental_live(
+    mut s: State,
+    now_ms: u64,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    if !s.active_tab_has_pending_work() { return false }
+    let idx = s.active_tab
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    let policy_snapshot = s.policy.clone()
+    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+        s.tick_incremental_core(now_ms)
+    }
+}
+
+pub fn State.find_tab_index(s: State, tab_id: TabId) -> Option<u64> {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn State.commit_page(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    push_history: bool,
+    load_ms: u64,
+) {
+    s.commit_page_with_resources(url, move html, [], Map.new(), push_history, load_ms)
+}
+
+pub fn State.commit_page_live(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    push_history: bool,
+    load_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    s.commit_page_at_live(s.active_tab, url, move html, [], Map.new(), push_history, load_ms)
+}
+
+pub fn State.commit_page_with_sheets(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    push_history: bool,
+    load_ms: u64,
+) {
+    s.commit_page_with_resources(url, move html, move external_sheets, Map.new(), push_history, load_ms)
+}
+
+priv fn State.apply_built_page_at(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    move built: PipelineResult,
+    push_history: bool,
+) {
+    s.tabs[idx].title = built.doc.title.clone()
+    s.tabs[idx].url = url.clone()
+    s.tabs[idx].raw_html = move html
+    s.tabs[idx].external_sheets = move external_sheets
+    s.tabs[idx].external_scripts = move external_scripts
+    s.tabs[idx].dom = move built.dom
+    s.tabs[idx].vm = move built.vm
+    s.tabs[idx].last_tick_ms = 0
+    s.tabs[idx].styles = move built.styles
+    s.tabs[idx].parsed_sheets = move built.parsed_sheets
+    s.tabs[idx].rule_index = move built.rule_index
+    s.tabs[idx].layout_state = move built.layout_state
+    s.tabs[idx].doc = move built.doc
+    s.tabs[idx].display_list = move built.display_list
+    s.tabs[idx].last_render_stats = built.render_stats
+    s.tabs[idx].canvas_cmds = move built.canvas_cmds
+    s.tabs[idx].forms = move built.forms
+    s.tabs[idx].font_faces = move built.font_faces
+    s.tabs[idx].meta_refresh = move built.meta_refresh
+    s.tabs[idx].metrics = move built.metrics
+    s.tabs[idx].loading = false
+    s.tabs[idx].error = .None
+    s.tabs[idx].cache_viewport_width = built.cache_viewport_width
+    s.tabs[idx].cache_viewport_height = built.cache_viewport_height
+    s.tabs[idx].cache_dark_mode = built.cache_dark_mode
+    s.tabs[idx].cache_style_hash = built.cache_style_hash
+    s.tabs[idx].cache_font_metrics = built.cache_font_metrics
+    s.tabs[idx].cache_has_shadow = built.cache_has_shadow
+    s.tabs[idx].cache_has_custom_props = built.cache_has_custom_props
+    s.tabs[idx].cache_has_container_queries = built.cache_has_container_queries
+    s.tabs[idx].tick_snapshot_valid = false
+    s.tabs[idx].tick_snapshot_epoch = 0
+    s.tabs[idx].patched_para_blocks.clear()
+
+    if push_history {
+        let keep = s.tabs[idx].history_index + 1
+        if keep < s.tabs[idx].history.len() {
+            s.tabs[idx].history.truncate(keep)
+        }
+        let already_last = if s.tabs[idx].history.is_empty() {
+            false
+        } else {
+            s.tabs[idx].history[s.tabs[idx].history.len() - 1] == url
+        }
+        if !already_last {
+            s.tabs[idx].history.push(url.clone())
+            s.tabs[idx].history_index = s.tabs[idx].history.len() - 1
+        }
+    }
+}
+
+priv fn State.commit_page_at(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) {
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    let built = run_pipeline_with_resources_tz_mode(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.apply_built_page_at(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        move built,
+        push_history,
+    )
+}
+
+priv fn State.commit_page_at_live(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    let built = run_pipeline_live_tz_mode(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.apply_built_page_at(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        move built,
+        push_history,
+    )
+}
+
+priv fn State.commit_page_at_live_parallel(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    let built = run_pipeline_live_parallel_tz_mode(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.apply_built_page_at(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        move built,
+        push_history,
+    )
+}
+
+/// Commit a page into the active tab using live `BrowserJsFetch` AND parallel CSS cascade
+/// resolution (`css.resolve_styles_parallel` over `std.tasks.Tasks`).
+pub fn State.commit_page_live_parallel(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let idx = s.active_tab
+    s.commit_page_at_live_parallel(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        push_history,
+        load_ms,
+    )
+}
+
+/// Commit a page into the active tab using `css.resolve_styles_parallel` over `std.tasks.Tasks`
+/// for the initial cascade, populating the tab's retained `RuleIndex` and `layout.Cache`.
+pub fn State.commit_page_parallel(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) needs { std.tasks.Tasks } {
+    let idx = s.active_tab
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    let built = render_page_parallel_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.apply_built_page_at(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        move built,
+        push_history,
+    )
+}
+
+/// Commit a `FetchedPage` into the active tab using `css.resolve_styles_parallel` over `std.tasks.Tasks`.
+pub fn State.commit_fetched_page_parallel(
+    mut s: State,
+    move page: FetchedPage,
+    push_history: bool,
+) needs { std.tasks.Tasks } {
+    s.commit_page_parallel(
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+}
+
+pub fn State.commit_page_with_resources(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) {
+    let idx = s.active_tab
+    s.commit_page_at(idx, url, move html, move external_sheets, move external_scripts, push_history, load_ms)
+}
+
+pub fn State.commit_fetched_page(
+    mut s: State,
+    move page: FetchedPage,
+    push_history: bool,
+) {
+    let idx = s.active_tab
+    s.commit_page_at(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+}
+
+pub fn State.commit_fetched_page_for_tab(
+    mut s: State,
+    tab_id: TabId,
+    move page: FetchedPage,
+    push_history: bool,
+) -> bool {
+    let .Some(idx) = s.find_tab_index(tab_id) else { return false }
+    s.commit_page_at(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+    true
+}
+
+pub fn State.commit_fetched_page_live(
+    mut s: State,
+    move page: FetchedPage,
+    push_history: bool,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let idx = s.active_tab
+    s.commit_page_at_live(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+}
+
+pub fn State.commit_fetched_page_for_tab_live(
+    mut s: State,
+    tab_id: TabId,
+    move page: FetchedPage,
+    push_history: bool,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let .Some(idx) = s.find_tab_index(tab_id) else { return false }
+    s.commit_page_at_live(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+    true
+}
+
+/// Commit a `FetchedPage` into the active tab with live `BrowserJsFetch` + parallel CSS cascade.
+pub fn State.commit_fetched_page_live_parallel(
+    mut s: State,
+    move page: FetchedPage,
+    push_history: bool,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let idx = s.active_tab
+    s.commit_page_at_live_parallel(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+}
+
+/// Commit a `FetchedPage` for `tab_id` using live `BrowserJsFetch` and parallel CSS cascade
+/// resolution (`css.resolve_styles_parallel`) when a `std.tasks.Tasks` scheduler is available.
+pub fn State.commit_fetched_page_for_tab_live_parallel(
+    mut s: State,
+    tab_id: TabId,
+    move page: FetchedPage,
+    push_history: bool,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(idx) = s.find_tab_index(tab_id) else { return false }
+    s.commit_page_at_live_parallel(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+    true
+}
+
+pub fn State.commit_error(mut s: State, url: web_cap.Url, err: str) {
+    let html = error_page_html(url, err)
+    s.commit_page(url, move html, true, 0)
+    s.tabs[s.active_tab].error = .Some(err.clone())
+}
+
+pub fn State.commit_error_for_tab(
+    mut s: State,
+    tab_id: TabId,
+    url: web_cap.Url,
+    err: str,
+) -> bool {
+    let .Some(idx) = s.find_tab_index(tab_id) else { return false }
+    let html = error_page_html(url, err)
+    s.commit_page_at(idx, url, move html, [], Map.new(), true, 0)
+    s.tabs[idx].error = .Some(err.clone())
+    true
+}
+
+pub fn State.go_back_url(mut s: State) -> Option<web_cap.Url> {
+    let idx = s.active_tab
+    if s.tabs[idx].history_index == 0 { return .None }
+    s.tabs[idx].history_index -= 1
+    let hi = s.tabs[idx].history_index
+    .Some(s.tabs[idx].history[hi].clone())
+}
+
+pub fn State.go_forward_url(mut s: State) -> Option<web_cap.Url> {
+    let idx = s.active_tab
+    if s.tabs[idx].history_index + 1 >= s.tabs[idx].history.len() { return .None }
+    s.tabs[idx].history_index += 1
+    let hi = s.tabs[idx].history_index
+    .Some(s.tabs[idx].history[hi].clone())
+}
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+priv fn encode_view_source_query_param(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let must_encode = b <= 0x20
+            || b >= 0x7F
+            || b == '%'
+            || b == '&'
+            || b == '='
+            || b == '+'
+            || b == '#'
+            || b == '?'
+            || b == '"'
+            || b == '<'
+            || b == '>'
+        if must_encode {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b / 16))
+            out.push_byte(hex_upper_nibble(b % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+priv fn has_scheme_authority(s: str) -> bool {
+    let n = s.len()
+    if n < 4 || !is_ascii_alpha(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < n && is_scheme_char(s.byte(i)) {
+        i += 1
+    }
+    i + 2 < n && s.byte(i) == ':' && s.byte(i + 1) == '/' && s.byte(i + 2) == '/'
+}
+
+/// Resolve omnibox text into a `Url` using configured `Settings` and an optional host
+/// `internal_scheme` (when non-empty, `view-source:<target>` maps to `<scheme>://view-source?url=...`).
+pub fn resolve_omnibox_with_scheme(
+    raw: str,
+    settings: web_storage.Settings,
+    internal_scheme: str,
+) -> web_cap.Url fails { web_cap.Error } {
+    let s = raw.trim()
+    if s.is_empty() {
+        let hp = settings.homepage.trim()
+        let target = if hp.is_empty() { "about:blank" } else { hp }
+        return try { web_cap.Url.parse(target)? } catch {
+            e => fail web_cap.Error.InvalidUrl(e.message())
+        }
+    }
+    let lower = web_cap.to_ascii_lower(s)
+    if lower.starts_with("view-source:") {
+        let inner_v: view str = s[12..]
+        let inner = inner_v.to_owned().trim()
+        if inner.is_empty() {
+            fail web_cap.Error.InvalidUrl("empty view-source target")
+        }
+        let scheme = internal_scheme.trim()
+        let vs_url = if !scheme.is_empty() {
+            let encoded_target = encode_view_source_query_param(inner)
+            "${scheme}://view-source?url=${encoded_target}"
+        } else {
+            "view-source:${inner}"
+        }
+        return try { web_cap.Url.parse(vs_url)? } catch {
+            e => fail web_cap.Error.InvalidUrl(e.message())
+        }
+    }
+    if lower.starts_with("about:") || has_scheme_authority(s) {
+        return try { web_cap.Url.parse(s)? } catch {
+            e => fail web_cap.Error.InvalidUrl(e.message())
+        }
+    }
+    if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".pdf") {
+        let norm = std.path.normalize(s)
+        let target = if norm.starts_with("/") { "file://$norm" } else { "file:///$norm" }
+        return try { web_cap.Url.parse(target)? } catch {
+            e => fail web_cap.Error.InvalidUrl(e.message())
+        }
+    }
+    if !s.contains(" ") && s.contains(".") {
+        return try { web_cap.Url.parse("https://$s")? } catch {
+            e => fail web_cap.Error.InvalidUrl(e.message())
+        }
+    }
+    let encoded = s.replace(" ", "+")
+    let raw_engine = settings.search_engine.trim()
+    let engine = if raw_engine.is_empty() {
+        "https://html.duckduckgo.com/html/?q="
+    } else {
+        raw_engine
+    }
+    let search_url = if engine.contains("%s") {
+        engine.replace("%s", encoded)
+    } else {
+        "${engine}${encoded}"
+    }
+    try { web_cap.Url.parse(search_url)? } catch {
+        e => fail web_cap.Error.InvalidUrl(e.message())
+    }
+}
+
+/// Resolve omnibox text into a `Url` using configured `Settings.search_engine` and `Settings.homepage`.
+pub fn resolve_omnibox_with_settings(
+    raw: str,
+    settings: web_storage.Settings,
+) -> web_cap.Url fails { web_cap.Error } {
+    resolve_omnibox_with_scheme(raw, settings, "")?
+}
+
+/// Resolve omnibox text into a `Url` (`about:`, `view-source:`, `http(s)://`, `file://`, custom `<scheme>://`, domain, or search).
+pub fn resolve_omnibox(raw: str) -> web_cap.Url fails { web_cap.Error } {
+    resolve_omnibox_with_settings(raw, default_settings())?
+}
+
+priv fn push_unique_candidate(
+    mut out: Vec<OmniboxSuggestion>,
+    mut seen: Set<str>,
+    title: str,
+    url: str,
+    kind: str,
+) {
+    if seen.contains(url) { return }
+    let _ = seen.insert(url.clone())
+    out.push(OmniboxSuggestion {
+        title: title.clone()
+        url: url.clone()
+        kind: kind.clone()
+        score: 0
+    })
+}
+
+priv fn compare_suggestions(a: OmniboxSuggestion, b: OmniboxSuggestion) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    std.text.cmp(a.url, b.url)
+}
+
+/// Return scored fuzzy omnibox autocomplete suggestions from bookmarks, host `builtin_suggestions`, and history.
+pub fn State.suggest_omnibox(s: State, query: str, limit: u64) -> Vec<OmniboxSuggestion> {
+    if limit == 0 { return [] }
+    let q = query.trim()
+    if q.is_empty() {
+        let out: Vec<OmniboxSuggestion> = []
+        let seen: Set<str> = Set.new()
+        for bm in s.bookmarks {
+            if out.len() >= limit { break }
+            push_unique_candidate(mut out, mut seen, bm.title, bm.url, "bookmark")
+        }
+        return out
+    }
+
+    let candidates: Vec<OmniboxSuggestion> = []
+    let seen: Set<str> = Set.new()
+    for bm in s.bookmarks {
+        push_unique_candidate(mut candidates, mut seen, bm.title, bm.url, "bookmark")
+    }
+    for bi in s.builtin_suggestions {
+        push_unique_candidate(mut candidates, mut seen, bi.title, bi.url, "builtin")
+    }
+
+    for tab in s.tabs {
+        for hurl in tab.history {
+            let url_str = hurl.to_string()
+            if tab.url == hurl && !tab.title.is_empty() {
+                push_unique_candidate(mut candidates, mut seen, tab.title, url_str, "history")
+            } else {
+                push_unique_candidate(mut candidates, mut seen, url_str, url_str, "history")
+            }
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let needle = std.bytes.of_str(q)
+    let matched: Vec<OmniboxSuggestion> = []
+    for cand in move candidates {
+        let title_score = matcher.score_only(needle.view_of(), std.bytes.of_str(cand.title).view_of())
+        let url_score = matcher.score_only(needle.view_of(), std.bytes.of_str(cand.url).view_of())
+        let best_opt: Option<i64> = match (title_score, url_score) {
+            (.Some(ts), .Some(us)) => .Some(std.num.max(ts, us))
+            (.Some(ts), .None) => .Some(ts)
+            (.None, .Some(us)) => .Some(us)
+            (.None, .None) => .None
+        }
+        if best_opt is .Some(score) {
+            if score > 0 {
+                matched.push(OmniboxSuggestion {
+                    title: move cand.title
+                    url: move cand.url
+                    kind: move cand.kind
+                    score
+                })
+            }
+        }
+    }
+    matched.sort_by { a, b => compare_suggestions(a, b) }
+    if matched.len() > limit {
+        matched.truncate(limit)
+    }
+    matched
+}
+
+priv fn lang_hint_from_content_type(content_type: str) -> str {
+    let ct = web_cap.to_ascii_lower(content_type)
+    if ct.contains("json") { return "json" }
+    if ct.contains("javascript") || ct.contains("ecmascript") { return "js" }
+    if ct.contains("typescript") { return "ts" }
+    if ct.contains("css") { return "css" }
+    if ct.contains("html") || ct.contains("xml") || ct.contains("svg") { return "html" }
+    if ct.contains("text/plain") { return "auto" }
+    ""
+}
+
+priv fn is_pdf_response(content_type: str, body: str) -> bool {
+    web_cap.to_ascii_lower(content_type).contains("application/pdf") || body.starts_with("%PDF-")
+}
+
+priv fn is_view_source_url(url: web_cap.Url) -> bool {
+    if url.scheme == "view-source" { return true }
+    url.scheme != "http"
+        && url.scheme != "https"
+        && url.scheme != "file"
+        && url.scheme != "about"
+        && url.host == "view-source"
+}
+
+priv fn fetch_url_leaf(
+    url: web_cap.Url,
+    mut policy: web_cap.PermissionPolicy,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> web_cap.HttpResponse needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    if url.scheme == "about" && (url.path == "blank" || url.path.is_empty()) {
+        return web_cap.HttpResponse {
+            final_url: url.clone()
+            status: 200
+            content_type: "text/html; charset=utf-8"
+            body: BLANK_PAGE_HTML
+        }
+    }
+    if resolve_internal(url) is .Some(body) {
+        return web_cap.HttpResponse {
+            final_url: url.clone()
+            status: 200
+            content_type: "text/html; charset=utf-8"
+            body
+        }
+    }
+    if url.scheme == "file" {
+        if policy.check(url.origin(), .LocalFile, now_ms) == .Deny {
+            fail web_cap.Error.Denied { capability: "Fs", origin: url.origin() }
+        }
+        let raw_path = url.to_file_path() ?? url.path.clone()
+        let path = if (std.sys.Fs.exists(raw_path) ?? false) {
+            raw_path
+        } else if raw_path.starts_with("/") {
+            let trimmed_v: view str = raw_path[1..]
+            let trimmed = trimmed_v.to_owned()
+            if (std.sys.Fs.exists(trimmed) ?? false) { trimmed } else { raw_path }
+        } else {
+            raw_path
+        }
+        if web_cap.to_ascii_lower(path).ends_with(".pdf") {
+            let raw_bytes = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { .. } => fail web_cap.Error.Filesystem("cannot read $path")
+            }
+            let body = render_pdf_viewer_html(url.to_string(), raw_bytes.view_of())
+            return web_cap.HttpResponse {
+                final_url: url.clone()
+                status: 200
+                content_type: "text/html; charset=utf-8"
+                body
+            }
+        }
+        let raw_bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => fail web_cap.Error.Filesystem("cannot read $path")
+        }
+        let body = web_cap.decode_text_with_charset(raw_bytes.view_of(), "text/html")
+        return web_cap.HttpResponse {
+            final_url: url.clone()
+            status: 200
+            content_type: "text/html; charset=utf-8"
+            body
+        }
+    }
+    if url.scheme == "http" || url.scheme == "https" {
+        if policy.check(url.origin(), .Network, now_ms) == .Deny {
+            fail web_cap.Error.Denied { capability: "Net", origin: url.origin() }
+        }
+        let resp = web_cap.Net.get(url)?
+        if is_pdf_response(resp.content_type, resp.body) {
+            let raw_bytes = std.bytes.of_str(resp.body)
+            let body = render_pdf_viewer_html(resp.final_url.to_string(), raw_bytes.view_of())
+            return web_cap.HttpResponse {
+                final_url: resp.final_url
+                status: resp.status
+                content_type: "text/html; charset=utf-8"
+                cache_control: resp.cache_control
+                etag: resp.etag
+                body
+            }
+        }
+        return resp
+    }
+    fail web_cap.Error.UnsupportedScheme(url.scheme.clone())
+}
+
+/// Fetch a URL using Blood typed effects (`needs { web_cap.Net, std.sys.Fs, std.sys.Clock }`),
+/// delegating custom internal schemes to `resolve_internal`.
+pub fn fetch_url_with(
+    url: web_cap.Url,
+    mut policy: web_cap.PermissionPolicy,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> web_cap.HttpResponse needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    if is_view_source_url(url) {
+        let target_raw = if url.scheme == "view-source" {
+            let out = std.bytes.Bytes.new()
+            out.push_str(url.path)
+            if url.query is .Some(q) {
+                out.push_byte('?')
+                out.push_str(q)
+            }
+            if url.fragment is .Some(frag) {
+                out.push_byte('#')
+                out.push_str(frag)
+            }
+            out.to_str() ?? ""
+        } else {
+            url.query_param("url") ?? (url.query_param("target") ?? "")
+        }
+        let target = target_raw.trim()
+        if target.is_empty() {
+            fail web_cap.Error.InvalidUrl("view-source requires a target URL")
+        }
+        let target_url = resolve_omnibox(target)?
+        if is_view_source_url(target_url) {
+            fail web_cap.Error.InvalidUrl("nested view-source is not supported")
+        }
+        let raw_resp = fetch_url_leaf(target_url, mut policy, resolve_internal)?
+        let hint = lang_hint_from_content_type(raw_resp.content_type)
+        let body = render_view_source_html(raw_resp.final_url.to_string(), raw_resp.body, hint)
+        return web_cap.HttpResponse {
+            final_url: url.clone()
+            status: 200
+            content_type: "text/html; charset=utf-8"
+            body
+        }
+    }
+    fetch_url_leaf(url, mut policy, resolve_internal)?
+}
+
+/// Fetch a URL using Blood typed effects (`needs { web_cap.Net, std.sys.Fs, std.sys.Clock }`).
+pub fn fetch_url(
+    url: web_cap.Url,
+    mut policy: web_cap.PermissionPolicy,
+) -> web_cap.HttpResponse needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    fetch_url_with(url, mut policy, { _ => .None })?
+}
+
+priv fn dom_preorder_ids(dom: web_html.Arena) -> Vec<web_html.NodeId> {
+    web_runtime.dom_preorder_ids(dom)
+}
+
+priv fn combine_media_queries(outer: str, inner: str) -> str {
+    if outer.is_empty() {
+        inner.clone()
+    } else if inner.is_empty() {
+        outer.clone()
+    } else {
+        "$outer and $inner"
+    }
+}
+
+priv fn fetch_css_with_imports(
+    sheet_url: web_cap.Url,
+    css_text: str,
+    media_wrap: str,
+    media: css.MediaContext,
+    depth: u32,
+    mut seen: Set<str>,
+    mut out_sheets: Vec<str>,
+    mut policy: web_cap.PermissionPolicy,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let parsed = extract_css_imports(css_text)
+    if depth < MAX_CSS_IMPORT_DEPTH {
+        for imp in parsed.imports {
+            if out_sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+            if !imp.media.is_empty() && !css.eval_media_query(imp.media, media) {
+                continue
+            }
+            if (try sheet_url.resolve(imp.url)).ok() is .Some(imp_url) {
+                let norm = imp_url.without_fragment()
+                if seen.contains(norm) { continue }
+                let _ = seen.insert(norm)
+                let fetched = try fetch_url(imp_url, mut policy)
+                if move fetched is .Ok(imp_resp) {
+                    if imp_resp.status >= 200 && imp_resp.status < 300 && !imp_resp.body.is_empty() {
+                        let combined_media = combine_media_queries(media_wrap, imp.media)
+                        fetch_css_with_imports(
+                            imp_resp.final_url,
+                            imp_resp.body,
+                            combined_media,
+                            media,
+                            depth + 1u32,
+                            mut seen,
+                            mut out_sheets,
+                            mut policy,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if out_sheets.len() < MAX_EXTERNAL_STYLESHEETS && !parsed.stripped_css.trim().is_empty() {
+        out_sheets.push(wrap_css_with_media(parsed.stripped_css, media_wrap))
+    }
+}
+
+/// Fetch up to `MAX_EXTERNAL_STYLESHEETS` (40) external `<link rel="stylesheet" media="...">`
+/// stylesheets and recursive CSS `@import` rules referenced by `html`, honoring `<base href>`
+/// and `media` query filtering.
+priv fn fetch_external_stylesheets_for_media(
+    doc_url: web_cap.Url,
+    markup: str,
+    media: css.MediaContext,
+    mut policy: web_cap.PermissionPolicy,
+) -> Vec<str> needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let probe = web_html.parse_html(markup)
+    let base_url = effective_base_url(doc_url, probe)
+    let sheets: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Resolve @import directives inside inline <style> blocks (relative to <base href>).
+    let order = dom_preorder_ids(probe)
+    for id in order {
+        if sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+        if probe.nodes[id.index()].kind is .Element(el) {
+            if !web_cap.eq_ignore_ascii_case(el.tag, "style") { continue }
+            let style_media = (el.attr("media") ?? "").trim()
+            if !style_media.is_empty() && !css.eval_media_query(style_media, media) {
+                continue
+            }
+            let inline_css = probe.text_content(id)
+            let parsed_inline = extract_css_imports(inline_css)
+            for imp in parsed_inline.imports {
+                if sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+                if !imp.media.is_empty() && !css.eval_media_query(imp.media, media) {
+                    continue
+                }
+                if (try base_url.resolve(imp.url)).ok() is .Some(imp_url) {
+                    let norm = imp_url.without_fragment()
+                    if seen.contains(norm) { continue }
+                    let _ = seen.insert(norm)
+                    let fetched = try fetch_url(imp_url, mut policy)
+                    if move fetched is .Ok(imp_resp) {
+                        if imp_resp.status >= 200 && imp_resp.status < 300 && !imp_resp.body.is_empty() {
+                            let eff_media = combine_media_queries(style_media, imp.media)
+                            fetch_css_with_imports(
+                                imp_resp.final_url,
+                                imp_resp.body,
+                                eff_media,
+                                media,
+                                1u32,
+                                mut seen,
+                                mut sheets,
+                                mut policy,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fetch matching <link rel="stylesheet" media="..."> sheets and their @imports.
+    let links = collect_matching_stylesheet_links(probe, media)
+    for link in links {
+        if sheets.len() >= MAX_EXTERNAL_STYLESHEETS { break }
+        if (try base_url.resolve(link.href)).ok() is .Some(css_url) {
+            let norm = css_url.without_fragment()
+            if seen.contains(norm) { continue }
+            let _ = seen.insert(norm)
+            let fetched = try fetch_url(css_url, mut policy)
+            if move fetched is .Ok(css_resp) {
+                if css_resp.status >= 200 && css_resp.status < 300 && !css_resp.body.is_empty() {
+                    fetch_css_with_imports(
+                        css_resp.final_url,
+                        css_resp.body,
+                        link.media,
+                        media,
+                        0u32,
+                        mut seen,
+                        mut sheets,
+                        mut policy,
+                    )
+                }
+            }
+        }
+    }
+    sheets
+}
+
+/// Fetch up to `MAX_EXTERNAL_SCRIPTS` (16) external `<script src="...">` resources referenced by `html`,
+/// honoring `<base href>`, respecting `PermissionPolicy.Scripting`, and skipping non-JS / `nomodule` scripts.
+priv fn fetch_external_scripts(
+    doc_url: web_cap.Url,
+    markup: str,
+    mut policy: web_cap.PermissionPolicy,
+) -> Map<str, str> needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let scripts: Map<str, str> = Map.new()
+    let probe = web_html.parse_html(markup)
+    let base_url = effective_base_url(doc_url, probe)
+    let plan = plan_document_scripts(probe)
+    let srcs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for item in plan {
+        if item.src is .Some(raw_src) {
+            if !seen.contains(raw_src) {
+                let _ = seen.insert(raw_src.clone())
+                srcs.push(raw_src.clone())
+                if srcs.len() >= MAX_EXTERNAL_SCRIPTS { break }
+            }
+        }
+    }
+    if srcs.is_empty() { return scripts }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    if policy.check(doc_url.origin(), .Scripting, now_ms) != .Allow {
+        return scripts
+    }
+    for raw_src in srcs {
+        if (try base_url.resolve(raw_src)).ok() is .Some(js_url) {
+            let fetched = try fetch_url(js_url, mut policy)
+            if move fetched is .Ok(js_resp) {
+                if js_resp.status >= 200 && js_resp.status < 300 && !js_resp.body.is_empty() {
+                    scripts.insert(raw_src.clone(), move js_resp.body)
+                }
+            }
+        }
+    }
+    scripts
+}
+
+priv fn can_follow_meta_refresh(from_url: web_cap.Url, next_url: web_cap.Url) -> bool {
+    let from_scheme = web_cap.to_ascii_lower(from_url.scheme)
+    let next_scheme = web_cap.to_ascii_lower(next_url.scheme)
+    if (from_scheme == "http" || from_scheme == "https") && next_scheme == "file" {
+        return false
+    }
+    if from_scheme == "https" && next_scheme == "http" {
+        return false
+    }
+    next_scheme == "http"
+        || next_scheme == "https"
+        || next_scheme == "file"
+        || next_scheme == "about"
+        || next_scheme == from_scheme
+}
+
+priv fn fetch_page_url_with_media(
+    url: web_cap.Url,
+    media: css.MediaContext,
+    mut policy: web_cap.PermissionPolicy,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> FetchedPage needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let cur_url = url.clone()
+    let hops: u32 = 0u32
+    let resp = loop {
+        let r = fetch_url_with(cur_url, mut policy, resolve_internal)?
+        if hops < MAX_META_REFRESH_HOPS {
+            let probe = web_html.parse_html(r.body)
+            let base = effective_base_url(r.final_url, probe)
+            if parse_meta_refresh(probe, base) is .Some(refresh) {
+                if refresh.delay_secs == 0 {
+                    if refresh.target_url is .Some(next_url) {
+                        if next_url.without_fragment() != r.final_url.without_fragment()
+                            && can_follow_meta_refresh(r.final_url, next_url)
+                        {
+                            cur_url = move next_url
+                            hops += 1u32
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        break r
+    }
+    let external_sheets = fetch_external_stylesheets_for_media(resp.final_url, resp.body, media, mut policy)
+    let external_scripts = fetch_external_scripts(resp.final_url, resp.body, mut policy)
+    let end_ms = std.sys.Clock.now() / 1_000_000
+    let elapsed = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
+    FetchedPage {
+        final_url: resp.final_url
+        html: move resp.body
+        external_sheets: move external_sheets
+        external_scripts: move external_scripts
+        load_ms: elapsed
+    }
+}
+
+/// Fetch a page with custom settings, internal scheme, and host internal-page hook.
+pub fn fetch_page_with_internal(
+    input: str,
+    media: css.MediaContext,
+    mut policy: web_cap.PermissionPolicy,
+    settings: web_storage.Settings,
+    internal_scheme: str,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> FetchedPage needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    let url = resolve_omnibox_with_scheme(input, settings, internal_scheme)?
+    fetch_page_url_with_media(url, media, mut policy, resolve_internal)?
+}
+
+/// Fetch a page together with its media-matched external CSS stylesheets (including `@import`s)
+/// and external scripts, honoring `<base href>` and immediate `<meta http-equiv="refresh">`.
+pub fn fetch_page_with_media(
+    input: str,
+    media: css.MediaContext,
+    mut policy: web_cap.PermissionPolicy,
+) -> FetchedPage needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    let url = resolve_omnibox(input)?
+    fetch_page_url_with_media(url, media, mut policy, { _ => .None })?
+}
+
+/// Fetch a page together with its external CSS stylesheets (up to 40) and external scripts (up to 16).
+pub fn fetch_page(
+    input: str,
+    mut policy: web_cap.PermissionPolicy,
+) -> FetchedPage needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    fetch_page_with_media(input, css.MediaContext {}, mut policy)?
+}
+
+/// Navigate the active tab end-to-end using explicit Blood capabilities, live JS `fetch()`,
+/// and a host `resolve_internal` hook for custom internal schemes.
+pub fn State.navigate_with(
+    mut s: State,
+    input: str,
+    push_history: bool,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> () needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    let url = resolve_omnibox_with_scheme(input, s.settings, s.internal_scheme)?
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let page = fetch_page_url_with_media(url, media, mut s.policy, resolve_internal)?
+    s.commit_fetched_page_live(move page, push_history)
+}
+
+/// Navigate the active tab end-to-end using explicit Blood capabilities and live JS `fetch()`.
+pub fn State.navigate(
+    mut s: State,
+    input: str,
+    push_history: bool,
+) -> () needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    s.navigate_with(input, push_history, { _ => .None })?
+}
+
+/// Resolve and encode an HTML `<form>` submission (`GET` query URL or `POST` form-urlencoded payload)
+/// on the active tab so callers can dispatch both `GET` and `POST` requests.
+pub fn State.prepare_form_submission(
+    s: State,
+    form_index: u64,
+    overrides: Map<str, str>,
+) -> web_storage.FormSubmission fails { web_cap.Error } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() {
+        fail web_cap.Error.InvalidUrl("no active tab")
+    }
+    if form_index >= s.tabs[idx].forms.len() {
+        fail web_cap.Error.InvalidUrl("form index $form_index out of range")
+    }
+    let form = s.tabs[idx].forms[form_index].clone()
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    try {
+        web_storage.build_submission(form, base_url, overrides)?
+    } catch {
+        e => fail web_cap.Error.InvalidUrl(e.message())
+    }
+}
+
+/// Build and submit an HTML `<form>` on the active tab (`GET` navigates to the resolved query URL).
+pub fn State.submit_form_with(
+    mut s: State,
+    form_index: u64,
+    overrides: Map<str, str>,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> () needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    let sub = s.prepare_form_submission(form_index, overrides)?
+    if sub.method == "GET" {
+        s.navigate_with(sub.url.to_string(), true, resolve_internal)?
+        return
+    }
+    fail web_cap.Error.Network("HTTP POST form submission to ${sub.url.to_string()} is not supported by read-only Net")
+}
+
+/// Build and submit an HTML `<form>` on the active tab (`GET` navigates to the resolved query URL).
+pub fn State.submit_form(
+    mut s: State,
+    form_index: u64,
+    overrides: Map<str, str>,
+) -> () needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    s.submit_form_with(form_index, overrides, { _ => .None })?
+}
+
+priv fn http_status_text(status: u16) -> str {
+    web_runtime.http_status_text(status)
+}
+
+/// Live `web_runtime.Fetch` bridge resolving relative URLs against `base_url`, checking
+/// `PermissionPolicy`, and fetching via typed `web_cap.Net` / `std.sys.Fs` capabilities.
+pub layer BrowserJsFetch(
+    base_url: web_cap.Url,
+    policy_snapshot: web_cap.PermissionPolicy,
+): web_runtime.Fetch needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { js.Error } {
+        let _ = body
+        let norm_method = web_cap.to_ascii_lower(method.trim())
+        if !norm_method.is_empty() && norm_method != "get" && norm_method != "head" {
+            fail js.Error.Runtime("fetch: HTTP method `$method` is not supported by read-only Net")
+        }
+        let target = url.trim()
+        let resolved = try { base_url.resolve(target)? } catch {
+            e => fail js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
+        }
+        let local_policy = policy_snapshot.clone()
+        let resp = try { fetch_url(resolved, mut local_policy)? } catch {
+            e => fail js.Error.Runtime(e.message())
+        }
+        let headers: Vec<(str, str)> = []
+        if !resp.content_type.is_empty() {
+            headers.push(("content-type", resp.content_type.clone()))
+        }
+        if !resp.cache_control.is_empty() {
+            headers.push(("cache-control", resp.cache_control.clone()))
+        }
+        if !resp.etag.is_empty() {
+            headers.push(("etag", resp.etag.clone()))
+        }
+        if !resp.content_encoding.is_empty() {
+            headers.push(("content-encoding", resp.content_encoding.clone()))
+        }
+        web_runtime.FetchReply {
+            status: resp.status
+            status_text: http_status_text(resp.status)
+            url: resp.final_url.to_string()
+            headers
+            body: if norm_method == "head" { "" } else { move resp.body }
+        }
+    }
+}
+
+priv fn convert_canvas_cmds(
+    raw_map: Map<u32, Vec<web_runtime.CanvasCmd>>,
+    palette: css.Palette,
+) -> Map<u32, Vec<paint.CanvasDrawCmd>> {
+    web_runtime.convert_canvas_cmds(raw_map, palette)
+}
+
+priv fn is_fetchable_font_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "file"
+}
+
+priv fn resolve_font_faces_from_parsed(
+    parsed_sheets: Vec<css.Stylesheet>,
+    base_url: web_cap.Url,
+) -> Vec<ResolvedFontFace> {
+    let out: Vec<ResolvedFontFace> = []
+    for sheet in parsed_sheets {
+        for rule in sheet.font_faces {
+            let family = rule.family.trim()
+            if family.is_empty() { continue }
+            let picked: Option<str> = .None
+            for raw in rule.src_urls {
+                if (try base_url.resolve(raw)).ok() is .Some(resolved) {
+                    if is_fetchable_font_scheme(resolved.scheme) {
+                        picked = .Some(resolved.without_fragment())
+                        break
+                    }
+                }
+            }
+            if picked is .Some(resolved_url) {
+                let entry = ResolvedFontFace {
+                    family: move family
+                    bold: rule.weight_bold
+                    italic: rule.italic
+                    url: move resolved_url
+                }
+                if !out.contains(entry) {
+                    out.push(move entry)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn has_inline_event_handlers(dom: web_html.Arena) -> bool {
+    for node in dom.nodes {
+        if node.kind is .Element(el) {
+            if el.attr("onclick").is_some()
+                || el.attr("oninput").is_some()
+                || el.attr("onchange").is_some()
+                || el.attr("onsubmit").is_some()
+                || el.attr("onkeydown").is_some()
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv struct ScriptPhaseResult {
+    dom: web_html.Arena
+    vm: Option<web_runtime.WebRuntime> = .None
+    canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    meta_refresh: Option<MetaRefresh> = .None
+    js_instructions: u64 = 0
+    js_live_objects: u64 = 0
+    js_reclaimed_objects: u64 = 0
+    js_logs: Vec<str> = []
+    js_errors: Vec<str> = []
+}
+
+priv fn run_pipeline_scripts_phase(
+    url: web_cap.Url,
+    markup: str,
+    external_scripts: Map<str, str>,
+    dark_mode: bool,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+) -> ScriptPhaseResult needs { web_runtime.Fetch } {
+    let dom = web_html.parse_html(markup)
+    let base_url = effective_base_url(url, dom)
+    let meta_refresh = parse_meta_refresh(dom, base_url)
+    let origin = url.origin()
+    let plan = plan_document_scripts(dom)
+
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let has_scripts = !plan.is_empty()
+    let has_inline_handlers = !has_scripts && has_inline_event_handlers(dom)
+    let allow_js = if has_scripts || has_inline_handlers {
+        policy.check(origin, .Scripting, load_ms) == .Allow
+    } else {
+        policy.default_scripting
+    }
+
+    let live_vm: Option<web_runtime.WebRuntime> = .None
+    let canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    let js_instructions: u64 = 0
+    let js_live_objects: u64 = 0
+    let js_reclaimed_objects: u64 = 0
+    let js_logs: Vec<str> = []
+    let js_errors: Vec<str> = []
+
+    if allow_js {
+        let vm = web_runtime.WebRuntime.new()
+        vm.vm.max_instructions = 100_000_000
+        let eff_ua = if user_agent.trim().is_empty() { DEFAULT_USER_AGENT } else { user_agent }
+        vm.set_user_agent(eff_ua)
+        vm.set_location(url.to_string())
+        vm.set_timezone(tz_name, tz_offset_minutes)
+        let allow_storage = if has_scripts || has_inline_handlers {
+            policy.check(origin, .LocalStorage, load_ms) == .Allow
+        } else {
+            false
+        }
+        if allow_storage {
+            if origin_storage.lookup(origin) is .Some(saved) {
+                vm.web.storage = move saved
+            }
+        }
+        execute_planned_scripts(
+            mut vm,
+            mut dom,
+            plan,
+            base_url,
+            external_scripts,
+            mut js_errors,
+        )
+        if has_scripts {
+            let gc_stats = vm.collect_garbage()
+            js_live_objects = gc_stats.live_objects
+            js_reclaimed_objects = gc_stats.reclaimed_objects
+        }
+        if allow_storage {
+            if vm.web.storage.is_empty() {
+                let _ = origin_storage.remove(origin)
+            } else {
+                origin_storage.insert(origin.clone(), vm.web.storage.clone())
+            }
+        }
+        canvas_cmds = convert_canvas_cmds(vm.web.canvas_cmds, palette)
+        js_instructions = vm.vm.instructions
+        js_logs = vm.vm.console_logs.clone()
+        live_vm = .Some(move vm)
+    }
+
+    ScriptPhaseResult {
+        dom: move dom
+        vm: move live_vm
+        canvas_cmds: move canvas_cmds
+        meta_refresh: move meta_refresh
+        js_instructions
+        js_live_objects
+        js_reclaimed_objects
+        js_logs: move js_logs
+        js_errors: move js_errors
+    }
+}
+
+priv fn finalize_pipeline_result(
+    move dom: web_html.Arena,
+    move vm: Option<web_runtime.WebRuntime>,
+    move styles: css.Tree,
+    move parsed_sheets: Vec<css.Stylesheet>,
+    move rule_index: css.RuleIndex,
+    style_hash: u64,
+    has_shadow: bool,
+    has_custom_props: bool,
+    has_container_queries: bool,
+    final_base: web_cap.Url,
+    external_sheets_len: u64,
+    external_scripts_len: u64,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    move canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>>,
+    move meta_refresh: Option<MetaRefresh>,
+    js_instructions: u64,
+    js_live_objects: u64,
+    js_reclaimed_objects: u64,
+    move js_logs: Vec<str>,
+    move js_errors: Vec<str>,
+    load_ms: u64,
+    paint_mode: paint.Mode,
+) -> PipelineResult {
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let layout_state = layout.IncrementalLayoutState.with_url_and_font_metrics(
+        final_base.to_std_url(),
+        font_metrics,
+    )
+    let lay = build_layout_doc_with_state(
+        mut layout_state,
+        dom,
+        styles,
+        final_base,
+        viewport_width,
+        0.0,
+        font_metrics,
+    )
+    let doc = move lay.0
+    let pass = lay.1
+    let _ = lay.2
+
+    let display_list = record_display_list_for_mode(
+        dom,
+        styles,
+        doc,
+        palette,
+        canvas_cmds,
+        dark_mode,
+        paint_mode,
+    )
+    let forms = web_storage.extract_forms(dom)
+    let font_faces = resolve_font_faces_from_parsed(parsed_sheets, final_base)
+    let dom_len = dom.nodes.len()
+
+    let metrics = PageMetrics {
+        dom_nodes: doc.dom_nodes
+        layout_blocks: doc.blocks.len()
+        links: doc.links.len()
+        stylesheets_loaded: external_sheets_len
+        scripts_loaded: external_scripts_len
+        images_found: doc.images.len()
+        js_instructions
+        js_live_objects
+        js_reclaimed_objects
+        js_logs: move js_logs
+        js_errors: move js_errors
+        load_ms
+    }
+
+    let render_stats = RenderStats {
+        incremental_style: false
+        incremental_layout: false
+        full_rebuilds: pass.full_rebuilds
+        dirty_nodes: dom_len
+        reused_subtrees: pass.reused_subtrees
+        relaid_out_blocks: pass.relaid_out_blocks
+        paint_only_skips: pass.paint_only_skips
+        restyle_ms: 0.0
+        layout_ms: 0.0
+        paint_mode
+    }
+
+    PipelineResult {
+        dom: move dom
+        vm: move vm
+        styles: move styles
+        parsed_sheets: move parsed_sheets
+        rule_index: .Some(move rule_index)
+        layout_state: move layout_state
+        doc: move doc
+        display_list: move display_list
+        paint_mode
+        render_stats
+        canvas_cmds: move canvas_cmds
+        forms: move forms
+        font_faces: move font_faces
+        meta_refresh: move meta_refresh
+        metrics: move metrics
+        cache_viewport_width: viewport_width
+        cache_viewport_height: 0.0
+        cache_dark_mode: dark_mode
+        cache_style_hash: style_hash
+        cache_font_metrics: font_metrics
+        cache_has_shadow: has_shadow
+        cache_has_custom_props: has_custom_props
+        cache_has_container_queries: has_container_queries
+    }
+}
+
+priv fn run_pipeline_core(
+    url: web_cap.Url,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { web_runtime.Fetch } {
+    let sp = run_pipeline_scripts_phase(
+        url,
+        markup,
+        external_scripts,
+        dark_mode,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        tz_name,
+        tz_offset_minutes,
+        user_agent,
+    )
+    let dom = move sp.dom
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let media = css.MediaContext { viewport_width, dark_mode }
+    let final_base = effective_base_url(url, dom)
+    resolve_responsive_images(mut dom, media, 1.0)
+
+    let built_idx = build_tab_style_index(dom, external_sheets, media)
+    let parsed_sheets = move built_idx.0
+    let rule_index = move built_idx.1
+    let style_hash = built_idx.2
+    let has_shadow = built_idx.3
+    let has_custom_props = built_idx.4
+    let has_container_queries = built_idx.5
+
+    let styles = css.Tree { styles: [] }
+    if !dom.nodes.is_empty() {
+        css.restyle_dirty_nodes_with_index(
+            mut styles,
+            dom,
+            [web_html.ROOT_NODE],
+            mut parsed_sheets,
+            rule_index,
+            palette,
+            media,
+        )
+    }
+
+    finalize_pipeline_result(
+        move dom,
+        move sp.vm,
+        move styles,
+        move parsed_sheets,
+        move rule_index,
+        style_hash,
+        has_shadow,
+        has_custom_props,
+        has_container_queries,
+        final_base,
+        external_sheets.len(),
+        external_scripts.len(),
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        move sp.canvas_cmds,
+        move sp.meta_refresh,
+        sp.js_instructions,
+        sp.js_live_objects,
+        sp.js_reclaimed_objects,
+        move sp.js_logs,
+        move sp.js_errors,
+        load_ms,
+        paint_mode,
+    )
+}
+
+/// Safe parallel style resolution using Blood's `std.tasks.Tasks` work-stealing pool
+/// over `css.prepare_parallel_style_plan` (keeping `pkg/css` strictly `caps: []`).
+pub fn resolve_styles_parallel(
+    dom: web_html.Arena,
+    external_sheets: Vec<str>,
+    palette: css.Palette,
+    media: css.MediaContext,
+) -> css.Tree needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if dom.nodes.len() < 256 || width <= 1 {
+        return css.resolve_styles_with_context(dom, external_sheets, palette, media)
+    }
+    let parsed: Vec<css.Stylesheet> = if external_sheets.len() >= 2 {
+        std.tasks.par_map(external_sheets, { raw => css.parse_stylesheet_with_context(raw, media) })
+    } else {
+        let s: Vec<css.Stylesheet> = []
+        for raw in external_sheets {
+            s.push(css.parse_stylesheet_with_context(raw, media))
+        }
+        move s
+    }
+    match css.prepare_parallel_style_plan(dom, move parsed, palette, media, width) {
+        .Ready(tree) => tree
+        .Planned(plan) => {
+            let indices: Vec<u64> = []
+            for ci in 0..plan.chunk_count() {
+                indices.push(ci)
+            }
+            let chunks = std.tasks.par_map(indices, { ci => plan.resolve_chunk(dom, ci) })
+            plan.finish(move chunks)
+        }
+    }
+}
+
+priv fn render_page_parallel_core(
+    url: web_cap.Url,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { web_runtime.Fetch, std.tasks.Tasks } {
+    let sp = run_pipeline_scripts_phase(
+        url,
+        markup,
+        external_scripts,
+        dark_mode,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        tz_name,
+        tz_offset_minutes,
+        user_agent,
+    )
+    let dom = move sp.dom
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let media = css.MediaContext { viewport_width, dark_mode }
+    let final_base = effective_base_url(url, dom)
+    resolve_responsive_images(mut dom, media, 1.0)
+
+    let styles = resolve_styles_parallel(dom, external_sheets, palette, media)
+    let built_idx = build_tab_style_index(dom, external_sheets, media)
+    let parsed_sheets = move built_idx.0
+    let rule_index = move built_idx.1
+    let style_hash = built_idx.2
+    let has_shadow = built_idx.3
+    let has_custom_props = built_idx.4
+    let has_container_queries = built_idx.5
+
+    finalize_pipeline_result(
+        move dom,
+        move sp.vm,
+        move styles,
+        move parsed_sheets,
+        move rule_index,
+        style_hash,
+        has_shadow,
+        has_custom_props,
+        has_container_queries,
+        final_base,
+        external_sheets.len(),
+        external_scripts.len(),
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        move sp.canvas_cmds,
+        move sp.meta_refresh,
+        sp.js_instructions,
+        sp.js_live_objects,
+        sp.js_reclaimed_objects,
+        move sp.js_logs,
+        move sp.js_errors,
+        load_ms,
+        paint_mode,
+    )
+}
+
+priv fn run_pipeline_with_resources_tz_mode(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult {
+    provide { web_runtime.Fetch.Offline } {
+        run_pipeline_core(
+            url,
+            html,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+            user_agent,
+            paint_mode,
+        )
+    }
+}
+
+priv fn run_pipeline_with_resources_tz(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+) -> PipelineResult {
+    run_pipeline_with_resources_tz_mode(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        tz_name,
+        tz_offset_minutes,
+        user_agent,
+        .Full,
+    )
+}
+
+priv fn run_pipeline_live_tz_mode(
+    url: web_cap.Url,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let policy_snapshot = policy.clone()
+    let fetch_base = if markup.contains("<base") || markup.contains("<BASE") {
+        effective_base_url(url, web_html.parse_html(markup))
+    } else {
+        url.clone()
+    }
+    provide { BrowserJsFetch(fetch_base, policy_snapshot) } {
+        run_pipeline_core(
+            url,
+            markup,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+            user_agent,
+            paint_mode,
+        )
+    }
+}
+
+priv fn run_pipeline_live_tz(
+    url: web_cap.Url,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    run_pipeline_live_tz_mode(
+        url,
+        markup,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        tz_name,
+        tz_offset_minutes,
+        user_agent,
+        .Full,
+    )
+}
+
+priv fn render_page_parallel_tz(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { std.tasks.Tasks } {
+    provide { web_runtime.Fetch.Offline } {
+        render_page_parallel_core(
+            url,
+            html,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+            user_agent,
+            paint_mode,
+        )
+    }
+}
+
+priv fn run_pipeline_live_parallel_tz_mode(
+    url: web_cap.Url,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let policy_snapshot = policy.clone()
+    let fetch_base = if markup.contains("<base") || markup.contains("<BASE") {
+        effective_base_url(url, web_html.parse_html(markup))
+    } else {
+        url.clone()
+    }
+    provide { BrowserJsFetch(fetch_base, policy_snapshot) } {
+        render_page_parallel_core(
+            url,
+            markup,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+            user_agent,
+            paint_mode,
+        )
+    }
+}
+
+/// Execute the full pure page pipeline using `css.resolve_styles_parallel` over `std.tasks.Tasks`
+/// for the initial CSS cascade, populating `RuleIndex`, `layout.Cache`, and `DisplayList` in `paint_mode`.
+pub fn render_page_parallel(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { std.tasks.Tasks } {
+    render_page_parallel_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+        DEFAULT_USER_AGENT,
+        paint_mode,
+    )
+}
+
+/// Execute the full pure page pipeline with an explicit `paint.Mode` (`Full`, `HeadlessNoPaint`, or `HitTestOnly`).
+pub fn run_pipeline_with_mode(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    paint_mode: paint.Mode,
+) -> PipelineResult {
+    run_pipeline_with_resources_tz_mode(
+        url,
+        html,
+        external_sheets,
+        Map.new(),
+        viewport_width,
+        dark_mode,
+        layout.FontMetricsSpec {},
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+        DEFAULT_USER_AGENT,
+        paint_mode,
+    )
+}
+
+/// Execute the full pure page pipeline: `HTML -> Arena -> Vm -> Tree -> DisplayDoc -> DisplayList`.
+pub fn run_pipeline(
+    url: web_cap.Url,
+    html: str,
+    viewport_width: f32,
+    dark_mode: bool,
+    mut policy: web_cap.PermissionPolicy,
+    load_ms: u64,
+) -> PipelineResult {
+    let storage: Map<str, Map<str, str>> = Map.new()
+    run_pipeline_with_sheets(url, html, [], viewport_width, dark_mode, mut policy, mut storage, load_ms)
+}
+
+/// Execute the full pure page pipeline with fetched external CSS stylesheets and origin `localStorage`.
+pub fn run_pipeline_with_sheets(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+) -> PipelineResult {
+    run_pipeline_with_resources(
+        url,
+        html,
+        external_sheets,
+        Map.new(),
+        viewport_width,
+        dark_mode,
+        layout.FontMetricsSpec {},
+        mut policy,
+        mut origin_storage,
+        load_ms,
+    )
+}
+
+/// Execute the full pure page pipeline with fetched external CSS stylesheets, external `<script src>`,
+/// host `FontMetricsSpec`, and origin `localStorage` (offline `web_runtime.Fetch.Offline`).
+pub fn run_pipeline_with_resources(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+) -> PipelineResult {
+    run_pipeline_with_resources_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+        DEFAULT_USER_AGENT,
+    )
+}
+
+/// Execute the full live page pipeline with `BrowserJsFetch` backed by `web_cap.Net` / `std.sys.Fs`.
+pub fn run_pipeline_live(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    run_pipeline_live_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+        DEFAULT_USER_AGENT,
+    )
+}
+
+/// Execute the full live page pipeline with a custom `navigator.userAgent` string.
+pub fn run_pipeline_live_with_ua(
+    url: web_cap.Url,
+    html: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    user_agent: str,
+) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    run_pipeline_live_tz(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        "UTC",
+        0,
+        user_agent,
+    )
+}

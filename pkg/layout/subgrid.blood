@@ -1,0 +1,423 @@
+namespace layout
+
+/// Inherited track geometry pushed by a parent CSS Grid onto `Cache.subgrid_stack`
+/// while laying out a nested grid item with `grid-template-columns: subgrid` and/or
+/// `grid-template-rows: subgrid` (CSS Grid Layout Module Level 2 §2).
+priv struct SubgridInheritance {
+    target_dom_id: web_html.NodeId
+    has_col_subgrid: bool = false
+    col_sizes: Vec<f32> = []
+    col_gap: f32 = 0.0
+    col_named_lines: Vec<NamedLine> = []
+    has_row_subgrid: bool = false
+    row_sizes: Vec<f32> = []
+    row_gap: f32 = 0.0
+    row_named_lines: Vec<NamedLine> = []
+}
+
+/// Returns `true` when a raw `grid-template-columns` / `grid-template-rows` declaration
+/// begins with the CSS Grid Level 2 `subgrid` keyword (optionally followed by line names).
+priv fn is_subgrid_raw(raw_opt: Option<str>) -> bool {
+    let .Some(raw) = raw_opt else { return false }
+    let t = raw.trim()
+    if t.len() < 7 { return false }
+    let lw = web_html.ascii_lower(t)
+    if lw == "subgrid" { return true }
+    if !lw.starts_with("subgrid") { return false }
+    let b = lw.byte(7)
+    is_ws_byte(b) || b == '['
+}
+
+/// Inspect whether grid item `cid` is a column subgrid and/or row subgrid.
+priv fn child_subgrid_axes(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    cid: BlockId,
+) -> (bool, bool) {
+    let cidx = cid.index()
+    if cidx >= blocks.len() { return (false, false) }
+    let cst = blocks[cidx].style
+    let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+    if !is_grid_container(cst, cex) || cex.str_slot == 0 {
+        return (false, false)
+    }
+    let slot = (cex.str_slot - 1).to_u64()
+    let col_sub = is_subgrid_raw(extras.str_pool[slot].raw_col_tracks)
+    let row_sub = is_subgrid_raw(extras.str_pool[slot].raw_row_tracks)
+    (col_sub, row_sub)
+}
+
+/// Parse optional `[line-name ...]` declarations after the `subgrid` keyword and merge
+/// with any parent named lines inside the spanned track range `[start .. start + span]`.
+priv fn merge_subgrid_named_lines(
+    parent_lines: Vec<NamedLine>,
+    track_start: u64,
+    track_span: u64,
+    raw_sub_opt: Option<str>,
+) -> Vec<NamedLine> {
+    let out: Vec<NamedLine> = []
+    let min_line = track_start + 1
+    let max_line = track_start + track_span + 1
+    for nl in parent_lines {
+        if nl.line_idx >= min_line && nl.line_idx <= max_line {
+            out.push(NamedLine {
+                name: nl.name.clone()
+                line_idx: nl.line_idx - track_start
+            })
+        }
+    }
+    let .Some(raw) = raw_sub_opt else { return out }
+    let toks = split_ws_balanced(raw)
+    let cur_line: u64 = 1
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if i == 0 && web_html.ascii_lower(t) == "subgrid" { continue }
+        if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+            let iv: view str = t[1..(t.len() - 1)]
+            for nm in split_ws_balanced(iv.to_owned()) {
+                out.push(NamedLine { name: nm.clone(), line_idx: cur_line })
+            }
+            cur_line += 1
+        }
+    }
+    out
+}
+
+/// Resolve the subgrid's effective axis gap (inherits parent gap unless the subgrid
+/// author explicitly declared a gap) and compute per-track inherited inner sizes
+/// adjusted for the subgrid's own margin/border/padding and any gap override delta
+/// (CSS Grid Level 2 §2.5.1).
+priv fn compute_subgrid_inherited_axis(
+    parent_sizes: Vec<f32>,
+    track_start: u64,
+    track_span: u64,
+    parent_gap: f32,
+    sub_has_author_gap: bool,
+    sub_gap: f32,
+    mbp_start: f32,
+    mbp_end: f32,
+) -> (Vec<f32>, f32) {
+    let eff_gap = if sub_has_author_gap { f32_max(sub_gap, 0.0) } else { f32_max(parent_gap, 0.0) }
+    let sizes: Vec<f32> = Vec.with_capacity(track_span)
+    for k in 0..track_span {
+        let pi = track_start + k
+        let sz = if pi < parent_sizes.len() { f32_max(parent_sizes[pi], 0.0) } else { 0.0 }
+        sizes.push(sz)
+    }
+    let cnt = sizes.len()
+    if cnt == 0 {
+        return (sizes, eff_gap)
+    }
+    // CSS Grid 2 §2.5.1: When a subgrid specifies a different gap than its parent,
+    // half the difference acts as extra margin on each side of every internal gutter so
+    // gutter centerlines stay aligned with the parent grid.
+    let gap_delta = eff_gap - f32_max(parent_gap, 0.0)
+    if (gap_delta > 0.001 || gap_delta < -0.001) && cnt > 1 {
+        let half = gap_delta * 0.5
+        for k in 0..(cnt - 1) {
+            sizes[k] = f32_max(sizes[k] - half, 0.0)
+            sizes[k + 1] = f32_max(sizes[k + 1] - half, 0.0)
+        }
+    }
+    // Subgrid's own start-edge margin+border+padding eats into track 0;
+    // end-edge margin+border+padding eats into the final track so internal track boundaries
+    // align bit-for-bit with the parent grid!
+    sizes[0] = f32_max(sizes[0] - f32_max(mbp_start, 0.0), 0.0)
+    sizes[cnt - 1] = f32_max(sizes[cnt - 1] - f32_max(mbp_end, 0.0), 0.0)
+    (sizes, eff_gap)
+}
+
+/// Build a `ParsedAxisTemplate` whose tracks are fixed to the inherited parent subgrid sizes.
+priv fn make_subgrid_axis_template(
+    inherited_sizes: Vec<f32>,
+    named_lines: Vec<NamedLine>,
+) -> ParsedAxisTemplate {
+    let n = inherited_sizes.len()
+    let tracks: Vec<css.GridTrack> = Vec.with_capacity(n)
+    let is_auto_fit: Vec<bool> = Vec.with_capacity(n)
+    let is_fit_content: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        tracks.push(css.GridTrack { kind: .Px, value: inherited_sizes[i] })
+        is_auto_fit.push(false)
+        is_fit_content.push(false)
+    }
+    ParsedAxisTemplate {
+        tracks
+        is_auto_fit
+        is_fit_content
+        named_lines: named_lines.clone()
+    }
+}
+
+/// Lookup active `SubgridInheritance` for `grid_dom_id` on top of `cache.subgrid_stack`.
+priv fn peek_subgrid_inheritance(
+    cache: Cache,
+    grid_dom_id: web_html.NodeId,
+) -> Option<SubgridInheritance> {
+    let n = cache.subgrid_stack.len()
+    if n == 0 { return .None }
+    let top = cache.subgrid_stack[n - 1]
+    if top.target_dom_id == grid_dom_id {
+        .Some(top.clone())
+    } else {
+        .None
+    }
+}
+
+/// Collect in-flow child BlockIds of a subgrid container.
+priv fn collect_subgrid_inflow_children(
+    blocks: Vec<BlockNode>,
+    sub_bid: BlockId,
+) -> Vec<BlockId> {
+    let out: Vec<BlockId> = []
+    let idx = sub_bid.index()
+    if idx >= blocks.len() { return out }
+    match blocks[idx].kind {
+        .Container { children } | .FlexRow { children } => {
+            for c in children {
+                let p = blocks[c.index()].style.position
+                if p != .Absolute && p != .Fixed {
+                    out.push(c)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Place a subgrid's in-flow children onto its subgridded axis (clamping strictly to the
+/// inherited track span per CSS Grid Level 2 §2.2, which forbids implicit tracks on a
+/// subgridded axis).
+priv fn place_subgrid_children_for_sizing(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    sub_bid: BlockId,
+    col_span_opt: Option<u64>,
+    row_span_opt: Option<u64>,
+    parent_col_lines: Vec<NamedLine>,
+    parent_row_lines: Vec<NamedLine>,
+    parent_col_start: u64,
+    parent_row_start: u64,
+    avail_w: Option<f32>,
+    avail_h: Option<f32>,
+) -> (Vec<BlockId>, GridPlacementResult) {
+    let sub_kids = collect_subgrid_inflow_children(blocks, sub_bid)
+    if sub_kids.is_empty() {
+        return (sub_kids, GridPlacementResult { placements: [], num_cols: 0, num_rows: 0 })
+    }
+    let sidx = sub_bid.index()
+    let sst = blocks[sidx].style
+    let sex = get_layout_extra(extras, blocks[sidx].dom_id)
+    let root_font = extras.root_font
+    let raw_ct: Option<str> = if sex.str_slot > 0 { extras.str_pool[(sex.str_slot - 1).to_u64()].raw_col_tracks.clone() } else { .None }
+    let raw_rt: Option<str> = if sex.str_slot > 0 { extras.str_pool[(sex.str_slot - 1).to_u64()].raw_row_tracks.clone() } else { .None }
+    let raw_ta: Option<str> = if sex.str_slot > 0 { extras.str_pool[(sex.str_slot - 1).to_u64()].raw_template_areas.clone() } else { .None }
+    let col_tpl = match col_span_opt {
+        .Some(cs) => {
+            let dummy: Vec<f32> = Vec.with_capacity(cs)
+            for _ in 0..cs { dummy.push(0.0) }
+            let nls = merge_subgrid_named_lines(parent_col_lines, parent_col_start, cs, raw_ct)
+            make_subgrid_axis_template(dummy, nls)
+        }
+        .None => parse_axis_template(raw_ct, sst.grid_col_tracks, sst.grid_columns, avail_w, 0.0, sst.font_size, root_font, extras.viewport_width, extras.viewport_height)
+    }
+    let row_tpl = match row_span_opt {
+        .Some(rs) => {
+            let dummy: Vec<f32> = Vec.with_capacity(rs)
+            for _ in 0..rs { dummy.push(0.0) }
+            let nls = merge_subgrid_named_lines(parent_row_lines, parent_row_start, rs, raw_rt)
+            make_subgrid_axis_template(dummy, nls)
+        }
+        .None => parse_axis_template(raw_rt, sst.grid_row_tracks, 0, avail_h, 0.0, sst.font_size, root_font, extras.viewport_width, extras.viewport_height)
+    }
+    let areas = parse_template_areas(raw_ta)
+    let placed = place_grid_items(blocks, extras, sub_kids, col_tpl, row_tpl, areas)
+    // Clamp subgridded axis placements strictly to `[0 .. span)` (no implicit tracks).
+    for pi in 0..placed.placements.len() {
+        if col_span_opt is .Some(cs) && cs > 0 {
+            if placed.placements[pi].col_start >= cs {
+                placed.placements[pi].col_start = cs - 1
+            }
+            if placed.placements[pi].col_start + placed.placements[pi].col_span > cs {
+                placed.placements[pi].col_span = cs - placed.placements[pi].col_start
+            }
+        }
+        if row_span_opt is .Some(rs) && rs > 0 {
+            if placed.placements[pi].row_start >= rs {
+                placed.placements[pi].row_start = rs - 1
+            }
+            if placed.placements[pi].row_start + placed.placements[pi].row_span > rs {
+                placed.placements[pi].row_span = rs - placed.placements[pi].row_start
+            }
+        }
+    }
+    (sub_kids, placed)
+}
+
+/// Contribute a column-subgrid's grandchildren intrinsic widths into the parent grid's
+/// X-axis track sizing arrays so parent `auto` / `min-content` / `max-content` tracks
+/// expand accurately to fit subgrid contents (CSS Grid Level 2 §2.5).
+priv fn contribute_col_subgrid_intrinsic_widths(
+    blocks: Vec<BlockNode>,
+    dom: web_html.Arena,
+    extras: LayoutExtras,
+    sub_bid: BlockId,
+    parent_col_start: u64,
+    parent_col_span: u64,
+    parent_col_lines: Vec<NamedLine>,
+    metrics: FontMetricsSpec,
+    mut cache: Cache,
+    mut out_starts: Vec<u64>,
+    mut out_spans: Vec<u64>,
+    mut out_mins: Vec<f32>,
+    mut out_maxs: Vec<f32>,
+) {
+    let sidx = sub_bid.index()
+    let sst = blocks[sidx].style
+    let mbp_l = f32_max(sst.margin.left, 0.0) + style_border_left(sst) + f32_max(sst.padding.left, 0.0)
+    let mbp_r = f32_max(sst.margin.right, 0.0) + style_border_right(sst) + f32_max(sst.padding.right, 0.0)
+    let (sub_kids, placed) = place_subgrid_children_for_sizing(
+        blocks, extras, sub_bid, .Some(parent_col_span), .None, parent_col_lines, [], parent_col_start, 0, .None, .None,
+    )
+    if sub_kids.is_empty() {
+        if mbp_l + mbp_r > 0.0 {
+            out_starts.push(parent_col_start)
+            out_spans.push(parent_col_span)
+            out_mins.push(mbp_l + mbp_r)
+            out_maxs.push(mbp_l + mbp_r)
+        }
+        return
+    }
+    for ki in 0..sub_kids.len() {
+        let kid = sub_kids[ki]
+        let kidx = kid.index()
+        let kst = blocks[kidx].style
+        let p = placed.placements[ki]
+        let extra_l = if p.col_start == 0 { mbp_l } else { 0.0 }
+        let extra_r = if p.col_start + p.col_span >= parent_col_span { mbp_r } else { 0.0 }
+        let ci = measure_intrinsic_widths(blocks, dom, extras, kid, metrics, mut cache)
+        let hm = f32_max(kst.margin.left, 0.0) + f32_max(kst.margin.right, 0.0)
+        let min_c = match kst.min_width {
+            .Some(mnw) => f32_max(resolve_box_width(blocks[kidx].tag, kst, f32_max(mnw, 0.0)) + hm, 0.0)
+            .None => if kst.overflow != .Visible { hm } else { f32_max(ci.min_w, 0.0) }
+        }
+        out_starts.push(parent_col_start + p.col_start)
+        out_spans.push(p.col_span)
+        out_mins.push(min_c + extra_l + extra_r)
+        out_maxs.push(f32_max(ci.max_w, 0.0) + extra_l + extra_r)
+    }
+}
+
+/// Build the `SubgridInheritance` struct for a parent grid child `cid` when either
+/// its column axis and/or row axis is `subgrid`.
+priv fn build_child_subgrid_inheritance(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    cid: BlockId,
+    is_col_sub: bool,
+    is_row_sub: bool,
+    col_start: u64,
+    col_span: u64,
+    parent_col_sizes: Vec<f32>,
+    parent_col_gap: f32,
+    parent_col_lines: Vec<NamedLine>,
+    row_start: u64,
+    row_span: u64,
+    parent_row_sizes: Vec<f32>,
+    parent_row_gap: f32,
+    parent_row_lines: Vec<NamedLine>,
+    has_resolved_rows: bool,
+    area_w: f32,
+    area_h_opt: Option<f32>,
+) -> SubgridInheritance {
+    let cidx = cid.index()
+    let cst = blocks[cidx].style
+    let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+    let sub_gaps = grid_effective_gaps(cst, cex, extras, .Some(area_w), area_h_opt)
+    let sub_row_gap = sub_gaps.0
+    let sub_col_gap = sub_gaps.1
+    let raw_ct: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_col_tracks.clone() } else { .None }
+    let raw_rt: Option<str> = if cex.str_slot > 0 { extras.str_pool[(cex.str_slot - 1).to_u64()].raw_row_tracks.clone() } else { .None }
+
+    let inh = SubgridInheritance {
+        target_dom_id: blocks[cidx].dom_id
+    }
+    if is_col_sub && col_span > 0 {
+        let mbp_l = f32_max(cst.margin.left, 0.0) + style_border_left(cst) + f32_max(cst.padding.left, 0.0)
+        let mbp_r = f32_max(cst.margin.right, 0.0) + style_border_right(cst) + f32_max(cst.padding.right, 0.0)
+        let (csizes, cgap) = compute_subgrid_inherited_axis(
+            parent_col_sizes, col_start, col_span, parent_col_gap, cex.has_author_col_gap, sub_col_gap, mbp_l, mbp_r,
+        )
+        inh.has_col_subgrid = true
+        inh.col_sizes = move csizes
+        inh.col_gap = cgap
+        inh.col_named_lines = merge_subgrid_named_lines(parent_col_lines, col_start, col_span, raw_ct)
+    }
+    if is_row_sub && has_resolved_rows && row_span > 0 {
+        let mbp_t = f32_max(cst.margin.top, 0.0) + style_border_top(cst) + f32_max(cst.padding.top, 0.0)
+        let mbp_b = f32_max(cst.margin.bottom, 0.0) + style_border_bottom(cst) + f32_max(cst.padding.bottom, 0.0)
+        let (rsizes, rgap) = compute_subgrid_inherited_axis(
+            parent_row_sizes, row_start, row_span, parent_row_gap, cex.has_author_row_gap, sub_row_gap, mbp_t, mbp_b,
+        )
+        inh.has_row_subgrid = true
+        inh.row_sizes = move rsizes
+        inh.row_gap = rgap
+        inh.row_named_lines = merge_subgrid_named_lines(parent_row_lines, row_start, row_span, raw_rt)
+    }
+    inh
+}
+
+/// Measure a row-subgrid's grandchildren heights (after the subgrid has been laid out
+/// once at its resolved column widths) and append per-row height contributions into the
+/// parent grid's Y-axis sizing arrays so parent `auto` rows expand accurately for row subgrids.
+priv fn contribute_row_subgrid_heights(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    sub_bid: BlockId,
+    parent_row_start: u64,
+    parent_row_span: u64,
+    parent_col_start: u64,
+    parent_col_span: u64,
+    is_col_sub: bool,
+    parent_col_lines: Vec<NamedLine>,
+    parent_row_lines: Vec<NamedLine>,
+    area_w: f32,
+    mut out_starts: Vec<u64>,
+    mut out_spans: Vec<u64>,
+    mut out_mins: Vec<f32>,
+    mut out_outers: Vec<f32>,
+) {
+    let sidx = sub_bid.index()
+    let sst = blocks[sidx].style
+    let mbp_t = f32_max(sst.margin.top, 0.0) + style_border_top(sst) + f32_max(sst.padding.top, 0.0)
+    let mbp_b = f32_max(sst.margin.bottom, 0.0) + style_border_bottom(sst) + f32_max(sst.padding.bottom, 0.0)
+    let col_span_opt: Option<u64> = if is_col_sub { .Some(parent_col_span) } else { .None }
+    let (sub_kids, placed) = place_subgrid_children_for_sizing(
+        blocks, extras, sub_bid, col_span_opt, .Some(parent_row_span),
+        parent_col_lines, parent_row_lines, parent_col_start, parent_row_start, .Some(area_w), .None,
+    )
+    if sub_kids.is_empty() {
+        if mbp_t + mbp_b > 0.0 {
+            out_starts.push(parent_row_start)
+            out_spans.push(parent_row_span)
+            out_mins.push(mbp_t + mbp_b)
+            out_outers.push(mbp_t + mbp_b)
+        }
+        return
+    }
+    for ki in 0..sub_kids.len() {
+        let kid = sub_kids[ki]
+        let kidx = kid.index()
+        let kst = blocks[kidx].style
+        let p = placed.placements[ki]
+        let extra_t = if p.row_start == 0 { mbp_t } else { 0.0 }
+        let extra_b = if p.row_start + p.row_span >= parent_row_span { mbp_b } else { 0.0 }
+        let kh = f32_max(blocks[kidx].rect.height, 0.0) + f32_max(kst.margin.top, 0.0) + f32_max(kst.margin.bottom, 0.0)
+        let contrib = kh + extra_t + extra_b
+        out_starts.push(parent_row_start + p.row_start)
+        out_spans.push(p.row_span)
+        out_mins.push(contrib)
+        out_outers.push(contrib)
+    }
+}

@@ -1,0 +1,243 @@
+namespace paint
+
+// ============================================================================
+// Wave 6B: Native Blood VM Property-Based Tests (`--engine vm --tag pbt`)
+// Pure safe Blood (`caps: []`, zero `unsafe`, zero FFI).
+// ============================================================================
+
+priv fn pbt_draw_channel(mut t: std.Tape) -> u8 {
+    // Bias toward edge values (0, 1, 127, 128, 254, 255) alongside full 0..=255 range
+    match t.pick(8) {
+        0 => 0u8
+        1 => 1u8
+        2 => 127u8
+        3 => 128u8
+        4 => 254u8
+        5 => 255u8
+        _ => t.uint_span(0, 255).to_u8()
+    }
+}
+
+priv fn pbt_porter_duff_oracle(
+    mut buf: [u8],
+    x0: i32,
+    x1: i32,
+    row_offset: u64,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+) {
+    if sa == 0 || x1 <= x0 || x1 <= 0 || row_offset >= buf.len() {
+        return
+    }
+    let sx0: u64 = if x0 < 0 { 0 } else { x0.to_u64() }
+    let sx1: u64 = x1.to_u64()
+    if sx1 <= sx0 {
+        return
+    }
+    let start = row_offset + sx0 * 4
+    if start >= buf.len() {
+        return
+    }
+    let raw_end = row_offset + sx1 * 4
+    let end = if raw_end > buf.len() {
+        row_offset + ((buf.len() - row_offset) / 4) * 4
+    } else {
+        raw_end
+    }
+    let a = sa.to_u32()
+    let inv = 255u32 - a
+    let pos = start
+    while pos + 4 <= end {
+        if sa == 255 {
+            buf[pos] = sr
+            buf[pos + 1] = sg
+            buf[pos + 2] = sb
+            buf[pos + 3] = 255u8
+        } else {
+            buf[pos] = ((sr.to_u32() * a + buf[pos].to_u32() * inv + 127u32) / 255u32).to_u8()
+            buf[pos + 1] = ((sg.to_u32() * a + buf[pos + 1].to_u32() * inv + 127u32) / 255u32).to_u8()
+            buf[pos + 2] = ((sb.to_u32() * a + buf[pos + 2].to_u32() * inv + 127u32) / 255u32).to_u8()
+            buf[pos + 3] = ((255u32 * a + buf[pos + 3].to_u32() * inv + 127u32) / 255u32).to_u8()
+        }
+        pos += 4
+    }
+}
+
+@tag("pbt")
+test "pbt paint blend_span_src_over_simd byte-for-byte identical to scalar Porter-Duff oracle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sr = pbt_draw_channel(mut t)
+    let sg = pbt_draw_channel(mut t)
+    let sb = pbt_draw_channel(mut t)
+    let sa = pbt_draw_channel(mut t)
+    let x0 = t.uint_span(0, 7).to_i32()
+    let width = t.uint_span(0, 129).to_i32()
+    let row_off = t.pick(4) * 4
+
+    // Leave canary pixels before and after the span to verify zero out-of-bounds writes
+    let total_px = (x0 + width + 4).to_u64()
+    let buf_len = row_off + total_px * 4
+    let simd_buf: Vec<u8> = Vec.with_capacity(buf_len)
+    let scalar_buf: Vec<u8> = Vec.with_capacity(buf_len)
+    let oracle_buf: Vec<u8> = Vec.with_capacity(buf_len)
+
+    let pattern = t.bytes(16)
+    let plen = pattern.len()
+    for i in 0..buf_len {
+        let v: u8 = if plen > 0 {
+            pattern[i % plen].wrapping_add((i * 29).to_u8())
+        } else {
+            ((i * 73 + 19) & 0xFF).to_u8()
+        }
+        simd_buf.push(v)
+        scalar_buf.push(v)
+        oracle_buf.push(v)
+    }
+
+    t.show("width", width)
+    t.show("sa", sa)
+
+    blend_span_src_over_simd(mut simd_buf, x0, x0 + width, row_off, sr, sg, sb, sa)
+    blend_span_src_over_scalar(mut scalar_buf, x0, x0 + width, row_off, sr, sg, sb, sa)
+    pbt_porter_duff_oracle(mut oracle_buf, x0, x0 + width, row_off, sr, sg, sb, sa)
+
+    assert simd_buf == scalar_buf
+    assert simd_buf == oracle_buf
+}
+
+priv fn pbt_draw_rect_op(mut t: std.Tape, max_x: u64, max_y: u64, max_w: u64, max_h: u64) -> Op {
+    let x = t.uint_span(0, max_x).to_f32()
+    let y = t.uint_span(0, max_y).to_f32()
+    let w = t.uint_span(6, max_w).to_f32()
+    let h = t.uint_span(4, max_h).to_f32()
+    let r = t.uint_span(0, 255).to_u8()
+    let g = t.uint_span(0, 255).to_u8()
+    let b = t.uint_span(0, 255).to_u8()
+    let a = if t.bool() { 255u8 } else { t.uint_span(32, 230).to_u8() }
+    let rad = if t.pick(3) == 0 { t.uint_span(2, 8).to_f32() } else { 0.0f32 }
+    .FillRect {
+        rect: layout.Rect { x, y, width: w, height: h }
+        color: css.Rgba { r, g, b, a }
+        radius: rad
+    }
+}
+
+@tag("pbt")
+test "pbt paint TileCache rasterize_incremental byte-for-byte identical to rasterize_display_list" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Alternate between 256x16 (4 horizontal tiles across X=64/128/192) and 24x80 (2 vertical tiles across Y=64)
+    // so both full 256px width AND vertical/non-64-aligned tile boundaries stay well within Blood VM's 64 MiB byte cap.
+    let wide = t.bool()
+    let cw: u32 = if wide { 256 } else { 24 }
+    let ch: u32 = if wide { 16 } else { 80 }
+    let expected_tiles: u64 = if wide { 4 } else { 2 }
+    let max_x: u64 = if wide { 240 } else { 18 }
+    let max_y: u64 = if wide { 12 } else { 72 }
+    let max_w: u64 = if wide { 72 } else { 20 }
+    let max_h: u64 = if wide { 12 } else { 36 }
+
+    let bg = css.Rgba {
+        r: t.uint_span(0, 255).to_u8()
+        g: t.uint_span(0, 255).to_u8()
+        b: t.uint_span(0, 255).to_u8()
+        a: 255u8
+    }
+    let n_ops = t.uint_span(1, 4)
+    let ops1: Vec<Op> = Vec.with_capacity(n_ops)
+    for _ in 0..n_ops {
+        ops1.push(pbt_draw_rect_op(mut t, max_x, max_y, max_w, max_h))
+    }
+
+    let dl1 = DisplayList {
+        viewport_width: cw.to_f32()
+        content_height: ch.to_f32()
+        background: bg
+        ops: ops1.clone()
+    }
+
+    let cache = TileCache.new(cw, ch)
+    let s1 = rasterize_incremental(mut cache, dl1, [])
+    assert s1.total_tiles == expected_tiles
+
+    // Apply a random single-rect mutation (replace, insert, or remove)
+    let ops2 = ops1.clone()
+    let mut_mode = t.pick(3)
+    if mut_mode == 0 {
+        let idx = t.pick(ops2.len())
+        ops2[idx] = pbt_draw_rect_op(mut t, max_x, max_y, max_w, max_h)
+    } else if mut_mode == 1 {
+        ops2.push(pbt_draw_rect_op(mut t, max_x, max_y, max_w, max_h))
+    } else if ops2.len() > 1 {
+        let _ = try ops2.pop()
+    } else {
+        ops2[0] = pbt_draw_rect_op(mut t, max_x, max_y, max_w, max_h)
+    }
+
+    let dl2 = DisplayList {
+        viewport_width: cw.to_f32()
+        content_height: ch.to_f32()
+        background: bg
+        ops: move ops2
+    }
+
+    // Sometimes pass an explicit random DamageRect, sometimes empty (auto hash invalidation)
+    if t.bool() {
+        let dmg: [DamageRect; 1] = [DamageRect {
+            x: t.uint_span(0, max_x).to_i32()
+            y: t.uint_span(0, max_y).to_i32()
+            width: t.uint_span(6, max_w).to_i32()
+            height: t.uint_span(4, max_h).to_i32()
+        }]
+        let _ = rasterize_incremental(mut cache, dl2, dmg)
+    } else {
+        let _ = rasterize_incremental(mut cache, dl2, [])
+    }
+
+    let full = rasterize_display_list(dl2, cw, ch)
+    assert cache.framebuffer.rgba == full.rgba
+}
+
+@tag("pbt")
+test "pbt paint SIMD horizontal and vertical box blur matches scalar oracle byte-for-byte" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w = t.uint_span(1, 49).to_u32()
+    let h = t.uint_span(1, 25).to_u32()
+    let radius = t.uint_span(1, 7).to_u32()
+    t.show("w", w)
+    t.show("h", h)
+    t.show("radius", radius)
+
+    let total = w.to_u64() * h.to_u64() * 4
+    let src: Vec<u8> = Vec.with_capacity(total)
+    let pat = t.bytes(16)
+    let plen = pat.len()
+    for i in 0..total {
+        let b: u8 = if plen > 0 {
+            pat[i % plen].wrapping_add((i * 37).to_u8())
+        } else {
+            ((i * 97 + 13) & 0xFF).to_u8()
+        }
+        src.push(b)
+    }
+
+    let h_simd: Vec<u8> = Vec.with_capacity(total)
+    let h_scal: Vec<u8> = Vec.with_capacity(total)
+    let v_simd: Vec<u8> = Vec.with_capacity(total)
+    let v_scal: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total {
+        h_simd.push(0u8)
+        h_scal.push(0u8)
+        v_simd.push(0u8)
+        v_scal.push(0u8)
+    }
+
+    box_blur_horizontal_simd(src.view_of(), mut h_simd, w, h, radius)
+    box_blur_horizontal_scalar(src.view_of(), mut h_scal, w, h, radius)
+    assert h_simd == h_scal
+
+    box_blur_vertical_simd(h_simd.view_of(), mut v_simd, w, h, radius)
+    box_blur_vertical_scalar(h_scal.view_of(), mut v_scal, w, h, radius)
+    assert v_simd == v_scal
+}

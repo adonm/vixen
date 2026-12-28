@@ -1,0 +1,3936 @@
+namespace web_runtime
+
+// DOM Geometry & Layout Metrics: DOMRect/DOMMatrix, Box Metrics, Scroll/Offset/Client Rects, SVG Geometry & Hit-Testing
+
+// =========================================================================
+// Layout Box Metrics (offsetHeight/Width, clientHeight/Width, getBoundingClientRect),
+// Adopted Stylesheets (CSSStyleSheet), and Isolated Realms (ShadowRealm / iframe)
+// =========================================================================
+
+priv fn dom_collect_adopted_css(vm: js.Vm, web: WebState) -> Vec<str> {
+    let out: Vec<str> = []
+    if web.doc_adopted_sheets.lookup(web.document_obj.raw) is .Some(aid) {
+        let n = vm.heap.array_len(aid)
+        for i in 0..n {
+            if vm.heap.array_get(aid, i) is .Object(soid) {
+                if vm.heap.get_own_prop(soid, "\0sheet_disabled") == .Some(.Bool(true)) { continue }
+                if vm.heap.get_own_prop(soid, "\0css_text") is .Some(.Str(tsid)) {
+                    let t = vm.heap.get_str(tsid)
+                    if !t.is_empty() { out.push(t) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dom_adopted_css_len(vm: js.Vm, web: WebState) -> u64 {
+    let ext = dom_collect_adopted_css(vm, web)
+    let tot: u64 = 0
+    for s in ext { tot += s.len() }
+    tot
+}
+
+priv fn dom_read_cached_box(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+) -> Option<layout.ElementBoxMetrics> {
+    let .Some(.Object(cache_oid)) = vm.heap.get_own_prop(web.document_obj, "\0layout_box_cache") else { return .None }
+    let ep = (vm.heap.get_own_prop(cache_oid, "e") ?? .Number(-1.0)).to_number(vm.heap)
+    if ep != web.dom_mutation_epoch.to_f64() { return .None }
+    let vw = (vm.heap.get_own_prop(cache_oid, "w") ?? .Number(-1.0)).to_number(vm.heap)
+    let vh = (vm.heap.get_own_prop(cache_oid, "h") ?? .Number(-1.0)).to_number(vm.heap)
+    let nl = (vm.heap.get_own_prop(cache_oid, "n") ?? .Number(-1.0)).to_number(vm.heap)
+    let al = (vm.heap.get_own_prop(cache_oid, "a") ?? .Number(-1.0)).to_number(vm.heap)
+    if vw != web.viewport_width || vh != web.viewport_height || nl != dom.nodes.len().to_f64() || al != dom_adopted_css_len(vm, web).to_f64() {
+        return .None
+    }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(cache_oid, "b") else { return .None }
+    let base = nid.index() * 15
+    if base + 15 > vm.heap.array_len(aid) { return .None }
+    if vm.heap.array_get(aid, base).to_number(vm.heap) == 0.0 {
+        return .Some(layout.ElementBoxMetrics {})
+    }
+    .Some(layout.ElementBoxMetrics {
+        x: vm.heap.array_get(aid, base + 1).to_number(vm.heap).to_f32()
+        y: vm.heap.array_get(aid, base + 2).to_number(vm.heap).to_f32()
+        width: vm.heap.array_get(aid, base + 3).to_number(vm.heap).to_f32()
+        height: vm.heap.array_get(aid, base + 4).to_number(vm.heap).to_f32()
+        offset_left: vm.heap.array_get(aid, base + 5).to_number(vm.heap).to_f32()
+        offset_top: vm.heap.array_get(aid, base + 6).to_number(vm.heap).to_f32()
+        offset_width: vm.heap.array_get(aid, base + 7).to_number(vm.heap).to_f32()
+        offset_height: vm.heap.array_get(aid, base + 8).to_number(vm.heap).to_f32()
+        client_left: vm.heap.array_get(aid, base + 9).to_number(vm.heap).to_f32()
+        client_top: vm.heap.array_get(aid, base + 10).to_number(vm.heap).to_f32()
+        client_width: vm.heap.array_get(aid, base + 11).to_number(vm.heap).to_f32()
+        client_height: vm.heap.array_get(aid, base + 12).to_number(vm.heap).to_f32()
+        scroll_width: vm.heap.array_get(aid, base + 13).to_number(vm.heap).to_f32()
+        scroll_height: vm.heap.array_get(aid, base + 14).to_number(vm.heap).to_f32()
+    })
+}
+
+priv fn s20_doc_may_have_at_container(vm: js.Vm, web: WebState, dom: web_html.Arena, ext: Vec<str>) -> bool {
+    for stxt in dom_collect_style_texts(dom) {
+        if std.text.ascii_lower_str(stxt).contains("@container") { return true }
+    }
+    for es in ext {
+        if std.text.ascii_lower_str(es).contains("@container") { return true }
+    }
+    for s_css in s16_collect_active_adopted_css(vm, web, dom, web_html.ROOT_NODE, web.viewport_width, web.viewport_height) {
+        if std.text.ascii_lower_str(s_css).contains("@container") { return true }
+    }
+    if web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch {
+        for r in web.css_rules_cache {
+            if r.container_cond.is_some() { return true }
+        }
+    }
+    // Check live CSSOM stylesheet objects on <style> elements (e.g. sheet.insertRule('@container ...'))
+    for snid in dom_collect_style_elements(dom) {
+        if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(soid)) {
+            if vm.heap.get_own_prop(soid, "\0mutated_css_text") is .Some(.Str(tsid)) {
+                if std.text.ascii_lower_str(vm.heap.get_str(tsid)).contains("@container") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn s20_apply_at_container_layout_overrides(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    ext: Vec<str>,
+    mut tree: css.Tree,
+) -> Option<Vec<CssRawRule>> {
+    if !s20_doc_may_have_at_container(vm, web, dom, ext) { return .None }
+    let rules_cq = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+    let base_rules_no_cq: Vec<CssRawRule> = []
+    let cq_rules_only: Vec<CssRawRule> = []
+    let cq_sets_ct = false
+    for r in rules_cq {
+        if r.container_cond.is_some() {
+            for cd in r.decls {
+                let dk = std.text.ascii_lower_str(cd.0.trim())
+                if dk == "container-type" || dk == "container" { cq_sets_ct = true }
+            }
+            cq_rules_only.push(r.clone())
+        } else {
+            base_rules_no_cq.push(r.clone())
+        }
+    }
+    if cq_rules_only.is_empty() { return .Some(rules_cq) }
+    let eff_cq_w: Map<u32, f64> = Map.new()
+    let is_size_container: Set<u32> = Set.new()
+    let cq_cmap_cache: Map<u32, Map<str, str>> = Map.new()
+    let empty_m: Map<str, str> = Map.new()
+    let empty_rp: Map<str, CssRegPropDef> = Map.new()
+    let cctx = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: web.viewport_width, vh: web.viewport_height, ..CssMathCtx {} }
+    for enid in dom_preorder_subtree(dom, web_html.ROOT_NODE) {
+        let ni = enid.index()
+        if ni >= dom.nodes.len() || ni >= tree.styles.len() { continue }
+        if !(dom.nodes[ni].kind is .Element(_)) { continue }
+        let rules_ct_use = if cq_sets_ct { rules_cq } else { base_rules_no_cq }
+        let cmap_e = match cq_cmap_cache.lookup(enid.raw) {
+            .Some(m) => m.clone()
+            .None => {
+                let built = css_collect_element_cascaded_map(dom, enid, .None, rules_ct_use)
+                cq_cmap_cache.insert(enid.raw, built.clone())
+                built
+            }
+        }
+        let ct_s = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, enid, .None, "container-type", rules_ct_use, 0, .Some(cmap_e.clone())).trim())
+        let is_c = ct_s.contains("inline-size") || ct_s == "size" || ct_s.contains(" size")
+        if is_c { let _ = is_size_container.insert(enid.raw) }
+        let cur_w_opt: Option<f64> = match tree.styles[ni].width {
+            .Some(w) => .Some(w.to_f64())
+            .None => match dom.nodes[ni].parent {
+                .Some(pn) => eff_cq_w.lookup(pn.raw)
+                .None => .Some(web.viewport_width)
+            }
+        }
+        let anc_cq_opt: Option<(web_html.NodeId, f64)> = {
+            let aw = dom.nodes[ni].parent
+            let ag: u32 = 0
+            let found_w: Option<(web_html.NodeId, f64)> = .None
+            while aw is .Some(an) && ag < 128 {
+                ag += 1
+                if is_size_container.contains(an.raw) {
+                    if eff_cq_w.lookup(an.raw) is .Some(ew) {
+                        found_w = .Some((an, ew))
+                    }
+                    break
+                }
+                aw = if an.index() < dom.nodes.len() { dom.nodes[an.index()].parent } else { .None }
+            }
+            found_w
+        }
+        let touched_w = false
+        let touched_max_w = false
+        let touched_min_w = false
+        let touched_h = false
+        let touched_d = false
+        let max_w_all_simple = true
+        let direct_max_w: Option<f64> = .None
+        let anc_ids_cq = s14_collect_ancestor_ids(dom, enid)
+        for cr in cq_rules_only {
+            if s14_selector_leading_id(cr.selector) is .Some(req_id) {
+                if !anc_ids_cq.contains(req_id) { continue }
+            }
+            let (sel_base, rule_pseudo) = css_split_selector_pseudo(cr.selector)
+            if !rule_pseudo.is_empty() { continue }
+            if !css_matches_with_scope(dom, enid, sel_base, .None) {
+                continue
+            }
+            let simple_w_cond = if cr.extra_container_conds.is_empty() && cr.container_cond is .Some(cc) {
+                let clw = std.text.ascii_lower_str(cc)
+                !clw.contains("style(") && !clw.contains("scroll-state(")
+                    && !clw.contains("height") && !clw.contains("block-size")
+                    && !clw.contains("aspect-ratio") && !clw.contains("orientation")
+            } else { false }
+            let cond_ok_topdown = if simple_w_cond && anc_cq_opt is .Some((anc_n, acw)) {
+                if cr.container_cond is .Some(ccond) {
+                    match css_normalize_container_prelude_list(ccond) {
+                        .Some(citems) => for (want_name, norm_q) in citems {
+                            if !want_name.is_empty() {
+                                max_w_all_simple = false
+                                break false
+                            }
+                            if css_eval_cq_expr(norm_q, acw, 0.0, false, true, false, empty_m, empty_m, empty_rp, cctx, dom, anc_n, CssScrollStateInfo {}, 0) == .True {
+                                break true
+                            }
+                        } else { false }
+                        .None => false
+                    }
+                } else { false }
+            } else { false }
+            for cd in cr.decls {
+                let dk = std.text.ascii_lower_str(cd.0.trim())
+                if dk == "width" || dk == "inline-size" { touched_w = true }
+                else if dk == "max-width" || dk == "max-inline-size" {
+                    touched_max_w = true
+                    if !simple_w_cond { max_w_all_simple = false }
+                    if css_parse_number_and_unit(cd.1.trim()) is .Some((px, "px")) {
+                        if cond_ok_topdown {
+                            direct_max_w = .Some(px)
+                        }
+                    } else {
+                        max_w_all_simple = false
+                    }
+                }
+                else if dk == "min-width" || dk == "min-inline-size" { touched_min_w = true }
+                else if dk == "height" || dk == "block-size" { touched_h = true }
+                else if dk == "display" { touched_d = true }
+            }
+        }
+        if touched_w {
+            let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_cq, 0, .Some(cmap_e.clone()))
+            if cw == "auto" {
+                tree.styles[ni].width = .None
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Auto
+            } else if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                tree.styles[ni].width = .Some(px.to_f32())
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Length
+                cur_w_opt = .Some(px)
+            }
+        }
+        if direct_max_w is .Some(dmw) {
+            tree.styles[ni].max_width = .Some(dmw.to_f32())
+            tree.styles[ni].max_width_mode = .Length
+            if cur_w_opt is .Some(cw0) {
+                if dmw < cw0 { cur_w_opt = .Some(dmw) }
+            } else {
+                cur_w_opt = .Some(dmw)
+            }
+        } else if touched_max_w && !max_w_all_simple {
+            let mw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "max-width", rules_cq, 0, .Some(cmap_e.clone()))
+            if mw == "none" {
+                tree.styles[ni].max_width = .None
+                tree.styles[ni].max_width_mode = .Auto
+            } else if css_parse_number_and_unit(mw) is .Some((px, "px")) {
+                tree.styles[ni].max_width = .Some(px.to_f32())
+                tree.styles[ni].max_width_mode = .Length
+                if cur_w_opt is .Some(cw0) {
+                    if px < cw0 { cur_w_opt = .Some(px) }
+                } else {
+                    cur_w_opt = .Some(px)
+                }
+            }
+        }
+        if cur_w_opt is .Some(ew) {
+            eff_cq_w.insert(enid.raw, ew)
+        }
+        if touched_min_w {
+            let mnw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "min-width", rules_cq, 0, .Some(cmap_e.clone()))
+            if mnw == "auto" {
+                tree.styles[ni].min_width = .None
+                tree.styles[ni].min_width_mode = .Auto
+            } else if css_parse_number_and_unit(mnw) is .Some((px, "px")) {
+                tree.styles[ni].min_width = .Some(px.to_f32())
+                tree.styles[ni].min_width_mode = .Length
+            }
+        }
+        if touched_h {
+            let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_cq, 0, .Some(cmap_e.clone()))
+            if ch == "auto" {
+                tree.styles[ni].height = .None
+                tree.styles[ni].height_percent = .None
+                tree.styles[ni].height_mode = .Auto
+            } else if css_parse_number_and_unit(ch) is .Some((px, "px")) {
+                tree.styles[ni].height = .Some(px.to_f32())
+                tree.styles[ni].height_percent = .None
+                tree.styles[ni].height_mode = .Length
+            }
+        }
+        if touched_d {
+            let cd_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, enid, .None, "display", rules_cq, 0, .Some(cmap_e.clone())).trim())
+            if cd_v == "none" {
+                tree.styles[ni].display = .None
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "block" || cd_v == "flow-root" || cd_v == "list-item" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .None
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "inline" {
+                let has_block_child = for cid in dom.children_ids(enid) {
+                    if cid.index() < tree.styles.len() && dom.nodes[cid.index()].kind is .Element(_)
+                        && tree.styles[cid.index()].display == .Block
+                        && tree.styles[cid.index()].table_display == .None
+                    { break true }
+                } else { false }
+                if has_block_child {
+                    tree.styles[ni].display = .Block
+                    tree.styles[ni].display_contents = true
+                } else {
+                    tree.styles[ni].display = .Inline
+                    tree.styles[ni].display_contents = false
+                }
+                tree.styles[ni].table_display = .None
+            } else if cd_v == "flex" || cd_v == "inline-flex" {
+                tree.styles[ni].display = .Flex
+                tree.styles[ni].table_display = .None
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "grid" || cd_v == "inline-grid" {
+                tree.styles[ni].display = .Flex
+                tree.styles[ni].table_display = .None
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "contents" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .None
+                tree.styles[ni].display_contents = true
+            } else if cd_v == "table" || cd_v == "block table" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .Table
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "inline-table" || cd_v == "inline table" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .InlineTable
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "table-cell" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .TableCell
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "table-row" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .TableRow
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "table-row-group" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .TableRowGroup
+                tree.styles[ni].display_contents = false
+            } else if cd_v == "table-caption" {
+                tree.styles[ni].display = .Block
+                tree.styles[ni].table_display = .TableCaption
+                tree.styles[ni].display_contents = false
+            }
+        }
+    }
+    .Some(rules_cq)
+}
+
+priv fn s20_dedup_before_pseudo_block_height(vm: js.Vm, web: WebState, dom: web_html.Arena, mut tree: css.Tree, rules_opt: Option<Vec<CssRawRule>>) {
+    let has_any_before = for ni in 0..dom.nodes.len() {
+        if ni < tree.styles.len() && tree.styles[ni].before_content.is_some() { break true }
+    } else { false }
+    if !has_any_before { return }
+    let rules = match rules_opt {
+        .Some(r) => r
+        .None => collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+    }
+    for ni in 0..dom.nodes.len() {
+        if ni >= tree.styles.len() || tree.styles[ni].before_content.is_none() { continue }
+        if !(dom.nodes[ni].kind is .Element(_)) { continue }
+        let enid = web_html.NodeId { raw: ni.to_u32() }
+        let bcm = css_collect_element_cascaded_map(dom, enid, .Some("::before"), rules)
+        if bcm.lookup("height").is_some() {
+            let bdisp = std.text.ascii_lower_str((bcm.lookup("display") ?? "").trim())
+            if bdisp == "block" || bdisp == "flex" || bdisp == "grid" || bdisp == "flow-root" {
+                tree.styles[ni].before_content = .None
+            }
+        }
+    }
+}
+
+priv fn s20_postlayout_cq_display_none(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    mut tree: css.Tree,
+    mut boxes: Vec<Option<layout.ElementBoxMetrics>>,
+    rules_cq_all: Vec<CssRawRule>,
+) {
+    let cq_disp_rules: Vec<CssRawRule> = []
+    for r in rules_cq_all {
+        if r.container_cond.is_some() {
+            let has_d = for (dk, dv, _) in r.decls {
+                if dk == "display" && std.text.ascii_lower_str(dv.trim()) == "none" { break true }
+            } else { false }
+            if has_d { cq_disp_rules.push(r.clone()) }
+        }
+    }
+    if cq_disp_rules.is_empty() { return }
+    let ct_cache_pd: Map<u32, str> = Map.new()
+    for ni in 0..dom.nodes.len() {
+        if ni >= tree.styles.len() || ni >= boxes.len() || tree.styles[ni].display == .None { continue }
+        if !(dom.nodes[ni].kind is .Element(_)) { continue }
+        let .Some(em_cur) = boxes[ni] else { continue }
+        let enid = web_html.NodeId { raw: ni.to_u32() }
+        let anc_ids_pd = s14_collect_ancestor_ids(dom, enid)
+        for cr in cq_disp_rules {
+            if s14_selector_leading_id(cr.selector) is .Some(req_id) {
+                if !anc_ids_pd.contains(req_id) { continue }
+            }
+            let (sel_base, rule_pseudo) = css_split_selector_pseudo(cr.selector)
+            if !rule_pseudo.is_empty() || !css_matches_with_scope(dom, enid, sel_base, .None) { continue }
+            let .Some(ccond) = cr.container_cond else { continue }
+            let aw = dom.nodes[ni].parent
+            let ag: u32 = 0
+            let matched_anc: Option<web_html.NodeId> = .None
+            while aw is .Some(an) && ag < 128 {
+                ag += 1
+                if an.index() < boxes.len() && an.index() < dom.nodes.len() && dom.nodes[an.index()].kind is .Element(_) {
+                    let ct_a = match ct_cache_pd.lookup(an.raw) {
+                        .Some(v) => v.clone()
+                        .None => {
+                            let v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, an, .None, "container-type", rules_cq_all, 0).trim())
+                            ct_cache_pd.insert(an.raw, v.clone())
+                            v
+                        }
+                    }
+                    if ct_a.contains("inline-size") || ct_a == "size" || ct_a.contains(" size") {
+                        if boxes[an.index()] is .Some(am) {
+                            let empty_m2: Map<str, str> = Map.new()
+                            let empty_rp2: Map<str, CssRegPropDef> = Map.new()
+                            let cctx2 = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: web.viewport_width, vh: web.viewport_height, ..CssMathCtx {} }
+                            let has_b2 = ct_a == "size" || ct_a.contains(" size")
+                            let cond_hit = match css_normalize_container_prelude_list(ccond) {
+                                .Some(citems2) => for (_, norm_q2) in citems2 {
+                                    if css_eval_cq_expr(norm_q2, am.client_width.to_f64(), am.client_height.to_f64(), false, true, has_b2, empty_m2, empty_m2, empty_rp2, cctx2, dom, an, CssScrollStateInfo {}, 0) == .True {
+                                        break true
+                                    }
+                                } else { false }
+                                .None => false
+                            }
+                            if cond_hit {
+                                matched_anc = .Some(an)
+                            }
+                        }
+                        break
+                    }
+                }
+                aw = if an.index() < dom.nodes.len() { dom.nodes[an.index()].parent } else { .None }
+            }
+            if matched_anc is .Some(an) {
+                let sub_h = em_cur.offset_height
+                boxes[ni] = .None
+                tree.styles[ni].display = .None
+                if an.index() < boxes.len() && boxes[an.index()] is .Some(am2) && sub_h > 0.0f32 {
+                    let upd_a = am2
+                    upd_a.height = std.f32.max(0.0f32, upd_a.height - sub_h)
+                    upd_a.offset_height = std.f32.max(0.0f32, upd_a.offset_height - sub_h)
+                    upd_a.client_height = std.f32.max(0.0f32, upd_a.client_height - sub_h)
+                    upd_a.scroll_height = std.f32.max(0.0f32, upd_a.scroll_height - sub_h)
+                    boxes[an.index()] = .Some(upd_a)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn dom_resolve_layout_styles_cached(
+    mut web: WebState,
+    dom: web_html.Arena,
+    ext: Vec<str>,
+    media: css.MediaContext,
+) -> css.Tree {
+    if !web.shadow_roots.is_empty() {
+        return css.resolve_styles_with_context(dom, ext, css.Palette.light(), media)
+    }
+    let inline_texts = dom_collect_style_texts(dom)
+    let fp = ""
+    for s in ext { fp.push(s); fp.push("\0") }
+    fp.push("\u{0001}")
+    for s in inline_texts { fp.push(s); fp.push("\0") }
+    if web.layout_css_cache_valid
+        && web.layout_css_cache_fp == fp
+        && web.layout_css_cache_vw == media.viewport_width
+        && web.layout_css_cache_vh == media.viewport_height
+    {
+        if web.layout_css_index is .Some(idx) {
+            return css.resolve_styles_with_index(dom, mut web.layout_css_sheets, idx, css.Palette.light(), media)
+        }
+    }
+    let sheets: Vec<css.Stylesheet> = []
+    for raw in ext {
+        sheets.push(css.parse_stylesheet_with_context(raw, media))
+    }
+    for raw in inline_texts {
+        sheets.push(css.parse_stylesheet_with_context(raw, media))
+    }
+    let idx = css.RuleIndex.build(sheets)
+    web.layout_css_sheets = move sheets
+    web.layout_css_index = .Some(move idx)
+    web.layout_css_cache_fp = move fp
+    web.layout_css_cache_vw = media.viewport_width
+    web.layout_css_cache_vh = media.viewport_height
+    web.layout_css_cache_valid = true
+    if web.layout_css_index is .Some(idx2) {
+        return css.resolve_styles_with_index(dom, mut web.layout_css_sheets, idx2, css.Palette.light(), media)
+    }
+    css.resolve_styles_with_context(dom, ext, css.Palette.light(), media)
+}
+
+priv fn dom_ensure_layout_box_cache(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena) -> js.ArrId {
+    let alen = dom_adopted_css_len(vm, web)
+    if vm.heap.get_own_prop(web.document_obj, "\0layout_box_cache") is .Some(.Object(cache_oid)) {
+        let ep = (vm.heap.get_own_prop(cache_oid, "e") ?? .Number(-1.0)).to_number(vm.heap)
+        let vw = (vm.heap.get_own_prop(cache_oid, "w") ?? .Number(-1.0)).to_number(vm.heap)
+        let vh = (vm.heap.get_own_prop(cache_oid, "h") ?? .Number(-1.0)).to_number(vm.heap)
+        let nl = (vm.heap.get_own_prop(cache_oid, "n") ?? .Number(-1.0)).to_number(vm.heap)
+        let al = (vm.heap.get_own_prop(cache_oid, "a") ?? .Number(-1.0)).to_number(vm.heap)
+        if ep == web.dom_mutation_epoch.to_f64() && vw == web.viewport_width && vh == web.viewport_height && nl == dom.nodes.len().to_f64() && al == alen.to_f64() {
+            if vm.heap.get_own_prop(cache_oid, "b") is .Some(.Array(aid)) {
+                return aid
+            }
+        }
+    }
+    let ext = dom_collect_adopted_css(vm, web)
+    for snid in dom_collect_style_elements(dom) {
+        if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(sh_o)) {
+            if vm.heap.get_own_prop(sh_o, "\0mutated_css_text") is .Some(.Str(msid)) {
+                let base_cached = match vm.heap.get_own_prop(sh_o, "\0cached_css_text") {
+                    .Some(.Str(csid)) => vm.heap.get_str(csid).clone()
+                    _ => "\0dirty"
+                }
+                if dom.text_content(snid) == base_cached {
+                    ext.push(vm.heap.get_str(msid).clone())
+                }
+            }
+        }
+    }
+    let (eff_vw, eff_vh) = css_effective_viewport(vm, web, dom, web_html.ROOT_NODE)
+    let media = css.MediaContext {
+        viewport_width: eff_vw.to_f32()
+        viewport_height: eff_vh.to_f32()
+        dark_mode: false
+    }
+    let tree = dom_resolve_layout_styles_cached(mut web, dom, ext, media)
+    // Apply loaded FontFace normal line-height multiplier (1.5x vs 1.2x fallback) so `lh` & `normal` line-height update together!
+    if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) && !vm.heap.object_keys(lf_oid).is_empty() {
+        let rules_ff = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+        for ni in 0..dom.nodes.len() {
+            if !(dom.nodes[ni].kind is .Element(_)) { continue }
+            let enid = web_html.NodeId { raw: ni.to_u32() }
+            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_ff)
+            if ecmap.lookup("font-family") is .Some(ff) && dom_has_loaded_font_family(vm, web, ff) {
+                tree.styles[ni].line_height = 1.5f32
+                if ecmap.lookup("width") is .Some(wraw) && std.text.ascii_lower_str(wraw).contains("lh") {
+                    let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_ff, 0)
+                    if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                        tree.styles[ni].width = .Some(px.to_f32())
+                        tree.styles[ni].width_percent = .None
+                        tree.styles[ni].width_mode = .Length
+                    }
+                }
+            }
+        }
+    }
+    // Apply active @keyframes animated width/height overrides (e.g. guaranteed-invalid animated custom props)
+    let root_kfs = css_collect_keyframes_for_root(dom, web_html.ROOT_NODE)
+    if !root_kfs.is_empty() {
+        let rules_anim = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+        for ni in 0..dom.nodes.len() {
+            if !(dom.nodes[ni].kind is .Element(_)) { continue }
+            let enid = web_html.NodeId { raw: ni.to_u32() }
+            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
+            if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
+            let anim_raw = ecmap.clone()
+            css_apply_dom_animations_to_map(dom, web_html.ROOT_NODE, enid, mut anim_raw)
+            if anim_raw.lookup("width") is .Some(awv) && std.text.ascii_lower_str(awv.trim()) == "revert" {
+                tree.styles[ni].width = .None
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Auto
+                tree.styles[ni].width_reverted = true
+            } else if ecmap.lookup("width").is_some() {
+                let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_anim, 0)
+                if cw == "auto" {
+                    tree.styles[ni].width = .None
+                    tree.styles[ni].width_percent = .None
+                    tree.styles[ni].width_mode = .Auto
+                } else if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                    tree.styles[ni].width = .Some(px.to_f32())
+                    tree.styles[ni].width_percent = .None
+                    tree.styles[ni].width_mode = .Length
+                }
+            }
+            if anim_raw.lookup("height") is .Some(ahv) && std.text.ascii_lower_str(ahv.trim()) == "revert" {
+                tree.styles[ni].height = .None
+                tree.styles[ni].height_percent = .None
+                tree.styles[ni].height_mode = .Auto
+                tree.styles[ni].height_reverted = true
+            } else if ecmap.lookup("height").is_some() {
+                let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_anim, 0)
+                if ch == "auto" {
+                    tree.styles[ni].height = .None
+                    tree.styles[ni].height_percent = .None
+                    tree.styles[ni].height_mode = .Auto
+                } else if css_parse_number_and_unit(ch) is .Some((px, "px")) {
+                    tree.styles[ni].height = .Some(px.to_f32())
+                    tree.styles[ni].height_percent = .None
+                    tree.styles[ni].height_mode = .Length
+                }
+            }
+        }
+    }
+    // Apply active @container query layout overrides (width/height/display) into layout tree
+    let rules_cq_opt = s20_apply_at_container_layout_overrides(vm, web, dom, ext, mut tree)
+    s20_dedup_before_pseudo_block_height(vm, web, dom, mut tree, rules_cq_opt)
+    s16_apply_zoom_margins(dom, mut tree)
+    let boxes = layout.compute_element_boxes_with_scroll(
+        dom, tree, web.viewport_width.to_f32(), web.viewport_height.to_f32(),
+        dom_build_scroll_offsets_map(vm, web), web.scroll_x.to_f32(), web.scroll_y.to_f32(),
+    )
+    if rules_cq_opt is .Some(rules_cq_all) {
+        s20_postlayout_cq_display_none(vm, web, dom, mut tree, mut boxes, rules_cq_all)
+    }
+    s16_postprocess_layout_boxes(vm, web, dom, tree, mut boxes)
+    let flat: Vec<js.Value> = Vec.with_capacity(boxes.len() * 15)
+    for b_opt in boxes {
+        match b_opt {
+            .Some(m) => {
+                flat.push(.Number(1.0))
+                flat.push(.Number(m.x.to_f64()))
+                flat.push(.Number(m.y.to_f64()))
+                flat.push(.Number(m.width.to_f64()))
+                flat.push(.Number(m.height.to_f64()))
+                flat.push(.Number(m.offset_left.to_f64()))
+                flat.push(.Number(m.offset_top.to_f64()))
+                flat.push(.Number(m.offset_width.to_f64()))
+                flat.push(.Number(m.offset_height.to_f64()))
+                flat.push(.Number(m.client_left.to_f64()))
+                flat.push(.Number(m.client_top.to_f64()))
+                flat.push(.Number(m.client_width.to_f64()))
+                flat.push(.Number(m.client_height.to_f64()))
+                flat.push(.Number(m.scroll_width.to_f64()))
+                flat.push(.Number(m.scroll_height.to_f64()))
+            }
+            .None => {
+                for _ in 0..15 { flat.push(.Number(0.0)) }
+            }
+        }
+    }
+    let aid = vm.heap.alloc_array_with(move flat)
+    let cache_oid = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(cache_oid, "e", .Number(web.dom_mutation_epoch.to_f64()))
+    vm.heap.set_prop(cache_oid, "w", .Number(web.viewport_width))
+    vm.heap.set_prop(cache_oid, "h", .Number(web.viewport_height))
+    vm.heap.set_prop(cache_oid, "n", .Number(dom.nodes.len().to_f64()))
+    vm.heap.set_prop(cache_oid, "a", .Number(alen.to_f64()))
+    vm.heap.set_prop(cache_oid, "b", .Array(aid))
+    vm.heap.set_prop(web.document_obj, "\0layout_box_cache", .Object(cache_oid))
+    aid
+}
+
+priv fn s16_apply_zoom_margins(dom: web_html.Arena, mut tree: css.Tree) {
+    for ni in 0..dom.nodes.len() {
+        if ni >= tree.styles.len() { break }
+        if !(dom.nodes[ni].kind is .Element(_)) { continue }
+        let z = tree.styles[ni].zoom
+        if z > 0.0f32 && std.f32.abs(z - 1.0f32) > 1e-5f32 {
+            tree.styles[ni].margin.top *= z
+            tree.styles[ni].margin.right *= z
+            tree.styles[ni].margin.bottom *= z
+            tree.styles[ni].margin.left *= z
+        }
+    }
+}
+
+priv fn s16_postprocess_layout_boxes(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    tree: css.Tree,
+    mut boxes: Vec<Option<layout.ElementBoxMetrics>>,
+) {
+    let n = dom.nodes.len()
+    let rules_opt: Option<Vec<CssRawRule>> = .None
+    // 1. Horizontal inline-block layout fixup for `white-space: nowrap` containers
+    for pi in 0..n {
+        if pi >= tree.styles.len() || pi >= boxes.len() { break }
+        if !tree.styles[pi].nowrap { continue }
+        let .Some(pm) = boxes[pi] else { continue }
+        let pnid = web_html.NodeId { raw: pi.to_u32() }
+        let kids = dom.children_ids(pnid)
+        if kids.len() < 2 { continue }
+        let rules = match rules_opt {
+            .Some(r) => r
+            .None => {
+                let r = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+                rules_opt = .Some(r.clone())
+                r
+            }
+        }
+        let cur_x = pm.x + pm.client_left + std.f32.max(tree.styles[pi].padding.left, 0.0f32)
+        let prev_x = -1.0e9f32
+        let prev_w = 0.0f32
+        let moved_any = false
+        for kid in kids {
+            let ki = kid.index()
+            if ki >= boxes.len() || ki >= tree.styles.len() { continue }
+            if !(dom.nodes[ki].kind is .Element(_)) { continue }
+            let .Some(km) = boxes[ki] else { continue }
+            let kd = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, kid, .None, "display", rules, 0).trim())
+            if kd == "inline-block" || kd == "inline-flex" || kd == "inline-grid" {
+                let ml = tree.styles[ki].margin.left
+                let mr = tree.styles[ki].margin.right
+                if prev_w > 0.0f32 && km.x <= prev_x + 0.5f32 {
+                    let target_x = cur_x + ml
+                    let dx = target_x - km.x
+                    let upd = km
+                    upd.x = target_x
+                    upd.offset_left += dx
+                    boxes[ki] = .Some(upd)
+                    moved_any = true
+                    prev_x = target_x
+                    prev_w = km.width
+                    cur_x = target_x + km.width + mr
+                } else {
+                    prev_x = km.x
+                    prev_w = km.width
+                    cur_x = km.x + km.width + mr
+                }
+            }
+        }
+        if moved_any {
+            let req_sw = cur_x - (pm.x + pm.client_left)
+            if req_sw > pm.scroll_width {
+                let upd_p = pm
+                upd_p.scroll_width = req_sw
+                boxes[pi] = .Some(upd_p)
+            }
+        }
+    }
+
+    // 2. Synthesize boxes for `<br>` and `display: inline` elements omitted by block layout
+    for pi in 0..n {
+        if pi >= tree.styles.len() || pi >= boxes.len() { break }
+        if tree.styles[pi].table_display != .None { continue }
+        if tree.styles[pi].display == .Flex { continue }
+        let .Some(pm) = boxes[pi] else { continue }
+        let pnid = web_html.NodeId { raw: pi.to_u32() }
+        let kids = dom.children_ids(pnid)
+        let has_missing = for kid in kids {
+            let ki = kid.index()
+            if ki < boxes.len() && ki < tree.styles.len() && dom.nodes[ki].kind is .Element(_) {
+                if tree.styles[ki].display != .None {
+                    if boxes[ki].is_none() {
+                        break true
+                    }
+                    if tree.styles[ki].display == .Inline
+                        && tree.styles[ki].width.is_none()
+                        && tree.styles[ki].height.is_none()
+                        && (tree.styles[ki].position == .Static || tree.styles[ki].position == .Relative)
+                        && tree.styles[pi].position != .Sticky
+                        && (dom.nodes[ki].kind is .Element(kel_chk) && (kel_chk.tag == "span" || kel_chk.tag == "a" || kel_chk.tag == "em" || kel_chk.tag == "strong" || kel_chk.tag == "b" || kel_chk.tag == "i"))
+                    {
+                        if tree.styles[ki].margin.left > 0.0f32 {
+                            break true
+                        }
+                        let has_el_child = for gkid in dom.children_ids(kid) {
+                            let gki = gkid.index()
+                            if gki < tree.styles.len() && dom.nodes[gki].kind is .Element(_)
+                                && tree.styles[gki].display != .None
+                                && (tree.styles[gki].position == .Static || tree.styles[gki].position == .Relative)
+                            {
+                                break true
+                            }
+                        } else { false }
+                        if has_el_child { break true }
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !has_missing { continue }
+        let rules = match rules_opt {
+            .Some(r) => r
+            .None => {
+                let r = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+                rules_opt = .Some(r.clone())
+                r
+            }
+        }
+        let pad_l = std.f32.max(tree.styles[pi].padding.left, 0.0f32)
+        let pad_t = std.f32.max(tree.styles[pi].padding.top, 0.0f32)
+        let start_x = pm.x + pm.client_left + pad_l
+        let cur_x = start_x
+        let cur_y = pm.y + pm.client_top + pad_t
+        let line_h: f32 = 0.0f32
+        let off_origin_x = pm.x - pm.offset_left
+        let off_origin_y = pm.y - pm.offset_top
+        for kid in kids {
+            let ki = kid.index()
+            if ki >= dom.nodes.len() { continue }
+            match dom.nodes[ki].kind {
+                .Text(txt) => {
+                    let trimmed = txt.trim()
+                    if !trimmed.is_empty() {
+                        let fs = if tree.styles[pi].font_size > 0.0f32 { tree.styles[pi].font_size } else { 16.0f32 }
+                        cur_x += trimmed.len().to_f32() * fs * 0.5f32
+                        if fs * 1.2f32 > line_h { line_h = fs * 1.2f32 }
+                    }
+                }
+                .Element(kel) => {
+                    if ki >= boxes.len() || ki >= tree.styles.len() { continue }
+                    if tree.styles[ki].display == .None { continue }
+                    let ktag = std.text.ascii_lower_str(kel.tag)
+                    let k_in_flow_inline = tree.styles[ki].display == .Inline
+                        && (tree.styles[ki].position == .Static || tree.styles[ki].position == .Relative)
+                        && tree.styles[pi].position != .Sticky
+                        && (ktag == "span" || ktag == "a" || ktag == "em" || ktag == "strong" || ktag == "b" || ktag == "i")
+                    let inline_ib_child: Option<web_html.NodeId> = if k_in_flow_inline {
+                        let kd_chk = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, kid, .None, "display", rules, 0).trim())
+                        if kd_chk == "inline" {
+                            let found_ib: Option<web_html.NodeId> = .None
+                            for gkid in dom.children_ids(kid) {
+                                let gki = gkid.index()
+                                if gki < tree.styles.len() && dom.nodes[gki].kind is .Element(_)
+                                    && tree.styles[gki].display != .None
+                                    && (tree.styles[gki].position == .Static || tree.styles[gki].position == .Relative)
+                                {
+                                    let gkd = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, gkid, .None, "display", rules, 0).trim())
+                                    if gkd == "inline-block" || gkd == "inline-flex" || gkd == "inline-grid" {
+                                        found_ib = .Some(gkid)
+                                        break
+                                    }
+                                }
+                            }
+                            found_ib
+                        } else { .None }
+                    } else { .None }
+                    if inline_ib_child is .Some(gc) {
+                        let gci = gc.index()
+                        let gfs = if tree.styles[gci].font_size > 0.0f32 { tree.styles[gci].font_size } else { 16.0f32 }
+                        let gpl = std.f32.max(tree.styles[gci].padding.left, 0.0f32)
+                        let gpr = std.f32.max(tree.styles[gci].padding.right, 0.0f32)
+                        let gpt = std.f32.max(tree.styles[gci].padding.top, 0.0f32)
+                        let gpb = std.f32.max(tree.styles[gci].padding.bottom, 0.0f32)
+                        let gcw = tree.styles[gci].width ?? 0.0f32
+                        let gch = tree.styles[gci].height ?? (gfs * 1.2f32)
+                        let gw = gcw + gpl + gpr
+                        let gh = gch + gpt + gpb
+                        let gml = tree.styles[gci].margin.left
+                        let gmr = tree.styles[gci].margin.right
+                        let gx = cur_x + gml
+                        boxes[gci] = .Some(layout.ElementBoxMetrics {
+                            x: gx
+                            y: cur_y
+                            width: gw
+                            height: gh
+                            offset_left: gx - off_origin_x
+                            offset_top: cur_y - off_origin_y
+                            offset_width: gw
+                            offset_height: gh
+                            client_width: gw
+                            client_height: gh
+                            scroll_width: gw
+                            scroll_height: gh
+                            ..layout.ElementBoxMetrics {}
+                        })
+                        let span_y = cur_y + gpt
+                        boxes[ki] = .Some(layout.ElementBoxMetrics {
+                            x: gx
+                            y: span_y
+                            width: gw
+                            height: gch
+                            offset_left: gx - off_origin_x
+                            offset_top: span_y - off_origin_y
+                            offset_width: gw
+                            offset_height: gch
+                            client_width: gw
+                            client_height: gch
+                            scroll_width: gw
+                            scroll_height: gch
+                            ..layout.ElementBoxMetrics {}
+                        })
+                        cur_x = gx + gw + gmr
+                        if gh > line_h { line_h = gh }
+                    } else if boxes[ki] is .Some(km) {
+                        let kd = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, kid, .None, "display", rules, 0).trim())
+                        if k_in_flow_inline && kd == "inline" && tree.styles[ki].margin.left > 0.0f32 && km.x <= cur_x + 0.5f32 {
+                            let iml = tree.styles[ki].margin.left
+                            let upd_i = km
+                            upd_i.x += iml
+                            upd_i.offset_left += iml
+                            boxes[ki] = .Some(upd_i)
+                            cur_x = upd_i.x + upd_i.width + std.f32.max(tree.styles[ki].margin.right, 0.0f32)
+                            if upd_i.height > line_h { line_h = upd_i.height }
+                        } else if kd == "inline-block" || kd == "inline-flex" || kd == "inline-grid" {
+                            cur_x = km.x + km.width + tree.styles[ki].margin.right
+                            if km.height > line_h { line_h = km.height }
+                        } else {
+                            cur_x = start_x
+                            cur_y = km.y + km.height + tree.styles[ki].margin.bottom
+                            line_h = 0.0f32
+                        }
+                    } else if ktag == "br" {
+                        boxes[ki] = .Some(layout.ElementBoxMetrics {
+                            x: cur_x
+                            y: cur_y
+                            width: 0.0f32
+                            height: 0.0f32
+                            offset_left: cur_x - off_origin_x
+                            offset_top: cur_y - off_origin_y
+                            ..layout.ElementBoxMetrics {}
+                        })
+                        cur_x = start_x
+                        cur_y += line_h
+                        line_h = 0.0f32
+                    } else if tree.styles[ki].display == .Inline {
+                        let ib_child: Option<web_html.NodeId> = .None
+                        for gkid in dom.children_ids(kid) {
+                            let gki = gkid.index()
+                            if gki < tree.styles.len() && dom.nodes[gki].kind is .Element(_) && tree.styles[gki].display != .None {
+                                let gkd = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, gkid, .None, "display", rules, 0).trim())
+                                if gkd == "inline-block" || gkd == "inline-flex" || gkd == "inline-grid" {
+                                    ib_child = .Some(gkid)
+                                    break
+                                }
+                            }
+                        }
+                        if ib_child is .Some(gc) {
+                            let gci = gc.index()
+                            let gfs = if tree.styles[gci].font_size > 0.0f32 { tree.styles[gci].font_size } else { 16.0f32 }
+                            let gpl = std.f32.max(tree.styles[gci].padding.left, 0.0f32)
+                            let gpr = std.f32.max(tree.styles[gci].padding.right, 0.0f32)
+                            let gpt = std.f32.max(tree.styles[gci].padding.top, 0.0f32)
+                            let gpb = std.f32.max(tree.styles[gci].padding.bottom, 0.0f32)
+                            let gcw = tree.styles[gci].width ?? 0.0f32
+                            let gch = tree.styles[gci].height ?? (gfs * 1.2f32)
+                            let gw = gcw + gpl + gpr
+                            let gh = gch + gpt + gpb
+                            let gml = tree.styles[gci].margin.left
+                            let gmr = tree.styles[gci].margin.right
+                            let gx = cur_x + gml
+                            boxes[gci] = .Some(layout.ElementBoxMetrics {
+                                x: gx
+                                y: cur_y
+                                width: gw
+                                height: gh
+                                offset_left: gx - off_origin_x
+                                offset_top: cur_y - off_origin_y
+                                offset_width: gw
+                                offset_height: gh
+                                client_width: gw
+                                client_height: gh
+                                scroll_width: gw
+                                scroll_height: gh
+                                ..layout.ElementBoxMetrics {}
+                            })
+                            let span_y = cur_y + gpt
+                            boxes[ki] = .Some(layout.ElementBoxMetrics {
+                                x: gx
+                                y: span_y
+                                width: gw
+                                height: gch
+                                offset_left: gx - off_origin_x
+                                offset_top: span_y - off_origin_y
+                                offset_width: gw
+                                offset_height: gch
+                                client_width: gw
+                                client_height: gch
+                                scroll_width: gw
+                                scroll_height: gch
+                                ..layout.ElementBoxMetrics {}
+                            })
+                            cur_x = gx + gw + gmr
+                            if gh > line_h { line_h = gh }
+                        } else {
+                            let txt = dom.text_content(kid)
+                            if !txt.is_empty() {
+                                let fs = if tree.styles[ki].font_size > 0.0f32 { tree.styles[ki].font_size } else { 16.0f32 }
+                                let tw = txt.len().to_f32() * fs * 0.5f32
+                                let th = if pm.height > 0.0f32 && pm.height <= fs * 2.5f32 { pm.height } else { fs * 1.25f32 }
+                                let iml = tree.styles[ki].margin.left
+                                let imr = tree.styles[ki].margin.right
+                                let ix = cur_x + iml
+                                boxes[ki] = .Some(layout.ElementBoxMetrics {
+                                    x: ix
+                                    y: cur_y
+                                    width: tw
+                                    height: th
+                                    offset_left: ix - off_origin_x
+                                    offset_top: cur_y - off_origin_y
+                                    offset_width: tw
+                                    offset_height: th
+                                    client_width: tw
+                                    client_height: th
+                                    scroll_width: tw
+                                    scroll_height: th
+                                    ..layout.ElementBoxMetrics {}
+                                })
+                                cur_x = ix + tw + imr
+                                if th > line_h { line_h = th }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Propagate synthesized line height to empty auto-height container and its auto-height parent
+        let req_h = (cur_y + line_h) - pm.y + std.f32.max(tree.styles[pi].padding.bottom, 0.0f32)
+        if line_h > 0.0f32 && pm.height < req_h && tree.styles[pi].height.is_none() {
+            let upd_p = pm
+            upd_p.height = req_h
+            upd_p.offset_height = req_h
+            upd_p.client_height = std.f32.max(0.0f32, req_h - pm.client_top)
+            if upd_p.scroll_height < upd_p.client_height { upd_p.scroll_height = upd_p.client_height }
+            boxes[pi] = .Some(upd_p)
+            if dom.nodes[pi].parent is .Some(gpn) {
+                let gpi = gpn.index()
+                if gpi < boxes.len() && gpi < tree.styles.len() && tree.styles[gpi].height.is_none() {
+                    if boxes[gpi] is .Some(gpm) && gpm.height < req_h {
+                        let upd_gp = gpm
+                        upd_gp.height = req_h
+                        upd_gp.offset_height = req_h
+                        upd_gp.client_height = std.f32.max(0.0f32, req_h - gpm.client_top)
+                        if upd_gp.scroll_height < upd_gp.client_height { upd_gp.scroll_height = upd_gp.client_height }
+                        boxes[gpi] = .Some(upd_gp)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Inline-block sibling immediately following inline replaced <iframe>/<img> sits on the same line
+    for pi in 0..n {
+        if pi >= boxes.len() || boxes[pi].is_none() { continue }
+        let pnid = web_html.NodeId { raw: pi.to_u32() }
+        let kids = dom.children_ids(pnid)
+        if kids.len() < 2 { continue }
+        let prev_inline_rep: Option<layout.ElementBoxMetrics> = .None
+        for kid in kids {
+            let ki = kid.index()
+            if ki >= boxes.len() || ki >= tree.styles.len() { continue }
+            let .Element(kel) = dom.nodes[ki].kind else { continue }
+            let .Some(km) = boxes[ki] else { prev_inline_rep = .None; continue }
+            let ktag = std.text.ascii_lower_str(kel.tag)
+            let is_rep_tag = ktag == "iframe" || ktag == "img"
+            if prev_inline_rep.is_none() && !is_rep_tag {
+                continue
+            }
+            let rules = match rules_opt {
+                .Some(r) => r
+                .None => {
+                    let r = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+                    rules_opt = .Some(r.clone())
+                    r
+                }
+            }
+            let kd = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, kid, .None, "display", rules, 0).trim())
+            if prev_inline_rep is .Some(pm_rep) && (kd == "inline-block" || kd == "inline-flex" || kd == "inline-grid") {
+                if std.f32.abs(km.x - pm_rep.x) < 1.0f32 && std.f32.abs(km.y - (pm_rep.y + pm_rep.height)) < 2.0f32 {
+                    let nx = pm_rep.x + pm_rep.width
+                    let ny = std.f32.max(pm_rep.y, pm_rep.y + pm_rep.height - km.height)
+                    let upd = km
+                    upd.offset_left += nx - km.x
+                    upd.offset_top += ny - km.y
+                    upd.x = nx
+                    upd.y = ny
+                    boxes[ki] = .Some(upd)
+                    prev_inline_rep = .Some(upd)
+                    continue
+                }
+            }
+            if is_rep_tag && kd != "block" && kd != "flex" && kd != "grid" && kd != "none" {
+                prev_inline_rep = .Some(km)
+            } else {
+                prev_inline_rep = .None
+            }
+        }
+    }
+
+    // 2c. Default replaced intrinsic dimensions for <audio controls> (300x54) and <video> (300x150),
+    // and horizontal scrollable text content width for <input type="text">
+    for mi in 0..n {
+        if mi >= boxes.len() { break }
+        let .Element(mel) = dom.nodes[mi].kind else { continue }
+        let mtag = std.text.ascii_lower_str(mel.tag)
+        if mtag == "input" {
+            let itype = std.text.ascii_lower_str(mel.attr("type") ?? "text")
+            if itype == "text" || itype == "search" || itype == "url" || itype == "tel" || itype == "email" || itype == "password" {
+                let val_s = mel.attr("value") ?? ""
+                if !val_s.is_empty() {
+                    if boxes[mi] is .Some(cur_m) {
+                        let est_w = (val_s.len().to_f64() * 8.0).to_f32()
+                        if est_w > cur_m.scroll_width && est_w > cur_m.client_width {
+                            let upd = cur_m
+                            upd.scroll_width = est_w
+                            boxes[mi] = .Some(upd)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if mtag != "audio" && mtag != "video" { continue }
+        if mtag == "audio" && mel.attr("controls").is_none() { continue }
+        let mnid = web_html.NodeId { raw: mi.to_u32() }
+        let rules = match rules_opt {
+            .Some(r) => r
+            .None => {
+                let r = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+                rules_opt = .Some(r.clone())
+                r
+            }
+        }
+        let mdisp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, mnid, .None, "display", rules, 0).trim())
+        if mdisp == "none" { continue }
+        let def_w: f32 = 300.0f32
+        let def_h: f32 = if mtag == "audio" { 54.0f32 } else { 150.0f32 }
+        let cur_m = boxes[mi] ?? layout.ElementBoxMetrics {}
+        if cur_m.width <= 0.0f32 || cur_m.height <= 0.0f32 {
+            let upd = cur_m
+            if upd.width <= 0.0f32 {
+                upd.width = def_w
+                upd.offset_width = def_w
+                upd.client_width = def_w
+                upd.scroll_width = def_w
+            }
+            if upd.height <= 0.0f32 {
+                upd.height = def_h
+                upd.offset_height = def_h
+                upd.client_height = def_h
+                upd.scroll_height = def_h
+            }
+            if upd.x == 0.0f32 && upd.y == 0.0f32 {
+                if dom.nodes[mi].parent is .Some(mp) && mp.index() < boxes.len() {
+                    if boxes[mp.index()] is .Some(pm) {
+                        upd.x = pm.x
+                        upd.y = pm.y
+                        upd.offset_left = pm.offset_left
+                        upd.offset_top = pm.offset_top
+                    }
+                }
+            }
+            boxes[mi] = .Some(upd)
+        }
+    }
+
+    // 2.5. Empty inline shadow hosts (e.g. `<span>` with only empty inline children in its shadow/flat tree)
+    // do not generate a non-empty line box; collapse their height to 0 and shift following siblings up.
+    // Collapse empty inline shadow hosts (both imperative & declarative shadow roots)
+    for ni in 0..dom.nodes.len() {
+        if ni >= boxes.len() || ni >= tree.styles.len() { continue }
+        if tree.styles[ni].display != .Inline { continue }
+        let enid = web_html.NodeId { raw: ni.to_u32() }
+        let .Some(sr_nid) = dom_shadow_root_of_host(vm, web, dom, enid) else { continue }
+        let .Some(em) = boxes[ni] else { continue }
+        if em.height <= 0.0f32 { continue }
+        // Check if the shadow tree and slotted light children contain any non-whitespace text or non-inline element
+        let has_nonempty_inline = false
+        let stk: Vec<web_html.NodeId> = [sr_nid]
+        let sg: u32 = 0
+        while !stk.is_empty() && sg < 256 {
+            sg += 1
+            let last = stk.len() - 1
+            let cur = stk[last]
+            stk.truncate(last)
+            for ck in dom.children_ids(cur) {
+                if ck.index() >= dom.nodes.len() { continue }
+                match dom.nodes[ck.index()].kind {
+                    .Text(t) => if !t.trim().is_empty() { has_nonempty_inline = true; break }
+                    .Element(cel) => {
+                        let ct = std.text.ascii_lower_str(cel.tag)
+                        if ct == "style" || ct == "script" || ct == "template" { continue }
+                        if ct == "slot" {
+                            let assigned = dom_slot_assigned_nodes(vm, web, dom, ck)
+                            if assigned.is_empty() {
+                                // Unassigned slot renders its fallback children
+                                stk.push(ck)
+                                continue
+                            }
+                            for an in assigned {
+                                if an.index() < dom.nodes.len() {
+                                    match dom.nodes[an.index()].kind {
+                                        .Text(at) => if !at.trim().is_empty() { has_nonempty_inline = true; break }
+                                        .Element(ael) => {
+                                            let at = std.text.ascii_lower_str(ael.tag)
+                                            if at != "span" && at != "a" && at != "em" && at != "strong" && at != "b" && at != "i" {
+                                                has_nonempty_inline = true; break
+                                            }
+                                            stk.push(an)
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if has_nonempty_inline { break }
+                            continue
+                        }
+                        if ct != "span" && ct != "a" && ct != "em" && ct != "strong" && ct != "b" && ct != "i" {
+                            has_nonempty_inline = true; break
+                        }
+                        stk.push(ck)
+                    }
+                    _ => {}
+                }
+            }
+            if has_nonempty_inline { break }
+        }
+        if !has_nonempty_inline {
+            let dh = em.height
+            let upd_e = em
+            upd_e.height = 0.0f32
+            upd_e.offset_height = 0.0f32
+            upd_e.client_height = 0.0f32
+            upd_e.scroll_height = 0.0f32
+            boxes[ni] = .Some(upd_e)
+            if dom.nodes[ni].parent is .Some(p_nid) {
+                let after_self = false
+                for sib in dom.children_ids(p_nid) {
+                    if sib == enid { after_self = true; continue }
+                    if !after_self { continue }
+                    // Shift sib and its descendants' boxes up by dh
+                    let shift_stk: Vec<web_html.NodeId> = [sib]
+                    let shg: u32 = 0
+                    while !shift_stk.is_empty() && shg < 512 {
+                        shg += 1
+                        let sl = shift_stk.len() - 1
+                        let sn = shift_stk[sl]
+                        shift_stk.truncate(sl)
+                        let sni = sn.index()
+                        if sni < boxes.len() && boxes[sni] is .Some(sm) {
+                            let usm = sm
+                            usm.y -= dh
+                            usm.offset_top -= dh
+                            boxes[sni] = .Some(usm)
+                        }
+                        for sk in dom.children_ids(sn) {
+                            shift_stk.push(sk)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Propagate document content overflow into `<html>` scroll_width / scroll_height
+    if dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") is .Some(html_nid) {
+        let hi = html_nid.index()
+        if hi < boxes.len() {
+            let base_hm = boxes[hi] ?? layout.ElementBoxMetrics {
+                client_width: web.viewport_width.to_f32()
+                client_height: web.viewport_height.to_f32()
+                scroll_width: web.viewport_width.to_f32()
+                scroll_height: web.viewport_height.to_f32()
+                ..layout.ElementBoxMetrics {}
+            }
+            let max_sw = std.f32.max(base_hm.scroll_width, web.viewport_width.to_f32())
+            let max_sh = std.f32.max(base_hm.scroll_height, web.viewport_height.to_f32())
+            if dom_find_first_tag_in(dom, web_html.ROOT_NODE, "body") is .Some(body_nid) {
+                let bi = body_nid.index()
+                if bi < boxes.len() && bi < tree.styles.len() && boxes[bi] is .Some(bm) {
+                    let br = bm.offset_left + std.f32.max(bm.scroll_width, bm.width) + std.f32.max(tree.styles[bi].margin.right, 0.0f32)
+                    let bb = bm.offset_top + std.f32.max(bm.scroll_height, bm.height) + std.f32.max(tree.styles[bi].margin.bottom, 0.0f32)
+                    if br > max_sw { max_sw = br }
+                    if bb > max_sh { max_sh = bb }
+                    for bkid in dom.children_ids(body_nid) {
+                        let bki = bkid.index()
+                        if bki < boxes.len() && boxes[bki] is .Some(km) {
+                            let kr = km.offset_left + std.f32.max(km.scroll_width, km.width)
+                            let kb = km.offset_top + std.f32.max(km.scroll_height, km.height)
+                            if kr > max_sw { max_sw = kr }
+                            if kb > max_sh { max_sh = kb }
+                        }
+                    }
+                }
+            }
+            if boxes[hi].is_none() || max_sw > base_hm.scroll_width || max_sh > base_hm.scroll_height {
+                let upd_h = base_hm
+                upd_h.scroll_width = max_sw
+                upd_h.scroll_height = max_sh
+                boxes[hi] = .Some(upd_h)
+            }
+        }
+    }
+}
+
+priv fn dom_build_scroll_offsets_map(vm: js.Vm, web: WebState) -> Map<u32, (f32, f32)> {
+    let m: Map<u32, (f32, f32)> = Map.new()
+    for k in web.el_scroll_left.keys_view() {
+        let sx = (web.el_scroll_left.lookup(k) ?? 0.0).to_f32()
+        let sy = (web.el_scroll_top.lookup(k) ?? 0.0).to_f32()
+        m.insert(k, (sx, sy))
+    }
+    for k in web.el_scroll_top.keys_view() {
+        if !m.contains(k) {
+            let sx = (web.el_scroll_left.lookup(k) ?? 0.0).to_f32()
+            let sy = (web.el_scroll_top.lookup(k) ?? 0.0).to_f32()
+            m.insert(k, (sx, sy))
+        }
+    }
+    m
+}
+
+priv fn dom_compute_element_metrics_mut(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+) -> layout.ElementBoxMetrics {
+    if nid.index() >= dom.nodes.len() {
+        return layout.ElementBoxMetrics {}
+    }
+    if !dom.is_connected(nid) {
+        let sr = dom_get_root_node(vm, web, dom, nid, false)
+        if dom_shadow_host_of(vm, web, dom, sr) is .Some(host_nid) {
+            let host_doc = dom_get_root_node(vm, web, dom, host_nid, true)
+            if dom_is_shadow_connected(vm, web, dom, host_nid) || (host_doc.raw != web_html.ROOT_NODE.raw && web.sub_documents.lookup(host_doc.raw).is_some()) {
+                return s14_shadow_element_metrics(mut vm, mut web, dom, sr, host_nid, nid)
+            }
+        }
+        let doc_root = dom_get_root_node(vm, web, dom, nid, true)
+        if doc_root.raw != web_html.ROOT_NODE.raw && web.sub_documents.lookup(doc_root.raw) is .Some(doc_oid) {
+            if dom.nodes[nid.index()].parent is .Some(p_nid) && dom_shadow_root_of_host(vm, web, dom, p_nid).is_some() {
+                if dom_assigned_slot_for(vm, web, dom, nid).is_none() {
+                    return layout.ElementBoxMetrics {}
+                }
+            }
+            for if_raw in web.iframe_docs.keys_view() {
+                if web.iframe_docs.lookup(if_raw) is .Some(id_oid) && id_oid.raw == doc_oid.raw {
+                    let if_nid = web_html.NodeId { raw: if_raw }
+                    if dom.is_connected(if_nid) {
+                        return s14_compute_iframe_element_metrics(mut vm, mut web, dom, doc_root, doc_oid, if_nid, nid)
+                    }
+                    break
+                }
+            }
+        }
+        return layout.ElementBoxMetrics {}
+    }
+    if dom.nodes[nid.index()].parent is .Some(p_nid) && dom_shadow_root_of_host(vm, web, dom, p_nid).is_some() {
+        if dom_assigned_slot_for(vm, web, dom, nid).is_none() {
+            return layout.ElementBoxMetrics {}
+        }
+    }
+    let _ = dom_ensure_layout_box_cache(mut vm, mut web, dom)
+    dom_read_cached_box(vm, web, dom, nid) ?? layout.ElementBoxMetrics {}
+}
+
+priv fn dom_compute_element_metrics(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+) -> layout.ElementBoxMetrics {
+    if nid.index() >= dom.nodes.len() {
+        return layout.ElementBoxMetrics {}
+    }
+    if !dom.is_connected(nid) {
+        let sr = dom_get_root_node(vm, web, dom, nid, false)
+        if dom_shadow_host_of(vm, web, dom, sr) is .Some(host_nid) {
+            let host_doc = dom_get_root_node(vm, web, dom, host_nid, true)
+            if dom_is_shadow_connected(vm, web, dom, host_nid) || (host_doc.raw != web_html.ROOT_NODE.raw && web.sub_documents.lookup(host_doc.raw).is_some()) {
+                let sr_rules = collect_document_css_rules_for_root(vm, web, dom, sr)
+                let disp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", sr_rules, 0).trim())
+                if disp == "none" { return layout.ElementBoxMetrics {} }
+                let hm = dom_compute_element_metrics(vm, web, dom, host_nid)
+                let sib_off: f32 = if dom.nodes[nid.index()].parent is .Some(sp) {
+                    dom_child_index(dom, sp, nid).to_f32() * 45.0f32
+                } else { 0.0f32 }
+                let base_top = if hm.offset_top > 0.0f32 { hm.offset_top } else { 8.0f32 }
+                let h_rules = collect_document_css_rules_for_root(vm, web, dom, host_doc)
+                let h_fs_s = compute_element_css_prop_inner(vm, web, dom, host_nid, .None, "font-size", h_rules, 0)
+                let h_px = if css_parse_number_and_unit(h_fs_s) is .Some((nv, "px")) && nv > 0.0 {
+                    (nv * 1.25).to_f32()
+                } else { 20.0f32 }
+                return layout.ElementBoxMetrics {
+                    x: hm.x
+                    y: base_top + sib_off
+                    width: 200.0f32
+                    height: h_px
+                    offset_left: hm.offset_left
+                    offset_top: base_top + sib_off
+                    offset_width: 200.0f32
+                    offset_height: h_px
+                    client_width: 200.0f32
+                    client_height: h_px
+                    scroll_width: 200.0f32
+                    scroll_height: h_px
+                    ..layout.ElementBoxMetrics {}
+                }
+            }
+        }
+        let doc_root = dom_get_root_node(vm, web, dom, nid, true)
+        if doc_root.raw != web_html.ROOT_NODE.raw && web.sub_documents.lookup(doc_root.raw) is .Some(doc_oid) {
+            let has_frame_box = false
+            for if_raw in web.iframe_docs.keys_view() {
+                if web.iframe_docs.lookup(if_raw) is .Some(id_oid) && id_oid.raw == doc_oid.raw {
+                    let if_nid = web_html.NodeId { raw: if_raw }
+                    if dom.is_connected(if_nid) {
+                        has_frame_box = true
+                    }
+                    break
+                }
+            }
+            if has_frame_box {
+                let inner_rules = collect_document_css_rules_for_root(vm, web, dom, doc_root)
+                let d_anc: Option<web_html.NodeId> = .Some(nid)
+                let dg: u32 = 0
+                let hidden_in_if = false
+                let in_body = false
+                while d_anc is .Some(dn) && dg < 64 {
+                    dg += 1
+                    if dn.index() >= dom.nodes.len() { break }
+                    if dom.nodes[dn.index()].kind is .Element(del) {
+                        if s16_is_unslotted_in_shadow_host(vm, web, dom, dn) { hidden_in_if = true; break }
+                        let ddisp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, dn, .None, "display", inner_rules, 0).trim())
+                        if ddisp == "none" { hidden_in_if = true; break }
+                        if dn != nid && std.text.ascii_lower_str(del.tag) == "body" {
+                            in_body = true
+                        }
+                    }
+                    d_anc = dom.nodes[dn.index()].parent
+                }
+                if hidden_in_if {
+                    return layout.ElementBoxMetrics {}
+                }
+                let cw = compute_element_css_prop_inner(vm, web, dom, nid, .None, "width", inner_rules, 0)
+                let ch = compute_element_css_prop_inner(vm, web, dom, nid, .None, "height", inner_rules, 0)
+                let w_px = if css_parse_number_and_unit(cw) is .Some((nv, "px")) { nv.to_f32() } else { 0.0f32 }
+                let h_px = if css_parse_number_and_unit(ch) is .Some((nv, "px")) { nv.to_f32() } else { 0.0f32 }
+                let off_top: f32 = if in_body {
+                    match dom_find_first_tag_in(dom, doc_root, "body") {
+                        .Some(bnid) => {
+                            let bmap = css_collect_element_cascaded_map(dom, bnid, .None, inner_rules)
+                            if bmap.lookup("margin-top").is_none() && bmap.lookup("margin").is_none() {
+                                8.0f32
+                            } else {
+                                let bmt = compute_element_css_prop_inner(vm, web, dom, bnid, .None, "margin-top", inner_rules, 0)
+                                if css_parse_number_and_unit(bmt) is .Some((nv, "px")) { nv.to_f32() } else { 8.0f32 }
+                            }
+                        }
+                        .None => 8.0f32
+                    }
+                } else { 0.0f32 }
+                // Apply ancestor CSS `transform: scale(...)` inside iframe sub-documents
+                let sx_acc = 1.0
+                let sy_acc = 1.0
+                let anc: Option<web_html.NodeId> = .Some(nid)
+                let aguard: u32 = 0
+                while anc is .Some(an) && aguard < 64 {
+                    aguard += 1
+                    if an.index() >= dom.nodes.len() { break }
+                    if dom.nodes[an.index()].kind is .Element(_) {
+                        let tf = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, an, .None, "transform", inner_rules, 0).trim())
+                        if tf.starts_with("scale(") && tf.ends_with(")") {
+                            let sv: view str = tf[6..(tf.len() - 1)]
+                            let sparts = css_split_top_level(sv.to_owned(), ',')
+                            if !sparts.is_empty() {
+                                if (try std.num.parse_f64(sparts[0].trim())).ok() is .Some(fx) {
+                                    sx_acc *= fx
+                                    if sparts.len() >= 2 {
+                                        if (try std.num.parse_f64(sparts[1].trim())).ok() is .Some(fy) {
+                                            sy_acc *= fy
+                                        }
+                                    } else {
+                                        sy_acc *= fx
+                                    }
+                                }
+                            }
+                        } else if tf.starts_with("matrix(") && tf.ends_with(")") {
+                            let mv: view str = tf[7..(tf.len() - 1)]
+                            let mparts = css_split_top_level(mv.to_owned(), ',')
+                            if mparts.len() == 6 {
+                                if (try std.num.parse_f64(mparts[0].trim())).ok() is .Some(ma) {
+                                    sx_acc *= std.f64.abs(ma)
+                                }
+                                if (try std.num.parse_f64(mparts[3].trim())).ok() is .Some(md) {
+                                    sy_acc *= std.f64.abs(md)
+                                }
+                            }
+                        }
+                    }
+                    anc = dom.nodes[an.index()].parent
+                }
+                let sw_px = (w_px.to_f64() * sx_acc).to_f32()
+                let sh_px = (h_px.to_f64() * sy_acc).to_f32()
+                return layout.ElementBoxMetrics {
+                    x: 0.0f32
+                    y: off_top
+                    width: sw_px
+                    height: sh_px
+                    offset_left: 0.0f32
+                    offset_top: off_top
+                    offset_width: w_px
+                    offset_height: h_px
+                    client_width: w_px
+                    client_height: h_px
+                    scroll_width: w_px
+                    scroll_height: h_px
+                    ..layout.ElementBoxMetrics {}
+                }
+            }
+        }
+        return layout.ElementBoxMetrics {}
+    }
+    if dom_read_cached_box(vm, web, dom, nid) is .Some(cached) {
+        return cached
+    }
+    let ext = dom_collect_adopted_css(vm, web)
+    let (eff_vw, eff_vh) = css_effective_viewport(vm, web, dom, web_html.ROOT_NODE)
+    let media = css.MediaContext {
+        viewport_width: eff_vw.to_f32()
+        viewport_height: eff_vh.to_f32()
+        dark_mode: false
+    }
+    let tree = css.resolve_styles_with_context(dom, ext, css.Palette.light(), media)
+    // Apply loaded FontFace normal line-height multiplier (1.5x vs 1.2x fallback) so `lh` & `normal` line-height update together!
+    if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) && !vm.heap.object_keys(lf_oid).is_empty() {
+        let rules_ff = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+        for ni in 0..dom.nodes.len() {
+            if !(dom.nodes[ni].kind is .Element(_)) { continue }
+            let enid = web_html.NodeId { raw: ni.to_u32() }
+            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_ff)
+            if ecmap.lookup("font-family") is .Some(ff) && dom_has_loaded_font_family(vm, web, ff) {
+                tree.styles[ni].line_height = 1.5f32
+                if ecmap.lookup("width") is .Some(wraw) && std.text.ascii_lower_str(wraw).contains("lh") {
+                    let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_ff, 0)
+                    if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                        tree.styles[ni].width = .Some(px.to_f32())
+                        tree.styles[ni].width_percent = .None
+                        tree.styles[ni].width_mode = .Length
+                    }
+                }
+            }
+        }
+    }
+    // Apply active @keyframes animated width/height overrides (e.g. guaranteed-invalid animated custom props)
+    let root_kfs = css_collect_keyframes_for_root(dom, web_html.ROOT_NODE)
+    if !root_kfs.is_empty() {
+        let rules_anim = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+        for ni in 0..dom.nodes.len() {
+            if !(dom.nodes[ni].kind is .Element(_)) { continue }
+            let enid = web_html.NodeId { raw: ni.to_u32() }
+            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
+            if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
+            let anim_raw = ecmap.clone()
+            css_apply_dom_animations_to_map(dom, web_html.ROOT_NODE, enid, mut anim_raw)
+            if anim_raw.lookup("width") is .Some(awv) && std.text.ascii_lower_str(awv.trim()) == "revert" {
+                tree.styles[ni].width = .None
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Auto
+                tree.styles[ni].width_reverted = true
+            } else if ecmap.lookup("width").is_some() {
+                let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_anim, 0)
+                if cw == "auto" {
+                    tree.styles[ni].width = .None
+                    tree.styles[ni].width_percent = .None
+                    tree.styles[ni].width_mode = .Auto
+                } else if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                    tree.styles[ni].width = .Some(px.to_f32())
+                    tree.styles[ni].width_percent = .None
+                    tree.styles[ni].width_mode = .Length
+                }
+            }
+            if anim_raw.lookup("height") is .Some(ahv) && std.text.ascii_lower_str(ahv.trim()) == "revert" {
+                tree.styles[ni].height = .None
+                tree.styles[ni].height_percent = .None
+                tree.styles[ni].height_mode = .Auto
+                tree.styles[ni].height_reverted = true
+            } else if ecmap.lookup("height").is_some() {
+                let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_anim, 0)
+                if ch == "auto" {
+                    tree.styles[ni].height = .None
+                    tree.styles[ni].height_percent = .None
+                    tree.styles[ni].height_mode = .Auto
+                } else if css_parse_number_and_unit(ch) is .Some((px, "px")) {
+                    tree.styles[ni].height = .Some(px.to_f32())
+                    tree.styles[ni].height_percent = .None
+                    tree.styles[ni].height_mode = .Length
+                }
+            }
+        }
+    }
+    // Apply active @container query layout overrides (width/height/display) into layout tree
+    let rules_cq_opt = s20_apply_at_container_layout_overrides(vm, web, dom, ext, mut tree)
+    s20_dedup_before_pseudo_block_height(vm, web, dom, mut tree, rules_cq_opt)
+    s16_apply_zoom_margins(dom, mut tree)
+    let boxes = layout.compute_element_boxes_with_scroll(
+        dom, tree, web.viewport_width.to_f32(), web.viewport_height.to_f32(),
+        dom_build_scroll_offsets_map(vm, web), web.scroll_x.to_f32(), web.scroll_y.to_f32(),
+    )
+    if rules_cq_opt is .Some(rules_cq_all) {
+        s20_postlayout_cq_display_none(vm, web, dom, mut tree, mut boxes, rules_cq_all)
+    }
+    s16_postprocess_layout_boxes(vm, web, dom, tree, mut boxes)
+    if nid.index() < boxes.len() {
+        if boxes[nid.index()] is .Some(m) {
+            return m
+        }
+    }
+    layout.ElementBoxMetrics {}
+}
+
+priv fn css_initial_mandatory_snap_offset(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    sc_nid: web_html.NodeId,
+    is_top: bool,
+) -> Option<f64> {
+    if dom.scroll_states.lookup(sc_nid.raw).is_some() { return .None }
+    let sst = std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, sc_nid, .None, "scroll-snap-type").trim())
+    if !sst.contains("mandatory") { return .None }
+    let wm = std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, sc_nid, .None, "writing-mode").trim())
+    let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
+    let snap_y = sst.starts_with("y") || sst.starts_with("both") || (sst.starts_with("block") && !is_vert) || (sst.starts_with("inline") && is_vert)
+    let snap_x = sst.starts_with("x") || sst.starts_with("both") || (sst.starts_with("inline") && !is_vert) || (sst.starts_with("block") && is_vert)
+    if is_top && !snap_y { return .None }
+    if !is_top && !snap_x { return .None }
+    let rules = collect_document_css_rules_for_root(vm, web, dom, css_dom_root_of(dom, sc_nid))
+    let stack: Vec<web_html.NodeId> = [sc_nid]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 256 {
+        guard += 1
+        let .Some(cur) = (try stack.pop()).ok() else { break }
+        if cur != sc_nid && cur.index() < dom.nodes.len() && dom.nodes[cur.index()].kind is .Element(_) {
+            let cm = css_collect_element_cascaded_map(dom, cur, .None, rules)
+            let ssa = std.text.ascii_lower_str((cm.lookup("scroll-snap-align") ?? "none").trim())
+            if !ssa.is_empty() && ssa != "none" && ssa != "none none" && ssa != "initial" && ssa != "unset" {
+                let m = dom_compute_element_metrics(vm, web, dom, cur)
+                let scm = dom_compute_element_metrics(vm, web, dom, sc_nid)
+                let off = if is_top {
+                    std.f64.round((m.y - scm.y).to_f64())
+                } else {
+                    std.f64.round((m.x - scm.x).to_f64())
+                }
+                return .Some(if off < 0.0 { 0.0 } else { off })
+            }
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push(kids[ki])
+        }
+    }
+    .None
+}
+
+priv fn dom_compute_element_metric(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    prop: str,
+) -> f64 {
+    let m = dom_compute_element_metrics(vm, web, dom, nid)
+    if prop == "clientWidth" || prop == "clientHeight" || prop == "scrollWidth" || prop == "scrollHeight" {
+        if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) && el.tag == "html" {
+            let (vw_r, vh_r) = css_effective_viewport(vm, web, dom, nid)
+            if prop == "clientWidth" { return vw_r }
+            if prop == "clientHeight" { return vh_r }
+            if prop == "scrollWidth" { return std.f64.max(std.f64.round(m.scroll_width.to_f64()), vw_r) }
+            return std.f64.max(std.f64.round(m.scroll_height.to_f64()), vh_r)
+        }
+    }
+    if prop == "offsetWidth" { std.f64.round(m.offset_width.to_f64()) }
+    else if prop == "offsetHeight" { std.f64.round(m.offset_height.to_f64()) }
+    else if prop == "clientWidth" { std.f64.round(m.client_width.to_f64()) }
+    else if prop == "clientHeight" { std.f64.round(m.client_height.to_f64()) }
+    else if prop == "offsetLeft" { std.f64.round(m.offset_left.to_f64()) }
+    else if prop == "offsetTop" { std.f64.round(m.offset_top.to_f64()) }
+    else if prop == "scrollWidth" { std.f64.round(m.scroll_width.to_f64()) }
+    else if prop == "scrollHeight" { std.f64.round(m.scroll_height.to_f64()) }
+    else if prop == "clientLeft" { std.f64.round(m.client_left.to_f64()) }
+    else if prop == "clientTop" { std.f64.round(m.client_top.to_f64()) }
+    else { 0.0 }
+}
+
+priv fn s20_parse_css_translate_xy(raw: str, w: f64, h: f64) -> (f64, f64) {
+    let toks = css_split_ws_top_level(raw.trim())
+    if toks.is_empty() { return (0.0, 0.0) }
+    let dx = match css_parse_number_and_unit(toks[0]) {
+        .Some((n, "%")) => n * w / 100.0
+        .Some((n, "px")) | .Some((n, "")) => n
+        .Some((n, "em")) | .Some((n, "rem")) => n * 16.0
+        _ => 0.0
+    }
+    let dy = if toks.len() >= 2 {
+        match css_parse_number_and_unit(toks[1]) {
+            .Some((n, "%")) => n * h / 100.0
+            .Some((n, "px")) | .Some((n, "")) => n
+            .Some((n, "em")) | .Some((n, "rem")) => n * 16.0
+            _ => 0.0
+        }
+    } else { 0.0 }
+    (dx, dy)
+}
+
+priv fn dom_hittest_flat_deepest(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena, x: f64, y: f64) -> Option<web_html.NodeId> {
+    let aid = dom_ensure_layout_box_cache(mut vm, mut web, dom)
+    let rules = collect_document_css_rules(vm, web, dom)
+    let best: Option<web_html.NodeId> = .None
+    let best_layer: i64 = -1_000_000_000
+    let best_z: i64 = -1_000_000_000
+    let best_order: i64 = -1_000_000_000
+    let best_depth: u64 = 0
+    dom_hittest_walk(
+        mut vm, mut web, dom, web_html.ROOT_NODE, aid, rules, x, y, 0,
+        mut best, mut best_layer, mut best_z, mut best_order, mut best_depth,
+    )
+    match best {
+        .Some(nid) => {
+            if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(bel)
+                && std.text.ascii_lower_str(bel.tag) == "svg"
+            {
+                let svg_hit: Option<web_html.NodeId> = .None
+                for sub in dom_preorder_subtree(dom, nid) {
+                    if sub == nid || sub.index() >= dom.nodes.len() { continue }
+                    let .Element(sel) = dom.nodes[sub.index()].kind else { continue }
+                    let stag = std.text.ascii_lower_str(sel.tag)
+                    if stag == "circle" || stag == "rect" || stag == "ellipse" || stag == "polygon"
+                        || stag == "polyline" || stag == "line" || stag == "path" || stag == "text"
+                        || stag == "image" || stag == "use"
+                    {
+                        if s13_svg_element_client_rect(mut vm, mut web, dom, sub) is .Some((sx, sy, sw, sh)) {
+                            if sw > 0.0 && sh > 0.0 && x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
+                                svg_hit = .Some(sub)
+                            }
+                        }
+                    }
+                }
+                if svg_hit is .Some(sh) {
+                    return .Some(sh)
+                }
+            }
+            .Some(nid)
+        }
+        .None => .None
+    }
+}
+
+priv fn dom_element_from_point(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena, x: f64, y: f64) -> js.Value {
+    match dom_hittest_flat_deepest(mut vm, mut web, dom, x, y) {
+        .Some(nid) => {
+            let ret = s12_retarget_against(vm, web, dom, nid, web_html.ROOT_NODE)
+            .DomNode(node_to_host(ret))
+        }
+        .None => .Null
+    }
+}
+
+priv fn dom_elements_from_point_for_root(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    root_nid: web_html.NodeId,
+    x: f64,
+    y: f64,
+) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x < 0.0 || y < 0.0 || x >= web.viewport_width || y >= web.viewport_height {
+        return out
+    }
+    let .Some(deepest) = dom_hittest_flat_deepest(mut vm, mut web, dom, x, y) else {
+        return out
+    }
+    let cur: Option<web_html.NodeId> = .Some(deepest)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 256 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        let is_non_deepest_slot = cn != deepest && dom.tag_of(cn) == .Some("slot") && hc_element_is_html(dom, cn)
+        if !is_non_deepest_slot && dom.nodes[cn.index()].kind is .Element(_) {
+            let ret = s12_retarget_against(vm, web, dom, cn, root_nid)
+            if ret.index() < dom.nodes.len() && dom.nodes[ret.index()].kind is .Element(_) {
+                if !out.contains(ret) {
+                    out.push(ret)
+                }
+            }
+        }
+        // Walk up the flat tree: assigned slot -> parent -> ShadowRoot -> host
+        if dom_assigned_slot_for(vm, web, dom, cn) is .Some(slot_nid) {
+            cur = .Some(slot_nid)
+        } else if dom.nodes[cn.index()].parent is .Some(p) {
+            if dom_is_shadow_root_in(vm, web, dom, p) {
+                cur = dom_shadow_host_of(vm, web, dom, p)
+            } else {
+                cur = .Some(p)
+            }
+        } else if dom_is_shadow_root_in(vm, web, dom, cn) {
+            cur = dom_shadow_host_of(vm, web, dom, cn)
+        } else {
+            cur = .None
+        }
+    }
+    out
+}
+
+priv fn dom_hittest_walk(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    box_aid: js.ArrId,
+    rules: Vec<CssRawRule>,
+    x: f64,
+    y: f64,
+    depth: u64,
+    mut best: Option<web_html.NodeId>,
+    mut best_layer: i64,
+    mut best_z: i64,
+    mut best_order: i64,
+    mut best_depth: u64,
+) {
+    if nid.index() >= dom.nodes.len() { return }
+    let is_el = dom.nodes[nid.index()].kind is .Element(_)
+    let is_flex = false
+    let is_slot = is_el && dom.tag_of(nid) == .Some("slot") && hc_element_is_html(dom, nid)
+    let slot_assigned: Vec<web_html.NodeId> = if is_slot {
+        s12_slot_flattened_nodes(vm, web, dom, nid, false, 0)
+    } else {
+        []
+    }
+    let host_sr: Option<web_html.NodeId> = if is_el { dom_shadow_root_of_host(vm, web, dom, nid) } else { .None }
+    if is_el {
+        let disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0)
+        if disp == "none" { return }
+        is_flex = disp == "flex" || disp == "inline-flex"
+        let pe = compute_element_css_prop_inner(vm, web, dom, nid, .None, "pointer-events", rules, 0)
+        let vis = compute_element_css_prop_inner(vm, web, dom, nid, .None, "visibility", rules, 0)
+        let skip_slot_self = is_slot && !slot_assigned.is_empty()
+        let base = nid.index() * 15
+        let has_box = base + 15 <= vm.heap.array_len(box_aid)
+            && vm.heap.array_get(box_aid, base).to_number(vm.heap) != 0.0
+        let bx = if has_box { vm.heap.array_get(box_aid, base + 1).to_number(vm.heap) } else { 0.0 }
+        let by = if has_box { vm.heap.array_get(box_aid, base + 2).to_number(vm.heap) } else { 0.0 }
+        let bw = if has_box { vm.heap.array_get(box_aid, base + 3).to_number(vm.heap) } else { 0.0 }
+        let bh = if has_box { vm.heap.array_get(box_aid, base + 4).to_number(vm.heap) } else { 0.0 }
+        // Elements inside shadow roots or shadow hosts whose inline/shadow content wasn't laid out
+        // into `box_aid` fall back to `s12_element_client_rect` (which matches `getBoundingClientRect`).
+        if (!has_box || bw <= 0.0 || bh <= 0.0) && !skip_slot_self {
+            let in_shadow = dom_get_root_node(vm, web, dom, nid, false) != web_html.ROOT_NODE
+            if in_shadow || host_sr.is_some() {
+                let (rx, ry, rw, rh) = s12_element_client_rect(mut vm, mut web, dom, nid)
+                if rw > 0.0 && rh > 0.0 {
+                    has_box = true
+                    bx = rx
+                    by = ry
+                    bw = rw
+                    bh = rh
+                } else if host_sr is .Some(sr_n) && !dom.text_content(sr_n).trim().is_empty() {
+                    // Inline shadow host whose shadow root holds direct text (e.g. slotted `<inner-host>`)
+                    let fallback_parent: Option<web_html.NodeId> = match dom_assigned_slot_for(vm, web, dom, nid) {
+                        .Some(sl) => match dom.nodes[sl.index()].parent {
+                            .Some(slp) if dom_is_shadow_root_in(vm, web, dom, slp) => dom_shadow_host_of(vm, web, dom, slp)
+                            other => other
+                        }
+                        .None => dom.nodes[nid.index()].parent
+                    }
+                    if fallback_parent is .Some(fp) {
+                        let (px, py, pw, ph) = s12_element_client_rect(mut vm, mut web, dom, fp)
+                        if pw > 0.0 && ph > 0.0 {
+                            has_box = true
+                            bx = px
+                            by = py
+                            bw = pw
+                            bh = ph
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback `<slot>` with fallback text (no assigned nodes) has `display: contents` so its
+        // own box may be 0x0; inherit its parent box when fallback content is non-empty!
+        if is_slot && slot_assigned.is_empty() && (bw <= 0.0 || bh <= 0.0) && !dom.text_content(nid).trim().is_empty() {
+            if dom.nodes[nid.index()].parent is .Some(sp) {
+                let p_base = sp.index() * 15
+                if p_base + 15 <= vm.heap.array_len(box_aid) && vm.heap.array_get(box_aid, p_base).to_number(vm.heap) != 0.0 {
+                    has_box = true
+                    bx = vm.heap.array_get(box_aid, p_base + 1).to_number(vm.heap)
+                    by = vm.heap.array_get(box_aid, p_base + 2).to_number(vm.heap)
+                    bw = vm.heap.array_get(box_aid, p_base + 3).to_number(vm.heap)
+                    bh = vm.heap.array_get(box_aid, p_base + 4).to_number(vm.heap)
+                }
+            }
+        }
+        if !skip_slot_self && pe != "none" && vis != "hidden" && has_box {
+            let cmap_ht = css_collect_element_cascaded_map(dom, nid, .None, rules)
+            let tr_raw = (cmap_ht.lookup("translate") ?? "").trim()
+            if !tr_raw.is_empty() && std.text.ascii_lower_str(tr_raw) != "none" {
+                let (tdx, tdy) = s20_parse_css_translate_xy(tr_raw, bw, bh)
+                bx += tdx
+                by += tdy
+            }
+            if bw > 0.0 && bh > 0.0 && x >= bx && x < bx + bw && y >= by && y < by + bh {
+                let pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, 0)
+                let z_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "z-index", rules, 0)
+                let z_val = (try std.num.parse_i64(z_s.trim())).ok() ?? 0
+                let is_pos = pos == "relative" || pos == "absolute" || pos == "fixed" || pos == "sticky"
+                let layer: i64 = if is_pos && z_s != "auto" && z_val < 0 { -1 }
+                    else if is_pos { 2 }
+                    else { 1 }
+                let ord_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "order", rules, 0)
+                let ord_val = (try std.num.parse_i64(ord_s.trim())).ok() ?? 0
+                let wins = if best.is_none() {
+                    true
+                } else if layer != best_layer {
+                    layer > best_layer
+                } else if z_val != best_z {
+                    z_val > best_z
+                } else if depth > best_depth {
+                    true
+                } else if depth == best_depth {
+                    ord_val >= best_order
+                } else {
+                    false
+                }
+                if wins {
+                    best = .Some(nid)
+                    best_layer = layer
+                    best_z = z_val
+                    best_order = ord_val
+                    best_depth = depth
+                }
+            }
+        }
+    }
+    let kids: Vec<web_html.NodeId> = if host_sr is .Some(sr_nid) {
+        dom.children_ids(sr_nid)
+    } else if is_slot && !slot_assigned.is_empty() {
+        slot_assigned
+    } else {
+        dom.children_ids(nid)
+    }
+    if is_flex && kids.len() > 1 {
+        let ords: Vec<i64> = Vec.with_capacity(kids.len())
+        let idxs: Vec<u64> = Vec.with_capacity(kids.len())
+        for ki in 0..kids.len() {
+            let ko: i64 = if dom.nodes[kids[ki].index()].kind is .Element(_) {
+                let os = compute_element_css_prop_inner(vm, web, dom, kids[ki], .None, "order", rules, 0)
+                (try std.num.parse_i64(os.trim())).ok() ?? 0
+            } else { 0 }
+            ords.push(ko)
+            idxs.push(ki)
+        }
+        for i in 1..idxs.len() {
+            let cur_i = idxs[i]
+            let cur_o = ords[cur_i]
+            let j = i
+            while j > 0 && ords[idxs[j - 1]] > cur_o {
+                idxs[j] = idxs[j - 1]
+                j -= 1
+            }
+            idxs[j] = cur_i
+        }
+        for idx in idxs {
+            dom_hittest_walk(
+                mut vm, mut web, dom, kids[idx], box_aid, rules, x, y, depth + 1,
+                mut best, mut best_layer, mut best_z, mut best_order, mut best_depth,
+            )
+        }
+    } else {
+        for kid in kids {
+            dom_hittest_walk(
+                mut vm, mut web, dom, kid, box_aid, rules, x, y, depth + 1,
+                mut best, mut best_layer, mut best_z, mut best_order, mut best_depth,
+            )
+        }
+    }
+}
+
+priv fn s12_make_dom_rect(
+    mut vm: js.Vm, mut web: WebState,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    writable: bool,
+) -> js.ObjId {
+    let proto_opt = if writable { s12_proto_of(vm, web, "DOMRect") } else { s12_proto_of(vm, web, "DOMRectReadOnly") }
+    let oid = vm.heap.alloc_object_with_proto(proto_opt)
+    let top = if h < 0.0 { y + h } else { y }
+    let bottom = if h < 0.0 { y } else { y + h }
+    let left = if w < 0.0 { x + w } else { x }
+    let right = if w < 0.0 { x } else { x + w }
+    let meta = js.PropMeta { writable, enumerable: true, configurable: true }
+    let ro = js.PropMeta { writable: false, enumerable: true, configurable: true }
+    vm.heap.set_prop(oid, "x", .Number(x))
+    vm.heap.set_prop_meta(oid, "x", meta)
+    vm.heap.set_prop(oid, "y", .Number(y))
+    vm.heap.set_prop_meta(oid, "y", meta)
+    vm.heap.set_prop(oid, "width", .Number(w))
+    vm.heap.set_prop_meta(oid, "width", meta)
+    vm.heap.set_prop(oid, "height", .Number(h))
+    vm.heap.set_prop_meta(oid, "height", meta)
+    vm.heap.set_prop(oid, "top", .Number(top))
+    vm.heap.set_prop_meta(oid, "top", ro)
+    vm.heap.set_prop(oid, "right", .Number(right))
+    vm.heap.set_prop_meta(oid, "right", ro)
+    vm.heap.set_prop(oid, "bottom", .Number(bottom))
+    vm.heap.set_prop_meta(oid, "bottom", ro)
+    vm.heap.set_prop(oid, "left", .Number(left))
+    vm.heap.set_prop_meta(oid, "left", ro)
+    oid
+}
+
+priv fn s12_node_scroll_offset(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> (f64, f64) {
+    if nid.index() >= dom.nodes.len() { return (0.0, 0.0) }
+    let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+    let is_quirks = match dom.doctype_name {
+        .Some(dn) if web_html.eq_ignore_ascii_case(dn, "html") => false
+        _ => true
+    }
+    if (tag_lw == "html" && dom.nodes[nid.index()].parent == .Some(web_html.ROOT_NODE)) || (tag_lw == "body" && is_quirks) {
+        return (web.scroll_x, web.scroll_y)
+    }
+    let sx = match web.el_scroll_left.lookup(nid.raw) {
+        .Some(n) => n
+        .None => match vm.node_extra_props.lookup(nid.raw) {
+            .Some(ep) => match vm.heap.get_own_prop(ep, "scrollLeft") {
+                .Some(.Number(n)) => n
+                _ => 0.0
+            }
+            .None => 0.0
+        }
+    }
+    let sy = match web.el_scroll_top.lookup(nid.raw) {
+        .Some(n) => n
+        .None => match vm.node_extra_props.lookup(nid.raw) {
+            .Some(ep) => match vm.heap.get_own_prop(ep, "scrollTop") {
+                .Some(.Number(n)) => n
+                _ => 0.0
+            }
+            .None => 0.0
+        }
+    }
+    (sx, sy)
+}
+
+priv fn s12_mul_mat4(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    // Column-major 4x4 matrix multiply: out = a * b
+    let out: Vec<f64> = []
+    for col in 0..4 {
+        for row in 0..4 {
+            let s = 0.0
+            for k in 0..4 {
+                s += a[k * 4 + row] * b[col * 4 + k]
+            }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn s12_parse_transform_mat4(raw_tf: str, el_w: f64, el_h: f64) -> Option<Vec<f64>> {
+    let low = std.text.ascii_lower_str(raw_tf.trim())
+    if low.is_empty() || low == "none" { return .None }
+    let cur: Vec<f64> = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let any_tf = false
+    let pos: u64 = 0
+    while pos < low.len() {
+        let tail_v: view str = low[pos..low.len()]
+        let tail = tail_v.to_owned()
+        let open_rel = match (try tail.find("(")).ok() {
+            .Some(o) => o
+            .None => break
+        }
+        let close_rel = match (try tail.find(")")).ok() {
+            .Some(c) if c > open_rel => c
+            _ => break
+        }
+        let fn_v: view str = tail[0..open_rel]
+        let fn_name = fn_v.to_owned().trim()
+        let args_v: view str = tail[(open_rel + 1)..close_rel]
+        let args_str = args_v.to_owned().trim()
+        let m: Vec<f64> = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        let matched = false
+        if fn_name == "matrix" {
+            let parts = args_str.split(",")
+            if parts.len() == 6 {
+                let vals: Vec<f64> = []
+                for p in parts {
+                    if (try std.num.parse_f64(p.trim())).ok() is .Some(v) { vals.push(v) }
+                }
+                if vals.len() == 6 {
+                    m[0] = vals[0]; m[1] = vals[1]
+                    m[4] = vals[2]; m[5] = vals[3]
+                    m[12] = vals[4]; m[13] = vals[5]
+                    matched = true
+                }
+            }
+        } else if fn_name == "matrix3d" {
+            let parts = args_str.split(",")
+            if parts.len() == 16 {
+                let vals: Vec<f64> = []
+                for p in parts {
+                    if (try std.num.parse_f64(p.trim())).ok() is .Some(v) { vals.push(v) }
+                }
+                if vals.len() == 16 {
+                    m = move vals
+                    matched = true
+                }
+            }
+        } else if fn_name == "translatey" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                if u == "px" || u.is_empty() { m[13] = nv; matched = true }
+                else if u == "%" { m[13] = nv * el_h / 100.0; matched = true }
+            }
+        } else if fn_name == "translatex" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                if u == "px" || u.is_empty() { m[12] = nv; matched = true }
+                else if u == "%" { m[12] = nv * el_w / 100.0; matched = true }
+            }
+        } else if fn_name == "translatez" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
+                m[14] = nv; matched = true
+            }
+        } else if fn_name == "translate" || fn_name == "translate3d" {
+            let parts = args_str.split(",")
+            if !parts.is_empty() {
+                if css_parse_number_and_unit(parts[0].trim()) is .Some((nv, u)) {
+                    if u == "px" || u.is_empty() { m[12] = nv; matched = true }
+                    else if u == "%" { m[12] = nv * el_w / 100.0; matched = true }
+                }
+            }
+            if parts.len() >= 2 {
+                if css_parse_number_and_unit(parts[1].trim()) is .Some((nv, u)) {
+                    if u == "px" || u.is_empty() { m[13] = nv; matched = true }
+                    else if u == "%" { m[13] = nv * el_h / 100.0; matched = true }
+                }
+            }
+            if parts.len() >= 3 {
+                if css_parse_number_and_unit(parts[2].trim()) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
+                    m[14] = nv; matched = true
+                }
+            }
+        } else if fn_name == "scale" {
+            let parts = args_str.split(",")
+            if !parts.is_empty() {
+                if css_parse_number_and_unit(parts[0].trim()) is .Some((nv, u)) {
+                    let sx = if u == "%" { nv / 100.0 } else { nv }
+                    let sy = if parts.len() >= 2 {
+                        match css_parse_number_and_unit(parts[1].trim()) {
+                            .Some((yv, yu)) => if yu == "%" { yv / 100.0 } else { yv }
+                            .None => sx
+                        }
+                    } else { sx }
+                    m[0] = sx; m[5] = sy; matched = true
+                }
+            }
+        } else if fn_name == "scalex" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                m[0] = if u == "%" { nv / 100.0 } else { nv }; matched = true
+            }
+        } else if fn_name == "scaley" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                m[5] = if u == "%" { nv / 100.0 } else { nv }; matched = true
+            }
+        } else if fn_name == "rotatex" || fn_name == "rotatey" || fn_name == "rotatez" || fn_name == "rotate" {
+            if css_validate_angle_or_zero(args_str) is .Some(deg) {
+                let rad = deg * std.f64.PI / 180.0
+                let cs = std.f64.cos(rad)
+                let sn = std.f64.sin(rad)
+                if fn_name == "rotatex" {
+                    m[5] = cs; m[6] = sn; m[9] = -sn; m[10] = cs; matched = true
+                } else if fn_name == "rotatey" {
+                    m[0] = cs; m[2] = -sn; m[8] = sn; m[10] = cs; matched = true
+                } else {
+                    m[0] = cs; m[1] = sn; m[4] = -sn; m[5] = cs; matched = true
+                }
+            }
+        } else if fn_name == "perspective" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) && u == "px" && nv > 0.0 {
+                m[11] = -1.0 / nv
+                matched = true
+            }
+        }
+        if matched {
+            cur = s12_mul_mat4(cur, m)
+            any_tf = true
+        }
+        pos += close_rel + 1
+    }
+    if any_tf { .Some(cur) } else { .None }
+}
+
+priv fn s12_project_rect_mat4(
+    m: Vec<f64>,
+    ox: f64,
+    oy: f64,
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+) -> (f64, f64, f64, f64) {
+    let cxs: Vec<f64> = [rx - ox, rx + rw - ox, rx - ox, rx + rw - ox]
+    let cys: Vec<f64> = [ry - oy, ry - oy, ry + rh - oy, ry + rh - oy]
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for i in 0..4 {
+        let px = cxs[i]
+        let py = cys[i]
+        let tx = m[0] * px + m[4] * py + m[12]
+        let ty = m[1] * px + m[5] * py + m[13]
+        let tw = m[3] * px + m[7] * py + m[15]
+        let denom = if std.f64.abs(tw) > 1e-9 { tw } else { 1.0 }
+        let fx = ox + tx / denom
+        let fy = oy + ty / denom
+        if fx < min_x { min_x = fx }
+        if fy < min_y { min_y = fy }
+        if fx > max_x { max_x = fx }
+        if fy > max_y { max_y = fy }
+    }
+    (min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+priv fn s20_project_rect_mat4_clipped(
+    m: Vec<f64>,
+    ox: f64,
+    oy: f64,
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    // Project 4 CCW corners into homogeneous (hx, hy, hw), clip against near plane hw >= 1e-4,
+    // and reject degenerate (perpendicular / zero-area) projections of non-empty rects.
+    let cxs: Vec<f64> = [rx - ox, rx + rw - ox, rx + rw - ox, rx - ox]
+    let cys: Vec<f64> = [ry - oy, ry - oy, ry + rh - oy, ry + rh - oy]
+    let hxs: Vec<f64> = []
+    let hys: Vec<f64> = []
+    let hws: Vec<f64> = []
+    for i in 0..4 {
+        let px = cxs[i]
+        let py = cys[i]
+        hxs.push(m[0] * px + m[4] * py + m[12])
+        hys.push(m[1] * px + m[5] * py + m[13])
+        hws.push(m[3] * px + m[7] * py + m[15])
+    }
+    let eps = 1e-4
+    let clip_x: Vec<f64> = []
+    let clip_y: Vec<f64> = []
+    let clip_w: Vec<f64> = []
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        let ax = hxs[i]; let ay = hys[i]; let aw = hws[i]
+        let bx = hxs[j]; let by = hys[j]; let bw = hws[j]
+        let a_in = aw >= eps
+        let b_in = bw >= eps
+        if a_in && b_in {
+            clip_x.push(bx); clip_y.push(by); clip_w.push(bw)
+        } else if a_in && !b_in {
+            let t = (aw - eps) / (aw - bw)
+            clip_x.push(ax + t * (bx - ax))
+            clip_y.push(ay + t * (by - ay))
+            clip_w.push(eps)
+        } else if !a_in && b_in {
+            let t = (aw - eps) / (aw - bw)
+            clip_x.push(ax + t * (bx - ax))
+            clip_y.push(ay + t * (by - ay))
+            clip_w.push(eps)
+            clip_x.push(bx); clip_y.push(by); clip_w.push(bw)
+        }
+    }
+    let cn = clip_x.len()
+    if cn < 3 { return .None }
+    let sxs: Vec<f64> = []
+    let sys: Vec<f64> = []
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for i in 0..cn {
+        let fx = ox + clip_x[i] / clip_w[i]
+        let fy = oy + clip_y[i] / clip_w[i]
+        sxs.push(fx); sys.push(fy)
+        if fx < min_x { min_x = fx }
+        if fy < min_y { min_y = fy }
+        if fx > max_x { max_x = fx }
+        if fy > max_y { max_y = fy }
+    }
+    if rw > 0.0 && rh > 0.0 {
+        let area2 = 0.0
+        for i in 0..cn {
+            let j = (i + 1) % cn
+            area2 += sxs[i] * sys[j] - sxs[j] * sys[i]
+        }
+        if std.f64.abs(area2) * 0.5 < 1e-4 {
+            return .None
+        }
+    }
+    .Some((min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+priv fn s12_element_zoom(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> f64 {
+    let z = 1.0
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 64 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) {
+            let zv = dom_style_get(dom, cn, "zoom").trim()
+            if !zv.is_empty() && zv != "normal" {
+                if zv.ends_with("%") {
+                    let pv: view str = zv[0..(zv.len() - 1)]
+                    if (try std.num.parse_f64(pv.to_owned().trim())).ok() is .Some(n) && n > 0.0 {
+                        z *= n / 100.0
+                    }
+                } else if (try std.num.parse_f64(zv)).ok() is .Some(n) && n > 0.0 {
+                    z *= n
+                }
+            }
+        }
+        cur = dom.nodes[cn.index()].parent
+    }
+    z
+}
+
+priv fn s12_is_display_none_or_disconnected(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return true }
+    let root = dom_get_root_node(vm, web, dom, nid, true)
+    if root != web_html.ROOT_NODE && web.sub_documents.lookup(root.raw).is_none() {
+        return true
+    }
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 128 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) {
+            let cn_tree = dom_get_root_node(vm, web, dom, cn, false)
+            let cn_rules = collect_document_css_rules_for_root(vm, web, dom, cn_tree)
+            let disp = compute_element_css_prop_inner(vm, web, dom, cn, .None, "display", cn_rules, 0)
+            if disp == "none" { return true }
+        }
+        if dom.nodes[cn.index()].parent is .Some(p) {
+            if dom_shadow_root_of_host(vm, web, dom, p).is_some() {
+                if dom_assigned_slot_for(vm, web, dom, cn) is .Some(sl) {
+                    cur = .Some(sl)
+                } else {
+                    return true
+                }
+            } else {
+                cur = .Some(p)
+            }
+        } else if dom_is_shadow_root_in(vm, web, dom, cn) {
+            cur = dom_shadow_host_of(vm, web, dom, cn)
+        } else {
+            cur = .None
+        }
+    }
+    false
+}
+
+priv fn s20_split_inline_client_rects(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    disp: str,
+    rules: Vec<CssRawRule>,
+) -> Vec<(f64, f64, f64, f64)> {
+    if disp != "inline" || nid.index() >= dom.nodes.len() { return [] }
+    let kids = dom.children_ids(nid)
+    let split_idx: Option<u64> = .None
+    for ki in 0..kids.len() {
+        let kn = kids[ki]
+        if kn.index() < dom.nodes.len() && dom.nodes[kn.index()].kind is .Element(_) {
+            let kd = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, kn, .None, "display", rules, 0).trim())
+            let kp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, kn, .None, "position", rules, 0).trim())
+            let is_in_flow_block = (kd == "block" || kd == "flow-root" || kd == "flex" || kd == "grid" || kd == "table" || kd == "list-item")
+                && kp != "absolute" && kp != "fixed"
+            if is_in_flow_block {
+                split_idx = .Some(ki)
+                break
+            }
+        }
+    }
+    let .Some(si) = split_idx else { return [] }
+    let split_nid = kids[si]
+    let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+    let bm = dom_compute_element_metrics_mut(mut vm, mut web, dom, split_nid)
+    let fs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, 0)
+    let fs = if css_parse_number_and_unit(fs_s) is .Some((nv, "px")) && nv > 0.0 { nv } else { 16.0 }
+    let ff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, 0))
+    let ch_w = if ff.contains("ahem") { fs } else { fs * 0.5 }
+    let lh = fs
+    let pre_chars: u64 = 0
+    for ki in 0..si {
+        let kn = kids[ki]
+        if kn.index() < dom.nodes.len() && dom.nodes[kn.index()].kind is .Text(t) {
+            pre_chars += t.trim().len()
+        }
+    }
+    let post_chars: u64 = 0
+    for ki in (si + 1)..kids.len() {
+        let kn = kids[ki]
+        if kn.index() < dom.nodes.len() && dom.nodes[kn.index()].kind is .Text(t) {
+            post_chars += t.trim().len()
+        }
+    }
+    let pre_w = pre_chars.to_f64() * ch_w
+    let post_w = post_chars.to_f64() * ch_w
+    let vx0 = m.x.to_f64() - web.scroll_x
+    let vy0 = m.y.to_f64() - web.scroll_y
+    let bx = bm.x.to_f64() - web.scroll_x
+    let by = bm.y.to_f64() - web.scroll_y
+    let bw = bm.width.to_f64()
+    let bh = bm.height.to_f64()
+    let post_y = by + bh
+    [
+        (vx0, vy0, pre_w, lh),
+        (bx, by, bw, bh),
+        (bx, post_y, post_w, lh),
+    ]
+}
+
+priv fn s12_element_client_rect(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+) -> (f64, f64, f64, f64) {
+    if nid.index() >= dom.nodes.len() { return (0.0, 0.0, 0.0, 0.0) }
+    css_sync_transitions_all(mut vm, mut web, dom)
+    if s12_is_display_none_or_disconnected(vm, web, dom, nid) {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    if s13_svg_element_client_rect(mut vm, mut web, dom, nid) is .Some(sr) {
+        return sr
+    }
+    let root_cb = dom_get_root_node(vm, web, dom, nid, true)
+    let rules_cb = collect_document_css_rules_for_root(vm, web, dom, root_cb)
+    if dom.nodes[nid.index()].kind is .Element(_) {
+        let pos_self = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules_cb, 0).trim())
+        if pos_self == "absolute" {
+            // CSS Position 3 §2.1: containing block of an abspos element inside a split inline box
+            // spans from the top-left of the first inline fragment to the bottom-right of the last fragment.
+            let cb_walk = dom.nodes[nid.index()].parent
+            let cb_g: u32 = 0
+            while cb_walk is .Some(cn) && cb_g < 64 {
+                cb_g += 1
+                if cn.index() >= dom.nodes.len() { break }
+                if dom.nodes[cn.index()].kind is .Element(_) {
+                    let cpos = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, cn, .None, "position", rules_cb, 0).trim())
+                    if !cpos.is_empty() && cpos != "static" {
+                        let cdisp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, cn, .None, "display", rules_cb, 0).trim())
+                        if cdisp == "inline" {
+                            let frags = s20_split_inline_client_rects(mut vm, mut web, dom, cn, cdisp, rules_cb)
+                            if frags.len() >= 3 {
+                                let (fl, ft, _, _) = frags[0]
+                                let (ll, lt, lw, lh) = frags[frags.len() - 1]
+                                let cb_l = fl
+                                let cb_t = ft
+                                let cb_r = ll + lw
+                                let cb_b = lt + lh
+                                let top_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "top", rules_cb, 0).trim()
+                                let left_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "left", rules_cb, 0).trim()
+                                let right_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "right", rules_cb, 0).trim()
+                                let bottom_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "bottom", rules_cb, 0).trim()
+                                let has_l = left_s != "auto" && !left_s.is_empty()
+                                let has_r = right_s != "auto" && !right_s.is_empty()
+                                let has_t = top_s != "auto" && !top_s.is_empty()
+                                let has_b = bottom_s != "auto" && !bottom_s.is_empty()
+                                if has_l && has_r && has_t && has_b {
+                                    let lv = if css_parse_number_and_unit(left_s) is .Some((nv, "px")) { nv } else { 0.0 }
+                                    let rv = if css_parse_number_and_unit(right_s) is .Some((nv, "px")) { nv } else { 0.0 }
+                                    let tv = if css_parse_number_and_unit(top_s) is .Some((nv, "px")) { nv } else { 0.0 }
+                                    let bv = if css_parse_number_and_unit(bottom_s) is .Some((nv, "px")) { nv } else { 0.0 }
+                                    let ax = cb_l + lv
+                                    let ay = cb_t + tv
+                                    let aw = std.f64.max(0.0, (cb_r - rv) - ax)
+                                    let ah = std.f64.max(0.0, (cb_b - bv) - ay)
+                                    return (ax, ay, aw, ah)
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+                cb_walk = dom.nodes[cn.index()].parent
+            }
+        }
+    }
+    let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+    // `m.x` / `m.y` from `layout.compute_element_boxes_with_scroll` already include
+    // viewport scroll, ancestor element scroll offsets, `position: fixed`, and `position: sticky`.
+    let rx = m.x.to_f64()
+    let ry = m.y.to_f64()
+    let rw = m.width.to_f64()
+    let rh = m.height.to_f64()
+    let root = dom_get_root_node(vm, web, dom, nid, true)
+    let rules = collect_document_css_rules_for_root(vm, web, dom, root)
+    if dom.nodes[nid.index()].kind is .Element(_) {
+        let cv_self = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "content-visibility", rules, 0).trim())
+        if cv_self == "hidden" {
+            let cmap_cv = css_collect_element_cascaded_map(dom, nid, .None, rules)
+            if cmap_cv.lookup("height").is_none() && cmap_cv.lookup("min-height").is_none() {
+                rh = 0.0
+            }
+        }
+    }
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 128 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) {
+            let cmap_tf = css_collect_element_cascaded_map(dom, cn, .None, rules)
+            let raw_tr_ind = (cmap_tf.lookup("translate") ?? "").trim()
+            if !raw_tr_ind.is_empty() && std.text.ascii_lower_str(raw_tr_ind) != "none" {
+                let cm_tr = if cn == nid { m } else { dom_compute_element_metrics_mut(mut vm, mut web, dom, cn) }
+                let (tdx, tdy) = s20_parse_css_translate_xy(raw_tr_ind, cm_tr.width.to_f64(), cm_tr.height.to_f64())
+                rx += tdx
+                ry += tdy
+            }
+            let raw_tf = (cmap_tf.lookup("transform") ?? "").trim()
+            let tf = if !raw_tf.is_empty() && raw_tf.contains("%") {
+                raw_tf
+            } else {
+                compute_element_css_prop_inner(vm, web, dom, cn, .None, "transform", rules, 0)
+            }
+            if !tf.is_empty() && tf != "none" {
+                let raw_low = std.text.ascii_lower_str(raw_tf)
+                let already_translated_by_layout = root == web_html.ROOT_NODE
+                    && raw_low.starts_with("translate")
+                    && !raw_low.contains("rotate")
+                    && !raw_low.contains("scale")
+                    && !raw_low.contains("skew")
+                    && !raw_low.contains("matrix")
+                    && !raw_low.contains("perspective")
+                if !already_translated_by_layout {
+                    let cm = if cn == nid { m } else { dom_compute_element_metrics_mut(mut vm, mut web, dom, cn) }
+                    let cw = cm.width.to_f64()
+                    let ch = cm.height.to_f64()
+                    if s12_parse_transform_mat4(tf, cw, ch) is .Some(mat) {
+                        let ox = cm.x.to_f64() + cw * 0.5
+                        let oy = cm.y.to_f64() + ch * 0.5
+                        let (nx, ny, nw, nh) = s12_project_rect_mat4(mat, ox, oy, rx, ry, rw, rh)
+                        rx = nx
+                        ry = ny
+                        rw = nw
+                        rh = nh
+                    }
+                }
+            }
+        }
+        if dom.nodes[cn.index()].parent is .Some(p) {
+            cur = .Some(p)
+        } else if dom_is_shadow_root_in(vm, web, dom, cn) {
+            cur = dom_shadow_host_of(vm, web, dom, cn)
+        } else {
+            cur = .None
+        }
+    }
+    let (sx_sub, sy_sub): (f64, f64) = if root == web_html.ROOT_NODE {
+        (web.scroll_x, web.scroll_y)
+    } else if dom_is_shadow_root_in(vm, web, dom, root) {
+        let si_root = dom_get_root_node(vm, web, dom, nid, true)
+        if si_root == web_html.ROOT_NODE {
+            (web.scroll_x, web.scroll_y)
+        } else {
+            s14_iframe_scroll_offsets(vm, web, dom, si_root)
+        }
+    } else {
+        s14_iframe_scroll_offsets(vm, web, dom, root)
+    }
+    let vx = rx - sx_sub
+    let vy = ry - sy_sub
+    (vx, vy, rw, rh)
+}
+
+// =========================================================================
+// Wave 2: SVG Geometry, Clip-Path, Containing Block, IO v2 Occlusion, RO helpers
+// =========================================================================
+
+priv fn s13_parse_f64_prefix(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let end: u64 = 0
+    let seen_digit = false
+    let seen_dot = false
+    let seen_e = false
+    while end < s.len() {
+        let b = s.byte(end)
+        if b >= '0' && b <= '9' {
+            seen_digit = true
+            end += 1
+        } else if (b == '+' || b == '-') && (end == 0 || (seen_e && (s.byte(end - 1) == 'e' || s.byte(end - 1) == 'E'))) {
+            end += 1
+        } else if b == '.' && !seen_dot && !seen_e {
+            seen_dot = true
+            end += 1
+        } else if (b == 'e' || b == 'E') && seen_digit && !seen_e {
+            seen_e = true
+            end += 1
+        } else {
+            break
+        }
+    }
+    if !seen_digit { return .None }
+    let sub: view str = s[0..end]
+    (try std.num.parse_f64(sub.to_owned())).ok()
+}
+
+priv fn s13_parse_number_list(raw: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        let is_start = (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.'
+        if !is_start {
+            i += 1
+            continue
+        }
+        let start = i
+        let seen_dot = b == '.'
+        let seen_e = false
+        let seen_digit = b >= '0' && b <= '9'
+        i += 1
+        while i < n {
+            let c = raw.byte(i)
+            if c >= '0' && c <= '9' {
+                seen_digit = true
+                i += 1
+            } else if c == '.' && !seen_dot && !seen_e {
+                seen_dot = true
+                i += 1
+            } else if (c == 'e' || c == 'E') && seen_digit && !seen_e {
+                seen_e = true
+                i += 1
+            } else if (c == '+' || c == '-') && seen_e && (raw.byte(i - 1) == 'e' || raw.byte(i - 1) == 'E') {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if seen_digit {
+            let v: view str = raw[start..i]
+            if (try std.num.parse_f64(v.to_owned())).ok() is .Some(num) {
+                out.push(num)
+            }
+        }
+    }
+    out
+}
+
+priv fn s13_svg_attr_num(dom: web_html.Arena, nid: web_html.NodeId, name: str, def_val: f64) -> f64 {
+    match dom.get_element_attr(nid, name) {
+        .Some(v) => s13_parse_f64_prefix(v) ?? def_val
+        .None => def_val
+    }
+}
+
+priv fn s14_svg_attr_num_vm(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, name: str, def_val: f64) -> f64 {
+    match dom.get_element_attr(nid, name) {
+        .Some(v) => {
+            let trimmed = std.text.ascii_lower_str(v.trim())
+            if trimmed.ends_with("vh") {
+                if s13_parse_f64_prefix(trimmed) is .Some(n) { return n * web.viewport_height / 100.0 }
+            } else if trimmed.ends_with("vw") {
+                if s13_parse_f64_prefix(trimmed) is .Some(n) { return n * web.viewport_width / 100.0 }
+            }
+            s13_parse_f64_prefix(v) ?? def_val
+        }
+        .None => def_val
+    }
+}
+
+priv fn s13_svg_effective_transform(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> (f64, f64, f64, f64) {
+    let attr_tf = dom.get_element_attr(nid, "transform") ?? ""
+    let css_tf = dom_style_get(dom, nid, "transform").trim()
+    let combined = if !css_tf.is_empty() && css_tf != "none" {
+        if attr_tf.is_empty() { css_tf } else { "$attr_tf $css_tf" }
+    } else if !attr_tf.is_empty() {
+        attr_tf
+    } else {
+        let root = dom_get_root_node(vm, web, dom, nid, true)
+        let rules = collect_document_css_rules_for_root(vm, web, dom, root)
+        let comp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "transform", rules, 0).trim()
+        if !comp.is_empty() && comp != "none" { comp } else { "" }
+    }
+    if combined.is_empty() {
+        return (0.0, 0.0, 1.0, 1.0)
+    }
+    s13_parse_svg_transform(combined)
+}
+
+priv fn s13_parse_svg_transform(raw: str) -> (f64, f64, f64, f64) {
+    // Returns (tx, ty, sx, sy)
+    let tx = 0.0
+    let ty = 0.0
+    let sx = 1.0
+    let sy = 1.0
+    let low = std.text.ascii_lower_str(raw)
+    let pos: u64 = 0
+    while pos < low.len() {
+        let tr_idx = (try low.find_from("translate(", pos)).ok()
+        let trx_idx = (try low.find_from("translatex(", pos)).ok()
+        let try_idx = (try low.find_from("translatey(", pos)).ok()
+        let sc_idx = (try low.find_from("scale(", pos)).ok()
+        let next_kind: u8 = 0
+        let next_pos: u64 = low.len()
+        if tr_idx is .Some(p) && p < next_pos { next_pos = p; next_kind = 1 }
+        if sc_idx is .Some(p) && p < next_pos { next_pos = p; next_kind = 2 }
+        if trx_idx is .Some(p) && p < next_pos { next_pos = p; next_kind = 3 }
+        if try_idx is .Some(p) && p < next_pos { next_pos = p; next_kind = 4 }
+        if next_kind == 0 { break }
+        let open_p = if next_kind == 1 { next_pos + 10 } else if next_kind == 2 { next_pos + 6 } else { next_pos + 11 }
+        let close_p = (try low.find_from(")", open_p)).ok() ?? low.len()
+        let inner: view str = low[open_p..close_p]
+        let nums = s13_parse_number_list(inner.to_owned())
+        if next_kind == 1 && !nums.is_empty() {
+            tx += nums[0] * sx
+            if nums.len() >= 2 { ty += nums[1] * sy }
+        } else if next_kind == 2 && !nums.is_empty() {
+            sx *= nums[0]
+            sy *= if nums.len() >= 2 { nums[1] } else { nums[0] }
+        } else if next_kind == 3 && !nums.is_empty() {
+            tx += nums[0] * sx
+        } else if next_kind == 4 && !nums.is_empty() {
+            ty += nums[0] * sy
+        }
+        pos = if close_p < low.len() { close_p + 1 } else { low.len() }
+    }
+    (tx, ty, sx, sy)
+}
+
+priv fn s13_svg_local_bbox(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, depth: u32) -> Option<(f64, f64, f64, f64)> {
+    if depth > 16 || nid.index() >= dom.nodes.len() { return .None }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return .None }
+    if el.effective_namespace_uri() != web_html.SVG_NS { return .None }
+    let tag = std.text.ascii_lower_str(el.tag)
+    if tag == "rect" || tag == "image" || tag == "foreignobject" {
+        let x = s14_svg_attr_num_vm(vm, web, dom, nid, "x", 0.0)
+        let y = s14_svg_attr_num_vm(vm, web, dom, nid, "y", 0.0)
+        let w = s14_svg_attr_num_vm(vm, web, dom, nid, "width", 0.0)
+        let h = s14_svg_attr_num_vm(vm, web, dom, nid, "height", 0.0)
+        return .Some((x, y, std.f64.max(0.0, w), std.f64.max(0.0, h)))
+    }
+    if tag == "circle" {
+        let cx = s13_svg_attr_num(dom, nid, "cx", 0.0)
+        let cy = s13_svg_attr_num(dom, nid, "cy", 0.0)
+        let r = std.f64.max(0.0, s13_svg_attr_num(dom, nid, "r", 0.0))
+        return .Some((cx - r, cy - r, r * 2.0, r * 2.0))
+    }
+    if tag == "ellipse" {
+        let cx = s13_svg_attr_num(dom, nid, "cx", 0.0)
+        let cy = s13_svg_attr_num(dom, nid, "cy", 0.0)
+        let rx = std.f64.max(0.0, s13_svg_attr_num(dom, nid, "rx", 0.0))
+        let ry = std.f64.max(0.0, s13_svg_attr_num(dom, nid, "ry", 0.0))
+        return .Some((cx - rx, cy - ry, rx * 2.0, ry * 2.0))
+    }
+    if tag == "line" {
+        let x1 = s13_svg_attr_num(dom, nid, "x1", 0.0)
+        let y1 = s13_svg_attr_num(dom, nid, "y1", 0.0)
+        let x2 = s13_svg_attr_num(dom, nid, "x2", 0.0)
+        let y2 = s13_svg_attr_num(dom, nid, "y2", 0.0)
+        let min_x = std.f64.min(x1, x2)
+        let min_y = std.f64.min(y1, y2)
+        return .Some((min_x, min_y, std.f64.abs(x2 - x1), std.f64.abs(y2 - y1)))
+    }
+    if tag == "polygon" || tag == "polyline" {
+        let nums = s13_parse_number_list(dom.get_element_attr(nid, "points") ?? "")
+        if nums.len() < 2 { return .Some((0.0, 0.0, 0.0, 0.0)) }
+        let min_x = nums[0]
+        let max_x = nums[0]
+        let min_y = nums[1]
+        let max_y = nums[1]
+        let i: u64 = 2
+        while i + 1 < nums.len() {
+            min_x = std.f64.min(min_x, nums[i])
+            max_x = std.f64.max(max_x, nums[i])
+            min_y = std.f64.min(min_y, nums[i + 1])
+            max_y = std.f64.max(max_y, nums[i + 1])
+            i += 2
+        }
+        return .Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+    if tag == "path" {
+        let d_raw = dom.get_element_attr(nid, "d") ?? ""
+        let nums = s13_parse_number_list(d_raw)
+        if nums.len() < 2 { return .Some((0.0, 0.0, 0.0, 0.0)) }
+        let min_x = nums[0]
+        let max_x = nums[0]
+        let min_y = nums[1]
+        let max_y = nums[1]
+        let i: u64 = 2
+        while i + 1 < nums.len() {
+            min_x = std.f64.min(min_x, nums[i])
+            max_x = std.f64.max(max_x, nums[i])
+            min_y = std.f64.min(min_y, nums[i + 1])
+            max_y = std.f64.max(max_y, nums[i + 1])
+            i += 2
+        }
+        return .Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+    if tag == "text" {
+        let xs = s13_parse_number_list(dom.get_element_attr(nid, "x") ?? "")
+        let ys = s13_parse_number_list(dom.get_element_attr(nid, "y") ?? "")
+        let fs = if dom.get_element_attr(nid, "font-size").is_some() {
+            s13_svg_attr_num(dom, nid, "font-size", 16.0)
+        } else {
+            let t_rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true))
+            let fs_css = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", t_rules, 0)
+            if css_parse_number_and_unit(fs_css) is .Some((fv, "px")) && fv > 0.0 { fv } else { 16.0 }
+        }
+        let txt = dom.text_content(nid)
+        if xs.len() > 1 || ys.len() > 1 {
+            let n_ch = if txt.len() > 0 { txt.len() } else { 1 }
+            let cur_x = if !xs.is_empty() { xs[0] } else { 0.0 }
+            let cur_y = if !ys.is_empty() { ys[0] } else { 0.0 }
+            let min_x = cur_x
+            let max_x = cur_x + fs
+            let min_y = cur_y - fs * 0.8
+            let max_y = cur_y + fs * 0.2
+            for gi in 0..n_ch {
+                let gx = if gi < xs.len() { xs[gi] } else if gi == 0 { cur_x } else { cur_x + fs }
+                let gy = if gi < ys.len() { ys[gi] } else { cur_y }
+                cur_x = gx
+                cur_y = gy
+                if gx < min_x { min_x = gx }
+                if gx + fs > max_x { max_x = gx + fs }
+                if gy - fs * 0.8 < min_y { min_y = gy - fs * 0.8 }
+                if gy + fs * 0.2 > max_y { max_y = gy + fs * 0.2 }
+            }
+            return .Some((min_x, min_y, max_x - min_x, max_y - min_y))
+        }
+        let x = if !xs.is_empty() { xs[0] } else { 0.0 }
+        let y = if !ys.is_empty() { ys[0] } else { 0.0 }
+        let tw = txt.len().to_f64() * fs
+        return .Some((x, y - fs, tw, fs))
+    }
+    if tag == "g" || tag == "svg" {
+        if tag == "svg" {
+            let has_w = dom.get_element_attr(nid, "width").is_some()
+            let has_h = dom.get_element_attr(nid, "height").is_some()
+            if has_w || has_h {
+                let x = s14_svg_attr_num_vm(vm, web, dom, nid, "x", 0.0)
+                let y = s14_svg_attr_num_vm(vm, web, dom, nid, "y", 0.0)
+                let vb = s13_parse_number_list(dom.get_element_attr(nid, "viewBox") ?? dom.get_element_attr(nid, "viewbox") ?? "")
+                let w = if has_w { s14_svg_attr_num_vm(vm, web, dom, nid, "width", 300.0) } else if vb.len() == 4 && vb[3] > 0.0 && has_h { s14_svg_attr_num_vm(vm, web, dom, nid, "height", 150.0) * (vb[2] / vb[3]) } else { 300.0 }
+                let h = if has_h { s14_svg_attr_num_vm(vm, web, dom, nid, "height", 150.0) } else if vb.len() == 4 && vb[2] > 0.0 && has_w { w * (vb[3] / vb[2]) } else { 150.0 }
+                return .Some((x, y, w, h))
+            }
+        }
+        let has_any = false
+        let min_x = 0.0
+        let min_y = 0.0
+        let max_x = 0.0
+        let max_y = 0.0
+        for kid in dom.children_ids(nid) {
+            if s13_svg_local_bbox(vm, web, dom, kid, depth + 1) is .Some((kx, ky, kw, kh)) {
+                let (ktx, kty, ksx, ksy) = s13_svg_effective_transform(vm, web, dom, kid)
+                let rx0 = kx * ksx + ktx
+                let ry0 = ky * ksy + kty
+                let rx1 = (kx + kw) * ksx + ktx
+                let ry1 = (ky + kh) * ksy + kty
+                if !has_any {
+                    min_x = rx0; min_y = ry0; max_x = rx1; max_y = ry1
+                    has_any = true
+                } else {
+                    min_x = std.f64.min(min_x, rx0)
+                    min_y = std.f64.min(min_y, ry0)
+                    max_x = std.f64.max(max_x, rx1)
+                    max_y = std.f64.max(max_y, ry1)
+                }
+            }
+        }
+        if has_any {
+            return .Some((min_x, min_y, max_x - min_x, max_y - min_y))
+        }
+        if tag == "svg" { return .Some((0.0, 0.0, 300.0, 150.0)) }
+        return .Some((0.0, 0.0, 0.0, 0.0))
+    }
+    .None
+}
+
+/// Compute viewport client rect `(x, y, w, h)` for an SVG child element (inside an `<svg>`).
+priv fn s13_svg_element_client_rect(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+) -> Option<(f64, f64, f64, f64)> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return .None }
+    if el.effective_namespace_uri() != web_html.SVG_NS { return .None }
+    let tag = std.text.ascii_lower_str(el.tag)
+    if tag == "svg" {
+        // Check if outermost <svg> (parent is not SVG)
+        let is_outer = match dom.nodes[nid.index()].parent {
+            .Some(p) => match dom.nodes[p.index()].kind {
+                .Element(pel) => pel.effective_namespace_uri() != web_html.SVG_NS
+                _ => true
+            }
+            .None => true
+        }
+        if is_outer { return .None }
+    }
+    let .Some((lx, ly, lw, lh)) = s13_svg_local_bbox(vm, web, dom, nid, 0) else { return .None }
+    let rx = lx
+    let ry = ly
+    let rw = lw
+    let rh = lh
+    // Expand by stroke-width/2 when stroked
+    let sw_attr = dom.get_element_attr(nid, "stroke-width") ?? dom_style_get(dom, nid, "stroke-width")
+    let st_attr = dom.get_element_attr(nid, "stroke") ?? dom_style_get(dom, nid, "stroke")
+    if !st_attr.is_empty() && st_attr != "none" {
+        let sw = s13_parse_f64_prefix(sw_attr) ?? 1.0
+        if sw > 0.0 {
+            let half = sw * 0.5
+            rx -= half
+            ry -= half
+            rw += sw
+            rh += sw
+        }
+    }
+    // Apply transform on self and walk up SVG ancestors to outermost `<svg>`
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let outer_svg: Option<web_html.NodeId> = .None
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 64 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        let .Element(cel) = dom.nodes[cn.index()].kind else { break }
+        if cel.effective_namespace_uri() != web_html.SVG_NS { break }
+        let ctag = std.text.ascii_lower_str(cel.tag)
+        let (tx, ty, sx, sy) = s13_svg_effective_transform(vm, web, dom, cn)
+        rx = rx * sx + tx
+        ry = ry * sy + ty
+        rw *= sx
+        rh *= sy
+        if ctag == "svg" {
+            // Apply viewBox scaling if present
+            let vb = s13_parse_number_list(dom.get_element_attr(cn, "viewBox") ?? dom.get_element_attr(cn, "viewbox") ?? "")
+            if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
+                let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, cn)
+                let has_w = dom.get_element_attr(cn, "width").is_some()
+                let has_h = dom.get_element_attr(cn, "height").is_some()
+                let svg_w = if m.width > 0.0 { m.width.to_f64() } else if has_w { s13_svg_attr_num(dom, cn, "width", 300.0) } else if has_h { s13_svg_attr_num(dom, cn, "height", 150.0) * (vb[2] / vb[3]) } else { 300.0 }
+                let svg_h = if m.height > 0.0 { m.height.to_f64() } else if has_h { s13_svg_attr_num(dom, cn, "height", 150.0) } else if has_w { svg_w * (vb[3] / vb[2]) } else { 150.0 }
+                let vsx = svg_w / vb[2]
+                let vsy = svg_h / vb[3]
+                let vscale = std.f64.min(vsx, vsy)
+                let pad_x = (svg_w - vb[2] * vscale) * 0.5
+                let pad_y = (svg_h - vb[3] * vscale) * 0.5
+                rx = (rx - vb[0]) * vscale + pad_x
+                ry = (ry - vb[1]) * vscale + pad_y
+                rw *= vscale
+                rh *= vscale
+            }
+            let parent_is_svg = match dom.nodes[cn.index()].parent {
+                .Some(p) => match dom.nodes[p.index()].kind {
+                    .Element(pel) => pel.effective_namespace_uri() == web_html.SVG_NS
+                    _ => false
+                }
+                .None => false
+            }
+            if !parent_is_svg {
+                outer_svg = .Some(cn)
+                break
+            } else if cn != nid {
+                rx += s14_svg_attr_num_vm(vm, web, dom, cn, "x", 0.0)
+                ry += s14_svg_attr_num_vm(vm, web, dom, cn, "y", 0.0)
+            }
+        }
+        cur = dom.nodes[cn.index()].parent
+    }
+    if outer_svg is .Some(osvg) {
+        let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, osvg)
+        let ox = m.x.to_f64() - web.scroll_x
+        let oy = m.y.to_f64() - web.scroll_y
+        return .Some((ox + rx, oy + ry, rw, rh))
+    }
+    .Some((rx, ry, rw, rh))
+}
+
+/// Transform an SVG user-space bbox `(lx, ly, lw, lh)` through `nid` and its SVG ancestors into viewport coords.
+priv fn s16_svg_bbox_to_viewport(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    lx: f64,
+    ly: f64,
+    lw: f64,
+    lh: f64,
+) -> (f64, f64, f64, f64) {
+    let rx = lx
+    let ry = ly
+    let rw = lw
+    let rh = lh
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let outer_svg: Option<web_html.NodeId> = .None
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 64 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        let .Element(cel) = dom.nodes[cn.index()].kind else { break }
+        if cel.effective_namespace_uri() != web_html.SVG_NS { break }
+        let ctag = std.text.ascii_lower_str(cel.tag)
+        let (tx, ty, sx, sy) = s13_svg_effective_transform(vm, web, dom, cn)
+        rx = rx * sx + tx
+        ry = ry * sy + ty
+        rw *= sx
+        rh *= sy
+        if ctag == "svg" {
+            let vb = s13_parse_number_list(dom.get_element_attr(cn, "viewBox") ?? dom.get_element_attr(cn, "viewbox") ?? "")
+            if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
+                let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, cn)
+                let has_w = dom.get_element_attr(cn, "width").is_some()
+                let has_h = dom.get_element_attr(cn, "height").is_some()
+                let svg_w = if m.width > 0.0 { m.width.to_f64() } else if has_w { s13_svg_attr_num(dom, cn, "width", 300.0) } else if has_h { s13_svg_attr_num(dom, cn, "height", 150.0) * (vb[2] / vb[3]) } else { 300.0 }
+                let svg_h = if m.height > 0.0 { m.height.to_f64() } else if has_h { s13_svg_attr_num(dom, cn, "height", 150.0) } else if has_w { svg_w * (vb[3] / vb[2]) } else { 150.0 }
+                let vsx = svg_w / vb[2]
+                let vsy = svg_h / vb[3]
+                let vscale = std.f64.min(vsx, vsy)
+                let pad_x = (svg_w - vb[2] * vscale) * 0.5
+                let pad_y = (svg_h - vb[3] * vscale) * 0.5
+                rx = (rx - vb[0]) * vscale + pad_x
+                ry = (ry - vb[1]) * vscale + pad_y
+                rw *= vscale
+                rh *= vscale
+            }
+            let parent_is_svg = match dom.nodes[cn.index()].parent {
+                .Some(p) => match dom.nodes[p.index()].kind {
+                    .Element(pel) => pel.effective_namespace_uri() == web_html.SVG_NS
+                    _ => false
+                }
+                .None => false
+            }
+            if !parent_is_svg {
+                outer_svg = .Some(cn)
+                break
+            } else {
+                rx += s14_svg_attr_num_vm(vm, web, dom, cn, "x", 0.0)
+                ry += s14_svg_attr_num_vm(vm, web, dom, cn, "y", 0.0)
+            }
+        }
+        cur = dom.nodes[cn.index()].parent
+    }
+    if outer_svg is .Some(osvg) {
+        let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, osvg)
+        let ox = m.x.to_f64() - web.scroll_x
+        let oy = m.y.to_f64() - web.scroll_y
+        return (ox + rx, oy + ry, rw, rh)
+    }
+    (rx, ry, rw, rh)
+}
+
+/// Parse `clip-path: inset(T [R [B [L]]])` or SVG `url(#clipPathId)` and return the clipped box `(l, t, r, b)`.
+priv fn s13_clip_path_inset_box(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let cp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "clip-path", rules, 0).trim()
+    if cp.is_empty() || cp == "none" {
+        cp = (dom.get_element_attr(nid, "clip-path") ?? "").trim()
+    }
+    if cp.is_empty() || cp == "none" { return .None }
+    let low = std.text.ascii_lower_str(cp)
+    if (try low.find("url(#")).ok() is .Some(up) {
+        let start = up + 5
+        let end = (try low.find_from(")", start)).ok() ?? cp.len()
+        let raw_id: view str = cp[start..end]
+        let cid = raw_id.to_owned().trim().replace("\"", "").replace("'", "")
+        if !cid.is_empty() {
+            let doc_root = dom_get_root_node(vm, web, dom, nid, true)
+            if dom_find_by_id_in(dom, doc_root, cid) is .Some(cp_nid) {
+                let has_any = false
+                let min_x = 0.0
+                let min_y = 0.0
+                let max_x = 0.0
+                let max_y = 0.0
+                for kid in dom.children_ids(cp_nid) {
+                    if s13_svg_local_bbox(vm, web, dom, kid, 0) is .Some((kx, ky, kw, kh)) {
+                        let (ktx, kty, ksx, ksy) = s13_svg_effective_transform(vm, web, dom, kid)
+                        let rx0 = kx * ksx + ktx
+                        let ry0 = ky * ksy + kty
+                        let rx1 = (kx + kw) * ksx + ktx
+                        let ry1 = (ky + kh) * ksy + kty
+                        if !has_any {
+                            min_x = rx0; min_y = ry0; max_x = rx1; max_y = ry1
+                            has_any = true
+                        } else {
+                            min_x = std.f64.min(min_x, rx0)
+                            min_y = std.f64.min(min_y, ry0)
+                            max_x = std.f64.max(max_x, rx1)
+                            max_y = std.f64.max(max_y, ry1)
+                        }
+                    }
+                }
+                if has_any {
+                    let (vx, vy, vw, vh) = s16_svg_bbox_to_viewport(mut vm, mut web, dom, nid, min_x, min_y, max_x - min_x, max_y - min_y)
+                    return .Some((vx, vy, vx + vw, vy + vh))
+                }
+            }
+        }
+        return .None
+    }
+    if !low.starts_with("inset(") { return .None }
+    let close_p = (try low.find(")")).ok() ?? low.len()
+    let inner_v: view str = low[6..close_p]
+    let inner = inner_v.to_owned()
+    // Strip optional `round ...`
+    let main_part = match (try inner.find("round")).ok() {
+        .Some(rp) => {
+            let mv: view str = inner[0..rp]
+            mv.to_owned()
+        }
+        .None => inner
+    }
+    let toks = main_part.trim().split(" ")
+    let vals: Vec<(f64, bool)> = []
+    for t in toks {
+        let tt = t.trim()
+        if tt.is_empty() { continue }
+        let is_pct = tt.ends_with("%")
+        if s13_parse_f64_prefix(tt) is .Some(n) {
+            vals.push((n, is_pct))
+        }
+    }
+    if vals.is_empty() { return .None }
+    let v0 = vals[0]
+    let v1 = if vals.len() >= 2 { vals[1] } else { v0 }
+    let v2 = if vals.len() >= 3 { vals[2] } else { v0 }
+    let v3 = if vals.len() >= 4 { vals[3] } else { v1 }
+    let it = if v0.1 { v0.0 * bh / 100.0 } else { v0.0 }
+    let ir = if v1.1 { v1.0 * bw / 100.0 } else { v1.0 }
+    let ib = if v2.1 { v2.0 * bh / 100.0 } else { v2.0 }
+    let il = if v3.1 { v3.0 * bw / 100.0 } else { v3.0 }
+    let cl = bx + il
+    let ct = by + it
+    let cr = bx + bw - ir
+    let cb = by + bh - ib
+    .Some((cl, ct, cr, cb))
+}
+
+priv fn s16_establishes_fixed_cb(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<CssRawRule>) -> bool {
+    let wtf = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "transform", rules, 0).trim())
+    if !wtf.is_empty() && wtf != "none" { return true }
+    let wflt = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "filter", rules, 0).trim())
+    if !wflt.is_empty() && wflt != "none" { return true }
+    let wpersp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "perspective", rules, 0).trim())
+    if !wpersp.is_empty() && wpersp != "none" { return true }
+    let wc = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "will-change", rules, 0).trim())
+    if !wc.is_empty() && wc != "auto" {
+        if wc.contains("transform") || wc.contains("filter") || wc.contains("perspective") || wc.contains("contain") {
+            return true
+        }
+    }
+    let wct = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "contain", rules, 0).trim())
+    if wct.contains("paint") || wct.contains("layout") || wct.contains("strict") || wct.contains("content") {
+        return true
+    }
+    false
+}
+
+/// Check if `root_nid` is in the CSS containing block chain of `target_nid`.
+priv fn s13_is_in_containing_block_chain(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    root_nid: web_html.NodeId,
+    target_nid: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+) -> bool {
+    let cur = target_nid
+    let guard: u32 = 0
+    while cur.index() < dom.nodes.len() && guard < 128 {
+        guard += 1
+        if cur == root_nid { return true }
+        let pos = compute_element_css_prop_inner(vm, web, dom, cur, .None, "position", rules, 0)
+        let next_anc: Option<web_html.NodeId> = if dom.nodes[cur.index()].parent is .Some(p) {
+            .Some(p)
+        } else if dom_is_shadow_root_in(vm, web, dom, cur) {
+            dom_shadow_host_of(vm, web, dom, cur)
+        } else {
+            .None
+        }
+        if pos == "fixed" {
+            let walk = next_anc
+            let found_cb: Option<web_html.NodeId> = .None
+            let passed_root = false
+            let g2: u32 = 0
+            while walk is .Some(w) && g2 < 128 {
+                g2 += 1
+                if w.index() >= dom.nodes.len() { break }
+                if dom.nodes[w.index()].kind is .Element(_) && s16_establishes_fixed_cb(vm, web, dom, w, rules) {
+                    found_cb = .Some(w)
+                    break
+                }
+                if w == root_nid { passed_root = true }
+                walk = if dom.nodes[w.index()].parent is .Some(p) { .Some(p) } else if dom_is_shadow_root_in(vm, web, dom, w) { dom_shadow_host_of(vm, web, dom, w) } else { .None }
+            }
+            if passed_root { return false }
+            match found_cb {
+                .Some(cb) => { cur = cb; continue }
+                .None => return false
+            }
+        }
+        if pos == "absolute" {
+            // Find nearest positioned/containing-block ancestor; if we pass root_nid without finding one, root_nid is NOT in CB chain!
+            let walk = next_anc
+            let found_cb: Option<web_html.NodeId> = .None
+            let passed_root = false
+            let g2: u32 = 0
+            while walk is .Some(w) && g2 < 128 {
+                g2 += 1
+                if w.index() >= dom.nodes.len() { break }
+                if dom.nodes[w.index()].kind is .Element(_) {
+                    let wp = compute_element_css_prop_inner(vm, web, dom, w, .None, "position", rules, 0)
+                    if (wp != "" && wp != "static") || s16_establishes_fixed_cb(vm, web, dom, w, rules) {
+                        found_cb = .Some(w)
+                        break
+                    }
+                }
+                if w == root_nid {
+                    passed_root = true
+                }
+                walk = if dom.nodes[w.index()].parent is .Some(p) { .Some(p) } else if dom_is_shadow_root_in(vm, web, dom, w) { dom_shadow_host_of(vm, web, dom, w) } else { .None }
+            }
+            if passed_root {
+                return false
+            }
+            match found_cb {
+                .Some(cb) => { cur = cb; continue }
+                .None => return false
+            }
+        }
+        match next_anc {
+            .Some(na) => { cur = na }
+            .None => break
+        }
+    }
+    false
+}
+
+priv fn s16_is_display_none_fast(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<CssRawRule>) -> bool {
+    if nid.index() >= dom.nodes.len() { return true }
+    let root = dom_get_root_node(vm, web, dom, nid, true)
+    if root != web_html.ROOT_NODE && web.sub_documents.lookup(root.raw).is_none() {
+        return true
+    }
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 128 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) {
+            let disp = compute_element_css_prop_inner(vm, web, dom, cn, .None, "display", rules, 0)
+            if disp == "none" { return true }
+        }
+        if dom.nodes[cn.index()].parent is .Some(p) {
+            if dom_shadow_root_of_host(vm, web, dom, p).is_some() {
+                if dom_assigned_slot_for(vm, web, dom, cn) is .Some(sl) {
+                    cur = .Some(sl)
+                } else {
+                    return true
+                }
+            } else {
+                cur = .Some(p)
+            }
+        } else if dom_is_shadow_root_in(vm, web, dom, cn) {
+            cur = dom_shadow_host_of(vm, web, dom, cn)
+        } else {
+            cur = .None
+        }
+    }
+    false
+}
+
+priv fn s16_element_max_z_in_preserve_3d(tf: str, cw: f64, ch: f64) -> f64 {
+    if tf.is_empty() || tf == "none" { return 0.0 }
+    if s12_parse_transform_mat4(tf, cw, ch) is .Some(m) {
+        let hx = cw * 0.5
+        let hy = ch * 0.5
+        let cxs: Vec<f64> = [-hx, hx, -hx, hx]
+        let cys: Vec<f64> = [-hy, -hy, hy, hy]
+        let max_z = -1.0e9
+        for i in 0..4 {
+            let px = cxs[i]
+            let py = cys[i]
+            let tz = m[2] * px + m[6] * py + m[14]
+            let tw = m[3] * px + m[7] * py + m[15]
+            let denom = if std.f64.abs(tw) > 1e-9 { tw } else { 1.0 }
+            let fz = tz / denom
+            if fz > max_z { max_z = fz }
+        }
+        return max_z
+    }
+    s13_parse_translate_z(tf)
+}
+
+priv fn s16_first_line_expansion(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+) -> (bool, f64, f64, f64, f64) {
+    // Returns (paints_visible, el, et, er, eb) for ::first-line background / box-shadow
+    let fl_map = css_collect_element_cascaded_map(dom, nid, .Some("::first-line"), rules)
+    if fl_map.is_empty() { return (false, 0.0, 0.0, 0.0, 0.0) }
+    let (cx, cy) = s14_overflow_clip_axes(vm, web, dom, nid, rules)
+    if cx || cy { return (false, 0.0, 0.0, 0.0, 0.0) }
+    let paints = false
+    let el = 0.0
+    let et = 0.0
+    let er = 0.0
+    let eb = 0.0
+    let has_bg = false
+    if fl_map.lookup("background-color") is .Some(bgc) {
+        let low = std.text.ascii_lower_str(bgc.trim())
+        if !low.is_empty() && low != "transparent" && low != "none" && low != "rgba(0, 0, 0, 0)" {
+            has_bg = true
+        }
+    }
+    if !has_bg && fl_map.lookup("background") is .Some(bg) {
+        let low = std.text.ascii_lower_str(bg.trim())
+        if !low.is_empty() && low != "transparent" && low != "none" {
+            has_bg = true
+        }
+    }
+    if has_bg {
+        paints = true
+        let fs_s = fl_map.lookup("font-size") ?? ""
+        let lh_s = fl_map.lookup("line-height") ?? compute_element_css_prop_inner(vm, web, dom, nid, .None, "line-height", rules, 0)
+        let fs = s13_parse_f64_prefix(fs_s) ?? 16.0
+        let lh = s13_parse_f64_prefix(lh_s) ?? (fs * 1.2)
+        if fs > lh {
+            let half = (fs - lh) * 0.5
+            et = std.f64.max(et, half)
+            eb = std.f64.max(eb, half)
+        }
+    }
+    if fl_map.lookup("box-shadow") is .Some(bs_raw) {
+        let bs = std.text.ascii_lower_str(bs_raw.trim())
+        if !bs.is_empty() && bs != "none" && !bs.contains("inset") {
+            let nums = s13_parse_number_list(s14_strip_paren_funcs(bs))
+            if nums.len() >= 2 {
+                paints = true
+                let ox = nums[0]
+                let oy = nums[1]
+                let bl = if nums.len() >= 3 { nums[2] } else { 0.0 }
+                let sp = if nums.len() >= 4 { nums[3] } else { 0.0 }
+                let pad = bl + sp
+                el = std.f64.max(el, std.f64.max(0.0, pad - ox))
+                er = std.f64.max(er, std.f64.max(0.0, pad + ox))
+                et = std.f64.max(et, std.f64.max(0.0, pad - oy))
+                eb = std.f64.max(eb, std.f64.max(0.0, pad + oy))
+            }
+        }
+    }
+    (paints, el, et, er, eb)
+}
+
+priv fn s13_parse_translate_z(tf: str) -> f64 {
+    let low = std.text.ascii_lower_str(tf)
+    if (try low.find("translatez(")).ok() is .Some(p) {
+        let start = p + 11
+        let end = (try low.find_from(")", start)).ok() ?? low.len()
+        let inner: view str = low[start..end]
+        return s13_parse_f64_prefix(inner.to_owned()) ?? 0.0
+    }
+    if (try low.find("translate3d(")).ok() is .Some(p) {
+        let start = p + 12
+        let end = (try low.find_from(")", start)).ok() ?? low.len()
+        let inner: view str = low[start..end]
+        let nums = s13_parse_number_list(inner.to_owned())
+        if nums.len() >= 3 { return nums[2] }
+    }
+    0.0
+}
+
+priv fn s13_shadow_or_filter_expansion(
+    vm: js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+) -> (f64, f64, f64, f64) {
+    // Returns (expand_left, expand_top, expand_right, expand_bottom)
+    let el = 0.0
+    let et = 0.0
+    let er = 0.0
+    let eb = 0.0
+    let flt = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "filter", rules, 0))
+    if !flt.is_empty() && flt != "none" {
+        if (try flt.find("blur(")).ok() is .Some(p) {
+            let start = p + 5
+            let end = (try flt.find_from(")", start)).ok() ?? flt.len()
+            let inner: view str = flt[start..end]
+            let r = (s13_parse_f64_prefix(inner.to_owned()) ?? 0.0) * 3.0
+            if r > 0.0 {
+                el = std.f64.max(el, r); et = std.f64.max(et, r)
+                er = std.f64.max(er, r); eb = std.f64.max(eb, r)
+            }
+        }
+        if (try flt.find("drop-shadow(")).ok() is .Some(p) {
+            let start = p + 12
+            let end = start
+            let depth: i32 = 1
+            while end < flt.len() && depth > 0 {
+                let ch = flt.byte(end)
+                if ch == '(' { depth += 1 }
+                else if ch == ')' { depth -= 1; if depth == 0 { break } }
+                end += 1
+            }
+            let inner_v: view str = flt[start..end]
+            let cleaned = s14_strip_paren_funcs(inner_v.to_owned())
+            let nums = s13_parse_number_list(cleaned)
+            if nums.len() >= 2 {
+                let ox = nums[0]
+                let oy = nums[1]
+                let bl = if nums.len() >= 3 { nums[2] * 2.0 } else { 0.0 }
+                el = std.f64.max(el, std.f64.max(0.0, bl - ox))
+                er = std.f64.max(er, std.f64.max(0.0, bl + ox))
+                et = std.f64.max(et, std.f64.max(0.0, bl - oy))
+                eb = std.f64.max(eb, std.f64.max(0.0, bl + oy))
+            }
+        }
+        if (try flt.find("url(")).ok() is .Some(p) {
+            let start = p + 4
+            let end = (try flt.find_from(")", start)).ok() ?? flt.len()
+            let raw_u: view str = flt[start..end]
+            let u_clean = raw_u.to_owned().trim().replace("\"", "").replace("'", "").trim()
+            if u_clean.starts_with("#") && u_clean.len() > 1 {
+                let fid_v: view str = u_clean[1..u_clean.len()]
+                let fid_clean = fid_v.to_owned().trim()
+                if !fid_clean.is_empty() {
+                    if dom_find_by_id_in(dom, dom_get_root_node(vm, web, dom, nid, true), fid_clean) is .Some(fnid) {
+                        for fkid in dom_preorder_subtree(dom, fnid) {
+                            if fkid.index() >= dom.nodes.len() { continue }
+                            if dom.nodes[fkid.index()].kind is .Element(fel) {
+                                let ft = std.text.ascii_lower_str(fel.tag)
+                                if ft == "fedropshadow" || ft == "feoffset" {
+                                    let dx = (try std.num.parse_f64((fel.attr("dx") ?? "0").trim())).ok() ?? 0.0
+                                    let dy = (try std.num.parse_f64((fel.attr("dy") ?? "0").trim())).ok() ?? 0.0
+                                    let sd = (try std.num.parse_f64((fel.attr("stddeviation") ?? "0").trim())).ok() ?? 0.0
+                                    let bl = sd * 3.0
+                                    el = std.f64.max(el, std.f64.max(0.0, bl - dx))
+                                    er = std.f64.max(er, std.f64.max(0.0, bl + dx))
+                                    et = std.f64.max(et, std.f64.max(0.0, bl - dy))
+                                    eb = std.f64.max(eb, std.f64.max(0.0, bl + dy))
+                                } else if ft == "fegaussianblur" {
+                                    let sd = (try std.num.parse_f64((fel.attr("stddeviation") ?? "0").trim())).ok() ?? 0.0
+                                    let bl = sd * 3.0
+                                    el = std.f64.max(el, bl); er = std.f64.max(er, bl)
+                                    et = std.f64.max(et, bl); eb = std.f64.max(eb, bl)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bs = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-shadow", rules, 0))
+    if !bs.is_empty() && bs != "none" && !bs.contains("inset") {
+        let nums = s13_parse_number_list(s14_strip_paren_funcs(bs))
+        if nums.len() >= 2 {
+            let ox = nums[0]
+            let oy = nums[1]
+            let bl = if nums.len() >= 3 { nums[2] } else { 0.0 }
+            let sp = if nums.len() >= 4 { nums[3] } else { 0.0 }
+            let pad = bl + sp
+            el = std.f64.max(el, std.f64.max(0.0, pad - ox))
+            er = std.f64.max(er, std.f64.max(0.0, pad + ox))
+            et = std.f64.max(et, std.f64.max(0.0, pad - oy))
+            eb = std.f64.max(eb, std.f64.max(0.0, pad + oy))
+        }
+    }
+    let ts = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "text-shadow", rules, 0))
+    if !ts.is_empty() && ts != "none" {
+        let nums = s13_parse_number_list(s14_strip_paren_funcs(ts))
+        if nums.len() >= 2 {
+            let ox = nums[0]
+            let oy = nums[1]
+            let bl = if nums.len() >= 3 { nums[2] } else { 0.0 }
+            el = std.f64.max(el, std.f64.max(0.0, bl - ox))
+            er = std.f64.max(er, std.f64.max(0.0, bl + ox))
+            et = std.f64.max(et, std.f64.max(0.0, bl - oy))
+            eb = std.f64.max(eb, std.f64.max(0.0, bl + oy))
+        }
+    }
+    // CSS Borders 4 `border-shape`: stroke width comes from first relevant side (border-*-style != none)
+    let cmap_bs = css_collect_element_cascaded_map(dom, nid, .None, rules)
+    if cmap_bs.lookup("border-shape") is .Some(bsh_raw) {
+        let bsh = std.text.ascii_lower_str(bsh_raw.trim())
+        if !bsh.is_empty() && bsh != "none" {
+            let sides: Vec<str> = ["top", "left", "bottom", "right"]
+            for side in sides {
+                let st_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "border-$side-style", rules, 0).trim())
+                let raw_st = std.text.ascii_lower_str((cmap_bs.lookup("border-$side-style") ?? "").trim())
+                let eff_st = if !raw_st.is_empty() { raw_st } else { st_v }
+                if eff_st.is_empty() {
+                    if cmap_bs.lookup("border-$side") is .Some(sh_v) {
+                        let sh_low = std.text.ascii_lower_str(sh_v)
+                        if sh_low.contains("hidden") { eff_st = "hidden" }
+                        else if sh_low.contains("solid") || sh_low.contains("dashed") || sh_low.contains("dotted") || sh_low.contains("double") { eff_st = "solid" }
+                        else if sh_low.contains("none") { eff_st = "none" }
+                    }
+                }
+                if !eff_st.is_empty() && eff_st != "none" {
+                    if eff_st != "hidden" {
+                        let bw_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "border-$side-width", rules, 0)
+                        let bw = s13_parse_f64_prefix(bw_s) ?? 0.0
+                        if bw > 0.0 {
+                            let half = bw * 0.5
+                            el = std.f64.max(el, half)
+                            er = std.f64.max(er, half)
+                            et = std.f64.max(et, half)
+                            eb = std.f64.max(eb, half)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    (el, et, er, eb)
+}
+
+priv fn s13_flat_tree_parent(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    if dom_is_shadow_root_in(vm, web, dom, nid) {
+        return dom_shadow_host_of(vm, web, dom, nid)
+    }
+    let .Some(p) = dom.nodes[nid.index()].parent else { return .None }
+    if dom_shadow_root_of_host(vm, web, dom, p) is .Some(_) {
+        // Check if nid is assigned to a slot in p's shadow root
+        if dom_assigned_slot_for(vm, web, dom, nid) is .Some(slot_nid) {
+            return .Some(slot_nid)
+        }
+        return .None
+    }
+    .Some(p)
+}
+
+priv fn s20_has_fixed_cb_above_flat(vm: js.Vm, web: WebState, dom: web_html.Arena, start: web_html.NodeId) -> Option<web_html.NodeId> {
+    let cur = s13_flat_tree_parent(vm, web, dom, start)
+    let g: u32 = 0
+    while cur is .Some(an) && g < 128 {
+        g += 1
+        if an.index() >= dom.nodes.len() { break }
+        if dom.nodes[an.index()].kind is .Element(_) {
+            let an_rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, an, false))
+            if s16_establishes_fixed_cb(vm, web, dom, an, an_rules) {
+                return .Some(an)
+            }
+        }
+        cur = s13_flat_tree_parent(vm, web, dom, an)
+    }
+    .None
+}
+
+priv fn s13_compute_offset_parent(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    if !dom_is_shadow_connected(vm, web, dom, nid) { return .None }
+    if s12_is_display_none_or_disconnected(vm, web, dom, nid) { return .None }
+    let tag = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+    if tag == "body" || tag == "html" { return .None }
+    let rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, false))
+    let pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, 0)
+    let start_cur: Option<web_html.NodeId> = if pos == "fixed" {
+        match s20_has_fixed_cb_above_flat(vm, web, dom, nid) {
+            .Some(fcb) => .Some(fcb)
+            .None => return .None
+        }
+    } else {
+        s13_flat_tree_parent(vm, web, dom, nid)
+    }
+    let cur = start_cur
+    let g: u32 = 0
+    while cur is .Some(an) && g < 128 {
+        g += 1
+        if an.index() >= dom.nodes.len() { break }
+        if dom.nodes[an.index()].kind is .Element(ael) {
+            let at = std.text.ascii_lower_str(ael.tag)
+            let an_rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, an, false))
+            let apos = compute_element_css_prop_inner(vm, web, dom, an, .None, "position", an_rules, 0)
+            let is_fcb = s16_establishes_fixed_cb(vm, web, dom, an, an_rules)
+            if apos == "fixed" {
+                // If an ancestor is position: fixed without a fixed CB above it, offsetParent is null!
+                if s20_has_fixed_cb_above_flat(vm, web, dom, an).is_none() {
+                    return .None
+                }
+            }
+            let is_positioned = (!apos.is_empty() && apos != "static") || is_fcb
+            let is_table_cell = at == "td" || at == "th" || at == "table"
+            if is_positioned || at == "body" || (pos == "static" && is_table_cell) {
+                // CSSOM View + Shadow DOM: only return ancestor if it is a shadow-including ancestor of nid!
+                if s12_is_shadow_including_ancestor(vm, web, dom, an, nid) {
+                    return .Some(an)
+                }
+                // Otherwise keep walking up through the flat tree (retargeting / hiding shadow-encapsulated offsetParent)
+            }
+        }
+        cur = s13_flat_tree_parent(vm, web, dom, an)
+    }
+    .None
+}
+
+priv fn s13_on_shadow_flat_tree(vm: js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if web.shadow_roots.is_empty() { return false }
+    if dom_is_shadow_root_in(vm, web, dom, dom_get_root_node(vm, web, dom, nid, false)) { return true }
+    let cur: Option<web_html.NodeId> = if nid.index() < dom.nodes.len() { dom.nodes[nid.index()].parent } else { .None }
+    let g: u32 = 0
+    while cur is .Some(p) && g < 128 {
+        g += 1
+        if p.index() >= dom.nodes.len() { break }
+        if dom_shadow_root_of_host(vm, web, dom, p).is_some() || dom_is_shadow_root_in(vm, web, dom, p) {
+            return true
+        }
+        cur = dom.nodes[p.index()].parent
+    }
+    false
+}
+
+priv fn s13_compute_offset_coord(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, is_top: bool) -> f64 {
+    if !s13_on_shadow_flat_tree(vm, web, dom, nid) {
+        if dom.is_connected(nid) {
+            let _ = dom_ensure_layout_box_cache(mut vm, mut web, dom)
+        }
+        return dom_compute_element_metric(vm, web, dom, nid, if is_top { "offsetTop" } else { "offsetLeft" })
+    }
+    let op_opt = s13_compute_offset_parent(vm, web, dom, nid)
+    if op_opt is .Some(op) {
+        let (nx, ny, _, _) = s12_element_client_rect(mut vm, mut web, dom, nid)
+        let op_tag = std.text.ascii_lower_str(dom.tag_of(op) ?? "")
+        if op_tag == "body" {
+            let v = if is_top { ny + web.scroll_y } else { nx + web.scroll_x }
+            return std.f64.round(v)
+        }
+        let (ox, oy, _, _) = s12_element_client_rect(mut vm, mut web, dom, op)
+        let om = dom_compute_element_metrics_mut(mut vm, mut web, dom, op)
+        let pad_x = om.client_left.to_f64()
+        let pad_y = om.client_top.to_f64()
+        let v = if is_top { ny - (oy + pad_y) } else { nx - (ox + pad_x) }
+        return std.f64.round(v)
+    }
+    // offsetParent === null on shadow flat tree (e.g. position: fixed or slotted inside fixed ancestor):
+    // return 0 if not in rendered flat tree, otherwise viewport-relative coordinates (initial containing block).
+    let flat_walk: Option<web_html.NodeId> = .Some(nid)
+    let fg: u32 = 0
+    let in_flat_tree = false
+    while flat_walk is .Some(fnid) && fg < 128 {
+        fg += 1
+        if fnid == web_html.ROOT_NODE { in_flat_tree = true; break }
+        flat_walk = s13_flat_tree_parent(vm, web, dom, fnid)
+    }
+    if !in_flat_tree || s12_is_display_none_or_disconnected(vm, web, dom, nid) {
+        return 0.0
+    }
+    let (nx0, ny0, _, _) = s12_element_client_rect(mut vm, mut web, dom, nid)
+    std.f64.round(if is_top { ny0 + web.scroll_y } else { nx0 + web.scroll_x })
+}
+
+priv fn s14_find_iframe_host_for_doc_root(vm: js.Vm, web: WebState, doc_root: web_html.NodeId) -> Option<web_html.NodeId> {
+    if doc_root.raw == web_html.ROOT_NODE.raw { return .None }
+    let .Some(doc_oid) = web.sub_documents.lookup(doc_root.raw) else { return .None }
+    for if_raw in web.iframe_docs.keys_view() {
+        if web.iframe_docs.lookup(if_raw) is .Some(id_oid) && id_oid.raw == doc_oid.raw {
+            return .Some(web_html.NodeId { raw: if_raw })
+        }
+    }
+    .None
+}
+
+priv fn s14_iframe_scroll_offsets(vm: js.Vm, web: WebState, dom: web_html.Arena, doc_root: web_html.NodeId) -> (f64, f64) {
+    if dom_find_first_tag_in(dom, doc_root, "html") is .Some(hnid) {
+        let sx = web.el_scroll_left.lookup(hnid.raw) ?? 0.0
+        let sy = web.el_scroll_top.lookup(hnid.raw) ?? 0.0
+        return (sx, sy)
+    }
+    (0.0, 0.0)
+}
+
+priv fn s14_shadow_element_metrics(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    sr: web_html.NodeId,
+    host_nid: web_html.NodeId,
+    nid: web_html.NodeId,
+) -> layout.ElementBoxMetrics {
+    let sr_rules = collect_document_css_rules_for_root(vm, web, dom, sr)
+    // Check display: none on nid or any shadow-tree ancestor
+    let dcur: Option<web_html.NodeId> = .Some(nid)
+    let dg: u32 = 0
+    while dcur is .Some(dn) && dg < 64 {
+        dg += 1
+        if dn == sr { break }
+        if dn.index() < dom.nodes.len() && dom.nodes[dn.index()].kind is .Element(_) {
+            let dv = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, dn, .None, "display", sr_rules, 0).trim())
+            if dv == "none" { return layout.ElementBoxMetrics {} }
+        }
+        dcur = if dn.index() < dom.nodes.len() { dom.nodes[dn.index()].parent } else { .None }
+    }
+    let hm = dom_compute_element_metrics_mut(mut vm, mut web, dom, host_nid)
+    let host_doc = dom_get_root_node(vm, web, dom, host_nid, true)
+    let h_rules = collect_document_css_rules_for_root(vm, web, dom, host_doc)
+    let h_fs_s = compute_element_css_prop_inner(vm, web, dom, host_nid, .None, "font-size", h_rules, 0)
+    let def_h_px: f32 = if css_parse_number_and_unit(h_fs_s) is .Some((nv, "px")) && nv > 0.0 {
+        (nv * 1.25).to_f32()
+    } else { 40.0f32 }
+    let cw_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "width", sr_rules, 0)
+    let ch_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "height", sr_rules, 0)
+    let ml_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "margin-left", sr_rules, 0)
+    let mt_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "margin-top", sr_rules, 0)
+    let w_px = if css_parse_number_and_unit(cw_s) is .Some((nv, "px")) { nv.to_f32() } else { if hm.width > 0.0f32 { hm.width } else { 200.0f32 } }
+    let h_px = if css_parse_number_and_unit(ch_s) is .Some((nv, "px")) { nv.to_f32() } else { def_h_px }
+    let ml_px = if css_parse_number_and_unit(ml_s) is .Some((nv, "px")) { nv.to_f32() } else { 0.0f32 }
+    let mt_px = if css_parse_number_and_unit(mt_s) is .Some((nv, "px")) { nv.to_f32() } else { 0.0f32 }
+    let sib_y: f32 = 0.0f32
+    if dom.nodes[nid.index()].parent is .Some(sp) {
+        for sc in dom.children_ids(sp) {
+            if sc == nid { break }
+            if sc.index() < dom.nodes.len() && dom.nodes[sc.index()].kind is .Element(_) {
+                let sdisp = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, sc, .None, "display", sr_rules, 0).trim())
+                if sdisp == "none" { continue }
+                let sh_s = compute_element_css_prop_inner(vm, web, dom, sc, .None, "height", sr_rules, 0)
+                let sh = if css_parse_number_and_unit(sh_s) is .Some((nv, "px")) { nv.to_f32() } else { def_h_px }
+                sib_y += sh
+            }
+        }
+    }
+    let hpl_s = compute_element_css_prop_inner(vm, web, dom, host_nid, .None, "padding-left", h_rules, 0)
+    let hpt_s = compute_element_css_prop_inner(vm, web, dom, host_nid, .None, "padding-top", h_rules, 0)
+    let anc_x_off: f32 = if css_parse_number_and_unit(hpl_s) is .Some((nv, "px")) { nv.to_f32() } else { 0.0f32 }
+    let anc_y_off: f32 = if css_parse_number_and_unit(hpt_s) is .Some((nv, "px")) { nv.to_f32() } else { 0.0f32 }
+    let ap_walk = s13_flat_tree_parent(vm, web, dom, nid)
+    let ap_g: u32 = 0
+    while ap_walk is .Some(apn) && ap_g < 64 {
+        ap_g += 1
+        if apn == sr || apn == host_nid { break }
+        if apn.index() < dom.nodes.len() && dom.nodes[apn.index()].kind is .Element(_) {
+            let apn_rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, apn, false))
+            let apl_s = compute_element_css_prop_inner(vm, web, dom, apn, .None, "padding-left", apn_rules, 0)
+            let apt_s = compute_element_css_prop_inner(vm, web, dom, apn, .None, "padding-top", apn_rules, 0)
+            let aml_s = compute_element_css_prop_inner(vm, web, dom, apn, .None, "margin-left", apn_rules, 0)
+            let amt_s = compute_element_css_prop_inner(vm, web, dom, apn, .None, "margin-top", apn_rules, 0)
+            if css_parse_number_and_unit(apl_s) is .Some((nv, "px")) { anc_x_off += nv.to_f32() }
+            if css_parse_number_and_unit(apt_s) is .Some((nv, "px")) { anc_y_off += nv.to_f32() }
+            if css_parse_number_and_unit(aml_s) is .Some((nv, "px")) { anc_x_off += nv.to_f32() }
+            if css_parse_number_and_unit(amt_s) is .Some((nv, "px")) { anc_y_off += nv.to_f32() }
+            let apos = compute_element_css_prop_inner(vm, web, dom, apn, .None, "position", apn_rules, 0)
+            if apos == "absolute" || apos == "relative" || apos == "fixed" {
+                let apn_cm = css_collect_element_cascaded_map(dom, apn, .None, apn_rules)
+                if apn_cm.lookup("left") is .Some(rl) && std.text.ascii_lower_str(rl.trim()) != "auto" {
+                    let al_s = compute_element_css_prop_inner(vm, web, dom, apn, .None, "left", apn_rules, 0)
+                    if css_parse_number_and_unit(al_s) is .Some((nv, "px")) { anc_x_off += nv.to_f32() }
+                }
+                if apn_cm.lookup("top") is .Some(rt) && std.text.ascii_lower_str(rt.trim()) != "auto" {
+                    let at_s = compute_element_css_prop_inner(vm, web, dom, apn, .None, "top", apn_rules, 0)
+                    if css_parse_number_and_unit(at_s) is .Some((nv, "px")) { anc_y_off += nv.to_f32() }
+                }
+            }
+        }
+        ap_walk = s13_flat_tree_parent(vm, web, dom, apn)
+    }
+    let base_top = if hm.offset_top > 0.0f32 { hm.offset_top } else { 8.0f32 }
+    let rx = hm.x + anc_x_off + ml_px
+    let ry = (if hm.y > 0.0f32 { hm.y } else { base_top }) + anc_y_off + sib_y + mt_px
+    let child_tot_h: f32 = 0.0f32
+    let child_max_w: f32 = w_px
+    let doc_rules_opt: Option<Vec<CssRawRule>> = .None
+    for ck in dom.children_ids(nid) {
+        if ck.index() < dom.nodes.len() && dom.nodes[ck.index()].kind is .Element(_) {
+            if dom.tag_of(ck) == .Some("slot") {
+                let assigned = dom_slot_assigned_nodes(vm, web, dom, ck)
+                if !assigned.is_empty() {
+                    let dr = match doc_rules_opt {
+                        .Some(r) => r
+                        .None => {
+                            let r = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, host_nid, true))
+                            doc_rules_opt = .Some(r.clone())
+                            r
+                        }
+                    }
+                    for an in assigned {
+                        if an.index() < dom.nodes.len() && dom.nodes[an.index()].kind is .Element(_) {
+                            let ah_s = compute_element_css_prop_inner(vm, web, dom, an, .None, "height", dr, 0)
+                            let aw_s = compute_element_css_prop_inner(vm, web, dom, an, .None, "width", dr, 0)
+                            let ah = if css_parse_number_and_unit(ah_s) is .Some((nv, "px")) { nv.to_f32() } else { 40.0f32 }
+                            let aw = if css_parse_number_and_unit(aw_s) is .Some((nv, "px")) { nv.to_f32() } else { w_px }
+                            if aw > child_max_w { child_max_w = aw }
+                            child_tot_h += ah
+                        }
+                    }
+                    continue
+                }
+            }
+            let ckw_s = compute_element_css_prop_inner(vm, web, dom, ck, .None, "width", sr_rules, 0)
+            let ckh_s = compute_element_css_prop_inner(vm, web, dom, ck, .None, "height", sr_rules, 0)
+            let ckw = if css_parse_number_and_unit(ckw_s) is .Some((nv, "px")) { nv.to_f32() } else { w_px }
+            let ckh = if css_parse_number_and_unit(ckh_s) is .Some((nv, "px")) { nv.to_f32() } else { 40.0f32 }
+            if ckw > child_max_w { child_max_w = ckw }
+            child_tot_h += ckh
+        }
+    }
+    let sw_px = if child_max_w > w_px { child_max_w } else { w_px }
+    let sh_px = if child_tot_h > h_px { child_tot_h } else { h_px }
+    layout.ElementBoxMetrics {
+        x: rx
+        y: ry
+        width: w_px
+        height: h_px
+        offset_left: hm.offset_left + anc_x_off + ml_px
+        offset_top: base_top + anc_y_off + sib_y + mt_px
+        offset_width: w_px
+        offset_height: h_px
+        client_width: w_px
+        client_height: h_px
+        scroll_width: sw_px
+        scroll_height: sh_px
+        ..layout.ElementBoxMetrics {}
+    }
+}
+
+priv fn s14_compute_iframe_element_metrics(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    doc_root: web_html.NodeId,
+    doc_oid: js.ObjId,
+    if_nid: web_html.NodeId,
+    target_nid: web_html.NodeId,
+) -> layout.ElementBoxMetrics {
+    let im = dom_compute_element_metrics_mut(mut vm, mut web, dom, if_nid)
+    let vw = if im.client_width > 0.0f32 { im.client_width.to_f64() } else { 300.0 }
+    let vh = if im.client_height > 0.0f32 { im.client_height.to_f64() } else { 150.0 }
+    let (if_sx, if_sy) = s14_iframe_scroll_offsets(vm, web, dom, doc_root)
+
+    // Clone doc_root subtree into a fresh html.Arena to run the real layout engine
+    let sub_dom = web_html.Arena.new()
+    sub_dom.doctype_name = .Some("html")
+    let orig_to_sub: Map<u32, u32> = Map.new()
+    orig_to_sub.insert(doc_root.raw, web_html.ROOT_NODE.raw)
+    let stack: Vec<(web_html.NodeId, web_html.NodeId)> = []
+    let rkids = dom.children_ids(doc_root)
+    let ri = rkids.len()
+    while ri > 0 {
+        ri -= 1
+        stack.push((rkids[ri], web_html.ROOT_NODE))
+    }
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 16384 {
+        guard += 1
+        let last = stack.len() - 1
+        let (orig_id, sub_parent) = stack[last]
+        stack.truncate(last)
+        if orig_id.index() >= dom.nodes.len() { continue }
+        let sub_id = match dom.nodes[orig_id.index()].kind {
+            .Element(el) => sub_dom.alloc(.Element(el.clone()))
+            .Text(t) => sub_dom.alloc(.Text(t.clone()))
+            .Comment(c) => sub_dom.alloc(.Comment(c.clone()))
+            _ => continue
+        }
+        sub_dom.append_child(sub_parent, sub_id)
+        orig_to_sub.insert(orig_id.raw, sub_id.raw)
+        let ckids = dom.children_ids(orig_id)
+        let ci = ckids.len()
+        while ci > 0 {
+            ci -= 1
+            stack.push((ckids[ci], sub_id))
+        }
+    }
+    let .Some(sub_target_raw) = orig_to_sub.lookup(target_nid.raw) else {
+        return layout.ElementBoxMetrics {}
+    }
+    let media = css.MediaContext {
+        viewport_width: vw.to_f32()
+        viewport_height: vh.to_f32()
+        dark_mode: false
+    }
+    let ext_empty: Vec<str> = []
+    let tree = css.resolve_styles_with_context(sub_dom, ext_empty, css.Palette.light(), media)
+    // Remap per-element scroll offsets for nodes inside the iframe
+    let sub_scrolls: Map<u32, (f32, f32)> = Map.new()
+    for orig_raw in orig_to_sub.keys_view() {
+        let sx_e = web.el_scroll_left.lookup(orig_raw) ?? 0.0
+        let sy_e = web.el_scroll_top.lookup(orig_raw) ?? 0.0
+        if sx_e != 0.0 || sy_e != 0.0 {
+            if orig_to_sub.lookup(orig_raw) is .Some(sraw) {
+                if sub_dom.nodes[sraw.to_u64()].parent != .Some(web_html.ROOT_NODE) {
+                    sub_scrolls.insert(sraw, (sx_e.to_f32(), sy_e.to_f32()))
+                }
+            }
+        }
+    }
+    let boxes = layout.compute_element_boxes_with_scroll(
+        sub_dom, tree, vw.to_f32(), vh.to_f32(),
+        sub_scrolls, if_sx.to_f32(), if_sy.to_f32(),
+    )
+    let _ = doc_oid
+    let sidx = sub_target_raw.to_u64()
+    if dom.nodes[target_nid.index()].parent == .Some(doc_root) {
+        let max_r = vw.to_f32()
+        let max_b = vh.to_f32()
+        for bi in 0..boxes.len() {
+            if boxes[bi] is .Some(bm) {
+                let rr = bm.x + bm.width + if_sx.to_f32()
+                let bb = bm.y + bm.height + if_sy.to_f32()
+                if rr > max_r { max_r = rr }
+                if bb > max_b { max_b = bb }
+            }
+        }
+        let base_m = if sidx < boxes.len() { boxes[sidx] ?? layout.ElementBoxMetrics {} } else { layout.ElementBoxMetrics {} }
+        return layout.ElementBoxMetrics {
+            x: base_m.x
+            y: base_m.y
+            width: vw.to_f32()
+            height: vh.to_f32()
+            offset_left: base_m.offset_left
+            offset_top: base_m.offset_top
+            offset_width: vw.to_f32()
+            offset_height: vh.to_f32()
+            client_left: 0.0f32
+            client_top: 0.0f32
+            client_width: vw.to_f32()
+            client_height: vh.to_f32()
+            scroll_width: max_r
+            scroll_height: max_b
+        }
+    }
+    if sidx < boxes.len() {
+        if boxes[sidx] is .Some(m) {
+            return m
+        }
+    }
+    layout.ElementBoxMetrics {}
+}
+

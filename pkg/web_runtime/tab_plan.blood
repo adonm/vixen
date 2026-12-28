@@ -1,0 +1,665 @@
+namespace web_runtime
+
+// ============================================================================
+// Pure Tab Planning Helpers (`caps: []`, zero `unsafe`)
+//
+// Shared single source of truth for both `pkg/browser` and sandboxed `vixen-tab`:
+// DOM preorder traversal, `<base href>` resolution, script planning, srcset/sizes
+// responsive image selection, HTTP status text, and Canvas2D command conversion.
+// ============================================================================
+
+/// Execution phase of a `<script>` element per the HTML Living Standard.
+@derive(Copy, Eq, Show)
+pub enum ScriptPhase {
+    Immediate
+    Async
+    Defer
+}
+
+/// Planned `<script>` element in HTML execution order.
+@derive(Eq, Show)
+pub struct PlannedScript {
+    pub node_id: web_html.NodeId
+    pub src: Option<str> = .None
+    pub inline_code: str = ""
+    pub is_module: bool = false
+    pub phase: ScriptPhase = .Immediate
+}
+
+/// One candidate parsed from an HTML `srcset` attribute.
+@derive(Eq, Show)
+pub struct SrcsetCandidate {
+    pub url: str
+    pub width: Option<u32> = .None
+    pub density: f32 = 1.0
+}
+
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8
+}
+
+/// Return every DOM node ID in document preorder starting at `web_html.ROOT_NODE`.
+pub fn dom_preorder_ids(dom: web_html.Arena) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    if dom.nodes.is_empty() { return out }
+    let stack: Vec<web_html.NodeId> = [web_html.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        out.push(id)
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let idx = i - 1
+            stack.push(kids[idx])
+            continue(idx)
+        }
+    }
+    out
+}
+
+/// Return whether a `<script type="...">` value denotes executable JavaScript (classic or module).
+pub fn is_executable_script_type(raw_type: str) -> bool {
+    let base = match (try raw_type.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = raw_type[0..semi]
+            v.to_owned().trim()
+        }
+        .None => raw_type.trim()
+    }
+    if base.is_empty() { return true }
+    web_cap.eq_ignore_ascii_case(base, "text/javascript")
+        || web_cap.eq_ignore_ascii_case(base, "application/javascript")
+        || web_cap.eq_ignore_ascii_case(base, "application/x-javascript")
+        || web_cap.eq_ignore_ascii_case(base, "text/ecmascript")
+        || web_cap.eq_ignore_ascii_case(base, "application/ecmascript")
+        || web_cap.eq_ignore_ascii_case(base, "module")
+}
+
+/// Resolve the effective document base URL by honoring the first `<base href="...">` element
+/// in tree order (falling back to `doc_url` if missing or invalid).
+pub fn effective_base_url(doc_url: web_cap.Url, dom: web_html.Arena) -> web_cap.Url {
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if web_cap.eq_ignore_ascii_case(el.tag, "base") {
+                if el.attr("href") is .Some(raw_href) {
+                    let trimmed = raw_href.trim()
+                    if !trimmed.is_empty() {
+                        if (try doc_url.resolve(trimmed)).ok() is .Some(resolved) {
+                            return resolved
+                        }
+                    }
+                    // HTML spec: only the first `<base>` with an `href` attribute is considered.
+                    return doc_url.clone()
+                }
+            }
+        }
+    }
+    doc_url.clone()
+}
+
+/// Collect executable `<script>` elements ordered by HTML execution phase:
+/// 1. Parser-blocking classic scripts (inline classic, and sync external classic) in document order
+/// 2. `async` scripts (external classic `async`, and `type="module" async`) in document order
+/// 3. Deferred scripts (external classic `defer`, and non-async `type="module"`) in document order
+///
+/// Skips non-JS script types (`application/ld+json`, `importmap`, etc.) and `<script nomodule>`.
+pub fn plan_document_scripts(dom: web_html.Arena) -> Vec<PlannedScript> {
+    let immediate: Vec<PlannedScript> = []
+    let async_list: Vec<PlannedScript> = []
+    let defer_list: Vec<PlannedScript> = []
+
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if !web_cap.eq_ignore_ascii_case(el.tag, "script") { continue }
+            if el.attr("nomodule").is_some() { continue }
+            let raw_type = el.attr("type") ?? ""
+            if !is_executable_script_type(raw_type) { continue }
+            let base_type = match (try raw_type.find(";")).ok() {
+                .Some(semi) => {
+                    let v: view str = raw_type[0..semi]
+                    v.to_owned().trim()
+                }
+                .None => raw_type.trim()
+            }
+            let is_module = web_cap.eq_ignore_ascii_case(base_type, "module")
+            let has_async = el.attr("async").is_some()
+            let has_defer = el.attr("defer").is_some()
+
+            if el.attr("src") is .Some(raw_src) {
+                let trimmed = raw_src.trim()
+                if trimmed.is_empty() { continue }
+                let phase = if is_module {
+                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+                } else if has_async {
+                    ScriptPhase.Async
+                } else if has_defer {
+                    ScriptPhase.Defer
+                } else {
+                    ScriptPhase.Immediate
+                }
+                let item = PlannedScript {
+                    node_id: id
+                    src: .Some(move trimmed)
+                    inline_code: ""
+                    is_module
+                    phase
+                }
+                match phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            } else {
+                let body = dom.text_content(id)
+                if body.trim().is_empty() { continue }
+                // HTML spec: `defer` and `async` have no effect on classic inline scripts;
+                // module inline scripts are deferred unless `async` is specified.
+                let phase = if is_module {
+                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+                } else {
+                    ScriptPhase.Immediate
+                }
+                let item = PlannedScript {
+                    node_id: id
+                    src: .None
+                    inline_code: move body
+                    is_module
+                    phase
+                }
+                match phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            }
+        }
+    }
+
+    let out: Vec<PlannedScript> = Vec.with_capacity(
+        immediate.len() + async_list.len() + defer_list.len(),
+    )
+    for s in move immediate { out.push(move s) }
+    for s in move async_list { out.push(move s) }
+    for s in move defer_list { out.push(move s) }
+    out
+}
+
+/// Map an HTTP status code to its standard reason phrase.
+pub fn http_status_text(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        202u16 => "Accepted"
+        204u16 => "No Content"
+        301u16 => "Moved Permanently"
+        302u16 => "Found"
+        304u16 => "Not Modified"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        500u16 => "Internal Server Error"
+        502u16 => "Bad Gateway"
+        503u16 => "Service Unavailable"
+        _ => if status >= 200u16 && status < 300u16 { "OK" } else { "" }
+    }
+}
+
+/// Convert recorded JS-runtime Canvas2D commands into flat `paint.CanvasDrawCmd`s keyed by
+/// DOM `NodeId.raw` (parsing CSS color strings once and dropping empty command lists).
+pub fn convert_canvas_cmds(
+    raw_map: Map<u32, Vec<CanvasCmd>>,
+    palette: css.Palette,
+) -> Map<u32, Vec<paint.CanvasDrawCmd>> {
+    let out: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    let keys = raw_map.keys_view()
+    for dom_id in keys {
+        if raw_map.lookup(dom_id) is .Some(js_cmds) {
+            let paint_cmds: Vec<paint.CanvasDrawCmd> = []
+            for cmd in js_cmds {
+                match cmd {
+                    .ClearRect { x, y, w, h } => {
+                        if x <= 0.0 && y <= 0.0 {
+                            paint_cmds.clear()
+                        } else {
+                            paint_cmds.push(.FillRect {
+                                rect: layout.Rect { x, y, width: w, height: h }
+                                color: palette.bg
+                            })
+                        }
+                    }
+                    .FillRect { x, y, w, h, color } => {
+                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.FillRect {
+                            rect: layout.Rect { x, y, width: w, height: h }
+                            color: rgba
+                        })
+                    }
+                    .StrokeRect { x, y, w, h, color, line_width } => {
+                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.StrokeRect {
+                            rect: layout.Rect { x, y, width: w, height: h }
+                            color: rgba
+                            line_width
+                        })
+                    }
+                    .Line { x1, y1, x2, y2, color, line_width } => {
+                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.Line { x1, y1, x2, y2, color: rgba, line_width })
+                    }
+                    .Arc { cx, cy, r, color, fill, line_width } => {
+                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.Arc {
+                            cx
+                            cy
+                            radius: r
+                            start_angle: 0.0
+                            end_angle: 6.2831853
+                            color: rgba
+                            fill
+                            line_width
+                        })
+                    }
+                    .FillText { x, y, text, color, font_size } => {
+                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
+                        paint_cmds.push(.FillText {
+                            text: text.clone()
+                            x
+                            y
+                            color: rgba
+                            font_size
+                        })
+                    }
+                }
+            }
+            if !paint_cmds.is_empty() {
+                out.insert(dom_id, move paint_cmds)
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// <picture> / <source srcset> / <img srcset> Best-Candidate Selection
+// =========================================================================
+
+priv fn is_supported_picture_mime(raw_type: str) -> bool {
+    let base = match (try raw_type.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = raw_type[0..semi]
+            v.to_owned().trim()
+        }
+        .None => raw_type.trim()
+    }
+    if base.is_empty() { return true }
+    web_cap.eq_ignore_ascii_case(base, "image/png")
+        || web_cap.eq_ignore_ascii_case(base, "image/jpeg")
+        || web_cap.eq_ignore_ascii_case(base, "image/jpg")
+        || web_cap.eq_ignore_ascii_case(base, "image/gif")
+        || web_cap.eq_ignore_ascii_case(base, "image/webp")
+        || web_cap.eq_ignore_ascii_case(base, "image/bmp")
+        || web_cap.eq_ignore_ascii_case(base, "image/svg+xml")
+        || web_cap.eq_ignore_ascii_case(base, "image/x-icon")
+        || web_cap.eq_ignore_ascii_case(base, "image/vnd.microsoft.icon")
+}
+
+/// Parse an HTML `srcset` attribute per WHATWG HTML §4.8.4.3.6 (handling commas inside URLs).
+pub fn parse_srcset(raw: str) -> Vec<SrcsetCandidate> {
+    let out: Vec<SrcsetCandidate> = []
+    let n = raw.len()
+    let i: u64 = 0
+
+    while i < n {
+        // Skip leading whitespace and stray commas.
+        while i < n && (is_ascii_ws_byte(raw.byte(i)) || raw.byte(i) == ',') {
+            i += 1
+        }
+        if i >= n { break }
+
+        // Collect URL up to ASCII whitespace.
+        let url_start = i
+        while i < n && !is_ascii_ws_byte(raw.byte(i)) {
+            i += 1
+        }
+        let url_end = i
+        // Trailing commas on the URL itself terminate this candidate with no descriptors.
+        let had_trailing_comma = false
+        while url_end > url_start && raw.byte(url_end - 1) == ',' {
+            url_end -= 1
+            had_trailing_comma = true
+        }
+        let uv: view str = raw[url_start..url_end]
+        let url = uv.to_owned()
+
+        let desc_str = ""
+        if !had_trailing_comma {
+            while i < n && is_ascii_ws_byte(raw.byte(i)) { i += 1 }
+            let desc_start = i
+            let paren_depth: u32 = 0u32
+            while i < n {
+                let b = raw.byte(i)
+                if b == '(' {
+                    paren_depth += 1u32
+                } else if b == ')' && paren_depth > 0u32 {
+                    paren_depth -= 1u32
+                } else if b == ',' && paren_depth == 0u32 {
+                    break
+                }
+                i += 1
+            }
+            let dv: view str = raw[desc_start..i]
+            desc_str = dv.to_owned().trim()
+            if i < n && raw.byte(i) == ',' {
+                i += 1
+            }
+        }
+
+        if url.is_empty() { continue }
+        if desc_str.is_empty() {
+            out.push(SrcsetCandidate { url, width: .None, density: 1.0 })
+            continue
+        }
+
+        // Parse descriptor token (e.g. "480w" or "2x" or "1.5x").
+        let first_tok = match (try desc_str.find(" ")).ok() {
+            .Some(sp) => {
+                let fv: view str = desc_str[0..sp]
+                fv.to_owned().trim()
+            }
+            .None => desc_str.clone()
+        }
+        if first_tok.len() >= 2 {
+            let last_b = first_tok.byte(first_tok.len() - 1)
+            let num_v: view str = first_tok[0..(first_tok.len() - 1)]
+            let num_s = num_v.to_owned()
+            if last_b == 'w' || last_b == 'W' {
+                if (try std.num.parse_u64(num_s)).ok() is .Some(w) {
+                    if w > 0 && w <= 65535 {
+                        out.push(SrcsetCandidate { url, width: .Some(w.to_u32()), density: 1.0 })
+                    }
+                }
+                continue
+            }
+            if last_b == 'x' || last_b == 'X' {
+                if (try std.num.parse_f64(num_s)).ok() is .Some(d) {
+                    if std.f64.is_finite(d) && d > 0.0 {
+                        out.push(SrcsetCandidate { url, width: .None, density: d.to_f32() })
+                    }
+                }
+                continue
+            }
+        }
+    }
+    out
+}
+
+/// Parse a single CSS `sizes` length token (`px`, `vw`, `vh`, `rem`, `em`) to CSS pixels.
+pub fn parse_sizes_length_px(tok: str, media: css.MediaContext) -> Option<f32> {
+    let s = web_cap.to_ascii_lower(tok.trim())
+    if s.is_empty() { return .None }
+    if s.ends_with("px") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some(v.to_f32()) }
+        return .None
+    }
+    if s.ends_with("vw") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 {
+            return .Some((v.to_f32() / 100.0) * media.viewport_width)
+        }
+        return .None
+    }
+    if s.ends_with("vh") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 {
+            return .Some((v.to_f32() / 100.0) * media.viewport_height)
+        }
+        return .None
+    }
+    if s.ends_with("rem") && s.len() > 3 {
+        let nv: view str = s[0..(s.len() - 3)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some(v.to_f32() * 16.0) }
+        return .None
+    }
+    if s.ends_with("em") && s.len() > 2 {
+        let nv: view str = s[0..(s.len() - 2)]
+        let v = (try std.num.parse_f64(nv.to_owned())).ok()?
+        if std.f64.is_finite(v) && v > 0.0 { return .Some(v.to_f32() * 16.0) }
+        return .None
+    }
+    .None
+}
+
+/// Evaluate an HTML `sizes` attribute against `media`, returning the target CSS display width in px.
+pub fn eval_sizes_width(sizes: str, media: css.MediaContext) -> f32 {
+    let trimmed = sizes.trim()
+    if trimmed.is_empty() { return media.viewport_width }
+    for raw_item in trimmed.split(",") {
+        let item = raw_item.trim()
+        if item.is_empty() { continue }
+        // Split trailing length token from optional leading media condition.
+        let last_ws: Option<u64> = .None
+        for i in 0..item.len() {
+            if is_ascii_ws_byte(item.byte(i)) {
+                last_ws = .Some(i)
+            }
+        }
+        match last_ws {
+            .Some(sp) => {
+                let cond_v: view str = item[0..sp]
+                let cond = cond_v.to_owned().trim()
+                let len_v: view str = item[(sp + 1)..]
+                let len_s = len_v.to_owned().trim()
+                if parse_sizes_length_px(len_s, media) is .Some(px) {
+                    if cond.is_empty() || css.eval_media_query(cond, media) {
+                        return px
+                    }
+                }
+            }
+            .None => {
+                if parse_sizes_length_px(item, media) is .Some(px) {
+                    return px
+                }
+            }
+        }
+    }
+    media.viewport_width
+}
+
+/// Select the best image URL from `srcset` (and optional `sizes`) for `media` and device pixel ratio `dpr`.
+pub fn select_srcset_candidate(
+    srcset: str,
+    sizes: str,
+    media: css.MediaContext,
+    dpr: f32,
+) -> Option<str> {
+    let cands = parse_srcset(srcset)
+    if cands.is_empty() { return .None }
+    let eff_dpr = if dpr > 0.0 { dpr } else { 1.0 }
+
+    let has_width = for c in cands {
+        if c.width.is_some() { break true }
+    } else {
+        false
+    }
+
+    if has_width {
+        let target_w = eval_sizes_width(sizes, media) * eff_dpr
+        let best_ge_idx: Option<u64> = .None
+        let best_ge_w: u32 = 4_294_967_295u32
+        let largest_idx: Option<u64> = .None
+        let largest_w: u32 = 0u32
+
+        for i in 0..cands.len() {
+            if cands[i].width is .Some(w) {
+                if w.to_f32() >= target_w && w < best_ge_w {
+                    best_ge_w = w
+                    best_ge_idx = .Some(i)
+                }
+                if w > largest_w {
+                    largest_w = w
+                    largest_idx = .Some(i)
+                }
+            }
+        }
+        if best_ge_idx is .Some(idx) {
+            return .Some(cands[idx].url.clone())
+        }
+        if largest_idx is .Some(idx) {
+            return .Some(cands[idx].url.clone())
+        }
+        return .Some(cands[0].url.clone())
+    }
+
+    // Density descriptors (`1x`, `2x`, ...): smallest density >= dpr, else largest density.
+    let best_ge_idx: Option<u64> = .None
+    let best_ge_d: f32 = 1_000_000.0
+    let largest_idx: u64 = 0
+    let largest_d: f32 = -1.0
+    for i in 0..cands.len() {
+        let d = cands[i].density
+        if d >= eff_dpr && d < best_ge_d {
+            best_ge_d = d
+            best_ge_idx = .Some(i)
+        }
+        if d > largest_d {
+            largest_d = d
+            largest_idx = i
+        }
+    }
+    if best_ge_idx is .Some(idx) {
+        return .Some(cands[idx].url.clone())
+    }
+    .Some(cands[largest_idx].url.clone())
+}
+
+priv fn augment_srcset_with_fallback_src(srcset: str, fallback_src: str) -> str {
+    if fallback_src.is_empty() { return srcset.clone() }
+    let cands = parse_srcset(srcset)
+    let has_w_or_1x = for c in cands {
+        if c.width.is_some() || (c.density >= 0.99 && c.density <= 1.01) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_w_or_1x {
+        srcset.clone()
+    } else {
+        "$fallback_src 1x, $srcset"
+    }
+}
+
+/// Resolve `<picture>` / `<source srcset>` and `<img srcset>` elements in `dom`, updating each
+/// `<img>` element's `src` attribute to the best matching candidate for `media` and `dpr`.
+pub fn resolve_responsive_images(mut dom: web_html.Arena, media: css.MediaContext, dpr: f32) {
+    let handled_imgs: Set<u32> = Set.new()
+    let order = dom_preorder_ids(dom)
+
+    // 1. Handle <picture> elements (select first matching <source>, else fall back to child <img>).
+    for id in order {
+        let is_picture = match dom.nodes[id.index()].kind {
+            .Element(el) => web_cap.eq_ignore_ascii_case(el.tag, "picture")
+            _ => false
+        }
+        if !is_picture { continue }
+
+        let kids = dom.children_ids(id)
+        let img_id_opt: Option<web_html.NodeId> = .None
+        for k in kids {
+            if dom.nodes[k.index()].kind is .Element(el) {
+                if web_cap.eq_ignore_ascii_case(el.tag, "img") {
+                    img_id_opt = .Some(k)
+                    break
+                }
+            }
+        }
+        let .Some(img_id) = img_id_opt else { continue }
+        let _ = handled_imgs.insert(img_id.raw)
+
+        let img_sizes = (dom.get_element_attr(img_id, "sizes") ?? "").trim()
+        let picked: Option<str> = .None
+        for k in kids {
+            if k == img_id { break }
+            if dom.nodes[k.index()].kind is .Element(el) {
+                if !web_cap.eq_ignore_ascii_case(el.tag, "source") { continue }
+                let mime = (el.attr("type") ?? "").trim()
+                if !is_supported_picture_mime(mime) { continue }
+                let mq = (el.attr("media") ?? "").trim()
+                if !mq.is_empty() && !css.eval_media_query(mq, media) { continue }
+                let src_set = (el.attr("srcset") ?? "").trim()
+                if src_set.is_empty() { continue }
+                let src_sizes = (el.attr("sizes") ?? "").trim()
+                let cand = if !src_sizes.is_empty() {
+                    select_srcset_candidate(src_set, src_sizes, media, dpr)
+                } else {
+                    select_srcset_candidate(src_set, img_sizes, media, dpr)
+                }
+                if cand is .Some(chosen) {
+                    picked = .Some(move chosen)
+                    break
+                }
+            }
+        }
+
+        let img_orig_src = match dom.get_element_attr(img_id, "data-browser-orig-src") {
+            .Some(orig) => orig.trim()
+            .None => (dom.get_element_attr(img_id, "src") ?? "").trim()
+        }
+        if picked is .Some(chosen) {
+            if dom.get_element_attr(img_id, "data-browser-orig-src").is_none() && !img_orig_src.is_empty() {
+                dom.set_element_attr(img_id, "data-browser-orig-src", img_orig_src)
+            }
+            dom.set_element_attr(img_id, "src", chosen)
+            continue
+        }
+
+        // No <source> matched: fall back to child <img>'s own srcset or original src.
+        let img_srcset = (dom.get_element_attr(img_id, "srcset") ?? "").trim()
+        if !img_srcset.is_empty() {
+            let eff_srcset = augment_srcset_with_fallback_src(img_srcset, img_orig_src)
+            if select_srcset_candidate(eff_srcset, img_sizes, media, dpr) is .Some(chosen) {
+                if dom.get_element_attr(img_id, "data-browser-orig-src").is_none() && !img_orig_src.is_empty() {
+                    dom.set_element_attr(img_id, "data-browser-orig-src", img_orig_src)
+                }
+                dom.set_element_attr(img_id, "src", chosen)
+            }
+        } else if !img_orig_src.is_empty() {
+            dom.set_element_attr(img_id, "src", img_orig_src)
+        }
+    }
+
+    // 2. Handle standalone <img> elements with `srcset`.
+    for id in order {
+        if handled_imgs.contains(id.raw) { continue }
+        let is_img = match dom.nodes[id.index()].kind {
+            .Element(el) => web_cap.eq_ignore_ascii_case(el.tag, "img")
+            _ => false
+        }
+        if !is_img { continue }
+        let img_srcset = (dom.get_element_attr(id, "srcset") ?? "").trim()
+        if img_srcset.is_empty() { continue }
+        let img_sizes = (dom.get_element_attr(id, "sizes") ?? "").trim()
+        let img_orig_src = match dom.get_element_attr(id, "data-browser-orig-src") {
+            .Some(orig) => orig.trim()
+            .None => (dom.get_element_attr(id, "src") ?? "").trim()
+        }
+        let eff_srcset = augment_srcset_with_fallback_src(img_srcset, img_orig_src)
+        if select_srcset_candidate(eff_srcset, img_sizes, media, dpr) is .Some(chosen) {
+            if dom.get_element_attr(id, "data-browser-orig-src").is_none() && !img_orig_src.is_empty() {
+                dom.set_element_attr(id, "data-browser-orig-src", img_orig_src)
+            }
+            dom.set_element_attr(id, "src", chosen)
+        }
+    }
+}

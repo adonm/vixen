@@ -1,0 +1,566 @@
+namespace browser
+
+priv const MAX_VIEW_SOURCE_LINES: u64 = 2000
+priv const MAX_PDF_VIEW_PAGES: u64 = 40
+priv const MAX_PDF_VIEW_TEXT_BYTES: u64 = 131_072
+priv const MAX_PDF_VIEW_DECODE_BYTES: u64 = 8_388_608
+
+/// Shared minimal zinc monochrome stylesheet using CSS Color 5 `light-dark(...)`.
+priv fn viewer_styles() -> str {
+    """
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#ffffff, #09090b);
+      --fg: light-dark(#262626, #e5e5e5);
+      --card: light-dark(#ffffff, #18181b);
+      --secondary: light-dark(#f4f4f5, #27272a);
+      --muted: light-dark(#71717a, #a1a1aa);
+      --faint: light-dark(#fafafa, #1e1e21);
+      --border: light-dark(#e4e4e7, #303036);
+      --success: light-dark(#008032, #6cc070);
+      --danger: light-dark(#d32f2f, #f4807b);
+    }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      padding: 20px 24px;
+    }
+    h1, h2, h3, p, li {
+      color: var(--fg);
+    }
+    .lead {
+      font-size: 16px;
+      color: var(--muted);
+      margin-bottom: 16px;
+    }
+    .muted {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    a {
+      color: var(--fg);
+      text-decoration: underline;
+    }
+    code {
+      background: var(--secondary);
+      color: var(--fg);
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+    pre {
+      background: var(--faint);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    blockquote {
+      background: var(--faint);
+      color: var(--fg);
+      border-left: 3px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 14px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .badge {
+      background: var(--secondary);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+    .badge-danger {
+      background: var(--secondary);
+      color: var(--danger);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+    .nav-footer {
+      margin-top: 16px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+    }
+    """
+}
+
+priv fn escape_html_text(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn escape_html_attr(s: str) -> str {
+    escape_html_text(s).replace("\"", "&quot;")
+}
+
+/// Render a clean error document when navigation or resource fetching fails.
+pub fn error_page_html(url: web_cap.Url, err: str) -> str {
+    let u = escape_html_text(url.to_string())
+    let msg = escape_html_text(err)
+    let css = viewer_styles()
+    """
+    <!doctype html>
+    <html>
+    <head>
+      <title>Load Error</title>
+      <style>$css</style>
+    </head>
+    <body>
+      <h1>Unable to load page</h1>
+      <div class="card">
+        <p><span class="badge-danger">Load Failed</span></p>
+        <p><strong>URL:</strong> <code>$u</code></p>
+        <blockquote>$msg</blockquote>
+      </div>
+      <p class="nav-footer">Verify the address or capability policy and try again.</p>
+    </body>
+    </html>
+    """
+}
+
+priv fn push_escaped_source_text(mut out: std.bytes.Bytes, text: str, at_line_start: bool) -> bool {
+    let leading = at_line_start
+    let prev_space = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ' ' {
+            if leading || prev_space {
+                out.push_str("&nbsp;")
+            } else {
+                out.push_byte(' ')
+            }
+            prev_space = true
+        } else if b == '\t' {
+            out.push_str("&nbsp;&nbsp;")
+            prev_space = true
+        } else {
+            leading = false
+            prev_space = false
+            if b == '&' {
+                out.push_str("&amp;")
+            } else if b == '<' {
+                out.push_str("&lt;")
+            } else if b == '>' {
+                out.push_str("&gt;")
+            } else if b == '"' {
+                out.push_str("&quot;")
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    leading
+}
+
+priv fn url_extension_lower(raw_url: str) -> str {
+    let trimmed = raw_url.trim()
+    let end = trimmed.len()
+    if (try trimmed.find("?")).ok() is .Some(q) {
+        if q < end { end = q }
+    }
+    if (try trimmed.find("#")).ok() is .Some(h) {
+        if h < end { end = h }
+    }
+    let path_v: view str = trimmed[0..end]
+    let path = path_v.to_owned()
+    let last_slash: Option<u64> = .None
+    let last_dot: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' { last_slash = .Some(i) }
+        if b == '.' { last_dot = .Some(i) }
+    }
+    let .Some(dot) = last_dot else { return "" }
+    if last_slash is .Some(sl) {
+        if dot <= sl { return "" }
+    }
+    if dot + 1 >= path.len() { return "" }
+    let ext_v: view str = path[(dot + 1)..]
+    web_cap.to_ascii_lower(ext_v.to_owned())
+}
+
+priv fn resolve_view_source_lang(source_url: str, lang_hint: str) -> (str, str) {
+    let hint = web_cap.to_ascii_lower(lang_hint.trim())
+    if !hint.is_empty() && hint != "auto" {
+        if syntax.lang_from_name(hint) != .Plain {
+            return (hint.clone(), hint)
+        }
+        if hint == "html" || hint == "htm" || hint == "xhtml" || hint == "xml" || hint == "svg" {
+            return ("jsx", hint)
+        }
+        if hint == "css" {
+            return ("js", "css")
+        }
+        if hint == "plain" || hint == "text" || hint == "txt" {
+            return ("plain", "plain")
+        }
+    }
+    let ext = url_extension_lower(source_url)
+    if !ext.is_empty() {
+        if syntax.lang_from_name(ext) != .Plain {
+            return (ext.clone(), ext)
+        }
+        if ext == "html" || ext == "htm" || ext == "xhtml" || ext == "xml" || ext == "svg" {
+            return ("jsx", ext)
+        }
+        if ext == "css" {
+            return ("js", "css")
+        }
+    }
+    ("jsx", "html")
+}
+
+priv fn syntax_tone_class(tone: syntax.Tone) -> str {
+    match tone {
+        .Plain | .Space => ""
+        .Keyword => "tok-keyword"
+        .StringLit => "tok-string"
+        .Comment => "tok-comment"
+        .Number => "tok-number"
+        .Type => "tok-type"
+        .Function => "tok-function"
+        .Property => "tok-property"
+        .Parameter => "tok-parameter"
+        .Variable => "tok-variable"
+        .Constant => "tok-constant"
+        .Operator => "tok-operator"
+        .Punctuation => "tok-punctuation"
+        .Addition => "tok-addition"
+        .Deletion => "tok-deletion"
+        .Info => "tok-info"
+    }
+}
+
+priv fn view_source_styles() -> str {
+    let base = viewer_styles()
+    """
+    $base
+    :root {
+      --tok-comment: light-dark(#71717a, #71717a);
+      --tok-keyword: light-dark(#7c3aed, #c084fc);
+      --tok-string: light-dark(#15803d, #86efac);
+      --tok-number: light-dark(#b45309, #fbbf24);
+      --tok-type: light-dark(#0369a1, #38bdf8);
+      --tok-function: light-dark(#1d4ed8, #93c5fd);
+      --tok-property: light-dark(#0f766e, #5eead4);
+      --tok-constant: light-dark(#be123c, #fda4af);
+      --tok-operator: light-dark(#52525b, #a1a1aa);
+      --tok-punct: light-dark(#71717a, #a1a1aa);
+    }
+    .src-card {
+      background: var(--faint);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: monospace;
+      font-size: 13px;
+    }
+    .src-line {
+      margin: 0;
+      padding: 1px 0;
+      font-family: monospace;
+    }
+    .src-ln {
+      color: var(--muted);
+      margin-right: 10px;
+    }
+    .tok-comment { color: var(--tok-comment); font-style: italic; }
+    .tok-keyword { color: var(--tok-keyword); font-weight: bold; }
+    .tok-string { color: var(--tok-string); }
+    .tok-number { color: var(--tok-number); }
+    .tok-type { color: var(--tok-type); }
+    .tok-function { color: var(--tok-function); }
+    .tok-property { color: var(--tok-property); }
+    .tok-parameter { color: var(--fg); }
+    .tok-variable { color: var(--fg); }
+    .tok-constant { color: var(--tok-constant); }
+    .tok-operator { color: var(--tok-operator); }
+    .tok-punctuation { color: var(--tok-punct); }
+    .tok-addition { color: var(--success); }
+    .tok-deletion { color: var(--danger); }
+    .tok-info { color: var(--muted); }
+    """
+}
+
+/// Render a syntax-highlighted, line-numbered `view-source:` page using Blood's `syntax` lexer.
+pub fn render_view_source_html(source_url: str, raw_source: str, lang_hint: str) -> str {
+    let css = view_source_styles()
+    let (lexer_lang, display_lang) = resolve_view_source_lang(source_url, lang_hint)
+    let lexer = syntax.start(lexer_lang)
+    let spans: Vec<syntax.Span> = Vec.with_capacity(64)
+
+    let raw_lines = raw_source.lines()
+    let total_lines = raw_lines.len()
+    let shown_lines = std.num.min(total_lines, MAX_VIEW_SOURCE_LINES)
+    let body_buf = std.bytes.Bytes.with_capacity(raw_source.len() * 2 + 256)
+
+    for i in 0..shown_lines {
+        let raw_line = raw_lines[i]
+        let clean_line = if raw_line.ends_with("\r") {
+            let v: view str = raw_line[0..(raw_line.len() - 1)]
+            v.to_owned()
+        } else {
+            raw_line
+        }
+        syntax.lex_line(mut lexer, clean_line, mut spans)
+        body_buf.push_str("<div class=\"src-line\"><span class=\"src-ln\">")
+        body_buf.push_u64(i + 1)
+        body_buf.push_str("</span> ")
+        let at_start = true
+        for sp in spans {
+            if sp.start >= sp.end || sp.end > clean_line.len() { continue }
+            if !clean_line.is_char_boundary(sp.start) || !clean_line.is_char_boundary(sp.end) { continue }
+            let tok_v: view str = clean_line[sp.start..sp.end]
+            let tok_text = tok_v.to_owned()
+            let cls = syntax_tone_class(sp.tone)
+            if cls.is_empty() {
+                at_start = push_escaped_source_text(mut body_buf, tok_text, at_start)
+            } else {
+                body_buf.push_str("<span class=\"")
+                body_buf.push_str(cls)
+                body_buf.push_str("\">")
+                at_start = push_escaped_source_text(mut body_buf, tok_text, at_start)
+                body_buf.push_str("</span>")
+            }
+        }
+        body_buf.push_str("</div>\n")
+    }
+    let lines_html = body_buf.to_str() ?? ""
+    let truncated_note = if total_lines > shown_lines {
+        "<p class=\"muted\">Showing first $shown_lines of $total_lines lines.</p>"
+    } else {
+        ""
+    }
+    let escaped_url = escape_html_text(source_url)
+    let escaped_href = escape_html_attr(source_url)
+    let escaped_lang = escape_html_text(display_lang)
+
+    """
+    <!doctype html>
+    <html>
+    <head>
+      <title>View Source: $escaped_url</title>
+      <style>$css</style>
+    </head>
+    <body>
+      <h1>View Source</h1>
+      <p class="lead"><code>$escaped_url</code></p>
+      <p><span class="badge">$escaped_lang</span> <span class="badge">$total_lines lines</span> <span class="badge">${raw_source.len()} bytes</span> <a href="$escaped_href">Open Page</a></p>
+      <div class="src-card">
+        $lines_html
+      </div>
+      $truncated_note
+      <p class="nav-footer"><a href="$escaped_href">Open Live Page</a></p>
+    </body>
+    </html>
+    """
+}
+
+priv fn pdf_error_html(source_url: str, byte_len: u64, reason: str) -> str {
+    let css = viewer_styles()
+    let escaped_url = escape_html_text(source_url)
+    let escaped_reason = escape_html_text(reason)
+    """
+    <!doctype html>
+    <html>
+    <head>
+      <title>PDF Error</title>
+      <style>$css</style>
+    </head>
+    <body>
+      <h1>Unable to Open PDF</h1>
+      <div class="card">
+        <p><span class="badge-danger">PDF Parse Error</span> <span class="badge">$byte_len bytes</span></p>
+        <p><strong>Source:</strong> <code>$escaped_url</code></p>
+        <blockquote>$escaped_reason</blockquote>
+      </div>
+    </body>
+    </html>
+    """
+}
+
+priv fn extract_pdf_info_str(
+    pdf_bytes: [u8],
+    mut doc: pdf.Doc,
+    info_id: pdf.ObjId,
+    key: [u8],
+) -> Option<str> {
+    let os = doc.objstm_pool.view_of()
+    let .Some(raw_id) = pdf.dict_get(pdf_bytes, doc.arena, os, info_id, key) else { return .None }
+    let resolved = (try pdf.resolve_obj(pdf_bytes, mut doc, raw_id)).ok() ?? raw_id
+    if pdf.arena_get(doc.arena, resolved) is .Str(span) {
+        let text = pdf.span_to_str_lossy(pdf_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), span).trim()
+        if !text.is_empty() {
+            return .Some(move text)
+        }
+    }
+    .None
+}
+
+priv fn pdf_fallback_title(source_url: str) -> str {
+    let trimmed = source_url.trim()
+    let end = trimmed.len()
+    if (try trimmed.find("?")).ok() is .Some(q) {
+        if q < end { end = q }
+    }
+    if (try trimmed.find("#")).ok() is .Some(h) {
+        if h < end { end = h }
+    }
+    let path_v: view str = trimmed[0..end]
+    let path = path_v.to_owned()
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let start = match last_slash {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+    if start < path.len() {
+        let name_v: view str = path[start..]
+        let name = name_v.to_owned()
+        if !name.is_empty() { return name }
+    }
+    "PDF Document"
+}
+
+priv fn clean_extracted_pdf_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 12u8 || b == 0u8 { continue }
+        out.push_byte(b)
+    }
+    let decoded = out.to_str() catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of())
+    }
+    decoded.trim()
+}
+
+/// Render a built-in PDF document viewer page using Blood's `pdf` package.
+pub fn render_pdf_viewer_html(source_url: str, pdf_bytes: [u8]) -> str {
+    let doc = try { pdf.parse_doc(pdf_bytes)? } catch {
+        e => return pdf_error_html(source_url, pdf_bytes.len(), pdf.format_pdf_error(e))
+    }
+    let pages = try { pdf.collect_pages(pdf_bytes, mut doc)? } catch {
+        e => return pdf_error_html(source_url, pdf_bytes.len(), pdf.format_pdf_error(e))
+    }
+
+    let doc_title: Option<str> = .None
+    let doc_author: Option<str> = .None
+    let doc_subject: Option<str> = .None
+    if doc.info_ref is .Some((info_num, _)) {
+        if (try pdf.get_obj(pdf_bytes, mut doc, info_num)).ok() is .Some(info_id) {
+            doc_title = extract_pdf_info_str(pdf_bytes, mut doc, info_id, "Title")
+            doc_author = extract_pdf_info_str(pdf_bytes, mut doc, info_id, "Author")
+            doc_subject = extract_pdf_info_str(pdf_bytes, mut doc, info_id, "Subject")
+        }
+    }
+
+    let heading = doc_title ?? pdf_fallback_title(source_url)
+    let total_pages = pages.len()
+    let shown_pages = std.num.min(total_pages, MAX_PDF_VIEW_PAGES)
+    let page_word = if total_pages == 1 { "page" } else { "pages" }
+
+    let cards = std.bytes.Bytes.new()
+    let page_buf = std.bytes.Bytes.new()
+    let remaining_text = MAX_PDF_VIEW_TEXT_BYTES
+    let text_truncated = false
+
+    if total_pages == 0 {
+        cards.push_str("<div class=\"card\"><p class=\"muted\">This PDF document contains 0 pages.</p></div>\n")
+    } else {
+        for i in 0..shown_pages {
+            let page_num = i + 1
+            cards.push_str("<div class=\"card\">\n<h3>Page ")
+            cards.push_u64(page_num)
+            cards.push_str("</h3>\n")
+            if remaining_text == 0 {
+                text_truncated = true
+                cards.push_str("<p class=\"muted\">Text extraction budget reached for this document.</p>\n</div>\n")
+                continue
+            }
+            page_buf.clear()
+            let slice = pages.view_of()[i..(i + 1)]
+            let res = try pdf.extract_all_text_with_limits(
+                pdf_bytes,
+                mut doc,
+                slice,
+                mut page_buf,
+                MAX_PDF_VIEW_DECODE_BYTES,
+                remaining_text,
+            )
+            match move res {
+                .Ok(()) => {
+                    let extracted_len = page_buf.len()
+                    remaining_text = if extracted_len >= remaining_text { 0 } else { remaining_text - extracted_len }
+                    let cleaned = clean_extracted_pdf_text(page_buf.view_of())
+                    if cleaned.is_empty() {
+                        cards.push_str("<p class=\"muted\">(No extractable text on this page.)</p>\n")
+                    } else {
+                        cards.push_str("<pre>")
+                        cards.push_str(escape_html_text(cleaned))
+                        cards.push_str("</pre>\n")
+                    }
+                }
+                .Err(e) => {
+                    if e is .LimitExceeded { .. } {
+                        text_truncated = true
+                    }
+                    let msg = escape_html_text(pdf.format_pdf_error(e))
+                    cards.push_str("<p><span class=\"badge-danger\">Page Notice</span> ")
+                    cards.push_str(msg)
+                    cards.push_str("</p>\n")
+                }
+            }
+            cards.push_str("</div>\n")
+        }
+    }
+
+    let trunc_banner = if total_pages > shown_pages || text_truncated {
+        "<div class=\"card\"><p class=\"muted\">Showing first $shown_pages of $total_pages $page_word (capped for responsive rendering).</p></div>"
+    } else {
+        ""
+    }
+
+    let meta_parts = std.bytes.Bytes.new()
+    if doc_author is .Some(author) {
+        let ea = escape_html_text(author)
+        meta_parts.push_str("<span class=\"badge\">Author: $ea</span> ")
+    }
+    if doc_subject is .Some(subject) {
+        let es = escape_html_text(subject)
+        meta_parts.push_str("<span class=\"badge\">$es</span> ")
+    }
+    let meta_html = meta_parts.to_str() ?? ""
+
+    let css = viewer_styles()
+    let escaped_heading = escape_html_text(heading)
+    let escaped_url = escape_html_text(source_url)
+    let cards_html = cards.to_str() ?? ""
+
+    """
+    <!doctype html>
+    <html>
+    <head>
+      <title>$escaped_heading — PDF Viewer</title>
+      <style>$css</style>
+    </head>
+    <body>
+      <h1>$escaped_heading</h1>
+      <p class="lead"><code>$escaped_url</code></p>
+      <p><span class="badge">PDF • $total_pages $page_word</span> <span class="badge">PDF ${doc.version.major}.${doc.version.minor}</span> <span class="badge">${pdf_bytes.len()} bytes</span> $meta_html</p>
+      $cards_html
+      $trunc_banner
+    </body>
+    </html>
+    """
+}

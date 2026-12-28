@@ -6,7 +6,7 @@
 
 <p align="center">
   A minimal, zero-<code>unsafe</code>, capability-gated web browser written <strong>100% in <a href="https://github.com/anomalyco/blood">Blood</a></strong>.<br/>
-  Thin 3-binary multi-process shell (<code>23.5k</code> LOC) on top of <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.14.0</code></a> · Links solely against <code>libc</code> and <code>libm</code> on Linux.
+  Unified zero-<code>unsafe</code> Blood web engine + thin 3-binary multi-process shell (<code>300.8k</code> LOC in-repo; external <code>js</code>/<code>js-blood-aot</code>/<code>wasm</code> pinned from <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.14.0</code></a> pending standalone extraction) · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
 > **Pre-alpha (`v0.14.0` on Blood `0.0.25` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for daily-driver capabilities). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
@@ -15,7 +15,7 @@
 
 ## Design Principles
 
-1. **Zero `unsafe` in the web engine:** All 14 `blood-web` packages (10 pure `caps: []`; `js-blood-aot` opt-in FFI, not linked into Vixen binaries) and `vixen-tab` contain zero `unsafe`; native platform FFI is isolated to the outer desktop window host and opt-in Tier-2 AOT tooling.
+1. **Zero `unsafe` in the web engine:** All 11 unified engine packages in `pkg/*` (8 pure `caps: []`; `web_storage`, `browser`, `automation` capability-gated), all shell packages, and `vixen-tab` contain zero `unsafe`; native platform FFI is isolated to the outer desktop window host and opt-in Tier-2 AOT tooling (`js-blood-aot`, external, never linked into Vixen binaries).
 2. **Compile-time capability isolation:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system. `vixen-tab` declares `caps: [.Stdio]` **only** — the compiler proves untrusted web content cannot open sockets, read files, spawn processes, or inspect environment variables.
 3. **Flat arenas, zero pointer cycles:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `@derive(Copy)` `u32` handles.
 4. **Minimal native footprint:** Pure-Blood HTML5, CSS, Layout, ES2025 VM, OpenType rasterizer, WOFF1/2 decoder, and Wayland `wl_shm` compositor — zero HarfBuzz, FreeType, Skia, or libwayland link dependencies.
