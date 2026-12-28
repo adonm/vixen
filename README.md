@@ -97,8 +97,20 @@ Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`proj
 ```sh
 thorn install                        # install locked Blood 0.0.25
 thorn run -- ./scripts/dev.sh fetch  # fetch locked Blood packages
-thorn run -- ./scripts/dev.sh verify # check, lint (0 findings), 81/81 tests, build 3 binaries, 433/433 conformance
+thorn run -- ./scripts/dev.sh verify # full check, lint, test, release build and CLI smoke gate
 ```
+
+For the edit loop, pass a Blood file or test selector instead of running the full gate:
+
+```sh
+thorn run -- ./scripts/dev.sh test-focused pkg/css/style_tests.blood -k 'cascades specificity'
+thorn run -- ./scripts/dev.sh build-dev vixen-tab  # rebuild just the tab worker
+thorn run -- ./scripts/dev.sh smoke                # run CLI checks on the existing three binaries
+```
+
+`test-focused` prefers the Blood VM and lets Blood reuse valid test verdicts.
+`build-dev` with no targets builds all three binaries. `smoke` uses the binaries
+already in `.tmp/`; build first to test source changes.
 
 Common CLI modes once built (`.tmp/vixen`, `.tmp/vixen-net`, `.tmp/vixen-tab`):
 

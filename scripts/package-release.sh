@@ -79,21 +79,7 @@ fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building Vixen release binaries ($TARGET)..."
-  RELEASE_BUILD_FLAGS=(--release --lto thin)
-  if command -v ld.lld >/dev/null 2>&1; then
-    export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-1}"
-  else
-    echo "==> ld.lld not found on PATH; falling back to --release --lto off" >&2
-    RELEASE_BUILD_FLAGS=(--release --lto off)
-    export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-0}"
-  fi
-  (
-    cd "$ROOT_DIR"
-    mkdir -p .tmp
-    blood build "${RELEASE_BUILD_FLAGS[@]}" vixen_net.main -o .tmp/vixen-net
-    blood build "${RELEASE_BUILD_FLAGS[@]}" vixen_tab.main -o .tmp/vixen-tab
-    blood build "${RELEASE_BUILD_FLAGS[@]}" vixen.main -o .tmp/vixen
-  )
+  "$ROOT_DIR/scripts/dev.sh" build
 fi
 
 for bin in vixen vixen-net vixen-tab; do
