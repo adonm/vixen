@@ -72,7 +72,7 @@ ensure_vixen_dev() {
     stale=1
   fi
   if [[ "$stale" -eq 1 ]]; then
-    blood build --release dev.main -o .tmp/vixen-dev
+    blood build --dev dev.main -o .tmp/vixen-dev
   fi
 }
 
