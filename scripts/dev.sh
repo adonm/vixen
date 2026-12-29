@@ -7,10 +7,6 @@ cd "$ROOT"
 # Expose host C toolchain and OS utilities on PATH
 export PATH="${PATH}:${HOME}/.local/bin:/home/linuxbrew/.linuxbrew/opt/llvm/bin:/home/linuxbrew/.linuxbrew/opt/lld/bin:/home/linuxbrew/.linuxbrew/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
-export BLOOD_DAEMON="${BLOOD_DAEMON:-1}"
-export BLOOD_JOBS="${BLOOD_JOBS:-2}"
-export BLOOD_THREADS="${BLOOD_THREADS:-2}"
-
 # Use the store seeded by `dev worktree` for direct Blood calls as well.
 if [[ -z "${BLOOD_DB:-}" && -f .tmp/blood-db.path ]] &&
    IFS= read -r seeded_db < .tmp/blood-db.path &&
