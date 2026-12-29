@@ -85,16 +85,31 @@ configure_release_build_flags() {
   fi
 }
 
+stage_binary() {
+  local src="$1" dst="$2"
+  if [[ -x "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  local tmp_dst="${dst}.tmp.$$"
+  if ! { cp -f "$src" "$tmp_dst" && chmod +x "$tmp_dst" && mv -f "$tmp_dst" "$dst"; }; then
+    rm -f "$tmp_dst"
+    return 1
+  fi
+}
+
 build_one_binary() {
-  local entry="$1" out="$2"
-  shift 2
-  blood build "${RELEASE_BUILD_FLAGS[@]}" "$@" "$entry" -o "$out"
+  local profile="$1" entry="$2" bin_name="$3"
+  shift 3
+  local profile_dir=".tmp/build/${profile}"
+  local staged="${profile_dir}/${bin_name}"
+  mkdir -p "$profile_dir" .tmp
+  blood build "${RELEASE_BUILD_FLAGS[@]}" "$@" "$entry" -o "$staged"
+  stage_binary "$staged" ".tmp/${bin_name}"
 }
 
 build_main_binary() {
-  mkdir -p .tmp
   configure_release_build_flags
-  build_one_binary vixen.main .tmp/vixen
+  build_one_binary release vixen.main vixen
 }
 
 cmd_build_dev() {
@@ -109,10 +124,12 @@ cmd_build_dev() {
       *) echo "error: unknown dev build target '$target'" >&2; return 2 ;;
     esac
   done
-  mkdir -p .tmp
+  mkdir -p .tmp/build/dev .tmp
   for target in "${targets[@]}"; do
-    blood build --dev "${target//-/_}.main" -o ".tmp/$target"
-    ls -lh ".tmp/$target"
+    local staged=".tmp/build/dev/${target}"
+    blood build --dev "${target//-/_}.main" -o "$staged"
+    stage_binary "$staged" ".tmp/${target}"
+    ls -lh ".tmp/${target}"
   done
 }
 
@@ -198,18 +215,18 @@ cmd_build() {
   fi
 
   if [[ "$global_pgo_count" -eq 1 ]]; then
-    build_one_binary vixen_net.main .tmp/vixen-net "${global_pgo_args[@]}"
-    build_one_binary vixen_tab.main .tmp/vixen-tab "${global_pgo_args[@]}"
+    build_one_binary release-pgo vixen_net.main vixen-net "${global_pgo_args[@]}"
+    build_one_binary release-pgo vixen_tab.main vixen-tab "${global_pgo_args[@]}"
   else
-    build_one_binary vixen_net.main .tmp/vixen-net
-    build_one_binary vixen_tab.main .tmp/vixen-tab
+    build_one_binary release vixen_net.main vixen-net
+    build_one_binary release vixen_tab.main vixen-tab
   fi
   if [[ "$vixen_pgo_count" -eq 1 ]]; then
-    build_one_binary vixen.main .tmp/vixen "${vixen_pgo_args[@]}"
+    build_one_binary release-pgo vixen.main vixen "${vixen_pgo_args[@]}"
   elif [[ "$global_pgo_count" -eq 1 ]]; then
-    build_one_binary vixen.main .tmp/vixen "${global_pgo_args[@]}"
+    build_one_binary release-pgo vixen.main vixen "${global_pgo_args[@]}"
   else
-    build_one_binary vixen.main .tmp/vixen
+    build_one_binary release vixen.main vixen
   fi
   ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
 }
