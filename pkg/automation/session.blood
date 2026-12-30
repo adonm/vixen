@@ -21,6 +21,54 @@ pub struct EvalOutcome {
     pub description: str
     pub exception: Option<str> = .None
     pub console_logs: Vec<str> = []
+    pub object_id: Option<str> = .None
+    pub subtype: Option<str> = .None
+}
+
+/// Pure automation cookie record used by CDP `Network.*` cookie operations.
+@derive(Eq, Show)
+pub struct CookieItem {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str = "/"
+    pub expires: f64 = -1.0
+    pub http_only: bool = false
+    pub secure: bool = false
+    pub same_site: str = "Lax"
+    pub session: bool = true
+    pub host_only: bool = true
+}
+
+/// Persisted document-init script registered via `Page.addScriptToEvaluateOnNewDocument`.
+@derive(Eq, Show)
+pub struct InitScriptEntry {
+    pub id: str
+    pub source: str
+}
+
+/// Recorded network request/response trace emitted via CDP `Network.*` events.
+@derive(Eq, Show)
+pub struct NetworkEventEntry {
+    pub request_id: str
+    pub url: str
+    pub method: str = "GET"
+    pub resource_type: str = "Document"
+    pub request_headers: Vec<(str, str)> = []
+    pub status: u16 = 200u16
+    pub status_text: str = "OK"
+    pub mime_type: str = "text/html"
+    pub response_headers: Vec<(str, str)> = []
+    pub encoded_data_length: u64 = 0u64
+    pub failed_error: Option<str> = .None
+}
+
+/// Queued `Runtime.bindingCalled` payload captured from `globalThis[name](payload)`.
+@derive(Eq, Show)
+pub struct BindingCallEvent {
+    pub name: str
+    pub payload: str
+    pub execution_context_id: u64 = 1u64
 }
 
 /// Box model geometry for a DOM element from `FragmentTree` (`content`, `padding`, `border`, `margin`).
@@ -68,6 +116,20 @@ pub struct PageSession {
     pub nav_history: Vec<str> = []
     priv navigation_generation: u64 = 0
     priv cdp_lifecycle_events_enabled: bool = false
+    priv cdp_network_enabled: bool = false
+    priv cdp_runtime_enabled: bool = false
+    priv execution_context_id: u64 = 1u64
+    pub extra_http_headers: Map<str, str> = Map.new()
+    priv init_scripts: Vec<InitScriptEntry> = []
+    priv next_init_script_id: u64 = 1u64
+    priv runtime_bindings: Vec<str> = []
+    pub emulated_media: str = ""
+    pub emulated_color_scheme: str = ""
+    priv original_raw_html: str = ""
+    priv last_keydown_text: Option<str> = .None
+    priv next_request_id: u64 = 1u64
+    priv pending_network_events: Vec<NetworkEventEntry> = []
+    priv pending_binding_calls: Vec<BindingCallEvent> = []
     pub ref_map: Map<str, web_html.NodeId> = Map.new()
     pub focused_node: Option<web_html.NodeId> = .None
     pub next_ref_id: u64 = 1
@@ -94,6 +156,7 @@ pub struct SessionPool {
     pub browser_contexts: Vec<str> = []
     pub identity: BrowserIdentity = BrowserIdentity {}
     pub mcp_session: Option<mcp.Session> = .None
+    pub cookies: Vec<CookieItem> = []
     priv next_id: u64 = 1
     priv next_context_id: u64 = 1
 }
@@ -335,6 +398,7 @@ pub fn SessionPool.close_page(mut pool: SessionPool, session_id: str) -> bool {
 
 priv fn reset_page_after_navigation(mut page: PageSession, clear_sig: bool) {
     page.navigation_generation += 1
+    page.execution_context_id += 1
     let vw = page.viewport_width.to_f64()
     let vh = page.viewport_height.to_f64()
     if std.mem.replace(mut page.state.tabs[0].vm, .None) is .Some(vm) {
@@ -345,6 +409,8 @@ priv fn reset_page_after_navigation(mut page: PageSession, clear_sig: bool) {
     page.focused_node = .None
     page.last_focused_node = .None
     page.last_mouse_down = .None
+    page.last_keydown_text = .None
+    page.remote_objects = Map.new()
     page.scroll_x = 0.0
     page.scroll_y = 0.0
     page.last_dom_hash = hash_dom_quick(page.state.tabs[0].dom)
@@ -387,10 +453,13 @@ pub fn SessionPool.load_html(
     }
     let next_href = target_url.href()
     let same_url = prev_url == next_href
-    pool.pages[idx].state.commit_page(target_url, html_src.clone(), true, 0)
+    pool.pages[idx].original_raw_html = html_src.clone()
+    let eff_html = inject_document_preamble_html(html_src, pool.pages[idx])
+    pool.pages[idx].state.commit_page(target_url, move eff_html, true, 0)
     pool.pages[idx].nav_history.push(next_href)
     append_tab_console_logs(mut pool.pages[idx])
     reset_page_after_navigation(mut pool.pages[idx], !same_url)
+    drain_page_binding_calls(mut pool, idx)
     true
 }
 
@@ -399,8 +468,17 @@ pub fn SessionPool.reload_page(mut pool: SessionPool, session_id: str) -> bool {
     let .Some(idx) = pool.find_page_index(session_id) else {
         return false
     }
-    pool.pages[idx].state.reparse_active()
+    if !pool.pages[idx].original_raw_html.is_empty() && page_needs_preamble(pool.pages[idx]) {
+        let cur_url = pool.pages[idx].state.tabs[0].url.clone()
+        let eff_html = inject_document_preamble_html(pool.pages[idx].original_raw_html, pool.pages[idx])
+        pool.pages[idx].state.commit_page(cur_url, move eff_html, false, 0)
+        append_tab_console_logs(mut pool.pages[idx])
+    } else {
+        pool.pages[idx].state.reparse_active()
+        append_tab_console_logs(mut pool.pages[idx])
+    }
     reset_page_after_navigation(mut pool.pages[idx], false)
+    drain_page_binding_calls(mut pool, idx)
     true
 }
 
@@ -434,12 +512,17 @@ priv fn SessionPool.commit_fetched_page_live(
     }
     let prev_url = pool.pages[idx].state.tabs[0].url.href()
     let next_href = page.final_url.href()
+    pool.pages[idx].original_raw_html = page.html.clone()
+    if page_needs_preamble(pool.pages[idx]) {
+        page.html = inject_document_preamble_html(page.html, pool.pages[idx])
+    }
     pool.pages[idx].state.commit_fetched_page_live(move page, push_history)
     if push_history {
         pool.pages[idx].nav_history.push(next_href.clone())
     }
     append_tab_console_logs(mut pool.pages[idx])
     reset_page_after_navigation(mut pool.pages[idx], prev_url != next_href)
+    drain_page_binding_calls(mut pool, idx)
     true
 }
 
@@ -552,12 +635,13 @@ priv fn serialize_js_value(vm: web_runtime.WebRuntime, val: web_js.Value, depth:
     }
 }
 
-priv fn eval_js_inner(
+priv fn eval_js_inner_with_fetch(
     mut pool: SessionPool,
     idx: u64,
     source: str,
     bindings: Vec<(str, web_html.NodeId)>,
-) -> Option<EvalOutcome> {
+    drain_bindings: bool,
+) -> Option<EvalOutcome> needs { web_runtime.Fetch } {
     if pool.pages[idx].dom_hash_dirty {
         pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
         pool.pages[idx].dom_hash_dirty = false
@@ -577,8 +661,8 @@ priv fn eval_js_inner(
     let prev_log_len = vm.vm.console_logs.len()
 
     let eval_res: Result<web_js.Value, web_js.Error> = try {
-        let v = vm.eval(source, mut dom)?
-        let _ = (try vm.drain_microtasks(mut dom, true)).ok()
+        let v = vm.eval_with_fetch(source, mut dom)?
+        let _ = (try vm.drain_microtasks_with_fetch(mut dom, true)).ok()
         v
     }
     for nm in bind_names {
@@ -599,6 +683,15 @@ priv fn eval_js_inner(
     let outcome = match eval_res {
         .Ok(val) => {
             let ser = serialize_js_value(vm, val, 0)
+            let obj_id: Option<str> = .None
+            let sub_t: Option<str> = .None
+            if web_runtime.as_dom_node_host_id(val) is .Some(hid) {
+                let oid = "obj-${pool.pages[idx].next_object_id}"
+                pool.pages[idx].next_object_id += 1
+                pool.pages[idx].remote_objects.insert(oid.clone(), web_html.NodeId { raw: hid.raw })
+                obj_id = .Some(move oid)
+                sub_t = .Some("node")
+            }
             EvalOutcome {
                 ok: true
                 value_type: ser.0
@@ -606,6 +699,8 @@ priv fn eval_js_inner(
                 description: ser.2
                 exception: .None
                 console_logs: move new_logs
+                object_id: move obj_id
+                subtype: move sub_t
             }
         }
         .Err(err) => {
@@ -632,7 +727,39 @@ priv fn eval_js_inner(
         let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
         pool.pages[idx].ref_map_dirty = true
     }
+    if drain_bindings {
+        drain_page_binding_calls(mut pool, idx)
+    }
     .Some(move outcome)
+}
+
+priv fn eval_js_inner(
+    mut pool: SessionPool,
+    idx: u64,
+    source: str,
+    bindings: Vec<(str, web_html.NodeId)>,
+) -> Option<EvalOutcome> {
+    provide { web_runtime.Fetch.Offline } {
+        eval_js_inner_with_fetch(mut pool, idx, source, bindings, true)
+    }
+}
+
+/// Evaluate JavaScript in the context of `session_id` with live `PageNavigator.fetch` support.
+pub fn SessionPool.eval_js_hosted(
+    mut pool: SessionPool,
+    session_id: str,
+    source: str,
+) -> Option<EvalOutcome> needs { PageNavigator } {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .None
+    }
+    let bridge = make_js_fetch_bridge(pool, idx)
+    let base_url = pool.pages[idx].state.tabs[0].url.clone()
+    let out = provide { PoolJsFetch(base_url, bridge) } {
+        eval_js_inner_with_fetch(mut pool, idx, source, [], true)
+    }
+    merge_js_fetch_bridge(mut pool, idx, move bridge)
+    move out
 }
 
 /// Evaluate JavaScript in the context of `session_id`, capturing new console logs and
@@ -675,8 +802,34 @@ pub fn SessionPool.release_remote_object(
     pool.pages[idx].remote_objects.remove(object_id).is_some()
 }
 
+/// Dispatch a CDP-style key event (`keyDown`/`rawKeyDown`/`keyUp`/`char`) to the focused node
+/// with live `PageNavigator.fetch` support and full form-control parity (`<input>`, `<textarea>`,
+/// `<select>`, `<button>`, checkboxes).
+pub fn SessionPool.dispatch_key_event_hosted(
+    mut pool: SessionPool,
+    session_id: str,
+    event_type: str,
+    key: str,
+    code: str,
+    text: str,
+    modifiers: i64,
+) -> bool needs { PageNavigator } {
+    let _ = code
+    let _ = modifiers
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return false
+    }
+    let bridge = make_js_fetch_bridge(pool, idx)
+    let base_url = pool.pages[idx].state.tabs[0].url.clone()
+    let ok = provide { PoolJsFetch(base_url, bridge) } {
+        dispatch_key_event_with_fetch(mut pool, session_id, idx, event_type, key, text)
+    }
+    merge_js_fetch_bridge(mut pool, idx, move bridge)
+    ok
+}
+
 /// Dispatch a CDP-style key event (`keyDown`/`rawKeyDown`/`keyUp`/`char`) to the focused node,
-/// falling back to the first `input`/`textarea` and then `<body>`.
+/// falling back to the first interactive form control and then `<body>`.
 pub fn SessionPool.dispatch_key_event(
     mut pool: SessionPool,
     session_id: str,
@@ -686,55 +839,9 @@ pub fn SessionPool.dispatch_key_event(
     text: str,
     modifiers: i64,
 ) -> bool {
-    let _ = code
-    let _ = modifiers
-    let .Some(idx) = pool.find_page_index(session_id) else {
-        return false
+    provide { PageNavigator.Offline } {
+        pool.dispatch_key_event_hosted(session_id, event_type, key, code, text, modifiers)
     }
-    let target_opt: Option<web_html.NodeId> = match pool.pages[idx].focused_node {
-        .Some(nid) if is_node_connected(pool.pages[idx].state.tabs[0].dom, nid) => .Some(nid),
-        _ => match pool.query_selector(session_id, "input, textarea") {
-            .Some(nid) => .Some(nid),
-            .None => .Some(pool.pages[idx].state.tabs[0].dom.body_or_root()),
-        },
-    }
-    let .Some(nid) = target_opt else {
-        return false
-    }
-    if pool.pages[idx].focused_node.is_none() {
-        pool.pages[idx].focused_node = .Some(nid)
-    }
-    let is_char = event_type == "char"
-    let ev_name = if is_char {
-        "keypress"
-    } else if event_type == "keyDown" || event_type == "rawKeyDown" {
-        "keydown"
-    } else if event_type == "keyUp" {
-        "keyup"
-    } else {
-        event_type
-    }
-    let ev_key = if key.is_empty() && !text.is_empty() { text.clone() } else { key.clone() }
-    let prev_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    let _ = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, ev_name, ev_key, text)
-    if is_char && !text.is_empty() {
-        let is_text_input = match pool.pages[idx].state.tabs[0].dom.tag_of(nid) {
-            .Some(tag) => tag == "input" || tag == "textarea",
-            .None => false,
-        }
-        if is_text_input {
-            let _ = pool.type_node_index(idx, nid, text)
-        }
-    }
-    let cur_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    if cur_logs > prev_logs {
-        for li in prev_logs..cur_logs {
-            pool.pages[idx].console_logs.push(pool.pages[idx].state.tabs[0].metrics.js_logs[li].clone())
-        }
-    }
-    pool.pages[idx].dom_hash_dirty = true
-    pool.pages[idx].ref_map_dirty = true
-    true
 }
 
 priv fn cdp_call_arg_to_js(
@@ -768,16 +875,15 @@ priv fn cdp_call_arg_to_js(
     (arg.encode(), .None)
 }
 
-/// Call a CDP `functionDeclaration` with `this` bound to a registered remote DOM object
-/// (or `undefined`), converting CDP/BiDi call arguments to JS expressions.
-pub fn SessionPool.call_function_on(
+/// Call a CDP `functionDeclaration` with live `PageNavigator.fetch` support.
+pub fn SessionPool.call_function_on_hosted(
     mut pool: SessionPool,
     session_id: str,
     function_declaration: str,
     object_id: Option<str>,
     args_json: str,
     return_by_value: bool,
-) -> Option<EvalOutcome> {
+) -> Option<EvalOutcome> needs { PageNavigator } {
     let _ = return_by_value
     let .Some(idx) = pool.find_page_index(session_id) else {
         return .None
@@ -814,7 +920,28 @@ pub fn SessionPool.call_function_on(
     } else {
         "($function_declaration).call($this_expr, ${std.text.join(arg_exprs, ", ")})"
     }
-    eval_js_inner(mut pool, idx, call_src, bindings)
+    let bridge = make_js_fetch_bridge(pool, idx)
+    let base_url = pool.pages[idx].state.tabs[0].url.clone()
+    let out = provide { PoolJsFetch(base_url, bridge) } {
+        eval_js_inner_with_fetch(mut pool, idx, call_src, bindings, true)
+    }
+    merge_js_fetch_bridge(mut pool, idx, move bridge)
+    move out
+}
+
+/// Call a CDP `functionDeclaration` with `this` bound to a registered remote DOM object
+/// (or `undefined`), converting CDP/BiDi call arguments to JS expressions.
+pub fn SessionPool.call_function_on(
+    mut pool: SessionPool,
+    session_id: str,
+    function_declaration: str,
+    object_id: Option<str>,
+    args_json: str,
+    return_by_value: bool,
+) -> Option<EvalOutcome> {
+    provide { PageNavigator.Offline } {
+        pool.call_function_on_hosted(session_id, function_declaration, object_id, args_json, return_by_value)
+    }
 }
 
 priv fn parse_text_locator(selector: str) -> Option<str> {
@@ -1100,41 +1227,9 @@ pub fn SessionPool.click_selector(
 }
 
 priv fn SessionPool.click_node_index(mut pool: SessionPool, idx: u64, nid: web_html.NodeId) -> bool {
-    let nidx = nid.index()
-    if nidx >= pool.pages[idx].state.tabs[0].dom.nodes.len() {
-        return false
+    provide { web_runtime.Fetch.Offline } {
+        click_node_index_with_fetch(mut pool, idx, nid)
     }
-    pool.pages[idx].focused_node = .Some(nid)
-    pool.pages[idx].state.ensure_dom_snapshot()
-    // Toggle native checkbox attribute if clicking a checkbox
-    let toggled_checkbox = false
-    if pool.pages[idx].state.tabs[0].dom.nodes[nidx].kind is .Element(el) {
-        if el.tag == "input" {
-            let kind = web_html.ascii_lower((el.attr("type") ?? "text").trim())
-            if kind == "checkbox" {
-                toggled_checkbox = true
-                if el.attr("checked").is_some() {
-                    remove_element_attr(mut pool.pages[idx].state.tabs[0].dom, nid, "checked")
-                } else {
-                    pool.pages[idx].state.tabs[0].dom.set_element_attr(nid, "checked", "")
-                }
-            }
-        }
-    }
-    let prev_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    let dispatched = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, "click", "", "")
-    if toggled_checkbox && !dispatched {
-        let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
-    }
-    let cur_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    if cur_logs > prev_logs {
-        for li in prev_logs..cur_logs {
-            pool.pages[idx].console_logs.push(pool.pages[idx].state.tabs[0].metrics.js_logs[li].clone())
-        }
-    }
-    pool.pages[idx].dom_hash_dirty = true
-    pool.pages[idx].ref_map_dirty = true
-    true
 }
 
 priv fn remove_element_attr(mut dom: web_html.Arena, target: web_html.NodeId, name: str) {
@@ -1163,17 +1258,40 @@ pub fn SessionPool.click_at(mut pool: SessionPool, session_id: str, x: f32, y: f
     let .Some(idx) = pool.find_page_index(session_id) else {
         return false
     }
-    let hit: Option<web_html.NodeId> = match pool.pages[idx].state.tabs[0].layout_state.hit_test(x, y) {
-        .Some(nid) => .Some(nid)
-        .None => match pool.pages[idx].state.tabs[0].display_list.hit_test_dom_id(x, y) {
-            .Some(raw) => .Some(web_html.NodeId { raw })
-            .None => .None
-        }
+    provide { PageNavigator.Offline } {
+        click_at_hosted(mut pool, idx, x, y)
     }
-    let .Some(nid) = hit else {
+}
+
+/// Dispatch a CDP-style mouse event with live `PageNavigator.fetch` support.
+pub fn SessionPool.dispatch_mouse_event_hosted(
+    mut pool: SessionPool,
+    session_id: str,
+    event_type: str,
+    x: f32,
+    y: f32,
+) -> bool needs { PageNavigator } {
+    let .Some(idx) = pool.find_page_index(session_id) else {
         return false
     }
-    pool.click_node_index(idx, nid)
+    if event_type == "click" {
+        pool.pages[idx].last_mouse_down = .None
+        return click_at_hosted(mut pool, idx, x, y)
+    }
+    if event_type == "mousePressed" {
+        pool.pages[idx].last_mouse_down = .Some((x, y))
+        return click_at_hosted(mut pool, idx, x, y)
+    }
+    if event_type == "mouseReleased" {
+        if pool.pages[idx].last_mouse_down is .Some(prev) {
+            pool.pages[idx].last_mouse_down = .None
+            if std.f32.abs(prev.0 - x) < 2.0 && std.f32.abs(prev.1 - y) < 2.0 {
+                return true
+            }
+        }
+        return click_at_hosted(mut pool, idx, x, y)
+    }
+    true
 }
 
 /// Dispatch a CDP-style mouse event (`mousePressed`, `mouseReleased`, `mouseMoved`, `click`).
@@ -1185,28 +1303,9 @@ pub fn SessionPool.dispatch_mouse_event(
     x: f32,
     y: f32,
 ) -> bool {
-    let .Some(idx) = pool.find_page_index(session_id) else {
-        return false
+    provide { PageNavigator.Offline } {
+        pool.dispatch_mouse_event_hosted(session_id, event_type, x, y)
     }
-    if event_type == "click" {
-        pool.pages[idx].last_mouse_down = .None
-        return pool.click_at(session_id, x, y)
-    }
-    if event_type == "mousePressed" {
-        pool.pages[idx].last_mouse_down = .Some((x, y))
-        return pool.click_at(session_id, x, y)
-    }
-    if event_type == "mouseReleased" {
-        if pool.pages[idx].last_mouse_down is .Some(prev) {
-            pool.pages[idx].last_mouse_down = .None
-            if std.f32.abs(prev.0 - x) < 2.0 && std.f32.abs(prev.1 - y) < 2.0 {
-                return true
-            }
-        }
-        return pool.click_at(session_id, x, y)
-    }
-    // mouseMoved / mouseWheel — valid no-op in headless layout mode
-    true
 }
 
 /// Type text into an element matched by `selector_or_ref` (or the focused node if empty),
@@ -1833,26 +1932,1519 @@ pub fn SessionPool.extract_json(pool: SessionPool, session_id: str) -> Option<st
     .Some(extract_structured_json(tab.dom, tab.styles, tab))
 }
 
+/// Advance timers/rAF incrementally on `session_id` with live `PageNavigator.fetch` support.
+pub fn SessionPool.tick_incremental_hosted(
+    mut pool: SessionPool,
+    session_id: str,
+    now_ms: u64,
+) -> bool needs { PageNavigator } {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return false
+    }
+    let bridge = make_js_fetch_bridge(pool, idx)
+    let base_url = pool.pages[idx].state.tabs[0].url.clone()
+    let changed = provide { PoolJsFetch(base_url, bridge) } {
+        tick_incremental_with_fetch(mut pool, idx, now_ms)
+    }
+    merge_js_fetch_bridge(mut pool, idx, move bridge)
+    changed
+}
+
 /// Advance timers/rAF incrementally on `session_id` using `State.tick_incremental`.
 pub fn SessionPool.tick_incremental(
     mut pool: SessionPool,
     session_id: str,
     now_ms: u64,
 ) -> bool {
+    provide { PageNavigator.Offline } {
+        pool.tick_incremental_hosted(session_id, now_ms)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-B: Live JS Fetch Bridge, Cookies, Extra Headers, Network Traces
+// ---------------------------------------------------------------------------
+
+priv struct JsFetchBridgeState {
+    cookies: Vec<CookieItem>
+    extra_headers: Vec<(str, str)>
+    traces: Vec<NetworkEventEntry>
+    next_req_seq: u64
+    session_id: str
+    record_network: bool
+}
+
+priv fn make_js_fetch_bridge(
+    pool: SessionPool,
+    idx: u64,
+) -> std.sync.Shared<std.sync.Mutex<Option<JsFetchBridgeState>>> {
+    let page = pool.pages[idx]
+    let st = JsFetchBridgeState {
+        cookies: pool.cookies.clone()
+        extra_headers: map_to_header_pairs(page.extra_http_headers)
+        traces: []
+        next_req_seq: page.next_request_id
+        session_id: page.session_id.clone()
+        record_network: page.cdp_network_enabled
+    }
+    std.sync.Shared.new_mutex<Option<JsFetchBridgeState>>(.Some(move st))
+}
+
+priv fn merge_js_fetch_bridge(
+    mut pool: SessionPool,
+    idx: u64,
+    move bridge: std.sync.Shared<std.sync.Mutex<Option<JsFetchBridgeState>>>,
+) {
+    let taken = std.sync.Shared.with_mutex<Option<JsFetchBridgeState>, Option<JsFetchBridgeState>>(
+        bridge,
+        { mut opt => std.mem.replace(mut opt, .None) },
+    )
+    std.sync.Shared.release_mutex(move bridge)
+    let .Some(st) = move taken else { return }
+    pool.cookies = move st.cookies
+    pool.pages[idx].next_request_id = st.next_req_seq
+    for tr in move st.traces {
+        pool.pages[idx].pending_network_events.push(move tr)
+    }
+}
+
+priv fn map_to_header_pairs(m: Map<str, str>) -> Vec<(str, str)> {
+    let keys: Vec<str> = Vec.with_capacity(m.len())
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<(str, str)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if m.lookup(k) is .Some(v) {
+            out.push((k.clone(), v))
+        }
+    }
+    out
+}
+
+priv fn extract_mime_from_content_type(ct: str) -> str {
+    let trimmed = ct.trim()
+    if trimmed.is_empty() { return "application/octet-stream" }
+    match (try trimmed.find(";")).ok() {
+        .Some(semi) => {
+            let mv: view str = trimmed[0..semi]
+            let s = mv.to_owned().trim()
+            if s.is_empty() { "application/octet-stream" } else { s }
+        }
+        .None => trimmed.clone(),
+    }
+}
+
+priv layer PoolJsFetch(
+    base_url: web_cap.Url,
+    shared: std.sync.Shared<std.sync.Mutex<Option<JsFetchBridgeState>>>,
+): web_runtime.Fetch needs { PageNavigator } {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
+        let resolved = try { base_url.resolve(url.trim())? } catch {
+            e => fail web_js.Error.Runtime("fetch invalid URL '$url': ${e.message()}")
+        }
+        let target_url = resolved.to_string()
+        let norm_method = if method.trim().is_empty() { "GET" } else { ascii_upper(method.trim()) }
+        let prep = std.sync.Shared.with_mutex<Option<JsFetchBridgeState>, (Vec<(str, str)>, str, bool)>(
+            shared,
+            { mut opt => {
+                let cur = std.mem.replace(mut opt, .None)
+                if move cur is .Some(st) {
+                    let hdrs = st.extra_headers.clone()
+                    if cookie_header_from_slice(st.cookies, resolved) is .Some(ck) {
+                        hdrs.push(("Cookie", move ck))
+                    }
+                    let req_id = "${st.session_id}-req-${st.next_req_seq}"
+                    st.next_req_seq += 1
+                    let rec = st.record_network
+                    opt = .Some(move st)
+                    (move hdrs, move req_id, rec)
+                } else {
+                    ([], "req-0", false)
+                }
+            } },
+        )
+        let req_headers = move prep.0
+        let req_id = move prep.1
+        let record_net = prep.2
+        match PageNavigator.fetch(target_url, norm_method, body, req_headers) {
+            .Ok(res) => {
+                let _ = std.sync.Shared.with_mutex<Option<JsFetchBridgeState>, bool>(
+                    shared,
+                    { mut opt => {
+                        let cur = std.mem.replace(mut opt, .None)
+                        if move cur is .Some(st) {
+                            for sc in res.set_cookies {
+                                store_set_cookie_into_vec(mut st.cookies, sc, res.final_url)
+                            }
+                            if record_net {
+                                st.traces.push(NetworkEventEntry {
+                                    request_id: req_id.clone()
+                                    url: res.final_url.clone()
+                                    method: norm_method.clone()
+                                    resource_type: "Fetch"
+                                    request_headers: req_headers.clone()
+                                    status: res.status
+                                    status_text: res.status_text.clone()
+                                    mime_type: extract_mime_from_content_type(res.content_type)
+                                    response_headers: res.headers.clone()
+                                    encoded_data_length: res.body.len()
+                                })
+                            }
+                            opt = .Some(move st)
+                            true
+                        } else {
+                            false
+                        }
+                    } },
+                )
+                web_runtime.FetchReply {
+                    status: res.status
+                    status_text: res.status_text
+                    url: res.final_url
+                    headers: res.headers
+                    body: res.body
+                }
+            }
+            .Err(err_msg) => {
+                if record_net {
+                    let _ = std.sync.Shared.with_mutex<Option<JsFetchBridgeState>, bool>(
+                        shared,
+                        { mut opt => {
+                            let cur = std.mem.replace(mut opt, .None)
+                            if move cur is .Some(st) {
+                                st.traces.push(NetworkEventEntry {
+                                    request_id: req_id.clone()
+                                    url: target_url.clone()
+                                    method: norm_method.clone()
+                                    resource_type: "Fetch"
+                                    request_headers: req_headers.clone()
+                                    status: 0u16
+                                    status_text: ""
+                                    mime_type: ""
+                                    failed_error: .Some(err_msg.clone())
+                                })
+                                opt = .Some(move st)
+                                true
+                            } else {
+                                false
+                            }
+                        } },
+                    )
+                }
+                fail web_js.Error.Runtime(err_msg)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-B: Live-Fetch DOM Event & Timer Dispatch Helpers
+// ---------------------------------------------------------------------------
+
+priv fn finish_vm_dom_step(
+    mut pool: SessionPool,
+    idx: u64,
+    move vm: web_runtime.WebRuntime,
+    move dom: web_html.Arena,
+    prev_logs: u64,
+    errors: Vec<str>,
+    dom_mutated: bool,
+) -> bool {
+    if vm.vm.console_logs.len() > prev_logs {
+        for li in prev_logs..vm.vm.console_logs.len() {
+            pool.pages[idx].console_logs.push(vm.vm.console_logs[li].clone())
+        }
+    }
+    for err in errors {
+        pool.pages[idx].state.tabs[0].metrics.js_errors.push(err.clone())
+    }
+    pool.pages[idx].state.tabs[0].metrics.js_instructions = vm.vm.instructions
+    pool.pages[idx].state.tabs[0].metrics.js_logs = vm.vm.console_logs.clone()
+    let new_hash = hash_dom_quick(dom)
+    let dom_changed = dom_mutated || new_hash != pool.pages[idx].last_dom_hash
+    pool.pages[idx].last_dom_hash = new_hash
+    pool.pages[idx].state.tabs[0].dom = move dom
+    pool.pages[idx].state.tabs[0].vm = .Some(move vm)
+    if dom_changed {
+        let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
+        pool.pages[idx].ref_map_dirty = true
+    }
+    drain_page_binding_calls(mut pool, idx)
+    dom_changed
+}
+
+priv fn dispatch_dom_event_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+    ev_name: str,
+    key: str,
+    value: str,
+) -> (bool, bool) needs { web_runtime.Fetch } {
+    pool.pages[idx].state.ensure_dom_snapshot()
+    let vm_opt = std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None)
+    let .Some(vm) = move vm_opt else {
+        return (false, false)
+    }
+    let dom = std.mem.replace(mut pool.pages[idx].state.tabs[0].dom, web_html.Arena.new())
+    let prev_logs = vm.vm.console_logs.len()
+    let rep = vm.dispatch_user_event_with_fetch(mut dom, nid, ev_name, key, value)
+    let _ = (try vm.drain_microtasks_with_fetch(mut dom, true)).ok()
+    let dom_changed = finish_vm_dom_step(mut pool, idx, move vm, move dom, prev_logs, rep.errors, rep.dom_mutated)
+    (dom_changed, rep.default_prevented)
+}
+
+priv fn tick_incremental_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    now_ms: u64,
+) -> bool needs { web_runtime.Fetch } {
+    pool.pages[idx].state.ensure_dom_snapshot()
+    let vm_opt = std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None)
+    let .Some(vm) = move vm_opt else {
+        return false
+    }
+    let dom = std.mem.replace(mut pool.pages[idx].state.tabs[0].dom, web_html.Arena.new())
+    let prev_logs = vm.vm.console_logs.len()
+    let rep = vm.tick_with_fetch(mut dom, now_ms)
+    let _ = (try vm.drain_microtasks_with_fetch(mut dom, true)).ok()
+    let dom_changed = finish_vm_dom_step(mut pool, idx, move vm, move dom, prev_logs, rep.errors, rep.dom_mutated)
+    dom_changed || rep.fired_timers > 0 || rep.fired_raf > 0
+}
+
+// ---------------------------------------------------------------------------
+// Tier-B: Form Control Parity (Click, Checkbox/Radio, Select, Input, Keys)
+// ---------------------------------------------------------------------------
+
+priv fn is_interactive_control_tag(tag: str) -> bool {
+    tag == "input" || tag == "textarea" || tag == "select" || tag == "button" || tag == "a"
+}
+
+priv fn find_label_control(dom: web_html.Arena, label_nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    if label_nid.index() < dom.nodes.len() {
+        if dom.nodes[label_nid.index()].kind is .Element(el) {
+            if el.attr("for") is .Some(target_id) {
+                let tid = target_id.trim()
+                if !tid.is_empty() {
+                    if dom.get_element_by_id(tid) is .Some(found) {
+                        return .Some(found)
+                    }
+                }
+            }
+        }
+    }
+    let kids = dom.children_ids(label_nid)
+    for cid in kids {
+        if dom.tag_of(cid) is .Some(tag) {
+            if tag == "input" || tag == "textarea" || tag == "select" || tag == "button" {
+                return .Some(cid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_click_target(dom: web_html.Arena, raw_nid: web_html.NodeId) -> web_html.NodeId {
+    let cur = raw_nid
+    let depth: u32 = 0
+    while depth < 16 {
+        if cur.index() >= dom.nodes.len() { break }
+        if dom.nodes[cur.index()].kind is .Element(el) {
+            let tag = web_html.ascii_lower(el.tag)
+            if is_interactive_control_tag(tag) {
+                return cur
+            }
+            if tag == "label" {
+                if find_label_control(dom, cur) is .Some(ctrl) {
+                    return ctrl
+                }
+            }
+        }
+        let .Some(parent) = dom.nodes[cur.index()].parent else { break }
+        cur = parent
+        depth += 1
+    }
+    raw_nid
+}
+
+priv fn find_ancestor_form(dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    let cur = dom.nodes[nid.index()].parent
+    let depth: u32 = 0
+    while cur is .Some(pid) && depth < 64 {
+        if pid.index() >= dom.nodes.len() { break }
+        if dom.tag_of(pid) is .Some(tag) {
+            if web_html.ascii_lower(tag) == "form" {
+                return .Some(pid)
+            }
+        }
+        cur = dom.nodes[pid.index()].parent
+        depth += 1
+    }
+    .None
+}
+
+priv fn is_submit_activator(dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        let tag = web_html.ascii_lower(el.tag)
+        let kind = web_html.ascii_lower((el.attr("type") ?? "").trim())
+        if tag == "button" {
+            return kind.is_empty() || kind == "submit"
+        }
+        if tag == "input" {
+            return kind == "submit" || kind == "image"
+        }
+    }
+    false
+}
+
+priv fn uncheck_sibling_radios(mut dom: web_html.Arena, active_nid: web_html.NodeId, radio_name: str) {
+    if radio_name.is_empty() { return }
+    let n = dom.nodes.len()
+    for i in 0..n {
+        let nid = web_html.NodeId { raw: i.to_u32() }
+        if nid == active_nid { continue }
+        if dom.nodes[i].kind is .Element(el) {
+            if web_html.ascii_lower(el.tag) == "input" {
+                let kind = web_html.ascii_lower((el.attr("type") ?? "").trim())
+                let nm = el.attr("name") ?? ""
+                if kind == "radio" && nm == radio_name {
+                    remove_element_attr(mut dom, nid, "checked")
+                }
+            }
+        }
+    }
+}
+
+priv fn toggle_checkbox_or_radio_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+) -> bool needs { web_runtime.Fetch } {
+    let nidx = nid.index()
+    if nidx >= pool.pages[idx].state.tabs[0].dom.nodes.len() { return false }
+    let kind_opt: Option<(str, bool, str)> = match pool.pages[idx].state.tabs[0].dom.nodes[nidx].kind {
+        .Element(el) => {
+            if web_html.ascii_lower(el.tag) == "input" {
+                let kind = web_html.ascii_lower((el.attr("type") ?? "text").trim())
+                if kind == "checkbox" || kind == "radio" {
+                    .Some((kind, el.attr("checked").is_some(), el.attr("name") ?? ""))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let .Some((kind, is_checked, rname)) = kind_opt else { return false }
+    if pool.pages[idx].state.tabs[0].vm.is_some() {
+        let js = if kind == "checkbox" {
+            "if (__vixen_el.hasAttribute('checked')) { __vixen_el.removeAttribute('checked'); } else { __vixen_el.setAttribute('checked', ''); }"
+        } else {
+            "__vixen_el.setAttribute('checked', '');"
+        }
+        let _ = eval_js_inner_with_fetch(mut pool, idx, js, [("__vixen_el", nid)], false)
+        return true
+    }
+    if kind == "checkbox" {
+        if is_checked {
+            remove_element_attr(mut pool.pages[idx].state.tabs[0].dom, nid, "checked")
+        } else {
+            pool.pages[idx].state.tabs[0].dom.set_element_attr(nid, "checked", "")
+        }
+        return true
+    }
+    uncheck_sibling_radios(mut pool.pages[idx].state.tabs[0].dom, nid, rname)
+    pool.pages[idx].state.tabs[0].dom.set_element_attr(nid, "checked", "")
+    true
+}
+
+priv fn click_at_hosted(
+    mut pool: SessionPool,
+    idx: u64,
+    x: f32,
+    y: f32,
+) -> bool needs { PageNavigator } {
+    let hit: Option<web_html.NodeId> = match pool.pages[idx].state.tabs[0].layout_state.hit_test(x, y) {
+        .Some(nid) => .Some(nid)
+        .None => match pool.pages[idx].state.tabs[0].display_list.hit_test_dom_id(x, y) {
+            .Some(raw) => .Some(web_html.NodeId { raw })
+            .None => .None
+        }
+    }
+    let .Some(nid) = hit else {
+        return false
+    }
+    let bridge = make_js_fetch_bridge(pool, idx)
+    let base_url = pool.pages[idx].state.tabs[0].url.clone()
+    let ok = provide { PoolJsFetch(base_url, bridge) } {
+        click_node_index_with_fetch(mut pool, idx, nid)
+    }
+    merge_js_fetch_bridge(mut pool, idx, move bridge)
+    ok
+}
+
+priv fn click_node_index_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    raw_nid: web_html.NodeId,
+) -> bool needs { web_runtime.Fetch } {
+    if raw_nid.index() >= pool.pages[idx].state.tabs[0].dom.nodes.len() {
+        return false
+    }
+    let nid = resolve_click_target(pool.pages[idx].state.tabs[0].dom, raw_nid)
+    pool.pages[idx].focused_node = .Some(nid)
+    pool.pages[idx].last_keydown_text = .None
+    pool.pages[idx].state.ensure_dom_snapshot()
+
+    let toggled = toggle_checkbox_or_radio_with_fetch(mut pool, idx, nid)
+    let (mutated, prevented) = dispatch_dom_event_with_fetch(mut pool, idx, nid, "click", "", "")
+    if toggled {
+        let cur_val = pool.pages[idx].state.tabs[0].dom.get_element_attr(nid, "value") ?? "on"
+        let _ = dispatch_dom_event_with_fetch(mut pool, idx, nid, "input", "", cur_val)
+        let _ = dispatch_dom_event_with_fetch(mut pool, idx, nid, "change", "", cur_val)
+        if !mutated {
+            let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
+        }
+    } else if !prevented && is_submit_activator(pool.pages[idx].state.tabs[0].dom, nid) {
+        if find_ancestor_form(pool.pages[idx].state.tabs[0].dom, nid) is .Some(form_nid) {
+            let _ = dispatch_dom_event_with_fetch(mut pool, idx, form_nid, "submit", "", "")
+        }
+    }
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    true
+}
+
+priv fn read_control_value(mut pool: SessionPool, idx: u64, nid: web_html.NodeId) -> str {
+    if pool.pages[idx].state.tabs[0].vm.is_some() {
+        if provide { web_runtime.Fetch.Offline } {
+            eval_js_inner_with_fetch(mut pool, idx, "String(__vixen_el.value ?? '')", [("__vixen_el", nid)], false)
+        } is .Some(out) {
+            if out.ok {
+                return out.description
+            }
+        }
+    }
+    let dom = pool.pages[idx].state.tabs[0].dom
+    if dom.tag_of(nid) is .Some(tag) {
+        if web_html.ascii_lower(tag) == "textarea" {
+            return dom.text_content(nid)
+        }
+    }
+    dom.get_element_attr(nid, "value") ?? ""
+}
+
+priv fn write_control_value_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+    next_val: str,
+) -> bool needs { web_runtime.Fetch } {
+    let nidx = nid.index()
+    if nidx >= pool.pages[idx].state.tabs[0].dom.nodes.len() {
+        return false
+    }
+    pool.pages[idx].focused_node = .Some(nid)
+    pool.pages[idx].state.ensure_dom_snapshot()
+    let is_textarea = match pool.pages[idx].state.tabs[0].dom.tag_of(nid) {
+        .Some(tag) => web_html.ascii_lower(tag) == "textarea"
+        .None => false
+    }
+    pool.pages[idx].state.tabs[0].dom.set_element_attr(nid, "value", next_val)
+    if is_textarea {
+        let _ = pool.pages[idx].state.apply_text_mutation(nid, next_val)
+    }
+    if pool.pages[idx].state.tabs[0].vm.is_some() {
+        let lit = std.json.encode(next_val)
+        let _ = eval_js_inner_with_fetch(
+            mut pool,
+            idx,
+            "__vixen_el.value = $lit",
+            [("__vixen_el", nid)],
+            false,
+        )
+    }
+    let (m1, _) = dispatch_dom_event_with_fetch(mut pool, idx, nid, "input", "", next_val)
+    let (m2, _) = dispatch_dom_event_with_fetch(mut pool, idx, nid, "change", "", next_val)
+    if !m1 && !m2 {
+        let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
+    }
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    true
+}
+
+priv fn collect_select_options(dom: web_html.Arena, select_nid: web_html.NodeId) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    let stack: Vec<web_html.NodeId> = [select_nid]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur != select_nid {
+            if dom.tag_of(cur) is .Some(tag) {
+                if web_html.ascii_lower(tag) == "option" {
+                    out.push(cur)
+                    continue
+                }
+            }
+        }
+        let kids = dom.children_ids(cur)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            let k = i - 1
+            stack.push(kids[k])
+            continue(k)
+        }
+    }
+    out
+}
+
+priv fn apply_select_option_index_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    select_nid: web_html.NodeId,
+    opts: Vec<web_html.NodeId>,
+    target_i: u64,
+) -> bool needs { web_runtime.Fetch } {
+    if target_i >= opts.len() { return false }
+    for oi in 0..opts.len() {
+        if oi == target_i {
+            pool.pages[idx].state.tabs[0].dom.set_element_attr(opts[oi], "selected", "")
+        } else {
+            remove_element_attr(mut pool.pages[idx].state.tabs[0].dom, opts[oi], "selected")
+        }
+    }
+    let chosen_nid = opts[target_i]
+    let chosen_val = pool.pages[idx].state.tabs[0].dom.get_element_attr(chosen_nid, "value")
+        ?? pool.pages[idx].state.tabs[0].dom.text_content(chosen_nid).trim()
+    pool.pages[idx].state.tabs[0].dom.set_element_attr(select_nid, "value", chosen_val)
+    if pool.pages[idx].state.tabs[0].vm.is_some() {
+        let _ = eval_js_inner_with_fetch(
+            mut pool,
+            idx,
+            "__vixen_sel.selectedIndex = $target_i",
+            [("__vixen_sel", select_nid)],
+            false,
+        )
+    }
+    let _ = dispatch_dom_event_with_fetch(mut pool, idx, select_nid, "input", "", chosen_val)
+    let _ = dispatch_dom_event_with_fetch(mut pool, idx, select_nid, "change", "", chosen_val)
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    true
+}
+
+priv fn select_option_by_value_or_text_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    select_nid: web_html.NodeId,
+    query: str,
+) -> bool needs { web_runtime.Fetch } {
+    let opts = collect_select_options(pool.pages[idx].state.tabs[0].dom, select_nid)
+    if opts.is_empty() { return false }
+    let q_trim = query.trim()
+    for oi in 0..opts.len() {
+        let opt_val = pool.pages[idx].state.tabs[0].dom.get_element_attr(opts[oi], "value") ?? ""
+        let opt_txt = pool.pages[idx].state.tabs[0].dom.text_content(opts[oi]).trim()
+        if opt_val == q_trim || opt_txt == q_trim {
+            return apply_select_option_index_with_fetch(mut pool, idx, select_nid, opts, oi)
+        }
+    }
+    false
+}
+
+priv fn step_select_option_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    select_nid: web_html.NodeId,
+    delta: i64,
+) -> bool needs { web_runtime.Fetch } {
+    let opts = collect_select_options(pool.pages[idx].state.tabs[0].dom, select_nid)
+    if opts.is_empty() { return false }
+    let cur_i: i64 = 0
+    for oi in 0..opts.len() {
+        if pool.pages[idx].state.tabs[0].dom.get_element_attr(opts[oi], "selected").is_some() {
+            cur_i = oi.to_i64()
+            break
+        }
+    }
+    let next_i = cur_i + delta
+    let clamped = if next_i < 0 {
+        0u64
+    } else if next_i.to_u64() >= opts.len() {
+        opts.len() - 1
+    } else {
+        next_i.to_u64()
+    }
+    apply_select_option_index_with_fetch(mut pool, idx, select_nid, opts, clamped)
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let prev = s.floor_char_boundary(s.len() - 1)
+    let head: view str = s[0..prev]
+    head.to_owned()
+}
+
+priv fn insert_text_node_index_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+    text: str,
+) -> bool needs { web_runtime.Fetch } {
+    let tag = match pool.pages[idx].state.tabs[0].dom.tag_of(nid) {
+        .Some(t) => web_html.ascii_lower(t)
+        .None => ""
+    }
+    if tag == "select" {
+        return select_option_by_value_or_text_with_fetch(mut pool, idx, nid, text)
+    }
+    if tag != "input" && tag != "textarea" {
+        return false
+    }
+    let existing = read_control_value(mut pool, idx, nid)
+    let next_val = existing.clone()
+    next_val.push(text)
+    write_control_value_with_fetch(mut pool, idx, nid, next_val)
+}
+
+/// Insert text into the focused control (appending for `<input>`/`<textarea>`, selecting
+/// matching `<option>` for `<select>`) with live `PageNavigator.fetch` support.
+pub fn SessionPool.insert_text_hosted(
+    mut pool: SessionPool,
+    session_id: str,
+    text: str,
+) -> bool needs { PageNavigator } {
     let .Some(idx) = pool.find_page_index(session_id) else {
         return false
     }
-    let prev_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    let changed = pool.pages[idx].state.tick_incremental(now_ms)
-    let cur_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    if cur_logs > prev_logs {
-        for li in prev_logs..cur_logs {
-            pool.pages[idx].console_logs.push(pool.pages[idx].state.tabs[0].metrics.js_logs[li].clone())
+    let target_opt: Option<web_html.NodeId> = match pool.pages[idx].focused_node {
+        .Some(nid) if is_node_connected(pool.pages[idx].state.tabs[0].dom, nid) => .Some(nid)
+        _ => pool.query_selector(session_id, "input, textarea, select")
+    }
+    let .Some(nid) = target_opt else {
+        return false
+    }
+    pool.pages[idx].last_keydown_text = .None
+    let bridge = make_js_fetch_bridge(pool, idx)
+    let base_url = pool.pages[idx].state.tabs[0].url.clone()
+    let ok = provide { PoolJsFetch(base_url, bridge) } {
+        insert_text_node_index_with_fetch(mut pool, idx, nid, text)
+    }
+    merge_js_fetch_bridge(mut pool, idx, move bridge)
+    ok
+}
+
+priv fn handle_special_keydown_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+    key: str,
+    tag: str,
+) -> bool needs { web_runtime.Fetch } {
+    if key == "Backspace" && (tag == "input" || tag == "textarea") {
+        let cur = read_control_value(mut pool, idx, nid)
+        let next = pop_last_utf8_char(cur)
+        return write_control_value_with_fetch(mut pool, idx, nid, next)
+    }
+    if key == "Enter" {
+        if tag == "button" {
+            return click_node_index_with_fetch(mut pool, idx, nid)
+        }
+        if tag == "input" {
+            let kind = web_html.ascii_lower((pool.pages[idx].state.tabs[0].dom.get_element_attr(nid, "type") ?? "text").trim())
+            if kind == "submit" || kind == "button" {
+                return click_node_index_with_fetch(mut pool, idx, nid)
+            }
+            if find_ancestor_form(pool.pages[idx].state.tabs[0].dom, nid) is .Some(form_nid) {
+                let _ = dispatch_dom_event_with_fetch(mut pool, idx, form_nid, "submit", "Enter", "")
+                return true
+            }
+        }
+        return false
+    }
+    if key == " " {
+        if tag == "button" {
+            return click_node_index_with_fetch(mut pool, idx, nid)
+        }
+        if tag == "input" {
+            let kind = web_html.ascii_lower((pool.pages[idx].state.tabs[0].dom.get_element_attr(nid, "type") ?? "text").trim())
+            if kind == "checkbox" || kind == "radio" {
+                return click_node_index_with_fetch(mut pool, idx, nid)
+            }
+        }
+        return false
+    }
+    if tag == "select" && (key == "ArrowDown" || key == "ArrowUp") {
+        let delta: i64 = if key == "ArrowDown" { 1 } else { -1 }
+        return step_select_option_with_fetch(mut pool, idx, nid, delta)
+    }
+    false
+}
+
+priv fn resolve_key_target_node(pool: SessionPool, session_id: str, idx: u64) -> web_html.NodeId {
+    if pool.pages[idx].focused_node is .Some(nid) {
+        if is_node_connected(pool.pages[idx].state.tabs[0].dom, nid) {
+            return nid
         }
     }
-    if changed {
-        pool.pages[idx].dom_hash_dirty = true
-        pool.pages[idx].ref_map_dirty = true
+    pool.query_selector(session_id, "input, textarea, select, button")
+        ?? pool.pages[idx].state.tabs[0].dom.body_or_root()
+}
+
+priv fn dom_key_event_name(event_type: str) -> str {
+    match event_type {
+        "char" => "keypress"
+        "keyDown" | "rawKeyDown" => "keydown"
+        "keyUp" => "keyup"
+        _ => event_type.clone()
     }
-    changed
+}
+
+priv fn is_printable_keydown_key(ev_key: str) -> bool {
+    ev_key != "Enter" && ev_key != "Backspace" && ev_key != "Tab" && ev_key != "Escape"
+}
+
+priv fn apply_post_keydown_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+    is_keydown: bool,
+    ev_key: str,
+    text: str,
+    tag: str,
+    prevented: bool,
+) needs { web_runtime.Fetch } {
+    pool.pages[idx].last_keydown_text = .None
+    if prevented { return }
+    if handle_special_keydown_with_fetch(mut pool, idx, nid, ev_key, tag) { return }
+    if is_keydown && !text.is_empty() && (tag == "input" || tag == "textarea") && is_printable_keydown_key(ev_key) {
+        let _ = insert_text_node_index_with_fetch(mut pool, idx, nid, text)
+        pool.pages[idx].last_keydown_text = .Some(text.clone())
+    }
+}
+
+priv fn apply_post_char_with_fetch(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: web_html.NodeId,
+    text: str,
+    tag: str,
+    prevented: bool,
+) needs { web_runtime.Fetch } {
+    let already_inserted = pool.pages[idx].last_keydown_text == .Some(text.clone())
+    pool.pages[idx].last_keydown_text = .None
+    if !already_inserted && !prevented && !text.is_empty() && (tag == "input" || tag == "textarea") {
+        let _ = insert_text_node_index_with_fetch(mut pool, idx, nid, text)
+    }
+}
+
+priv fn dispatch_key_event_with_fetch(
+    mut pool: SessionPool,
+    session_id: str,
+    idx: u64,
+    event_type: str,
+    key: str,
+    text: str,
+) -> bool needs { web_runtime.Fetch } {
+    let nid = resolve_key_target_node(pool, session_id, idx)
+    if pool.pages[idx].focused_node.is_none() {
+        pool.pages[idx].focused_node = .Some(nid)
+    }
+    let ev_name = dom_key_event_name(event_type)
+    let ev_key = if key.is_empty() && !text.is_empty() { text.clone() } else { key.clone() }
+    let (_, prevented) = dispatch_dom_event_with_fetch(mut pool, idx, nid, ev_name, ev_key, text)
+    let tag = match pool.pages[idx].state.tabs[0].dom.tag_of(nid) {
+        .Some(t) => web_html.ascii_lower(t)
+        .None => ""
+    }
+    if event_type == "keyDown" || event_type == "rawKeyDown" {
+        apply_post_keydown_with_fetch(mut pool, idx, nid, event_type == "keyDown", ev_key, text, tag, prevented)
+    } else if event_type == "char" {
+        apply_post_char_with_fetch(mut pool, idx, nid, text, tag, prevented)
+    } else if event_type == "keyUp" {
+        pool.pages[idx].last_keydown_text = .None
+    }
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Tier-B: Init Scripts, Runtime Bindings & Emulated Media Preamble Injection
+// ---------------------------------------------------------------------------
+
+priv fn page_needs_preamble(page: PageSession) -> bool {
+    !page.init_scripts.is_empty()
+        || !page.runtime_bindings.is_empty()
+        || !page.emulated_media.is_empty()
+        || !page.emulated_color_scheme.is_empty()
+}
+
+priv fn escape_script_close_tags(js: str) -> str {
+    let lower = web_cap.to_ascii_lower(js)
+    if !lower.contains("</script") {
+        return js.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(js.len() + 8)
+    let i: u64 = 0
+    while i < js.len() {
+        if i + 8 <= js.len() {
+            let seg: view str = lower[i..(i + 8)]
+            if seg == "</script" {
+                out.push_str("<\\/")
+                let tail: view str = js[(i + 2)..(i + 8)]
+                out.push_str(tail)
+                i += 8
+                continue
+            }
+        }
+        out.push_byte(js.byte(i))
+        i += 1
+    }
+    out.to_str() ?? js.clone()
+}
+
+priv fn build_match_media_shim_js(media: str, color_scheme: str) -> str {
+    let m_lit = std.json.encode(media)
+    let cs_lit = std.json.encode(color_scheme)
+    "(function(m,cs){if(!globalThis.__vixen_orig_mm&&typeof globalThis.matchMedia==='function'){globalThis.__vixen_orig_mm=globalThis.matchMedia;}globalThis.__vixen_media=m;globalThis.__vixen_cs=cs;globalThis.matchMedia=function(q){var s=String(q||'').toLowerCase();var mk=function(ok){return {media:String(q||''),matches:!!ok,addEventListener:function(){},removeEventListener:function(){},addListener:function(){},removeListener:function(){}};};if(s.indexOf('prefers-color-scheme')>=0){var dark=globalThis.__vixen_cs==='dark';if(s.indexOf('dark')>=0)return mk(dark);if(s.indexOf('light')>=0)return mk(!dark);return mk(false);}var em=(globalThis.__vixen_media||'').toLowerCase();if(em){var tr=s.trim();if(tr==='print')return mk(em==='print');if(tr==='screen')return mk(em==='screen');}return globalThis.__vixen_orig_mm?globalThis.__vixen_orig_mm(q):mk(false);};})($m_lit,$cs_lit);"
+}
+
+priv fn build_single_binding_js(name: str) -> str {
+    let lit = std.json.encode(name)
+    "(function(n){var q=globalThis.__vixen_bindings||(globalThis.__vixen_bindings=[]);globalThis[n]=function(p){q.push({name:n,payload:typeof p==='string'?p:String(p)});};})($lit);"
+}
+
+priv fn find_tag_close_after(lower: str, tag_prefix: str) -> Option<u64> {
+    let pos = (try lower.find(tag_prefix)).ok()?
+    let after_prefix = pos + tag_prefix.len()
+    if after_prefix < lower.len() {
+        let next_b = lower.byte(after_prefix)
+        if next_b != '>' && next_b != ' ' && next_b != '\t' && next_b != '\n' && next_b != '\r' && next_b != '/' {
+            return .None
+        }
+    }
+    let i = after_prefix
+    while i < lower.len() {
+        if lower.byte(i) == '>' {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_html_head_insert_pos(html: str) -> u64 {
+    let lower = web_cap.to_ascii_lower(html)
+    if find_tag_close_after(lower, "<head") is .Some(p) { return p }
+    if find_tag_close_after(lower, "<html") is .Some(p) { return p }
+    if find_tag_close_after(lower, "<!doctype") is .Some(p) { return p }
+    0u64
+}
+
+priv fn append_self_removing_script(mut out: std.bytes.Bytes, js: str) {
+    out.push_str("<script>(function(){var s=document.currentScript;if(s&&s.parentNode)s.parentNode.removeChild(s);})();\n")
+    out.push_str(escape_script_close_tags(js))
+    out.push_str("\n</script>")
+}
+
+priv fn inject_document_preamble_html(html: str, page: PageSession) -> str {
+    if !page_needs_preamble(page) {
+        return html.clone()
+    }
+    let preamble = std.bytes.Bytes.with_capacity(512)
+    if !page.emulated_media.is_empty() || !page.emulated_color_scheme.is_empty() {
+        append_self_removing_script(
+            mut preamble,
+            build_match_media_shim_js(page.emulated_media, page.emulated_color_scheme),
+        )
+    }
+    if !page.runtime_bindings.is_empty() {
+        let bind_js = std.bytes.Bytes.with_capacity(page.runtime_bindings.len() * 140)
+        for name in page.runtime_bindings {
+            bind_js.push_str(build_single_binding_js(name))
+        }
+        append_self_removing_script(mut preamble, bind_js.into_str_lossy())
+    }
+    for entry in page.init_scripts {
+        append_self_removing_script(mut preamble, entry.source)
+    }
+    let insert_at = find_html_head_insert_pos(html)
+    let out = std.bytes.Bytes.with_capacity(html.len() + preamble.len())
+    if insert_at > 0 && insert_at <= html.len() {
+        let head: view str = html[0..insert_at]
+        let tail: view str = html[insert_at..html.len()]
+        out.push_str(head)
+        out.push_bytes(preamble.view_of())
+        out.push_str(tail)
+    } else {
+        out.push_bytes(preamble.view_of())
+        out.push_str(html)
+    }
+    out.to_str() ?? html.clone()
+}
+
+priv fn drain_page_binding_calls(mut pool: SessionPool, idx: u64) {
+    if pool.pages[idx].runtime_bindings.is_empty() { return }
+    if pool.pages[idx].state.tabs[0].vm.is_none() { return }
+    let drain_js = "(()=>{const q=globalThis.__vixen_bindings;if(!q||!q.length)return '';return JSON.stringify(q.splice(0));})()"
+    let out_opt = provide { web_runtime.Fetch.Offline } {
+        eval_js_inner_with_fetch(mut pool, idx, drain_js, [], false)
+    }
+    let .Some(out) = out_opt else { return }
+    if !out.ok || out.description.is_empty() { return }
+    let .Some(arr) = (try std.json.Value.parse(out.description)).ok() else { return }
+    if arr.kind() != .Array { return }
+    let ctx_id = pool.pages[idx].execution_context_id
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if val_opt_str(item, "name") is .Some(nm) {
+                let payload = val_opt_str(item, "payload") ?? ""
+                pool.pages[idx].pending_binding_calls.push(BindingCallEvent {
+                    name: move nm
+                    payload: move payload
+                    execution_context_id: ctx_id
+                })
+            }
+        }
+    }
+}
+
+/// Register a JavaScript snippet to execute on every future navigation before page scripts.
+pub fn SessionPool.add_script_to_evaluate_on_new_document(
+    mut pool: SessionPool,
+    session_id: str,
+    source: str,
+) -> Option<str> {
+    let .Some(idx) = pool.find_page_index(session_id) else { return .None }
+    let id = "${pool.pages[idx].next_init_script_id}"
+    pool.pages[idx].next_init_script_id += 1
+    pool.pages[idx].init_scripts.push(InitScriptEntry { id: id.clone(), source: source.clone() })
+    .Some(move id)
+}
+
+/// Remove a previously registered document-init script by identifier.
+pub fn SessionPool.remove_script_to_evaluate_on_new_document(
+    mut pool: SessionPool,
+    session_id: str,
+    identifier: str,
+) -> bool {
+    let .Some(idx) = pool.find_page_index(session_id) else { return false }
+    let kept: Vec<InitScriptEntry> = []
+    let removed = false
+    for entry in pool.pages[idx].init_scripts {
+        if entry.id == identifier {
+            removed = true
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    pool.pages[idx].init_scripts = move kept
+    removed
+}
+
+/// Expose `globalThis[name](payload)` on the session (immediately and across future navigations).
+pub fn SessionPool.add_runtime_binding(
+    mut pool: SessionPool,
+    session_id: str,
+    name: str,
+) -> bool {
+    let .Some(idx) = pool.find_page_index(session_id) else { return false }
+    let exists = for existing in pool.pages[idx].runtime_bindings {
+        if existing == name {
+            break true
+        }
+    } else {
+        false
+    }
+    if !exists {
+        pool.pages[idx].runtime_bindings.push(name.clone())
+    }
+    let js = build_single_binding_js(name)
+    let _ = provide { web_runtime.Fetch.Offline } {
+        eval_js_inner_with_fetch(mut pool, idx, js, [], false)
+    }
+    true
+}
+
+/// Remove a runtime binding from the session and delete `globalThis[name]` from the active VM.
+pub fn SessionPool.remove_runtime_binding(
+    mut pool: SessionPool,
+    session_id: str,
+    name: str,
+) -> bool {
+    let .Some(idx) = pool.find_page_index(session_id) else { return false }
+    let kept: Vec<str> = []
+    for existing in pool.pages[idx].runtime_bindings {
+        if existing != name {
+            kept.push(existing.clone())
+        }
+    }
+    pool.pages[idx].runtime_bindings = move kept
+    if pool.pages[idx].state.tabs[0].vm.is_some() {
+        let lit = std.json.encode(name)
+        let _ = provide { web_runtime.Fetch.Offline } {
+            eval_js_inner_with_fetch(mut pool, idx, "delete globalThis[$lit];", [], false)
+        }
+    }
+    true
+}
+
+/// Drain queued `Runtime.bindingCalled` events for `session_id`.
+pub fn SessionPool.take_binding_calls(mut pool: SessionPool, session_id: str) -> Vec<BindingCallEvent> {
+    let .Some(idx) = pool.find_page_index(session_id) else { return [] }
+    std.mem.replace(mut pool.pages[idx].pending_binding_calls, [])
+}
+
+// ---------------------------------------------------------------------------
+// Tier-B: Cookie Store, Extra HTTP Headers & Network Event Recording
+// ---------------------------------------------------------------------------
+
+priv fn normalize_cookie_domain(raw: str) -> (str, bool) {
+    let trimmed = web_cap.to_ascii_lower(raw.trim())
+    if trimmed.starts_with(".") {
+        let tail: view str = trimmed[1..trimmed.len()]
+        (tail.to_owned(), false)
+    } else {
+        (trimmed, true)
+    }
+}
+
+priv fn cookie_host_matches(req_host: str, c: CookieItem) -> bool {
+    let host = web_cap.to_ascii_lower(req_host.trim())
+    let dom = web_cap.to_ascii_lower(c.domain.trim())
+    let clean_dom = if dom.starts_with(".") {
+        let tail: view str = dom[1..dom.len()]
+        tail.to_owned()
+    } else {
+        dom
+    }
+    if host.is_empty() || clean_dom.is_empty() { return false }
+    if host == clean_dom { return true }
+    if c.host_only { return false }
+    host.ends_with(".$clean_dom")
+}
+
+priv fn cookie_path_matches(req_path: str, cookie_path: str) -> bool {
+    let rp = if req_path.is_empty() { "/" } else { req_path }
+    let cp = if cookie_path.is_empty() { "/" } else { cookie_path }
+    if rp == cp { return true }
+    if !rp.starts_with(cp) { return false }
+    cp.ends_with("/") || (rp.len() > cp.len() && rp.byte(cp.len()) == '/')
+}
+
+priv fn cookie_matches_url(c: CookieItem, url: web_cap.Url) -> bool {
+    let is_https = web_cap.eq_ignore_ascii_case(url.scheme, "https")
+    if c.secure && !is_https { return false }
+    if !cookie_host_matches(url.host, c) { return false }
+    cookie_path_matches(url.path, c.path)
+}
+
+priv fn cookie_header_from_slice(cookies: Vec<CookieItem>, url: web_cap.Url) -> Option<str> {
+    if cookies.is_empty() { return .None }
+    let matched: Vec<u64> = []
+    for i in 0..cookies.len() {
+        if cookie_matches_url(cookies[i], url) {
+            matched.push(i)
+        }
+    }
+    if matched.is_empty() { return .None }
+    // Longest path first per RFC 6265 section 5.4
+    for i in 1..matched.len() {
+        let key_idx = matched[i]
+        let key_plen = cookies[key_idx].path.len()
+        let j = i
+        while j > 0 && cookies[matched[j - 1]].path.len() < key_plen {
+            matched[j] = matched[j - 1]
+            j -= 1
+        }
+        matched[j] = key_idx
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..matched.len() {
+        if i > 0 { out.push_str("; ") }
+        let c = cookies[matched[i]]
+        out.push_str(c.name)
+        out.push_byte('=')
+        out.push_str(c.value)
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn upsert_cookie_into_vec(mut cookies: Vec<CookieItem>, move cookie: CookieItem) {
+    let kept: Vec<CookieItem> = Vec.with_capacity(cookies.len() + 1)
+    for existing in cookies {
+        let same = existing.name == cookie.name
+            && web_cap.eq_ignore_ascii_case(existing.domain, cookie.domain)
+            && existing.path == cookie.path
+        if !same {
+            kept.push(existing.clone())
+        }
+    }
+    kept.push(move cookie)
+    cookies = move kept
+}
+
+priv fn delete_matching_cookies_from_vec(
+    mut cookies: Vec<CookieItem>,
+    name: str,
+    url_opt: Option<web_cap.Url>,
+    domain_opt: Option<str>,
+    path_opt: Option<str>,
+) {
+    let kept: Vec<CookieItem> = Vec.with_capacity(cookies.len())
+    for c in cookies {
+        let name_eq = c.name == name
+        let dom_eq = match domain_opt {
+            .Some(d) if !d.trim().is_empty() => {
+                let norm_d = normalize_cookie_domain(d).0
+                let norm_c = normalize_cookie_domain(c.domain).0
+                norm_c == norm_d
+            }
+            _ => match url_opt {
+                .Some(u) => cookie_host_matches(u.host, c)
+                .None => true
+            }
+        }
+        let path_eq = match path_opt {
+            .Some(p) if !p.trim().is_empty() => c.path == p.trim()
+            _ => match url_opt {
+                .Some(u) => cookie_path_matches(u.path, c.path)
+                .None => true
+            }
+        }
+        if !(name_eq && dom_eq && path_eq) {
+            kept.push(c.clone())
+        }
+    }
+    cookies = move kept
+}
+
+priv fn parse_signed_i64_str(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let neg = t.starts_with("-")
+    let start: u64 = if neg || t.starts_with("+") { 1 } else { 0 }
+    if start >= t.len() { return .None }
+    let acc: i64 = 0
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn default_cookie_path_for_url(url: web_cap.Url) -> str {
+    let p = url.path
+    if p.is_empty() || !p.starts_with("/") { return "/" }
+    let last_slash: Option<u64> = .None
+    for i in 0..p.len() {
+        if p.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) if pos > 0 => {
+            let pv: view str = p[0..pos]
+            pv.to_owned()
+        }
+        _ => "/"
+    }
+}
+
+priv fn store_set_cookie_into_vec(mut cookies: Vec<CookieItem>, raw_header: str, request_url: str) {
+    let .Some(url) = (try web_cap.Url.parse(request_url)).ok() else { return }
+    let parts = raw_header.split(";")
+    if parts.is_empty() { return }
+    let first = parts[0].trim()
+    let .Some(eq) = (try first.find("=")).ok() else { return }
+    let nv: view str = first[0..eq]
+    let vv: view str = first[(eq + 1)..first.len()]
+    let name = nv.to_owned().trim()
+    if name.is_empty() { return }
+    let value = vv.to_owned().trim()
+    let domain = web_cap.to_ascii_lower(url.host.trim())
+    let host_only = true
+    let path = default_cookie_path_for_url(url)
+    let http_only = false
+    let secure = false
+    let same_site = "Lax"
+    let session = true
+    let expires: f64 = -1.0
+    let expired = false
+
+    for pi in 1..parts.len() {
+        let seg = parts[pi].trim()
+        if seg.is_empty() { continue }
+        let (ak, av) = match (try seg.find("=")).ok() {
+            .Some(aeq) => {
+                let kv: view str = seg[0..aeq]
+                let v2: view str = seg[(aeq + 1)..seg.len()]
+                (web_cap.to_ascii_lower(kv.to_owned().trim()), v2.to_owned().trim())
+            }
+            .None => (web_cap.to_ascii_lower(seg), "")
+        }
+        if ak == "path" && av.starts_with("/") {
+            path = move av
+        } else if ak == "domain" && !av.is_empty() {
+            let norm = normalize_cookie_domain(av)
+            domain = norm.0
+            host_only = false
+        } else if ak == "httponly" {
+            http_only = true
+        } else if ak == "secure" {
+            secure = true
+        } else if ak == "samesite" {
+            let lw = web_cap.to_ascii_lower(av)
+            if lw == "strict" { same_site = "Strict" }
+            else if lw == "none" { same_site = "None" }
+            else { same_site = "Lax" }
+        } else if ak == "max-age" {
+            if parse_signed_i64_str(av) is .Some(secs) {
+                if secs <= 0 {
+                    expired = true
+                } else {
+                    session = false
+                    expires = secs.to_f64()
+                }
+            }
+        }
+    }
+    if expired {
+        delete_matching_cookies_from_vec(mut cookies, name, .None, .Some(domain), .Some(path))
+        return
+    }
+    upsert_cookie_into_vec(mut cookies, CookieItem {
+        name, value, domain, path, expires, http_only, secure, same_site, session, host_only,
+    })
+}
+
+/// Insert or update a cookie in the pool's cookie jar.
+pub fn SessionPool.set_cookie(mut pool: SessionPool, move cookie: CookieItem) -> bool {
+    if cookie.name.trim().is_empty() || cookie.domain.trim().is_empty() {
+        return false
+    }
+    let norm = normalize_cookie_domain(cookie.domain)
+    let path = if cookie.path.trim().is_empty() { "/" } else { cookie.path.trim() }
+    let item = CookieItem {
+        name: cookie.name.trim()
+        value: cookie.value
+        domain: norm.0
+        path
+        expires: cookie.expires
+        http_only: cookie.http_only
+        secure: cookie.secure
+        same_site: cookie.same_site
+        session: cookie.session
+        host_only: cookie.host_only && norm.1
+    }
+    upsert_cookie_into_vec(mut pool.cookies, move item)
+    true
+}
+
+/// Parse and apply an HTTP `Set-Cookie` response header against `request_url`.
+pub fn SessionPool.store_set_cookie_header(
+    mut pool: SessionPool,
+    raw_header: str,
+    request_url: str,
+) {
+    store_set_cookie_into_vec(mut pool.cookies, raw_header, request_url)
+}
+
+/// Return cookies matching any URL in `urls`, or all stored cookies when `urls` is empty.
+pub fn SessionPool.get_cookies_for_urls(pool: SessionPool, urls: Vec<str>) -> Vec<CookieItem> {
+    if urls.is_empty() {
+        return pool.cookies.clone()
+    }
+    let parsed: Vec<web_cap.Url> = []
+    for raw in urls {
+        if (try web_cap.Url.parse(raw.trim())).ok() is .Some(u) {
+            parsed.push(move u)
+        }
+    }
+    if parsed.is_empty() {
+        return []
+    }
+    let out: Vec<CookieItem> = []
+    for c in pool.cookies {
+        for u in parsed {
+            if cookie_matches_url(c, u) {
+                out.push(c.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Build the `Cookie` request header for `raw_url`, if any cookies match.
+pub fn SessionPool.cookie_header_for_url(pool: SessionPool, raw_url: str) -> Option<str> {
+    let url = (try web_cap.Url.parse(raw_url.trim())).ok()?
+    cookie_header_from_slice(pool.cookies, url)
+}
+
+/// Delete cookies matching `name` and optional `url`, `domain`, and `path` filters.
+pub fn SessionPool.delete_cookies(
+    mut pool: SessionPool,
+    name: str,
+    url_opt: Option<str>,
+    domain_opt: Option<str>,
+    path_opt: Option<str>,
+) {
+    let parsed_url: Option<web_cap.Url> = match url_opt {
+        .Some(raw_u) if !raw_u.trim().is_empty() => {
+            match (try web_cap.Url.parse(raw_u.trim())).ok() {
+                .Some(u) => .Some(move u)
+                .None => return
+            }
+        }
+        _ => .None
+    }
+    delete_matching_cookies_from_vec(mut pool.cookies, name, parsed_url, domain_opt, path_opt)
+}
+
+/// Clear all browser cookies in the pool.
+pub fn SessionPool.clear_cookies(mut pool: SessionPool) {
+    pool.cookies.clear()
+}
+
+/// Set extra HTTP request headers attached to every navigation and fetch on `session_id`.
+pub fn SessionPool.set_extra_http_headers(
+    mut pool: SessionPool,
+    session_id: str,
+    move headers: Map<str, str>,
+) -> bool {
+    let .Some(idx) = pool.find_page_index(session_id) else { return false }
+    pool.pages[idx].extra_http_headers = move headers
+    true
+}
+
+/// Return sorted `(name, value)` extra HTTP headers configured on `session_id`.
+pub fn SessionPool.extra_http_headers_pairs(pool: SessionPool, session_id: str) -> Vec<(str, str)> {
+    let .Some(idx) = pool.find_page_index(session_id) else { return [] }
+    map_to_header_pairs(pool.pages[idx].extra_http_headers)
+}
+
+/// Return `true` when CDP `Network` domain events are enabled for `session_id`.
+pub fn SessionPool.network_events_enabled(pool: SessionPool, session_id: str) -> bool {
+    match pool.find_page_index(session_id) {
+        .Some(idx) => pool.pages[idx].cdp_network_enabled
+        .None => false
+    }
+}
+
+/// Allocate the next monotonic network request ID for `session_id`.
+pub fn SessionPool.next_network_request_id(mut pool: SessionPool, session_id: str) -> str {
+    let .Some(idx) = pool.find_page_index(session_id) else { return "req-0" }
+    let seq = pool.pages[idx].next_request_id
+    pool.pages[idx].next_request_id += 1
+    "$session_id-req-$seq"
+}
+
+/// Record a network request/response entry if the `Network` domain is enabled on `session_id`.
+pub fn SessionPool.record_network_event(
+    mut pool: SessionPool,
+    session_id: str,
+    move entry: NetworkEventEntry,
+) {
+    let .Some(idx) = pool.find_page_index(session_id) else { return }
+    if pool.pages[idx].cdp_network_enabled {
+        pool.pages[idx].pending_network_events.push(move entry)
+    }
+}
+
+/// Record a local (`about:`/`data:`) document load trace when `Network` is enabled.
+pub fn SessionPool.record_local_document_network_event(
+    mut pool: SessionPool,
+    session_id: str,
+    url: str,
+    byte_len: u64,
+) {
+    if !pool.network_events_enabled(session_id) { return }
+    let req_id = pool.next_network_request_id(session_id)
+    let req_headers = pool.extra_http_headers_pairs(session_id)
+    pool.record_network_event(session_id, NetworkEventEntry {
+        request_id: move req_id
+        url: url.clone()
+        method: "GET"
+        resource_type: "Document"
+        request_headers: move req_headers
+        status: 200u16
+        status_text: "OK"
+        mime_type: "text/html"
+        response_headers: [("content-type", "text/html; charset=utf-8")]
+        encoded_data_length: byte_len
+    })
+}
+
+/// Drain recorded network events for `session_id`.
+pub fn SessionPool.take_network_events(mut pool: SessionPool, session_id: str) -> Vec<NetworkEventEntry> {
+    let .Some(idx) = pool.find_page_index(session_id) else { return [] }
+    std.mem.replace(mut pool.pages[idx].pending_network_events, [])
+}
+
+// ---------------------------------------------------------------------------
+// Tier-B: Emulated Media (`prefers-color-scheme`, `screen`/`print`) & Console
+// ---------------------------------------------------------------------------
+
+/// Emulate CSS media type and `prefers-color-scheme` (`"dark"` / `"light"` / `""`),
+/// toggling tab dark/light mode, re-rendering stylesheets & display list, and invalidating tile cache.
+pub fn SessionPool.set_emulated_media(
+    mut pool: SessionPool,
+    session_id: str,
+    media: Option<str>,
+    prefers_color_scheme: Option<str>,
+) -> bool {
+    let .Some(idx) = pool.find_page_index(session_id) else { return false }
+    if media is .Some(m) {
+        pool.pages[idx].emulated_media = web_cap.to_ascii_lower(m.trim())
+    }
+    if prefers_color_scheme is .Some(cs) {
+        let norm = web_cap.to_ascii_lower(cs.trim())
+        pool.pages[idx].emulated_color_scheme = norm.clone()
+        let next_dark = norm == "dark"
+        pool.pages[idx].state.dark_mode = next_dark
+        pool.pages[idx].state.settings.dark_mode = next_dark
+    }
+    pool.pages[idx].state.relayout_active()
+    pool.pages[idx].tile_cache = paint.TileCache.new(0u32, 0u32)
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    if pool.pages[idx].state.tabs[0].vm.is_some() {
+        let shim = build_match_media_shim_js(
+            pool.pages[idx].emulated_media,
+            pool.pages[idx].emulated_color_scheme,
+        )
+        let _ = provide { web_runtime.Fetch.Offline } {
+            eval_js_inner_with_fetch(mut pool, idx, shim, [], false)
+        }
+    }
+    true
+}
+
+/// Return captured JavaScript console logs and errors for `session_id`, optionally clearing buffers.
+pub fn SessionPool.get_console_messages(
+    mut pool: SessionPool,
+    session_id: str,
+    clear: bool,
+) -> Option<(Vec<str>, Vec<str>)> {
+    let .Some(idx) = pool.find_page_index(session_id) else { return .None }
+    let logs = pool.pages[idx].console_logs.clone()
+    let errs = pool.pages[idx].state.tabs[0].metrics.js_errors.clone()
+    if clear {
+        pool.pages[idx].console_logs.clear()
+        pool.pages[idx].state.tabs[0].metrics.js_errors.clear()
+        if std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None) is .Some(vm) {
+            vm.vm.console_logs.clear()
+            pool.pages[idx].state.tabs[0].vm = .Some(move vm)
+        }
+        pool.pages[idx].state.tabs[0].metrics.js_logs.clear()
+    }
+    .Some((move logs, move errs))
 }

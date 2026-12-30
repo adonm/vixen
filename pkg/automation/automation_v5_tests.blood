@@ -1,0 +1,570 @@
+namespace automation
+
+priv fn parse_v5_json(raw: str) -> std.json.Value {
+    match (try std.json.Value.parse(raw)).ok() {
+        .Some(v) => move v
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn cdp_events_contain(events: Vec<str>, method: str) -> bool {
+    let needle = "\"method\":\"$method\""
+    for ev in events {
+        if ev.contains(needle) { return true }
+    }
+    false
+}
+
+priv layer StubLiveNav: PageNavigator {
+    fn navigate(
+        mut pool: SessionPool,
+        session_id: str,
+        input: str,
+        mut policy: web_cap.PermissionPolicy,
+    ) -> Result<(), web_cap.Error> {
+        let _ = policy
+        if local_navigation(mut pool, session_id, input) is .Some(res) {
+            return res
+        }
+        let html = "<!doctype html><html><head><title>StubLive</title></head><body><h1 id=\"hdr\">LiveStub</h1><script>console.log('stub-loaded');</script></body></html>"
+        if !pool.load_html(session_id, input, html) {
+            return .Err(.InvalidUrl("not found"))
+        }
+        pool.record_local_document_network_event(session_id, input, html.len())
+        .Ok(())
+    }
+
+    fn reload(mut pool: SessionPool, session_id: str) -> Result<(), web_cap.Error> {
+        if pool.reload_page(session_id) { .Ok(()) } else { .Err(.InvalidUrl("not found")) }
+    }
+
+    fn fetch(
+        url: str,
+        method: str,
+        body: str,
+        headers: Vec<(str, str)>,
+    ) -> Result<NetworkFetchResult, str> {
+        let got_hdr = ""
+        let got_cookie = ""
+        for h in headers {
+            if h.0 == "X-Test" { got_hdr = h.1.clone() }
+            if h.0 == "Cookie" { got_cookie = h.1.clone() }
+        }
+        let resp_body = "{\"method\":\"$method\",\"body\":\"$body\",\"hdr\":\"$got_hdr\",\"cookie\":\"$got_cookie\"}"
+        .Ok(NetworkFetchResult {
+            final_url: url.clone()
+            status: 200u16
+            status_text: "OK"
+            content_type: "application/json"
+            headers: [("content-type", "application/json")]
+            set_cookies: ["from_fetch=yes; Path=/"]
+            body: move resp_body
+        })
+    }
+}
+
+priv layer StubFsCapture: PageCapture needs { std.sys.Fs } {
+    fn capture_png(
+        mut pool: SessionPool,
+        session_id: str,
+        width: u32,
+        height: u32,
+        full_page: bool,
+    ) -> Option<Vec<u8>> {
+        pool.capture_screenshot_png(session_id, width, height, full_page)
+    }
+
+    fn write_png(path: str, png: [u8]) -> Result<(), str> {
+        let buf = std.bytes.Bytes.with_capacity(png.len())
+        buf.push_bytes(png)
+        match try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf)) {
+            .Ok(_) => .Ok(())
+            .Err(_) => .Err("write failed")
+        }
+    }
+}
+
+test "v5 CDP Network domain handles cookies, extra headers, Set-Cookie, and Network.* events" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("about:blank")
+
+    // Enable Network domain and verify local navigation emits Network.* events
+    assert handle_cdp_json(mut pool, "{\"id\":1,\"sessionId\":\"$sid\",\"method\":\"Network.enable\"}").contains("\"result\":{}")
+    let (nav_resp, nav_events) = handle_cdp_json_with_events(
+        mut pool,
+        "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"data:text/html,<h1>NetTest</h1>\"}}",
+    )
+    assert nav_resp.contains("\"frameId\":\"$sid\"")
+    assert cdp_events_contain(nav_events, "Network.requestWillBeSent")
+    assert cdp_events_contain(nav_events, "Network.responseReceived")
+    assert cdp_events_contain(nav_events, "Network.loadingFinished")
+
+    // Set/get/delete/clear cookies + Set-Cookie parsing + cookie header formatting
+    let set_r = handle_cdp_json(
+        mut pool,
+        "{\"id\":3,\"sessionId\":\"$sid\",\"method\":\"Network.setCookie\",\"params\":{\"name\":\"sid\",\"value\":\"tok123\",\"url\":\"http://127.0.0.1:8080/app\",\"httpOnly\":true,\"sameSite\":\"Strict\"}}",
+    )
+    assert set_r.contains("\"success\":true")
+    pool.store_set_cookie_header("theme=dark; Path=/; Max-Age=3600", "http://127.0.0.1:8080/app")
+    let hdr = pool.cookie_header_for_url("http://127.0.0.1:8080/app/page") ?? ""
+    assert hdr.contains("sid=tok123")
+    assert hdr.contains("theme=dark")
+
+    let got_r = handle_cdp_json(
+        mut pool,
+        "{\"id\":4,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"http://127.0.0.1:8080/app/page\"]}}",
+    )
+    assert got_r.contains("\"name\":\"sid\"")
+    assert got_r.contains("\"value\":\"tok123\"")
+    assert got_r.contains("\"httpOnly\":true")
+    assert got_r.contains("\"name\":\"theme\"")
+
+    // Default cookie path from /spa1/login is /spa1 (matches sibling /spa1/profile),
+    // and Network.deleteCookies(url) matches cookies whose domain+path cover that URL.
+    assert handle_cdp_json(
+        mut pool,
+        "{\"id\":41,\"sessionId\":\"$sid\",\"method\":\"Network.setCookie\",\"params\":{\"name\":\"pre\",\"value\":\"s1\",\"url\":\"http://127.0.0.1:8080/spa1/login\"}}",
+    ).contains("\"success\":true")
+    let spa_got = handle_cdp_json(
+        mut pool,
+        "{\"id\":42,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"http://127.0.0.1:8080/spa1/profile\"]}}",
+    )
+    assert spa_got.contains("\"name\":\"pre\"")
+    assert spa_got.contains("\"name\":\"theme\"")
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":43,\"sessionId\":\"$sid\",\"method\":\"Network.deleteCookies\",\"params\":{\"name\":\"theme\",\"url\":\"http://127.0.0.1:8080/spa1/profile\"}}",
+    )
+    let spa_after = handle_cdp_json(
+        mut pool,
+        "{\"id\":44,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"http://127.0.0.1:8080/spa1/profile\"]}}",
+    )
+    assert spa_after.contains("\"name\":\"pre\"")
+    assert !spa_after.contains("\"name\":\"theme\"")
+
+    // Delete single cookie by domain, then clear remaining
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":5,\"sessionId\":\"$sid\",\"method\":\"Network.deleteCookies\",\"params\":{\"name\":\"sid\",\"domain\":\"127.0.0.1\"}}",
+    )
+    let after_del = handle_cdp_json(
+        mut pool,
+        "{\"id\":6,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"http://127.0.0.1:8080/app\"]}}",
+    )
+    assert !after_del.contains("\"name\":\"sid\"")
+    assert !after_del.contains("\"name\":\"theme\"")
+
+    let _ = handle_cdp_json(mut pool, "{\"id\":7,\"sessionId\":\"$sid\",\"method\":\"Network.clearBrowserCookies\"}")
+    let after_clr = handle_cdp_json(mut pool, "{\"id\":8,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\"}")
+    assert after_clr.contains("\"cookies\":[]")
+
+    // Extra HTTP headers + live JS fetch() over StubLiveNav emits Fetch Network.* events & stores Set-Cookie
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":9,\"sessionId\":\"$sid\",\"method\":\"Network.setExtraHTTPHeaders\",\"params\":{\"headers\":{\"X-Test\":\"v5-hdr\"}}}",
+    )
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":10,\"sessionId\":\"$sid\",\"method\":\"Network.setCookie\",\"params\":{\"name\":\"auth\",\"value\":\"ok\",\"url\":\"http://127.0.0.1:9000/\"}}",
+    )
+    provide { StubLiveNav, PageCapture.Basic } {
+        let (_, nav_evs) = handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":11,\"sessionId\":\"$sid\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"http://127.0.0.1:9000/app\"}}",
+        )
+        assert cdp_events_contain(nav_evs, "Network.requestWillBeSent")
+
+        let (ev_resp, ev_events) = handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":12,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"fetch('/api/ping',{method:'POST',body:'hello'}).then(r=>r.text()).then(t=>{globalThis.__api=t;});'dispatched'\",\"returnByValue\":true}}",
+        )
+        assert ev_resp.contains("dispatched")
+        assert cdp_events_contain(ev_events, "Network.requestWillBeSent")
+        assert cdp_events_contain(ev_events, "Network.responseReceived")
+        assert cdp_events_contain(ev_events, "Network.loadingFinished")
+
+        let (chk_resp, _) = handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":13,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__api\",\"returnByValue\":true}}",
+        )
+        assert chk_resp.contains("v5-hdr")
+        assert chk_resp.contains("auth=ok")
+        assert chk_resp.contains("POST")
+    }
+    let post_fetch_cookies = handle_cdp_json(
+        mut pool,
+        "{\"id\":14,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\",\"params\":{\"urls\":[\"http://127.0.0.1:9000/\"]}}",
+    )
+    assert post_fetch_cookies.contains("from_fetch")
+
+    // Network.disable stops Network.* event emission
+    let _ = handle_cdp_json(mut pool, "{\"id\":15,\"sessionId\":\"$sid\",\"method\":\"Network.disable\"}")
+    let (_, quiet_evs) = handle_cdp_json_with_events(
+        mut pool,
+        "{\"id\":16,\"sessionId\":\"$sid\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"data:text/html,<p>Quiet</p>\"}}",
+    )
+    assert !cdp_events_contain(quiet_evs, "Network.requestWillBeSent")
+}
+
+test "v5 CDP Page.addScriptToEvaluateOnNewDocument and Runtime context/bindings work across navigations" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("about:blank")
+
+    // Runtime.enable emits Runtime.executionContextCreated
+    let (en_resp, en_events) = handle_cdp_json_with_events(
+        mut pool,
+        "{\"id\":1,\"sessionId\":\"$sid\",\"method\":\"Runtime.enable\"}",
+    )
+    assert en_resp.contains("\"result\":{}")
+    assert cdp_events_contain(en_events, "Runtime.executionContextCreated")
+
+    // Register binding + init script BEFORE navigating
+    assert handle_cdp_json(
+        mut pool,
+        "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"Runtime.addBinding\",\"params\":{\"name\":\"reportHost\"}}",
+    ).contains("\"result\":{}")
+
+    let add_r = parse_v5_json(handle_cdp_json(
+        mut pool,
+        "{\"id\":3,\"sessionId\":\"$sid\",\"method\":\"Page.addScriptToEvaluateOnNewDocument\",\"params\":{\"source\":\"globalThis.__bootOrder = ['init']; globalThis.__secret = 42;\"}}",
+    ))
+    let script_id = match add_r.get_view("result") {
+        .Some(res) => val_opt_str(res, "identifier") ?? ""
+        .None => ""
+    }
+    assert !script_id.is_empty()
+
+    // Navigate to a page whose inline script observes init script state AND invokes the binding
+    let html_lit = std.json.encode("<!doctype html><html><head><title>InitTest</title></head><body><div id=\"out\"></div><script>globalThis.__bootOrder.push('page'); document.getElementById('out').textContent = globalThis.__bootOrder.join(',') + ':' + globalThis.__secret; reportHost('boot:' + globalThis.__secret);</script></body></html>")
+    let (_, nav_events) = handle_cdp_json_with_events(
+        mut pool,
+        "{\"id\":4,\"sessionId\":\"$sid\",\"method\":\"Page.setDocumentContent\",\"params\":{\"html\":$html_lit,\"url\":\"https://init.test/\"}}",
+    )
+    assert cdp_events_contain(nav_events, "Runtime.executionContextCreated")
+    assert cdp_events_contain(nav_events, "Runtime.bindingCalled")
+    let saw_boot_payload = false
+    for ev in nav_events {
+        if ev.contains("Runtime.bindingCalled") && ev.contains("reportHost") && ev.contains("boot:42") {
+            saw_boot_payload = true
+        }
+    }
+    assert saw_boot_payload
+
+    let out_eval = handle_cdp_json(
+        mut pool,
+        "{\"id\":5,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.getElementById('out').textContent\",\"returnByValue\":true}}",
+    )
+    assert out_eval.contains("init,page:42")
+
+    // Calling binding from Runtime.evaluate also emits Runtime.bindingCalled
+    let (_, bind_evs) = handle_cdp_json_with_events(
+        mut pool,
+        "{\"id\":6,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"reportHost('from-eval'); 1\"}}",
+    )
+    assert cdp_events_contain(bind_evs, "Runtime.bindingCalled")
+    assert bind_evs[0].contains("from-eval")
+
+    // Remove init script + binding and reload: init script no longer runs and binding is gone
+    assert handle_cdp_json(
+        mut pool,
+        "{\"id\":7,\"sessionId\":\"$sid\",\"method\":\"Page.removeScriptToEvaluateOnNewDocument\",\"params\":{\"identifier\":\"$script_id\"}}",
+    ).contains("\"result\":{}")
+    assert handle_cdp_json(
+        mut pool,
+        "{\"id\":8,\"sessionId\":\"$sid\",\"method\":\"Runtime.removeBinding\",\"params\":{\"name\":\"reportHost\"}}",
+    ).contains("\"result\":{}")
+
+    let html2 = std.json.encode("<!doctype html><html><body><script>globalThis.__after = typeof globalThis.__secret + ':' + typeof globalThis.reportHost;</script></body></html>")
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":9,\"sessionId\":\"$sid\",\"method\":\"Page.setDocumentContent\",\"params\":{\"html\":$html2}}",
+    )
+    let after_eval = handle_cdp_json(
+        mut pool,
+        "{\"id\":10,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__after\",\"returnByValue\":true}}",
+    )
+    assert after_eval.contains("undefined:undefined")
+
+    // Runtime.disable stops executionContextCreated on subsequent navigations
+    assert handle_cdp_json(mut pool, "{\"id\":11,\"sessionId\":\"$sid\",\"method\":\"Runtime.disable\"}").contains("\"result\":{}")
+    let (_, no_ctx_evs) = handle_cdp_json_with_events(
+        mut pool,
+        "{\"id\":12,\"sessionId\":\"$sid\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"about:blank\"}}",
+    )
+    assert !cdp_events_contain(no_ctx_evs, "Runtime.executionContextCreated")
+}
+
+test "v5 CDP DOM.describeNode, DOM.requestNode, Emulation.setEmulatedMedia, and form input parity" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page_with_viewport("about:blank", 240.0, 160.0)
+    let page_html = """
+        <!doctype html>
+        <html>
+        <head>
+          <title>Form & Theme</title>
+          <style>
+            body { margin: 0; background: #ffffff; color: #111111; }
+            @media (prefers-color-scheme: dark) {
+              body { background: #101820; color: #f0f4f8; }
+              #swatch { background: #1e293b; color: #f8fafc; }
+            }
+            @media (prefers-color-scheme: light) {
+              body { background: #fefefe; color: #111111; }
+              #swatch { background: #ffdd44; color: #000000; }
+            }
+            #swatch { width: 120px; height: 40px; }
+          </style>
+        </head>
+        <body>
+          <div id="swatch" data-role="card">Theme Box</div>
+          <form id="f">
+            <input id="inp" type="text" value="">
+            <textarea id="ta"></textarea>
+            <select id="sel">
+              <option value="one" selected>One</option>
+              <option value="two">Two</option>
+              <option value="three">Three</option>
+            </select>
+            <input id="chk" type="checkbox">
+            <button id="sub" type="submit">Submit</button>
+          </form>
+          <div id="log"></div>
+          <script>
+            var log = [];
+            document.getElementById('f').addEventListener('submit', function(e) {
+              e.preventDefault();
+              log.push('submit:' + document.getElementById('inp').value);
+              document.getElementById('log').textContent = log.join('|');
+            });
+            document.getElementById('sel').addEventListener('change', function() {
+              log.push('sel:' + this.value);
+              document.getElementById('log').textContent = log.join('|');
+            });
+            document.getElementById('chk').addEventListener('change', function() {
+              log.push('chk:' + (this.hasAttribute('checked') ? 'on' : 'off'));
+              document.getElementById('log').textContent = log.join('|');
+            });
+          </script>
+        </body>
+        </html>
+    """
+    assert pool.load_html(sid, "https://form.test/", page_html)
+
+    // 1. Runtime.evaluate returning DOM element gives objectId -> DOM.requestNode + DOM.describeNode
+    let eval_node = parse_v5_json(handle_cdp_json(
+        mut pool,
+        "{\"id\":1,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.getElementById('swatch')\",\"returnByValue\":false}}",
+    ))
+    let oid = match eval_node.get_view("result") {
+        .Some(r) => match r.get_view("result") {
+            .Some(inner) => val_opt_str(inner, "objectId") ?? ""
+            .None => ""
+        }
+        .None => ""
+    }
+    assert !oid.is_empty()
+
+    let req_node = parse_v5_json(handle_cdp_json(
+        mut pool,
+        "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"DOM.requestNode\",\"params\":{\"objectId\":\"$oid\"}}",
+    ))
+    let swatch_nid = match req_node.get_view("result") {
+        .Some(r) => val_opt_u64(r, "nodeId") ?? 0u64
+        .None => 0u64
+    }
+    assert swatch_nid > 0u64
+
+    let desc_by_oid = handle_cdp_json(
+        mut pool,
+        "{\"id\":3,\"sessionId\":\"$sid\",\"method\":\"DOM.describeNode\",\"params\":{\"objectId\":\"$oid\",\"depth\":1}}",
+    )
+    assert desc_by_oid.contains("\"localName\":\"div\"")
+    assert desc_by_oid.contains("data-role")
+    assert desc_by_oid.contains("Theme Box")
+
+    let desc_by_nid = handle_cdp_json(
+        mut pool,
+        "{\"id\":4,\"sessionId\":\"$sid\",\"method\":\"DOM.describeNode\",\"params\":{\"backendNodeId\":$swatch_nid,\"depth\":0}}",
+    )
+    assert desc_by_nid.contains("\"nodeId\":$swatch_nid")
+
+    // Also test call_function_on directly
+    let cf = pool.call_function_on(sid, "function(){ return this.getAttribute('data-role'); }", .Some(oid), "[]", true)
+    assert cf.is_some()
+    if cf is .Some(o) { assert o.description == "card" }
+
+    // 2. Emulation.setEmulatedMedia toggles prefers-color-scheme light vs dark + screenshot pixels differ
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":5,\"sessionId\":\"$sid\",\"method\":\"Emulation.setEmulatedMedia\",\"params\":{\"media\":\"screen\",\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}}",
+    )
+    let shot_light = handle_cdp_json(mut pool, "{\"id\":6,\"sessionId\":\"$sid\",\"method\":\"Page.captureScreenshot\"}")
+    let mm_light = handle_cdp_json(
+        mut pool,
+        "{\"id\":7,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"window.matchMedia('(prefers-color-scheme: dark)').matches\",\"returnByValue\":true}}",
+    )
+    assert mm_light.contains("\"value\":false")
+
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":8,\"sessionId\":\"$sid\",\"method\":\"Emulation.setEmulatedMedia\",\"params\":{\"media\":\"screen\",\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"dark\"}]}}",
+    )
+    let shot_dark = handle_cdp_json(mut pool, "{\"id\":9,\"sessionId\":\"$sid\",\"method\":\"Page.captureScreenshot\"}")
+    let mm_dark = handle_cdp_json(
+        mut pool,
+        "{\"id\":10,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"window.matchMedia('(prefers-color-scheme: dark)').matches\",\"returnByValue\":true}}",
+    )
+    assert mm_dark.contains("\"value\":true")
+    assert shot_light != shot_dark
+
+    // 3. Form input parity: insertText append, Backspace, Enter submit, textarea, select ArrowDown, checkbox Space, mouse click
+    let inp_nid = (pool.query_selector(sid, "#inp") ?? web_html.ROOT_NODE).raw.to_u64()
+    let _ = handle_cdp_json(mut pool, "{\"id\":11,\"sessionId\":\"$sid\",\"method\":\"DOM.focus\",\"params\":{\"nodeId\":$inp_nid}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":12,\"sessionId\":\"$sid\",\"method\":\"Input.insertText\",\"params\":{\"text\":\"milk\"}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":13,\"sessionId\":\"$sid\",\"method\":\"Input.insertText\",\"params\":{\"text\":\"!x\"}}")
+    assert pool.dispatch_key_event(sid, "keyDown", "Backspace", "Backspace", "", 0)
+    assert pool.dispatch_key_event(sid, "keyDown", "Enter", "Enter", "", 0)
+
+    // Textarea append
+    let ta_nid = (pool.query_selector(sid, "#ta") ?? web_html.ROOT_NODE).raw.to_u64()
+    let _ = handle_cdp_json(mut pool, "{\"id\":14,\"sessionId\":\"$sid\",\"method\":\"DOM.focus\",\"params\":{\"nodeId\":$ta_nid}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":15,\"sessionId\":\"$sid\",\"method\":\"Input.insertText\",\"params\":{\"text\":\"line1\"}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":16,\"sessionId\":\"$sid\",\"method\":\"Input.insertText\",\"params\":{\"text\":\"+line2\"}}")
+
+    // Select ArrowDown + insertText by value
+    let sel_nid = (pool.query_selector(sid, "#sel") ?? web_html.ROOT_NODE).raw.to_u64()
+    let _ = handle_cdp_json(mut pool, "{\"id\":17,\"sessionId\":\"$sid\",\"method\":\"DOM.focus\",\"params\":{\"nodeId\":$sel_nid}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":18,\"sessionId\":\"$sid\",\"method\":\"Input.dispatchKeyEvent\",\"params\":{\"type\":\"keyDown\",\"key\":\"ArrowDown\"}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":19,\"sessionId\":\"$sid\",\"method\":\"Input.insertText\",\"params\":{\"text\":\"three\"}}")
+
+    // Checkbox Space toggle + mouse dispatch
+    let chk_nid = (pool.query_selector(sid, "#chk") ?? web_html.ROOT_NODE).raw.to_u64()
+    let _ = handle_cdp_json(mut pool, "{\"id\":20,\"sessionId\":\"$sid\",\"method\":\"DOM.focus\",\"params\":{\"nodeId\":$chk_nid}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":21,\"sessionId\":\"$sid\",\"method\":\"Input.dispatchKeyEvent\",\"params\":{\"type\":\"keyDown\",\"key\":\" \"}}")
+    assert pool.dispatch_mouse_event(sid, "mouseMoved", 5.0, 5.0)
+
+    let verify = handle_cdp_json(
+        mut pool,
+        "{\"id\":22,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.getElementById('log').textContent + '##' + document.getElementById('ta').value + '##' + document.getElementById('sel').value\",\"returnByValue\":true}}",
+    )
+    assert verify.contains("submit:milk!")
+    assert verify.contains("sel:two")
+    assert verify.contains("sel:three")
+    assert verify.contains("chk:on")
+    assert verify.contains("##line1+line2##three")
+
+    // Dynamically JS-created checkbox with setAttribute retains toggled `checked` through input/change dispatch
+    let _ = handle_cdp_json(
+        mut pool,
+        "{\"id\":23,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"(function(){ var cb=document.createElement('input'); cb.setAttribute('type','checkbox'); cb.setAttribute('id','dyn-cb'); cb.addEventListener('change', function(){ globalThis.__dynChecked = cb.hasAttribute('checked'); }); document.body.appendChild(cb); })()\"}}",
+    )
+    let dyn_nid = (pool.query_selector(sid, "#dyn-cb") ?? web_html.ROOT_NODE).raw.to_u64()
+    let _ = handle_cdp_json(mut pool, "{\"id\":24,\"sessionId\":\"$sid\",\"method\":\"DOM.focus\",\"params\":{\"nodeId\":$dyn_nid}}")
+    let _ = handle_cdp_json(mut pool, "{\"id\":25,\"sessionId\":\"$sid\",\"method\":\"Input.dispatchKeyEvent\",\"params\":{\"type\":\"keyDown\",\"key\":\" \"}}")
+    let dyn_chk = handle_cdp_json(
+        mut pool,
+        "{\"id\":26,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"String(globalThis.__dynChecked) + ':' + String(document.getElementById('dyn-cb').hasAttribute('checked'))\",\"returnByValue\":true}}",
+    )
+    assert dyn_chk.contains("true:true")
+}
+
+test "v5 Live-Web MCP tools: browser_navigate, browser_reload, browser_screenshot, browser_wait_for, browser_console_messages" {
+    provide { std.sys.MemFs, StubLiveNav, StubFsCapture } {
+        let pool = SessionPool.new()
+        let r_init = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"v5-test\",\"version\":\"1.0\"}}}",
+        )
+        assert r_init.contains("\"protocolVersion\":\"2025-11-25\"")
+        assert handle_mcp_json_hosted(mut pool, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_empty()
+
+        let r_list = parse_v5_json(handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        ))
+        let count = match r_list.get_view("result") {
+            .Some(res) => match res.get_view("tools") {
+                .Some(arr) => arr.len()
+                .None => 0u64
+            }
+            .None => 0u64
+        }
+        assert count == 18u64
+        let list_s = r_list.encode()
+        assert list_s.contains("browser_navigate")
+        assert list_s.contains("browser_reload")
+        assert list_s.contains("browser_screenshot")
+        assert list_s.contains("browser_wait_for")
+        assert list_s.contains("browser_console_messages")
+
+        // browser_navigate to live URL (via StubLiveNav)
+        let r_nav = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\",\"arguments\":{\"url\":\"http://127.0.0.1:8080/live\",\"width\":320,\"height\":240}}}",
+        )
+        assert !r_nav.contains("\"isError\"")
+        assert r_nav.contains("StubLive")
+
+        // browser_console_messages captures load log + eval error, and clear=true empties buffer
+        let _ = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_eval_js\",\"arguments\":{\"expression\":\"console.log('second-msg'); throw new Error('boom');\"}}}",
+        )
+        let r_cons = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_console_messages\",\"arguments\":{\"clear\":true}}}",
+        )
+        assert r_cons.contains("stub-loaded")
+        assert r_cons.contains("second-msg")
+        assert r_cons.contains("boom")
+        let r_cons2 = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_console_messages\",\"arguments\":{}}}",
+        )
+        assert r_cons2.contains("\\\"count\\\":0")
+
+        // browser_reload
+        let r_rel = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_reload\",\"arguments\":{}}}",
+        )
+        assert r_rel.contains("reloaded")
+
+        // browser_screenshot with base64 AND file output
+        let r_shot = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_screenshot\",\"arguments\":{\"width\":64,\"height\":48,\"path\":\"/shot.png\"}}}",
+        )
+        assert !r_shot.contains("\"isError\"")
+        assert r_shot.contains("image/png")
+        assert r_shot.contains("iVBORw0KGgo")
+        assert r_shot.contains("/shot.png")
+        let saved = (try std.sys.Fs.read("/shot.png")).ok() ?? []
+        assert saved.len() > 24u64
+        assert saved[0] == 137u8 && saved[1] == 80u8
+
+        // browser_wait_for ticks setTimeout until element/text appears
+        let delayed_html = std.json.encode("<!doctype html><html><body><div id=\"box\">loading</div><script>setTimeout(function(){ var d = document.createElement('span'); d.id = 'done'; d.textContent = 'READY!'; document.getElementById('box').appendChild(d); }, 100);</script></body></html>")
+        let _ = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_open_html\",\"arguments\":{\"html\":$delayed_html}}}",
+        )
+        let r_wait = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_wait_for\",\"arguments\":{\"selector\":\"#done\",\"text\":\"READY!\",\"timeout_ms\":500,\"step_ms\":50}}}",
+        )
+        assert !r_wait.contains("\"isError\"")
+        assert r_wait.contains("matched")
+
+        // Timeout returns error result
+        let r_timeout = handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_wait_for\",\"arguments\":{\"selector\":\"#never\",\"timeout_ms\":100,\"step_ms\":50}}}",
+        )
+        assert r_timeout.contains("\"isError\":true")
+        assert r_timeout.contains("Timed out")
+    }
+}

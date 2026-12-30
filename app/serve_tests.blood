@@ -145,7 +145,7 @@ test "page capture rasterizes RGBA framebuffers, converts BGRA, and encodes a va
         automation.PageCapture.capture_png(mut state.pool, sid, 32u32, 32u32, false)
     }
     assert via_layer.is_some()
-    let via_live = provide { LiveCdpPageCapture } {
+    let via_live = provide { std.sys.MemFs, LiveCdpPageCapture } {
         automation.PageCapture.capture_png(mut state.pool, sid, 32u32, 32u32, false)
     }
     assert via_live.is_some()
@@ -176,5 +176,156 @@ test "PageNavigator.Offline navigates data URLs locally and fails network URLs" 
             .Err(.Network(_)) => assert true
             _ => assert false
         }
+    }
+}
+
+test "LiveCdpPageNavigator forwards cookies/headers, stores Set-Cookie, traces Network.*, and drives live MCP" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        LiveNet,
+        std.sys.MemFs,
+        LiveCdpPageNavigator,
+        LiveCdpPageCapture,
+    } {
+        let redir_hdrs = http.ClientHeaders.new()
+        redir_hdrs.set("Location", "/app")?
+        redir_hdrs.set("Set-Cookie", "sess=from-redir; Path=/")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/login" },
+            302u16,
+            move redir_hdrs,
+            [],
+        ))
+
+        let app_hdrs = http.ClientHeaders.new()
+        app_hdrs.set("Content-Type", "text/html; charset=utf-8")?
+        app_hdrs.set("Set-Cookie", "csrf=abc99; Path=/")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/app" },
+            200u16,
+            move app_hdrs,
+            std.bytes.of_str("<!doctype html><html><head><title>LiveApp</title></head><body><h1 id=\"out\">init</h1><script>console.log('app-boot'); fetch('/api/info').then(r=>r.json()).then(d=>{ document.getElementById('out').textContent = d.msg; });</script></body></html>"),
+        ))
+
+        let api_hdrs = http.ClientHeaders.new()
+        api_hdrs.set("Content-Type", "application/json")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/info" },
+            200u16,
+            move api_hdrs,
+            std.bytes.of_str("{\"msg\":\"api-ok\"}"),
+        ))
+
+        let post_hdrs = http.ClientHeaders.new()
+        post_hdrs.set("Content-Type", "application/json")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/echo" },
+            200u16,
+            move post_hdrs,
+            std.bytes.of_str("{\"saved\":true}"),
+        ))
+
+        let pool = automation.SessionPool.new()
+        let sid = pool.create_page("about:blank")
+        let _ = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":1,\"sessionId\":\"$sid\",\"method\":\"Network.enable\"}",
+        )
+        let _ = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"Network.setExtraHTTPHeaders\",\"params\":{\"headers\":{\"X-Auth\":\"secret-v5\"}}}",
+        )
+        let _ = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":3,\"sessionId\":\"$sid\",\"method\":\"Network.setCookie\",\"params\":{\"name\":\"pre\",\"value\":\"1\",\"url\":\"http://127.0.0.1:8080/\"}}",
+        )
+
+        let (nav_r, nav_evs) = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":4,\"sessionId\":\"$sid\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"http://127.0.0.1:8080/login\"}}",
+        )
+        assert nav_r.contains("\"frameId\":\"$sid\"")
+        let saw_req = false
+        let saw_resp = false
+        let saw_fin = false
+        for ev in nav_evs {
+            if ev.contains("Network.requestWillBeSent") { saw_req = true }
+            if ev.contains("Network.responseReceived") { saw_resp = true }
+            if ev.contains("Network.loadingFinished") { saw_fin = true }
+        }
+        assert saw_req && saw_resp && saw_fin
+
+        // Verify extra header & cookie were sent over http.Client
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() >= 2u64
+        assert reqs[0].headers.get("x-auth") == .Some("secret-v5")
+        assert (reqs[0].headers.get("cookie") ?? "").contains("pre=1")
+
+        // Verify Set-Cookie from redirect and final response landed in Network.getCookies
+        let (ck_r, _) = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":5,\"sessionId\":\"$sid\",\"method\":\"Network.getCookies\"}",
+        )
+        assert ck_r.contains("sess")
+        assert ck_r.contains("from-redir")
+        assert ck_r.contains("csrf")
+        assert ck_r.contains("abc99")
+
+        // Verify page load fetch('/api/info') mutated the DOM
+        let (dom_r, _) = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":6,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.getElementById('out').textContent\",\"returnByValue\":true}}",
+        )
+        assert dom_r.contains("api-ok")
+
+        // Verify POST fetch via Runtime.evaluate works through LiveCdpPageNavigator.fetch
+        let (post_r, post_evs) = automation.handle_cdp_json_with_events_hosted(
+            mut pool,
+            "{\"id\":7,\"sessionId\":\"$sid\",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"fetch('/api/echo',{method:'POST',body:'{}'}).then(r=>r.text()).then(t=>{globalThis.__post=t;});'ok'\",\"returnByValue\":true}}",
+        )
+        assert post_r.contains("ok")
+        assert !post_evs.is_empty()
+
+        // Verify Live MCP tools over LiveCdpPageNavigator + LiveCdpPageCapture (including file output)
+        let _ = automation.handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"serve-tests\",\"version\":\"1.0\"}}}",
+        )
+        let _ = automation.handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        )
+        let mcp_nav = automation.handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\",\"arguments\":{\"url\":\"http://127.0.0.1:8080/app\"}}}",
+        )
+        assert mcp_nav.contains("LiveApp")
+
+        let mcp_rel = automation.handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_reload\",\"arguments\":{}}}",
+        )
+        assert mcp_rel.contains("reloaded")
+
+        let mcp_cons = automation.handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_console_messages\",\"arguments\":{}}}",
+        )
+        assert mcp_cons.contains("app-boot")
+
+        let mcp_shot = automation.handle_mcp_json_hosted(
+            mut pool,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_screenshot\",\"arguments\":{\"width\":64,\"height\":48,\"path\":\"/live-shot.png\"}}}",
+        )
+        assert mcp_shot.contains("iVBORw0KGgo")
+        assert mcp_shot.contains("/live-shot.png")
+        let png_bytes = (try std.sys.Fs.read("/live-shot.png")).ok() ?? []
+        assert png_bytes.len() > 24u64
+        assert png_bytes[0] == 137u8 && png_bytes[1] == 80u8
     }
 }

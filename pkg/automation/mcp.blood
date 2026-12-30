@@ -10,9 +10,8 @@ priv fn mcp_tool_result(text: str, is_error: bool) -> mcp.Tool.Result {
     }
 }
 
-/// Build the validated MCP catalog preserving the 13 tool names, descriptions, and schemas.
-pub fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
-    mcp.Catalog.new(tools: [
+priv fn mcp_core_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
         mcp.Tool.new(
             "browser_open_html",
             "Open or load an HTML document in a headless HeadlessNoPaint page session.",
@@ -104,13 +103,68 @@ pub fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
                 r#"{"type":"object","properties":{"session_id":{"type":"string"}}}"#,
             )?,
         ),
-    ])?
+    ]
 }
 
-/// Construct an MCP session for the blood-web-automation server.
+/// Build the validated core MCP catalog preserving the 13 extraction/DOM tools.
+pub fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: mcp_core_tools()?)?
+}
+
+/// Build the full live-web MCP catalog (13 core tools + 5 live session tools:
+/// `browser_navigate`, `browser_reload`, `browser_screenshot`, `browser_wait_for`,
+/// `browser_console_messages`).
+pub fn mcp_live_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools = mcp_core_tools()?
+    tools.push(mcp.Tool.new(
+        "browser_navigate",
+        "Navigate the active or named page session to a URL (live HTTP/HTTPS or local about:/data: URL), creating a session if needed.",
+        mcp.Schema.parse(
+            r#"{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"}},"required":["url"]}"#,
+        )?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_reload",
+        "Reload the active or specified page session.",
+        mcp.Schema.parse(
+            r#"{"type":"object","properties":{"session_id":{"type":"string"}}}"#,
+        )?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_screenshot",
+        "Capture a PNG screenshot of the active or specified page session as base64 data and/or write it to a file path.",
+        mcp.Schema.parse(
+            r#"{"type":"object","properties":{"session_id":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"},"full_page":{"type":"boolean"},"path":{"type":"string"}}}"#,
+        )?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_wait_for",
+        "Wait for a CSS selector or page text to appear, ticking JS timers/rAF incrementally up to timeout_ms.",
+        mcp.Schema.parse(
+            r#"{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"timeout_ms":{"type":"number"},"step_ms":{"type":"number"},"session_id":{"type":"string"}}}"#,
+        )?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_console_messages",
+        "Return captured JavaScript console logs and uncaught errors for the active or specified page session.",
+        mcp.Schema.parse(
+            r#"{"type":"object","properties":{"clear":{"type":"boolean"},"session_id":{"type":"string"}}}"#,
+        )?,
+    ))
+    mcp.Catalog.new(tools: move tools)?
+}
+
+/// Construct an offline/core MCP session (13 built-in tools).
 pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
     let config = mcp.Session.Config.new("blood-web-automation", "0.1.0")
     let catalog = mcp_catalog()?
+    mcp.Session.new(move config, move catalog)?
+}
+
+/// Construct a live-web MCP session exposing all 18 browser tools.
+pub fn new_mcp_live_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new("blood-web-automation", "0.1.0")
+    let catalog = mcp_live_catalog()?
     mcp.Session.new(move config, move catalog)?
 }
 
@@ -124,7 +178,10 @@ priv fn mcp_internal_error_frame(message: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn mcp_tools_call(mut pool: SessionPool, call: mcp.Tool.Call) -> mcp.Tool.Result {
+priv fn mcp_tools_call_hosted(
+    mut pool: SessionPool,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { PageNavigator, PageCapture } {
     let args_root = match (try std.json.Value.parse(call.arguments_raw)).ok() {
         .Some(v) => move v,
         .None => return mcp.Tool.Result.error("Invalid tool arguments"),
@@ -145,15 +202,24 @@ priv fn mcp_tools_call(mut pool: SessionPool, call: mcp.Tool.Call) -> mcp.Tool.R
         "browser_query_selector" => mcp_tool_query_selector(mut pool, args_opt)
         "browser_get_layout_metrics" => mcp_tool_get_layout_metrics(pool, args_opt)
         "browser_close_page" => mcp_tool_close_page(mut pool, args_opt)
+        "browser_navigate" => mcp_tool_navigate(mut pool, args_opt)
+        "browser_reload" => mcp_tool_reload(mut pool, args_opt)
+        "browser_screenshot" => mcp_tool_screenshot(mut pool, args_opt)
+        "browser_wait_for" => mcp_tool_wait_for(mut pool, args_opt)
+        "browser_console_messages" => mcp_tool_console_messages(mut pool, args_opt)
         _ => mcp.Tool.Result.error("Unknown tool: ${call.name}"),
     }
 }
 
-priv fn mcp_apply_event(mut session: mcp.Session, mut pool: SessionPool, event: mcp.Event) {
+priv fn mcp_apply_event_hosted(
+    mut session: mcp.Session,
+    mut pool: SessionPool,
+    event: mcp.Event,
+) needs { PageNavigator, PageCapture } {
     match event {
         .CallTool { call } => {
             let call_id = call.id
-            let result = mcp_tools_call(mut pool, call)
+            let result = mcp_tools_call_hosted(mut pool, call)
             let _ = session.reply_tool(call_id, move result)
         }
         .Initialized { .. }
@@ -176,16 +242,61 @@ priv fn mcp_drain_frames(mut session: mcp.Session) -> Vec<str> {
     frames
 }
 
-/// Feed one newline-stripped JSON-RPC message into `session`, dispatch tool calls against
-/// `pool`, and drain every queued outbound MCP frame as compact JSON strings.
-pub fn handle_mcp_line(mut session: mcp.Session, mut pool: SessionPool, raw: str) -> Vec<str> {
+/// Hosted MCP line dispatcher backed by live `PageNavigator` and `PageCapture` layers.
+pub fn handle_mcp_line_hosted(
+    mut session: mcp.Session,
+    mut pool: SessionPool,
+    raw: str,
+) -> Vec<str> needs { PageNavigator, PageCapture } {
     if session.feed(raw) is .Some(event) {
-        mcp_apply_event(mut session, mut pool, event)
+        mcp_apply_event_hosted(mut session, mut pool, event)
     }
     mcp_drain_frames(mut session)
 }
 
-/// Multi-frame pool entry point for HTTP/WebSocket transports; lazily creates the session.
+/// Feed one newline-stripped JSON-RPC message into `session`, dispatch tool calls against
+/// `pool`, and drain every queued outbound MCP frame as compact JSON strings.
+pub fn handle_mcp_line(mut session: mcp.Session, mut pool: SessionPool, raw: str) -> Vec<str> {
+    provide { PageNavigator.Offline, PageCapture.Basic } {
+        handle_mcp_line_hosted(mut session, mut pool, raw)
+    }
+}
+
+/// Hosted multi-frame pool entry point using the live 18-tool MCP catalog and live layers.
+pub fn handle_mcp_frames_hosted(
+    mut pool: SessionPool,
+    raw: str,
+) -> Vec<str> needs { PageNavigator, PageCapture } {
+    if pool.mcp_session is .None {
+        let created = new_mcp_live_session() catch {
+            mcp.Error { message, .. } => {
+                return [mcp_internal_error_frame("MCP initialization failed: ${message}")]
+            }
+        }
+        pool.mcp_session = .Some(move created)
+    }
+    let taken = std.mem.replace<Option<mcp.Session>>(mut pool.mcp_session, .None)
+    let .Some(session) = taken else {
+        return [mcp_internal_error_frame("MCP session unavailable")]
+    }
+    let frames = handle_mcp_line_hosted(mut session, mut pool, raw)
+    pool.mcp_session = .Some(move session)
+    frames
+}
+
+/// Hosted single-response wrapper around `handle_mcp_frames_hosted`.
+pub fn handle_mcp_json_hosted(
+    mut pool: SessionPool,
+    raw_json: str,
+) -> str needs { PageNavigator, PageCapture } {
+    let frames = handle_mcp_frames_hosted(mut pool, raw_json)
+    if frames.is_empty() {
+        return ""
+    }
+    frames[0].clone()
+}
+
+/// Multi-frame pool entry point for legacy offline callers; lazily creates the core 13-tool session.
 pub fn handle_mcp_frames(mut pool: SessionPool, raw: str) -> Vec<str> {
     if pool.mcp_session is .None {
         let created = new_mcp_session() catch {
@@ -329,7 +440,7 @@ priv fn mcp_tool_extract_json(
 priv fn mcp_tool_eval_js(
     mut pool: SessionPool,
     args_opt: Option<view std.json.Value>,
-) -> mcp.Tool.Result {
+) -> mcp.Tool.Result needs { PageNavigator } {
     let .Some(a) = args_opt else {
         return mcp_tool_result("Missing required argument: expression", true)
     }
@@ -347,7 +458,7 @@ priv fn mcp_tool_eval_js(
     if return_diff {
         pool.capture_diff_baseline(sid)
     }
-    let .Some(out) = pool.eval_js(sid, expr) else {
+    let .Some(out) = pool.eval_js_hosted(sid, expr) else {
         return mcp_tool_result("Page session not found: $sid", true)
     }
     let diff_text = if return_diff {
@@ -705,19 +816,266 @@ priv fn mcp_tool_close_page(
     mcp_tool_result(w.finish(), false)
 }
 
-/// Newline-delimited JSON-RPC stdio transport driven by `mcp.stdio.Runner`.
-pub fn serve_mcp_stdio(
+priv fn mcp_tool_navigate(
     mut pool: SessionPool,
-) -> () needs { std.sys.Stdio } fails { mcp.stdio.Error } {
-    let session = new_mcp_session() catch {
+    args_opt: Option<view std.json.Value>,
+) -> mcp.Tool.Result needs { PageNavigator } {
+    let .Some(a) = args_opt else {
+        return mcp_tool_result("Missing required argument: url", true)
+    }
+    let .Some(raw_url) = val_opt_str(a, "url") else {
+        return mcp_tool_result("Missing required argument: url", true)
+    }
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        return mcp_tool_result("Missing required argument: url", true)
+    }
+    let width = (val_opt_f64(a, "width") ?? 1280.0).to_f32()
+    let height = (val_opt_f64(a, "height") ?? 720.0).to_f32()
+    let sid = match resolve_mcp_session(pool, args_opt) {
+        .Some(existing) => existing
+        .None => pool.create_page_with_viewport("about:blank", width, height)
+    }
+    if val_opt_f64(a, "width").is_some() || val_opt_f64(a, "height").is_some() {
+        let _ = pool.set_viewport(sid, width, height)
+    }
+    let .Some(idx) = pool.find_page_index(sid) else {
+        return mcp_tool_result("Page session not found: $sid", true)
+    }
+    let nav_res: Result<(), web_cap.Error> = if local_navigation(mut pool, sid, trimmed) is .Some(r) {
+        r
+    } else {
+        let policy = pool.pages[idx].state.policy.clone()
+        PageNavigator.navigate(mut pool, sid, trimmed, mut policy)
+    }
+    if nav_res is .Err(err) {
+        return mcp_tool_result("Navigation failed: ${err.message()}", true)
+    }
+    let title = match pool.find_page_index(sid) {
+        .Some(pi) => pool.pages[pi].state.tabs[0].title.clone()
+        .None => ""
+    }
+    let final_url = match pool.find_page_index(sid) {
+        .Some(pi) => pool.pages[pi].state.tabs[0].url.href()
+        .None => trimmed
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", sid)
+    w.field_str("url", final_url)
+    w.field_str("title", title)
+    w.field_bool("ok", true)
+    w.end_object()
+    mcp_tool_result(w.finish(), false)
+}
+
+priv fn mcp_tool_reload(
+    mut pool: SessionPool,
+    args_opt: Option<view std.json.Value>,
+) -> mcp.Tool.Result needs { PageNavigator } {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result("No active page session", true)
+    }
+    if PageNavigator.reload(mut pool, sid) is .Err(err) {
+        return mcp_tool_result("Reload failed: ${err.message()}", true)
+    }
+    let (title, url) = match pool.find_page_index(sid) {
+        .Some(pi) => (pool.pages[pi].state.tabs[0].title.clone(), pool.pages[pi].state.tabs[0].url.href())
+        .None => ("", "")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("reloaded", true)
+    w.field_str("session_id", sid)
+    w.field_str("url", url)
+    w.field_str("title", title)
+    w.end_object()
+    mcp_tool_result(w.finish(), false)
+}
+
+priv fn mcp_tool_screenshot(
+    mut pool: SessionPool,
+    args_opt: Option<view std.json.Value>,
+) -> mcp.Tool.Result needs { PageCapture } {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result("No active page session", true)
+    }
+    let .Some(idx) = pool.find_page_index(sid) else {
+        return mcp_tool_result("Page session not found: $sid", true)
+    }
+    let req_w = std.f32.ceil(pool.pages[idx].viewport_width).to_u32()
+    let req_h = std.f32.ceil(pool.pages[idx].viewport_height).to_u32()
+    let full_page = false
+    let path_opt: Option<str> = .None
+    if args_opt is .Some(a) {
+        if val_opt_f64(a, "width") is .Some(w) {
+            if w > 0.0 { req_w = (w + 0.5).to_u32() }
+        }
+        if val_opt_f64(a, "height") is .Some(h) {
+            if h > 0.0 { req_h = (h + 0.5).to_u32() }
+        }
+        full_page = val_opt_bool(a, "full_page") ?? false
+        path_opt = val_opt_str(a, "path")
+    }
+    let .Some(png) = PageCapture.capture_png(mut pool, sid, req_w, req_h, full_page) else {
+        return mcp_tool_result("Failed to capture screenshot", true)
+    }
+    let saved_path: Option<str> = .None
+    if path_opt is .Some(out_path) {
+        if !out_path.trim().is_empty() {
+            if PageCapture.write_png(out_path.trim(), png.view_of()) is .Err(msg) {
+                return mcp_tool_result("Failed to write screenshot to '$out_path': $msg", true)
+            }
+            saved_path = .Some(out_path.trim())
+        }
+    }
+    let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+    let w = std.json.Writer.with_capacity(b64.len() + 128)
+    w.begin_object()
+    w.field_str("session_id", sid)
+    w.field_str("mime_type", "image/png")
+    w.field_u64("bytes", png.len())
+    w.field_str("data", b64)
+    if saved_path is .Some(sp) {
+        w.field_str("path", sp)
+    }
+    w.end_object()
+    mcp_tool_result(w.finish(), false)
+}
+
+priv fn wait_condition_matches(
+    pool: SessionPool,
+    sid: str,
+    selector_opt: Option<str>,
+    text_opt: Option<str>,
+) -> (bool, u64) {
+    let matched_node_raw: u64 = 0
+    if selector_opt is .Some(sel) {
+        match pool.query_selector(sid, sel) {
+            .Some(nid) => { matched_node_raw = nid.raw.to_u64() }
+            .None => return (false, 0u64)
+        }
+    }
+    if text_opt is .Some(needle) {
+        let .Some(idx) = pool.find_page_index(sid) else { return (false, 0u64) }
+        let body_text = pool.pages[idx].state.tabs[0].dom.text_content(web_html.ROOT_NODE)
+        if !body_text.contains(needle) {
+            return (false, 0u64)
+        }
+    }
+    (true, matched_node_raw)
+}
+
+priv fn mcp_tool_wait_for(
+    mut pool: SessionPool,
+    args_opt: Option<view std.json.Value>,
+) -> mcp.Tool.Result needs { PageNavigator } {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result("No active page session", true)
+    }
+    let .Some(a) = args_opt else {
+        return mcp_tool_result("Provide 'selector' and/or 'text'", true)
+    }
+    let selector_opt: Option<str> = match val_opt_str(a, "selector") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+        _ => .None
+    }
+    let text_opt: Option<str> = match val_opt_str(a, "text") {
+        .Some(t) if !t.is_empty() => .Some(t)
+        _ => .None
+    }
+    if selector_opt.is_none() && text_opt.is_none() {
+        return mcp_tool_result("Provide 'selector' and/or 'text'", true)
+    }
+    let timeout_ms: u64 = std.num.clamp(val_opt_u64(a, "timeout_ms") ?? 5000u64, 0u64, 60000u64)
+    let step_ms: u64 = std.num.clamp(val_opt_u64(a, "step_ms") ?? 50u64, 1u64, 1000u64)
+    let elapsed_ms: u64 = 0u64
+    let ticks: u64 = 0u64
+    let base_ms: u64 = match pool.find_page_index(sid) {
+        .Some(idx) => pool.pages[idx].state.tabs[0].last_tick_ms
+        .None => 0u64
+    }
+    while true {
+        let (ok, nid_raw) = wait_condition_matches(pool, sid, selector_opt, text_opt)
+        if ok {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("matched", true)
+            w.field_u64("elapsed_ms", elapsed_ms)
+            w.field_u64("ticks", ticks)
+            if nid_raw > 0u64 {
+                w.field_u64("node_id", nid_raw)
+            }
+            w.field_str("session_id", sid)
+            w.end_object()
+            return mcp_tool_result(w.finish(), false)
+        }
+        if elapsed_ms >= timeout_ms || ticks >= 200u64 {
+            break
+        }
+        elapsed_ms = std.num.min(elapsed_ms + step_ms, timeout_ms)
+        ticks += 1u64
+        let _ = pool.tick_incremental_hosted(sid, base_ms + elapsed_ms)
+    }
+    mcp_tool_result("Timed out after ${elapsed_ms}ms waiting for condition", true)
+}
+
+priv fn mcp_tool_console_messages(
+    mut pool: SessionPool,
+    args_opt: Option<view std.json.Value>,
+) -> mcp.Tool.Result {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result("No active page session", true)
+    }
+    let clear = match args_opt {
+        .Some(a) => val_opt_bool(a, "clear") ?? false
+        .None => false
+    }
+    let .Some((logs, errs)) = pool.get_console_messages(sid, clear) else {
+        return mcp_tool_result("Page session not found: $sid", true)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", sid)
+    w.field_u64("count", logs.len())
+    w.key("messages")
+    w.begin_array()
+    for line in logs {
+        w.str(line)
+    }
+    w.end_array()
+    w.key("errors")
+    w.begin_array()
+    for err in errs {
+        w.str(err)
+    }
+    w.end_array()
+    w.end_object()
+    mcp_tool_result(w.finish(), false)
+}
+
+/// Hosted newline-delimited JSON-RPC stdio transport exposing all 18 live browser tools.
+pub fn serve_mcp_stdio_hosted(
+    mut pool: SessionPool,
+) -> () needs { PageNavigator, PageCapture, std.sys.Stdio } fails { mcp.stdio.Error } {
+    let session = new_mcp_live_session() catch {
         mcp.Error { message, .. } => fail mcp.stdio.Error { kind: .InvalidConfig, message },
     }
     let runner = mcp.stdio.Runner.new()
     while true {
         let event_opt = runner.next(mut session)?
         match event_opt {
-            .Some(event) => mcp_apply_event(mut session, mut pool, event),
+            .Some(event) => mcp_apply_event_hosted(mut session, mut pool, event),
             .None => break,
         }
+    }
+}
+
+/// Newline-delimited JSON-RPC stdio transport driven by `mcp.stdio.Runner` (18 browser tools).
+pub fn serve_mcp_stdio(
+    mut pool: SessionPool,
+) -> () needs { std.sys.Stdio } fails { mcp.stdio.Error } {
+    provide { PageNavigator.Offline, PageCapture.Basic } {
+        serve_mcp_stdio_hosted(mut pool)?
     }
 }

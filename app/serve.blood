@@ -1,7 +1,335 @@
 namespace vixen
 
-/// Live CDP navigation layer: commit locally-handled URLs or fetch live pages with concurrent
-/// subresource loading and commit them into the automation session.
+priv fn build_cdp_http_request(
+    url_str: str,
+    method: str,
+    body: str,
+    headers: Vec<(str, str)>,
+) -> http.ClientRequest {
+    let norm = web_cap.to_ascii_lower(method.trim())
+    let req = if norm == "post" {
+        http.ClientRequest.post(url_str)
+    } else if norm == "put" {
+        http.ClientRequest.put(url_str)
+    } else if norm == "patch" {
+        http.ClientRequest.patch(url_str)
+    } else if norm == "delete" {
+        http.ClientRequest.delete(url_str)
+    } else if norm == "head" {
+        http.ClientRequest.head(url_str)
+    } else {
+        http.ClientRequest.get(url_str)
+    }
+    let req2 = req.with_max_response_bytes(vixen.net_ipc.MAX_RESPONSE_BYTES)
+    vixen.net_ipc.set_req_header(mut req2, "Accept", vixen.net_ipc.DEFAULT_ACCEPT)
+    vixen.net_ipc.set_req_header(mut req2, "Accept-Encoding", vixen.net_ipc.DEFAULT_ACCEPT_ENCODING)
+    for pair in headers {
+        vixen.net_ipc.set_req_header(mut req2, pair.0, pair.1)
+    }
+    if !body.is_empty() && norm != "get" && norm != "head" {
+        req2.with_text_body(body)
+    } else {
+        move req2
+    }
+}
+
+priv fn cdp_http_status_text(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        204u16 => "No Content"
+        301u16 => "Moved Permanently"
+        302u16 => "Found"
+        303u16 => "See Other"
+        304u16 => "Not Modified"
+        307u16 => "Temporary Redirect"
+        308u16 => "Permanent Redirect"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        500u16 => "Internal Server Error"
+        _ => ""
+    }
+}
+
+priv fn cdp_mime_from_ct(ct: str) -> str {
+    let trimmed = ct.trim()
+    if trimmed.is_empty() { return "text/html" }
+    match (try trimmed.find(";")).ok() {
+        .Some(semi) => {
+            let mv: view str = trimmed[0..semi]
+            let s = mv.to_owned().trim()
+            if s.is_empty() { "text/html" } else { s }
+        }
+        .None => trimmed.clone()
+    }
+}
+
+/// Execute a live HTTP request for CDP navigation/fetch, forwarding custom headers and cookies,
+/// following redirects, collecting `Set-Cookie` headers, and decompressing the body.
+priv fn resolve_cdp_redirect_target(
+    cur_url: web_cap.Url,
+    status: u16,
+    loc_opt: Option<str>,
+) -> Result<Option<web_cap.Url>, str> {
+    if !vixen.net_ipc.is_redirect(status) { return .Ok(.None) }
+    let .Some(loc) = loc_opt else { return .Ok(.None) }
+    if loc.is_empty() { return .Ok(.None) }
+    let .Some(next_url) = (try cur_url.resolve(loc)).ok() else { return .Ok(.None) }
+    if cur_url.scheme == "https" && next_url.scheme == "http" {
+        return .Err("blocked https->http redirect to ${next_url.to_string()}")
+    }
+    .Ok(.Some(move next_url))
+}
+
+priv fn execute_cdp_http_request(
+    url_str: str,
+    method: str,
+    body: str,
+    headers: Vec<(str, str)>,
+) -> Result<automation.NetworkFetchResult, str> needs { http.Client } {
+    let cur_url = match (try web_cap.Url.parse(url_str.trim())).ok() {
+        .Some(u) => u
+        .None => return .Err("invalid URL: $url_str")
+    }
+    let cur_method = if method.trim().is_empty() { "GET" } else { method.trim() }
+    let cur_body = body.clone()
+    let set_cookies: Vec<str> = []
+    let hop: u32 = 0u32
+    let resp: http.ClientResponse = loop {
+        let req = build_cdp_http_request(cur_url.to_string(), cur_method, cur_body, headers)
+        let r = match try http.Client.execute(req) {
+            .Ok(ok_r) => move ok_r
+            .Err(e) => return .Err(vixen.net_ipc.format_http_error(e))
+        }
+        for sc in r.headers.get_all("set-cookie") {
+            set_cookies.push(sc.clone())
+        }
+        if hop < vixen.net_ipc.MAX_REDIRECTS {
+            match resolve_cdp_redirect_target(cur_url, r.status, r.headers.get("location")) {
+                .Ok(.Some(next_url)) => {
+                    if r.status == 303u16 || r.status == 301u16 || r.status == 302u16 {
+                        cur_method = "GET"
+                        cur_body = ""
+                    }
+                    cur_url = next_url
+                    hop += 1u32
+                    continue
+                }
+                .Ok(.None) => {}
+                .Err(msg) => return .Err(move msg)
+            }
+        }
+        break r
+    }
+    let final_url = if resp.url.is_empty() { cur_url.to_string() } else { resp.url.clone() }
+    let content_type = resp.headers.get("content-type") ?? "text/html; charset=utf-8"
+    let content_encoding = resp.headers.get("content-encoding") ?? ""
+    let decoded = match try decode_http_body(resp.body.view_of(), content_encoding, vixen.net_ipc.MAX_DECODED_BYTES) {
+        .Ok(bytes) => move bytes
+        .Err(e) => return .Err(e.message())
+    }
+    let is_head = web_cap.eq_ignore_ascii_case(cur_method, "head")
+    let out_body = if is_head { "" } else { std.text.from_utf8_lossy(decoded.view_of()) }
+    let resp_headers = vixen.net_ipc.client_headers_to_pairs(resp.headers)
+    .Ok(automation.NetworkFetchResult {
+        final_url
+        status: resp.status
+        status_text: cdp_http_status_text(resp.status)
+        content_type
+        headers: move resp_headers
+        set_cookies: move set_cookies
+        body: move out_body
+    })
+}
+
+priv struct LiveCdpNetState {
+    cookies: Vec<automation.CookieItem>
+    extra_headers: Vec<(str, str)>
+    traces: Vec<automation.NetworkEventEntry>
+    session_id: str
+    next_req_seq: u64
+    record_network: bool
+}
+
+priv fn make_live_cdp_net_state(
+    pool: automation.SessionPool,
+    session_id: str,
+) -> std.sync.Shared<std.sync.Mutex<Option<LiveCdpNetState>>> {
+    let st = LiveCdpNetState {
+        cookies: pool.cookies.clone()
+        extra_headers: pool.extra_http_headers_pairs(session_id)
+        traces: []
+        session_id: session_id.clone()
+        next_req_seq: 1000u64
+        record_network: pool.network_events_enabled(session_id)
+    }
+    std.sync.Shared.new_mutex<Option<LiveCdpNetState>>(.Some(move st))
+}
+
+priv fn merge_live_cdp_net_state(
+    mut pool: automation.SessionPool,
+    session_id: str,
+    move shared: std.sync.Shared<std.sync.Mutex<Option<LiveCdpNetState>>>,
+) {
+    let taken = std.sync.Shared.with_mutex<Option<LiveCdpNetState>, Option<LiveCdpNetState>>(
+        shared,
+        { mut opt => std.mem.replace(mut opt, .None) },
+    )
+    std.sync.Shared.release_mutex(move shared)
+    let .Some(st) = move taken else { return }
+    pool.cookies = move st.cookies
+    for tr in move st.traces {
+        pool.record_network_event(session_id, move tr)
+    }
+}
+
+priv layer SessionCdpNet(
+    shared: std.sync.Shared<std.sync.Mutex<Option<LiveCdpNetState>>>,
+): web_cap.Net needs { http.Client, std.sys.Clock } {
+    fn get(url: web_cap.Url) -> web_cap.HttpResponse fails { web_cap.Error } {
+        let _ = std.sys.Clock.now()
+        let raw_url = url.to_string()
+        let prep = std.sync.Shared.with_mutex<Option<LiveCdpNetState>, (Vec<(str, str)>, str, bool)>(
+            shared,
+            { mut opt => {
+                let cur = std.mem.replace(mut opt, .None)
+                if move cur is .Some(st) {
+                    let hdrs = st.extra_headers.clone()
+                    let tmp_pool = automation.SessionPool.new()
+                    tmp_pool.cookies = st.cookies.clone()
+                    if tmp_pool.cookie_header_for_url(raw_url) is .Some(ck) {
+                        hdrs.push(("Cookie", move ck))
+                    }
+                    let req_id = "${st.session_id}-net-${st.next_req_seq}"
+                    st.next_req_seq += 1u64
+                    let rec = st.record_network
+                    opt = .Some(move st)
+                    (move hdrs, move req_id, rec)
+                } else {
+                    ([], "net-0", false)
+                }
+            } },
+        )
+        let req_headers = move prep.0
+        let req_id = move prep.1
+        let rec = prep.2
+        match execute_cdp_http_request(raw_url, "GET", "", req_headers) {
+            .Ok(res) => {
+                let _ = std.sync.Shared.with_mutex<Option<LiveCdpNetState>, bool>(
+                    shared,
+                    { mut opt => {
+                        let cur = std.mem.replace(mut opt, .None)
+                        if move cur is .Some(st) {
+                            let tmp_pool = automation.SessionPool.new()
+                            tmp_pool.cookies = move st.cookies
+                            for sc in res.set_cookies {
+                                tmp_pool.store_set_cookie_header(sc, res.final_url)
+                            }
+                            st.cookies = move tmp_pool.cookies
+                            if rec {
+                                st.traces.push(automation.NetworkEventEntry {
+                                    request_id: req_id.clone()
+                                    url: res.final_url.clone()
+                                    method: "GET"
+                                    resource_type: "Fetch"
+                                    request_headers: req_headers.clone()
+                                    status: res.status
+                                    status_text: res.status_text.clone()
+                                    mime_type: cdp_mime_from_ct(res.content_type)
+                                    response_headers: res.headers.clone()
+                                    encoded_data_length: res.body.len()
+                                })
+                            }
+                            opt = .Some(move st)
+                            true
+                        } else {
+                            false
+                        }
+                    } },
+                )
+                let final_u = (try web_cap.Url.parse(res.final_url)).ok() ?? url.clone()
+                web_cap.HttpResponse {
+                    final_url: move final_u
+                    status: res.status
+                    content_type: res.content_type
+                    body: res.body
+                }
+            }
+            .Err(msg) => fail web_cap.Error.Network(msg),
+        }
+    }
+}
+
+priv fn navigate_cdp_http_live(
+    mut pool: automation.SessionPool,
+    session_id: str,
+    url: web_cap.Url,
+    mut policy: web_cap.PermissionPolicy,
+    is_reload: bool,
+) -> Result<(), web_cap.Error> needs { http.Client, web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    if policy.check(url.origin(), .Network, start_ms) == .Deny {
+        return .Err(.Denied { capability: "Net", origin: url.origin() })
+    }
+    let req_headers = pool.extra_http_headers_pairs(session_id)
+    if pool.cookie_header_for_url(url.to_string()) is .Some(ck) {
+        req_headers.push(("Cookie", move ck))
+    }
+    let req_id = pool.next_network_request_id(session_id)
+    let fetched = match execute_cdp_http_request(url.to_string(), "GET", "", req_headers) {
+        .Ok(r) => move r
+        .Err(msg) => {
+            pool.record_network_event(session_id, automation.NetworkEventEntry {
+                request_id: move req_id
+                url: url.to_string()
+                method: "GET"
+                resource_type: "Document"
+                request_headers: move req_headers
+                status: 0u16
+                status_text: ""
+                mime_type: ""
+                failed_error: .Some(msg.clone())
+            })
+            return .Err(.Network(msg))
+        }
+    }
+    for sc in fetched.set_cookies {
+        pool.store_set_cookie_header(sc, fetched.final_url)
+    }
+    pool.record_network_event(session_id, automation.NetworkEventEntry {
+        request_id: move req_id
+        url: fetched.final_url.clone()
+        method: "GET"
+        resource_type: "Document"
+        request_headers: move req_headers
+        status: fetched.status
+        status_text: fetched.status_text.clone()
+        mime_type: cdp_mime_from_ct(fetched.content_type)
+        response_headers: fetched.headers.clone()
+        encoded_data_length: fetched.body.len()
+    })
+    let final_url = (try web_cap.Url.parse(fetched.final_url)).ok() ?? url.clone()
+    let page = fetch_subresources_concurrent(final_url, move fetched.body, start_ms, mut policy)
+    let shared_net = make_live_cdp_net_state(pool, session_id)
+    let committed = provide { SessionCdpNet(shared_net) } {
+        if is_reload {
+            pool.reload_fetched_page_live(session_id, move page)
+        } else {
+            pool.load_fetched_page_live(session_id, move page)
+        }
+    }
+    merge_live_cdp_net_state(mut pool, session_id, move shared_net)
+    if committed {
+        .Ok(())
+    } else {
+        .Err(.InvalidUrl("page session not found: $session_id"))
+    }
+}
+
+/// Live CDP navigation layer: commit locally-handled URLs or fetch live pages with session
+/// cookies, extra HTTP headers, concurrent subresource loading, and Network.* event tracing.
 pub layer LiveCdpPageNavigator: automation.PageNavigator needs { http.Client, web_cap.Net, std.sys.Fs, std.sys.Clock } {
     fn navigate(
         mut pool: automation.SessionPool,
@@ -11,6 +339,13 @@ pub layer LiveCdpPageNavigator: automation.PageNavigator needs { http.Client, we
     ) -> Result<(), web_cap.Error> {
         if automation.local_navigation(mut pool, session_id, input) is .Some(res) {
             return res
+        }
+        let resolved = match try vixen_resolve_omnibox(input) {
+            .Ok(u) => u
+            .Err(e) => return .Err(move e)
+        }
+        if resolved.scheme == "http" || resolved.scheme == "https" {
+            return navigate_cdp_http_live(mut pool, session_id, resolved, mut policy, false)
         }
         let page_res = try { fetch_page_concurrent(input, mut policy)? }
         let page = match move page_res {
@@ -28,25 +363,28 @@ pub layer LiveCdpPageNavigator: automation.PageNavigator needs { http.Client, we
         let .Some(idx) = pool.find_page_index(session_id) else {
             return .Err(.InvalidUrl("page session not found: $session_id"))
         }
-        let url = pool.pages[idx].state.tabs[0].url
+        let url = pool.pages[idx].state.tabs[0].url.clone()
         if url.scheme != "http" && url.scheme != "https" {
             let _ = pool.reload_page(session_id)
             return .Ok(())
         }
-        let input = url.href()
         let policy = pool.pages[idx].state.policy.clone()
-        let page = match try fetch_page_concurrent(input, mut policy) {
-            .Ok(page) => move page
-            .Err(e) => return .Err(move e)
-        }
-        let _ = pool.reload_fetched_page_live(session_id, move page)
-        .Ok(())
+        navigate_cdp_http_live(mut pool, session_id, url, mut policy, true)
+    }
+
+    fn fetch(
+        url: str,
+        method: str,
+        body: str,
+        headers: Vec<(str, str)>,
+    ) -> Result<automation.NetworkFetchResult, str> {
+        execute_cdp_http_request(url, method, body, headers)
     }
 }
 
 /// Live CDP screenshot layer: rasterize the page framebuffer and encode BGRA bytes via
-/// `wayland_shm.encode_bgra_png`.
-pub layer LiveCdpPageCapture: automation.PageCapture {
+/// `wayland_shm.encode_bgra_png`, with filesystem output for MCP `browser_screenshot(path=...)`.
+pub layer LiveCdpPageCapture: automation.PageCapture needs { std.sys.Fs } {
     fn capture_png(
         mut pool: automation.SessionPool,
         session_id: str,
@@ -62,6 +400,15 @@ pub layer LiveCdpPageCapture: automation.PageCapture {
         let bgra = fb.to_bgra()
         let png = wayland_shm.encode_bgra_png(bgra.view_of(), fb_w, fb_h)
         if png.is_empty() { .None } else { .Some(move png) }
+    }
+
+    fn write_png(path: str, png: [u8]) -> Result<(), str> {
+        let buf = std.bytes.Bytes.with_capacity(png.len())
+        buf.push_bytes(png)
+        match try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf)) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err("failed to write '$path': ${std.text.show(e)}")
+        }
     }
 }
 
