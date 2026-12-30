@@ -1274,10 +1274,70 @@ priv fn web_call_host_native(
         }
         return .Undefined
     }
-    if call_dom_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) {
-        return v
+    dispatch_web_call_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)?
+}
+
+/// Wrap `Function.prototype.bind` so every bound function's `bound_data` state object
+/// passes through `Heap.write_barrier_root` before any minor nursery GC can sweep it.
+priv fn install_fn_bind_write_barrier(mut vm: web_js.Vm, fn_proto: web_js.ObjId) {
+    if vm.heap.get_own_prop(fn_proto, "bind") is .Some(.Function(orig_bind)) {
+        let idx = orig_bind.raw.to_u64()
+        if idx < vm.heap.functions.len() && vm.heap.functions[idx].alive {
+            if vm.heap.functions[idx].native is .Some(.Host(hid)) && hid == NAT_FN_PROTO_BIND_BARRIER {
+                return
+            }
+            let wrap_fid = vm.heap.alloc_bound_native_fn(NAT_FN_PROTO_BIND_BARRIER, "bind", .Some(.Function(orig_bind)))
+            let widx = wrap_fid.raw.to_u64()
+            vm.heap.functions[widx].arity = .Some(1u32)
+            vm.heap.functions[widx].is_constructor = false
+            vm.heap.functions[widx].fn_proto_override = vm.heap.functions[idx].fn_proto_override
+            vm.heap.set_prop(fn_proto, "bind", .Function(wrap_fid))
+            vm.heap.set_prop_meta(fn_proto, "bind", web_js.PropMeta {
+                writable: true
+                enumerable: false
+                configurable: true
+            })
+        }
     }
-    .Undefined
+}
+
+priv fn call_fn_proto_bind_with_barrier(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    fid: web_js.FnId,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = fid.raw.to_u64()
+    let orig_opt: Option<web_js.Value> = if idx < vm.heap.functions.len() { vm.heap.functions[idx].bound_data } else { .None }
+    let .Some(.Function(orig_bind)) = orig_opt else { return .Undefined }
+    let res = dom_call_fn(mut vm, mut web, mut dom, orig_bind, receiver, args)?
+    if res is .Function(bfid) {
+        let bidx = bfid.raw.to_u64()
+        if bidx < vm.heap.functions.len() && vm.heap.functions[bidx].alive {
+            if vm.heap.functions[bidx].bound_data is .Some(bd) {
+                vm.heap.write_barrier_root(bd)
+            }
+        }
+    }
+    res
+}
+
+priv fn dispatch_web_call_native(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    fid: web_js.FnId,
+    native_id: u32,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_FN_PROTO_BIND_BARRIER {
+        return call_fn_proto_bind_with_barrier(mut vm, mut web, mut dom, fid, receiver, args)?
+    }
+    call_dom_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? ?? .Undefined
 }
 
 priv fn is_reflected_dom_attr_for_tag(prop: str, tag: str) -> bool {
@@ -2497,6 +2557,19 @@ priv fn resolve_doc_default_view(
     if id == web.document_obj { .Object(vm.global_obj) } else { .Null }
 }
 
+priv fn doc_character_set_value(
+    mut vm: web_js.Vm,
+    web: WebState,
+    id: web_js.ObjId,
+    doc_nid: web_html.NodeId,
+) -> web_js.Value {
+    if vm.heap.get_own_prop(id, "characterSet") is .Some(cs) {
+        return cs
+    }
+    let cs = if doc_nid == web_html.ROOT_NODE { web.document_charset.clone() } else { "UTF-8" }
+    .Str(vm.heap.alloc_str(cs))
+}
+
 priv fn web_host_get_member(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -2753,7 +2826,7 @@ priv fn web_host_get_member(
                     return .Some(.Str(vm.heap.alloc_str(if is_back { "BackCompat" } else { "CSS1Compat" })))
                 }
                 if prop == "characterSet" || prop == "charset" || prop == "inputEncoding" {
-                    return .Some(.Str(vm.heap.alloc_str("UTF-8")))
+                    return .Some(doc_character_set_value(mut vm, web, id, doc_nid))
                 }
                 if prop == "contentType" {
                     if vm.heap.get_own_prop(id, "contentType") is .Some(ct) { return .Some(ct) }
@@ -2801,8 +2874,8 @@ priv fn web_host_get_member(
                         if dom_find_first_tag_in(dom, doc_nid, "body") is .Some(bid) {
                             return .Some(dom_node_value(bid))
                         }
-                        if doc_nid == web_html.ROOT_NODE {
-                            return .Some(dom_node_value(dom.body_or_root()))
+                        if dom_find_first_tag_in(dom, doc_nid, "frameset") is .Some(fid_n) {
+                            return .Some(dom_node_value(fid_n))
                         }
                         return .Some(.Null)
                     }

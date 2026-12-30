@@ -1,0 +1,331 @@
+namespace web_runtime
+
+// ============================================================================
+// Wave 2 Track V4 DOM & Web API Regression Tests:
+//   1. Streams non-detachable ArrayBuffer rejection (WebAssembly.Memory.buffer)
+//   2. GC rooting of Function.bound_data across collect_garbage cycles
+//   3. moveBefore shadow-including-root validation & active disconnecting_roots
+//   4. document.body returning body / frameset / null per HTML §3.1.3
+//   5. WHATWG HTML byte encoding sniffing + WebRuntime.set_document_charset
+//   6. Empty 2xx iframe navigation responses (e.g. /common/blank.html)
+// ============================================================================
+
+priv layer W2BlankFetch: Fetch {
+    fn fetch(url: str, method: str, body: str) -> FetchReply fails { web_js.Error } {
+        let _ = method
+        let _ = body
+        if url.ends_with("/common/blank.html") {
+            return FetchReply {
+                status: 200u16
+                status_text: "OK"
+                url: url.clone()
+                headers: [("Content-Type", "text/html")]
+                body: ""
+            }
+        }
+        if url.ends_with("/initial.html") {
+            return FetchReply {
+                status: 200u16
+                status_text: "OK"
+                url: url.clone()
+                headers: [("Content-Type", "text/html")]
+                body: "<!doctype html><html><body><p id='init'>hi</p><iframe id='inner' src='/common/blank.html'></iframe><iframe id='missing' src='/missing.html'></iframe></body></html>"
+            }
+        }
+        if url.ends_with("/missing.html") {
+            return FetchReply {
+                status: 404u16
+                status_text: "Not Found"
+                url: url.clone()
+                headers: [("Content-Type", "text/html")]
+                body: "Not Found"
+            }
+        }
+        fail web_js.Error.Runtime("w2 mock fetch 404: $url")
+    }
+}
+
+test "W2 streams reject non-detachable WebAssembly.Memory.buffer in BYOB and byte enqueue" {
+    let dom = web_html.Arena.new()
+    let rt = WebRuntime.new()
+    let src = """
+        const mem = new WebAssembly.Memory({ initial: 1 });
+        const wasmView = new Uint8Array(mem.buffer, 0, 8);
+        let enqErr = "";
+        new ReadableStream({
+          type: "bytes",
+          start(controller) {
+            try {
+              controller.enqueue(wasmView);
+              enqErr = "no-error";
+            } catch (e) {
+              enqErr = e.name;
+            }
+          }
+        });
+
+        const rs = new ReadableStream({
+          type: "bytes",
+          pull(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          }
+        });
+        const reader = rs.getReader({ mode: "byob" });
+        globalThis.__byobRes = "pending";
+        reader.read(new Uint8Array(mem.buffer, 0, 4)).then(
+          () => { globalThis.__byobRes = "resolved"; },
+          (e) => { globalThis.__byobRes = e.name; }
+        );
+
+        const normalRs = new ReadableStream({
+          type: "bytes",
+          pull(controller) {
+            controller.enqueue(new Uint8Array([7, 8]));
+          }
+        });
+        const normalBuf = new ArrayBuffer(2);
+        const normalReader = normalRs.getReader({ mode: "byob" });
+        globalThis.__normalRes = "pending";
+        normalReader.read(new Uint8Array(normalBuf)).then(
+          (r) => { globalThis.__normalRes = String(r.value[0]) + "," + String(r.value[1]) + ":" + String(normalBuf.detached); },
+          (e) => { globalThis.__normalRes = "err:" + e.name; }
+        );
+        enqErr;
+    """
+    let enq = rt.eval(src, mut dom)?
+    assert enq.to_display(rt.vm.heap) == "TypeError"
+    let errs = provide { Fetch.Offline } { rt.drain_event_loop_with_fetch(mut dom) }
+    assert errs.is_empty()
+    let byob = rt.eval("globalThis.__byobRes", mut dom)?
+    assert byob.to_display(rt.vm.heap) == "TypeError"
+    let normal = rt.eval("globalThis.__normalRes", mut dom)?
+    assert normal.to_display(rt.vm.heap) == "7,8:true"
+}
+
+test "W2 Function.prototype.bind write barrier preserves bound_data across minor and full GC" {
+    let dom = web_html.Arena.new()
+    let rt = WebRuntime.new()
+    let meta = rt.eval("""
+        const d = Object.getOwnPropertyDescriptor(Function.prototype, "bind");
+        let ctorThrew = false;
+        try { new Function.prototype.bind(); } catch (e) { ctorThrew = e instanceof TypeError; }
+        [
+          Function.prototype.bind.name,
+          String(Function.prototype.bind.length),
+          String(d.writable && !d.enumerable && d.configurable),
+          String(ctorThrew),
+          String("prototype" in Function.prototype.bind),
+        ].join("|");
+    """, mut dom)?
+    assert meta.to_display(rt.vm.heap) == "bind|1|true|true|false"
+
+    let minor_out = rt.eval("""
+        function combine(a, b) {
+          return this.tag + ":" + a.label + ":" + b;
+        }
+        globalThis.__bound = (function() {
+          const recv = { tag: "alpha" };
+          const arg0 = { label: "beta" };
+          return combine.bind(recv, arg0);
+        })();
+        // Trigger multiple minor nursery GCs while bound state_oid is reachable only via Function.bound_data
+        for (let i = 0; i < 12000; i++) {
+          let tmp = { n: i, arr: [i, i + 1], tag: "junk-" + i };
+          void tmp;
+        }
+        globalThis.__bound("minor");
+    """, mut dom)?
+    assert minor_out.to_display(rt.vm.heap) == "alpha:beta:minor"
+
+    let _ = rt.collect_garbage()
+    let _ = rt.collect_garbage()
+    let full_out = rt.eval("globalThis.__bound('gamma')", mut dom)?
+    assert full_out.to_display(rt.vm.heap) == "alpha:beta:gamma"
+}
+
+test "W2 moveBefore enforces shadow-including root except active disconnecting_roots" {
+    let dom = web_html.Arena.new()
+    let rt = WebRuntime.new()
+    let _ = rt.parse_document(
+        "<!doctype html><html><body><div id='host'><div id='a'></div><div id='b'></div></div></body></html>",
+        mut dom,
+    )
+    let res = rt.eval("""
+        function expectHierarchy(fn) {
+          try { fn(); return "ok"; } catch (e) { return e.name; }
+        }
+        // 1. Two unrelated disconnected trees in same document MUST fail
+        const d1 = document.createElement("div");
+        const d2 = document.createElement("span");
+        const r1 = expectHierarchy(() => d1.moveBefore(d2, null));
+
+        // 2. Connected node into disconnected parent outside removal MUST fail
+        const host = document.getElementById("host");
+        const a = document.getElementById("a");
+        const b = document.getElementById("b");
+        const r2 = expectHierarchy(() => d1.moveBefore(a, null));
+
+        // 3. Disconnected node into connected parent MUST fail
+        const r3 = expectHierarchy(() => host.moveBefore(d2, a));
+
+        // 4. Connected node into connected parent in same root MUST succeed
+        host.moveBefore(b, a);
+        const r4 = host.firstElementChild === b ? "moved" : "wrong";
+
+        // 5. Cross-document moveBefore MUST fail
+        const otherDoc = document.implementation.createHTMLDocument("other");
+        const otherEl = otherDoc.createElement("div");
+        otherDoc.body.appendChild(otherEl);
+        const r5 = expectHierarchy(() => host.moveBefore(otherEl, null));
+
+        // 6. Connected node moved into actively-disconnecting parent during disconnectedCallback MUST succeed
+        let r6 = "not-run";
+        class DiscCe extends HTMLElement {
+          disconnectedCallback() {
+            const p = this.parentNode;
+            try {
+              p.moveBefore(a, null);
+              r6 = a.parentNode === p ? "allowed" : "wrong-parent";
+            } catch (e) {
+              r6 = e.name;
+            }
+          }
+        }
+        customElements.define("w2-disc-ce", DiscCe);
+        const box = document.createElement("div");
+        const ce = document.createElement("w2-disc-ce");
+        box.appendChild(ce);
+        host.appendChild(box);
+        box.remove();
+
+        [r1, r2, r3, r4, r5, r6].join("|");
+    """, mut dom)?
+    assert res.to_display(rt.vm.heap) == "HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|moved|HierarchyRequestError|allowed"
+}
+
+test "W2 document.body returns body or frameset or null per HTML spec" {
+    let dom = web_html.Arena.new()
+    let rt = WebRuntime.new()
+    let _ = rt.parse_document("<!doctype html><html><head></head><body><p>hi</p></body></html>", mut dom)
+    let r1 = rt.eval("""
+        const initTag = document.body ? document.body.tagName : "null";
+        document.body.remove();
+        const afterRemoveBody = document.body === null ? "null" : document.body.tagName;
+        const fs = document.createElement("frameset");
+        document.documentElement.appendChild(fs);
+        const withFrameset = document.body ? document.body.tagName : "null";
+        document.documentElement.remove();
+        const afterRemoveHtml = document.body === null ? "null" : document.body.tagName;
+        [initTag, afterRemoveBody, withFrameset, afterRemoveHtml].join("|");
+    """, mut dom)?
+    assert r1.to_display(rt.vm.heap) == "BODY|null|FRAMESET|null"
+}
+
+test "W2 decode_html_document_bytes and document.characterSet sniffing semantics" {
+    // 1. UTF-8 BOM
+    let utf8_bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 0x48u8, 0x69u8, 0xC3u8, 0xA9u8]
+    let (s_bom, c_bom) = decode_html_document_bytes(utf8_bom)
+    assert c_bom == "UTF-8"
+    assert s_bom == "Hié"
+
+    // 2. UTF-16BE BOM with ASCII + surrogate pair (U+1F600: D83D DE00) + lone surrogate (D800)
+    let u16be: Vec<u8> = [0xFEu8, 0xFFu8, 0x00u8, 0x41u8, 0xD8u8, 0x3Du8, 0xDEu8, 0x00u8, 0xD8u8, 0x00u8]
+    let (s_be, c_be) = decode_html_document_bytes(u16be)
+    assert c_be == "UTF-16BE"
+    assert s_be == "A😀�"
+
+    // 3. UTF-16LE BOM with ASCII + surrogate pair (U+1F600: 3D D8 00 DE) + lone low surrogate (00 DC)
+    let u16le: Vec<u8> = [0xFFu8, 0xFEu8, 0x42u8, 0x00u8, 0x3Du8, 0xD8u8, 0x00u8, 0xDEu8, 0x00u8, 0xDCu8]
+    let (s_le, c_le) = decode_html_document_bytes(u16le)
+    assert c_le == "UTF-16LE"
+    assert s_le == "B😀�"
+
+    // 4. <meta charset="utf-8"> prescan
+    let meta_utf8_src = "<meta charset=utf-8><p>café</p>"
+    let meta_utf8_bytes: Vec<u8> = []
+    for i in 0..meta_utf8_src.len() { meta_utf8_bytes.push(meta_utf8_src.byte(i)) }
+    let (s_meta, c_meta) = decode_html_document_bytes(meta_utf8_bytes)
+    assert c_meta == "UTF-8"
+    assert s_meta == meta_utf8_src
+
+    // 5. No BOM and no <meta charset> -> windows-1252 fallback (WPT encoding/sniffing.html)
+    // Raw UTF-8 bytes of U+0080 (0xC2 0x80) must decode as U+00C2 U+20AC ("Â€"), NOT UTF-8
+    let no_meta: Vec<u8> = [0x3Cu8, 0x70u8, 0x3Eu8, 0xC2u8, 0x80u8, 0x3Cu8, 0x2Fu8, 0x70u8, 0x3Eu8]
+    let (s_1252, c_1252) = decode_html_document_bytes(no_meta)
+    assert c_1252 == "windows-1252"
+    assert s_1252 == "<p>Â€</p>"
+
+    // 6. Single-byte <meta http-equiv="Content-Type" content="text/html; charset=iso-8859-15">
+    let sb_head = "<meta http-equiv='Content-Type' content='text/html; charset=iso-8859-15'>"
+    let sb_bytes: Vec<u8> = []
+    for i in 0..sb_head.len() { sb_bytes.push(sb_head.byte(i)) }
+    sb_bytes.push(0xA4u8) // U+20AC (€) in ISO-8859-15
+    let (s_sb, c_sb) = decode_html_document_bytes(sb_bytes)
+    assert c_sb == "ISO-8859-15"
+    assert s_sb.ends_with("€")
+
+    // 7. WebRuntime.set_document_charset reflects on document.characterSet / charset / inputEncoding
+    let dom = web_html.Arena.new()
+    let rt = WebRuntime.new()
+    let _ = rt.parse_document("<!doctype html><html><body></body></html>", mut dom)
+    let def_cs = rt.eval("[document.characterSet, document.charset, document.inputEncoding].join(',')", mut dom)?
+    assert def_cs.to_display(rt.vm.heap) == "UTF-8,UTF-8,UTF-8"
+    rt.set_document_charset("windows-1252")
+    let w1252_cs = rt.eval("[document.characterSet, document.charset, document.inputEncoding].join(',')", mut dom)?
+    assert w1252_cs.to_display(rt.vm.heap) == "windows-1252,windows-1252,windows-1252"
+    let other_cs = rt.eval("document.implementation.createHTMLDocument('x').characterSet", mut dom)?
+    assert other_cs.to_display(rt.vm.heap) == "UTF-8"
+}
+
+test "W2 iframe navigation accepts empty 2xx HTML responses and rejects non-2xx" {
+    let dom = web_html.Arena.new()
+    let rt = WebRuntime.new()
+    rt.set_location("https://example.test/page.html")
+    provide { W2BlankFetch } {
+        let errs = rt.parse_document_with_fetch(
+            "<!doctype html><html><body><iframe id='f'></iframe></body></html>",
+            mut dom,
+        )
+        assert errs.is_empty()
+        // Navigate outer iframe to /initial.html via 3-arg document.open(), which runs
+        // iframe_execute_pending_scripts and loads its nested iframes.
+        let _ = rt.eval_with_fetch(
+            "document.getElementById('f').contentDocument.open('/initial.html', '', '')",
+            mut dom,
+        )?
+        let d1 = rt.drain_event_loop_with_fetch(mut dom)
+        assert d1.is_empty()
+        // Nested iframe loaded during iframe_execute_pending_scripts accepts empty 200 body
+        let inner_url = rt.eval_with_fetch(
+            "document.getElementById('f').contentDocument.getElementById('inner').contentDocument.URL",
+            mut dom,
+        )?
+        assert inner_url.to_display(rt.vm.heap) == "https://example.test/common/blank.html"
+        // Nested iframe receiving 404 is not loaded
+        let missing_url = rt.eval_with_fetch(
+            "document.getElementById('f').contentDocument.getElementById('missing').contentDocument.URL",
+            mut dom,
+        )?
+        assert missing_url.to_display(rt.vm.heap) == "about:blank"
+
+        // 3-arg document.open(url, name, features) navigation accepts empty 200 body
+        let _ = rt.eval_with_fetch(
+            "document.getElementById('f').contentDocument.open('/common/blank.html', '', '')",
+            mut dom,
+        )?
+        let d2 = rt.drain_event_loop_with_fetch(mut dom)
+        assert d2.is_empty()
+        let url_after = rt.eval_with_fetch("document.getElementById('f').contentDocument.URL", mut dom)?
+        assert url_after.to_display(rt.vm.heap) == "https://example.test/common/blank.html"
+
+        // 3-arg document.open() receiving 404 leaves iframe document unchanged
+        let _ = rt.eval_with_fetch(
+            "document.getElementById('f').contentDocument.open('/missing.html', '', '')",
+            mut dom,
+        )?
+        let d3 = rt.drain_event_loop_with_fetch(mut dom)
+        assert d3.is_empty()
+        let url_after_404 = rt.eval_with_fetch("document.getElementById('f').contentDocument.URL", mut dom)?
+        assert url_after_404.to_display(rt.vm.heap) == "https://example.test/common/blank.html"
+    }
+}
