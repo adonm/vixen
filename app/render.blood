@@ -80,6 +80,7 @@ pub struct AppModel {
     pub show_csd: bool = false
     pub is_maximized: bool = false
     pub pending_window_action: WindowAction = .None
+    pub compositor: ViewportTileCompositor = ViewportTileCompositor.new()
 }
 
 @overflow(wrap)
@@ -1690,27 +1691,783 @@ priv fn draw_dl_range(
     }
 }
 
-/// Direct `pkg/paint.DisplayList` GPU compositor emitting exact positioned quads, borders,
-/// text runs, nested clip/scroll layers, uploaded GPU textures, live GPU Canvas2D surfaces,
-/// interactive DOM hit regions, link overlays, and live form controls.
-pub fn draw_display_list(
+/// Reserved GPU texture key for direct single-surface viewport presentation inside `draw_display_list`.
+pub const COMPOSITOR_SURFACE_KEY: str = "compositor:viewport"
+
+priv const COMP_TILE_SIZE_I32: i32 = 64
+priv const COMP_TILE_STRIDE: u64 = 256u64
+priv const COMP_TILE_BYTES: u64 = 16_384u64
+
+/// Retained direct viewport-culled 64×64 tiled `DisplayList` compositor unifying
+/// `paint.ViewportTileCache`, `wayland_shm` rich CSS primitives, `font_raster` OpenType
+/// glyph rasterization, decoded image/SVG blitting, and a single reusable GPU texture slot.
+pub struct ViewportTileCompositor {
+    pub tiles: paint.ViewportTileCache = paint.ViewportTileCache.new(0u32, 0u32)
+    pub surface_image: UploadedImage = UploadedImage { id: ui.ImageId.none(), w: 0.0, h: 0.0 }
+    pub viewport_w: u32 = 0u32
+    pub viewport_h: u32 = 0u32
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub surface_scroll_x: f32 = 0.0
+    pub surface_scroll_y: f32 = 0.0
+    pub display_rev: u64 = 1u64
+    pub assets_rev: u64 = 0u64
+    pub last_stats: paint.TileRenderStats = paint.TileRenderStats {}
+    pub last_damage: wayland_shm.DamageRect = wayland_shm.DamageRect.empty()
+    pub last_damage_rects: Vec<wayland_shm.DamageRect> = []
+    pub frames_rendered: u64 = 0u64
+    pub skip_per_op_rich_textures: bool = false
+    priv tile_bgra: Vec<u8> = []
+    priv glyphs_scratch: Vec<font_raster.ShapedGlyph> = []
+}
+
+/// Construct an empty `ViewportTileCompositor`.
+pub fn ViewportTileCompositor.new() -> ViewportTileCompositor {
+    ViewportTileCompositor {}
+}
+
+/// True when the single reusable compositor surface texture is ready for direct presentation.
+pub fn ViewportTileCompositor.is_ready(c: ViewportTileCompositor) -> bool {
+    !c.surface_image.id.is_none() && c.viewport_w > 0u32 && c.viewport_h > 0u32
+}
+
+/// Increment the DisplayList revision so the next frame re-indexes changed ops.
+pub fn ViewportTileCompositor.mark_display_dirty(mut c: ViewportTileCompositor) {
+    c.display_rev += 1u64
+}
+
+/// Increment the asset revision so tiles containing images/SVGs repaint on asset upload.
+pub fn ViewportTileCompositor.mark_assets_dirty(mut c: ViewportTileCompositor) {
+    c.assets_rev += 1u64
+}
+
+/// Update desired viewport dimensions and live scroll offset.
+pub fn ViewportTileCompositor.set_viewport_and_scroll(
+    mut c: ViewportTileCompositor,
+    vp_w: u32,
+    vp_h: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+) {
+    c.viewport_w = vp_w
+    c.viewport_h = vp_h
+    c.scroll_x = nonneg_f32(scroll_x)
+    c.scroll_y = nonneg_f32(scroll_y)
+}
+
+/// Invalidate all cached 64×64 tiles and bump the DisplayList revision.
+pub fn ViewportTileCompositor.invalidate_all(mut c: ViewportTileCompositor) {
+    c.tiles.invalidate_all()
+    c.display_rev += 1u64
+}
+
+@inline
+priv fn comp_i32_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn comp_i32_min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn comp_floor_i32(v: f32) -> i32 {
+    std.f32.floor(v).to_i32()
+}
+
+@inline
+priv fn comp_ceil_i32(v: f32) -> i32 {
+    std.f32.ceil(v).to_i32()
+}
+
+@inline
+priv fn comp_modulate_alpha(a: u8, opacity: f32) -> u8 {
+    if opacity >= 0.999 { return a }
+    if opacity <= 0.0 { return 0u8 }
+    let scaled = (a.to_f32() * opacity + 0.5).to_i32()
+    if scaled <= 0 { 0u8 } else if scaled >= 255 { 255u8 } else { scaled.to_u8() }
+}
+
+@inline
+priv fn blend_pixel_bgra(mut tile: Vec<u8>, di: u64, r: u8, g: u8, b: u8, sa: u8) {
+    if sa == 0u8 { return }
+    if sa == 255u8 {
+        tile[di] = b
+        tile[di + 1u64] = g
+        tile[di + 2u64] = r
+        tile[di + 3u64] = 255u8
+    } else {
+        tile[di] = paint.blend_channel_exact(b, tile[di], sa)
+        tile[di + 1u64] = paint.blend_channel_exact(g, tile[di + 1u64], sa)
+        tile[di + 2u64] = paint.blend_channel_exact(r, tile[di + 2u64], sa)
+        tile[di + 3u64] = paint.blend_channel_exact(255u8, tile[di + 3u64], sa)
+    }
+}
+
+priv fn fill_axis_rect_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    lx: f32,
+    ly: f32,
+    lw: f32,
+    lh: f32,
+    color: css.Rgba,
+    opacity: f32,
+) {
+    let a = comp_modulate_alpha(color.a, opacity)
+    if a == 0u8 || lw <= 0.0 || lh <= 0.0 { return }
+    let x0 = comp_i32_max(clip.x, comp_floor_i32(lx))
+    let y0 = comp_i32_max(clip.y, comp_floor_i32(ly))
+    let x1 = comp_i32_min(clip.x + clip.w, comp_ceil_i32(lx + lw))
+    let y1 = comp_i32_min(clip.y + clip.h, comp_ceil_i32(ly + lh))
+    if x1 <= x0 || y1 <= y0 { return }
+    let y = y0
+    while y < y1 {
+        let row_off = y.to_u64() * COMP_TILE_STRIDE
+        if a == 255u8 {
+            paint.fill_span_opaque_simd(mut tile, x0, x1, row_off, color.b, color.g, color.r, 255u8)
+        } else {
+            paint.blend_span_src_over_simd(mut tile, x0, x1, row_off, color.b, color.g, color.r, a)
+        }
+        y += 1
+    }
+}
+
+priv fn blit_rgba_scaled_to_tile_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    lx: f32,
+    ly: f32,
+    lw: f32,
+    lh: f32,
+    src_w: u32,
+    src_h: u32,
+    src_rgba: [u8],
+    opacity: f32,
+) {
+    if src_w == 0u32 || src_h == 0u32 || lw <= 0.0 || lh <= 0.0 { return }
+    let need = src_w.to_u64() * src_h.to_u64() * 4u64
+    if src_rgba.len < need { return }
+    let x0 = comp_i32_max(clip.x, comp_floor_i32(lx))
+    let y0 = comp_i32_max(clip.y, comp_floor_i32(ly))
+    let x1 = comp_i32_min(clip.x + clip.w, comp_ceil_i32(lx + lw))
+    let y1 = comp_i32_min(clip.y + clip.h, comp_ceil_i32(ly + lh))
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let sw = src_w.to_i32()
+    let sh = src_h.to_i32()
+    let inv_w = src_w.to_f32() / lw
+    let inv_h = src_h.to_f32() / lh
+    let y = y0
+    while y < y1 {
+        let sy = comp_i32_min(sh - 1, comp_i32_max(0, ((y.to_f32() + 0.5 - ly) * inv_h).to_i32()))
+        let srow = sy.to_u64() * src_w.to_u64() * 4u64
+        let drow = y.to_u64() * COMP_TILE_STRIDE
+        let x = x0
+        while x < x1 {
+            let sx = comp_i32_min(sw - 1, comp_i32_max(0, ((x.to_f32() + 0.5 - lx) * inv_w).to_i32()))
+            let si = srow + sx.to_u64() * 4u64
+            let sa = comp_modulate_alpha(src_rgba[si + 3u64], opacity)
+            if sa > 0u8 {
+                let di = drow + x.to_u64() * 4u64
+                blend_pixel_bgra(mut tile, di, src_rgba[si], src_rgba[si + 1u64], src_rgba[si + 2u64], sa)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn blit_raster_glyph_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    rg: font_raster.RasterGlyph,
+    pen_x: f32,
+    base_y_px: i32,
+    x_off: f32,
+    y_off: f32,
+    color: css.Rgba,
+    base_a: u32,
+) {
+    let gw = rg.width.to_i32()
+    let gh = rg.height.to_i32()
+    if gw <= 0 || gh <= 0 { return }
+    let need = rg.width.to_u64() * rg.height.to_u64()
+    if rg.alpha.len() < need { return }
+
+    let gx0 = comp_floor_i32(pen_x + x_off) + rg.bearing_x
+    let gy0 = if y_off == 0.0 {
+        base_y_px - rg.bearing_y
+    } else {
+        base_y_px - std.f32.round(y_off).to_i32() - rg.bearing_y
+    }
+    let cx1 = clip.x + clip.w
+    let cy1 = clip.y + clip.h
+    let x_start = if gx0 < clip.x { clip.x - gx0 } else { 0 }
+    let y_start = if gy0 < clip.y { clip.y - gy0 } else { 0 }
+    let x_end = if gx0 + gw > cx1 { cx1 - gx0 } else { gw }
+    let y_end = if gy0 + gh > cy1 { cy1 - gy0 } else { gh }
+    if x_start >= x_end || y_start >= y_end { return }
+
+    let g_stride = rg.width.to_u64()
+    let row_i = y_start
+    while row_i < y_end {
+        let drow = (gy0 + row_i).to_u64() * COMP_TILE_STRIDE
+        let srow = row_i.to_u64() * g_stride
+        let col_i = x_start
+        while col_i < x_end {
+            let cov = rg.alpha[srow + col_i.to_u64()]
+            if cov > 0u8 {
+                let eff_a = ((cov.to_u32() * base_a + 127u32) / 255u32).to_u8()
+                if eff_a > 0u8 {
+                    let di = drow + (gx0 + col_i).to_u64() * 4u64
+                    blend_pixel_bgra(mut tile, di, color.r, color.g, color.b, eff_a)
+                }
+            }
+            col_i += 1
+        }
+        row_i += 1
+    }
+}
+
+priv fn rasterize_text_line_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    line: str,
+    start_x: f32,
+    base_y: f32,
+    face: u8,
+    size_px: f32,
+    color: css.Rgba,
+    eff_a: u8,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    mut glyphs_scratch: Vec<font_raster.ShapedGlyph>,
+) {
+    if line.is_empty() || eff_a == 0u8 { return }
+    glyph_cache.shape_cached_into(fonts, face, line, size_px, mut glyphs_scratch)
+    let base_y_px = std.f32.round(base_y).to_i32()
+    let clip_x0_f = clip.x.to_f32()
+    let clip_x1_f = (clip.x + clip.w).to_f32()
+    let base_a = eff_a.to_u32()
+    let pen = start_x
+    for i in 0..glyphs_scratch.len() {
+        let g = glyphs_scratch[i]
+        let adv = g.x_advance
+        if pen - 16.0 > clip_x1_f { break }
+        if pen + adv + 16.0 >= clip_x0_f {
+            if glyph_cache.rasterize_view(fonts, g.face_slot, g.gid, g.codepoint, size_px) is .Some(rg) {
+                if rg.width > 0u32 && rg.height > 0u32 {
+                    blit_raster_glyph_bgra(mut tile, clip, rg, pen, base_y_px, g.x_offset, g.y_offset, color, base_a)
+                } else if g.codepoint > 32u32 {
+                    let bw = max_f32(adv * 0.65, 2.0)
+                    let bh = max_f32(size_px * 0.65, 3.0)
+                    fill_axis_rect_bgra(mut tile, clip, pen, base_y - bh, bw, bh, color, eff_a.to_f32() / 255.0)
+                }
+            }
+        }
+        pen += adv
+    }
+}
+
+priv fn rasterize_text_op_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    lx: f32,
+    ly: f32,
+    lh: f32,
+    text: str,
+    color: css.Rgba,
+    font_size: f32,
+    bold: bool,
+    monospace: bool,
+    tscale: f32,
+    opacity: f32,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    mut glyphs_scratch: Vec<font_raster.ShapedGlyph>,
+) {
+    let eff_a = comp_modulate_alpha(color.a, opacity)
+    if eff_a == 0u8 || text.is_empty() { return }
+    let face = if monospace {
+        ui.FACE_MONO
+    } else if bold {
+        ui.FACE_BOLD
+    } else {
+        ui.FACE_REGULAR
+    }
+    let size_px = clamp_font_pt(font_size * tscale)
+    let m = fonts.metrics(face, size_px)
+    let line_h = max_f32(m.line_height, m.ascent + m.descent)
+    if !text.contains("\n") {
+        let eff_h = if lh > 1.0 { lh } else { line_h }
+        let base_y = ly + (eff_h + m.ascent - m.descent) * 0.5
+        rasterize_text_line_bgra(
+            mut tile, clip, text, lx, base_y, face, size_px, color, eff_a,
+            fonts, mut glyph_cache, mut glyphs_scratch,
+        )
+        return
+    }
+    let lines = text.split("\n")
+    let cy = ly + m.ascent
+    let clip_y0 = clip.y.to_f32() - line_h
+    let clip_y1 = (clip.y + clip.h).to_f32() + line_h
+    for li in 0..lines.len() {
+        if cy > clip_y1 { break }
+        if cy >= clip_y0 {
+            rasterize_text_line_bgra(
+                mut tile, clip, lines[li], lx, cy, face, size_px, color, eff_a,
+                fonts, mut glyph_cache, mut glyphs_scratch,
+            )
+        }
+        cy += line_h
+    }
+}
+
+priv fn rasterize_canvas_line_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    line_width: f32,
+    color: css.Rgba,
+    opacity: f32,
+) {
+    let a = comp_modulate_alpha(color.a, opacity)
+    if a == 0u8 { return }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let steps = comp_i32_max(1, comp_ceil_i32(max_f32(std.f32.abs(dx), std.f32.abs(dy))))
+    let half = max_f32(line_width, 1.0) * 0.5
+    let inv = 1.0 / steps.to_f32()
+    let s: i32 = 0
+    while s <= steps {
+        let t = s.to_f32() * inv
+        let px = x1 + dx * t
+        let py = y1 + dy * t
+        fill_axis_rect_bgra(mut tile, clip, px - half, py - half, half * 2.0, half * 2.0, color, opacity)
+        s += 1
+    }
+}
+
+priv fn rasterize_canvas_arc_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    line_width: f32,
+    fill: bool,
+    color: css.Rgba,
+    opacity: f32,
+) {
+    let a = comp_modulate_alpha(color.a, opacity)
+    if a == 0u8 || rad <= 0.0 { return }
+    let outer = if fill { rad } else { rad + max_f32(line_width, 1.0) * 0.5 }
+    let inner = if fill { 0.0 } else { nonneg_f32(rad - max_f32(line_width, 1.0) * 0.5) }
+    let outer2 = outer * outer
+    let inner2 = inner * inner
+    let x0 = comp_i32_max(clip.x, comp_floor_i32(cx - outer))
+    let y0 = comp_i32_max(clip.y, comp_floor_i32(cy - outer))
+    let x1 = comp_i32_min(clip.x + clip.w, comp_ceil_i32(cx + outer))
+    let y1 = comp_i32_min(clip.y + clip.h, comp_ceil_i32(cy + outer))
+    if x1 <= x0 || y1 <= y0 { return }
+    let y = y0
+    while y < y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        let dy2 = dy * dy
+        let drow = y.to_u64() * COMP_TILE_STRIDE
+        let x = x0
+        while x < x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let d2 = dx * dx + dy2
+            if d2 <= outer2 && (fill || d2 >= inner2) {
+                blend_pixel_bgra(mut tile, drow + x.to_u64() * 4u64, color.r, color.g, color.b, a)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn rasterize_canvas_draw_bgra(
+    mut tile: Vec<u8>,
+    clip: wayland_shm.DamageRect,
+    lx: f32,
+    ly: f32,
+    lw: f32,
+    lh: f32,
+    tscale: f32,
+    opacity: f32,
+    dl_bg: css.Rgba,
+    cmds: Vec<paint.CanvasDrawCmd>,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    mut glyphs_scratch: Vec<font_raster.ShapedGlyph>,
+) {
+    let cx0 = comp_i32_max(clip.x, comp_floor_i32(lx))
+    let cy0 = comp_i32_max(clip.y, comp_floor_i32(ly))
+    let cx1 = comp_i32_min(clip.x + clip.w, comp_ceil_i32(lx + lw))
+    let cy1 = comp_i32_min(clip.y + clip.h, comp_ceil_i32(ly + lh))
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    let cclip = wayland_shm.DamageRect { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 }
+
+    let st = CanvasState {}
+    let saved: Vec<CanvasState> = []
+    for cmd in cmds {
+        match cmd {
+            .Save => saved.push(st)
+            .Restore => {
+                if (try saved.pop()).ok() is .Some(prev) { st = prev }
+            }
+            .Transform { a, b, c, d, e, f } => {
+                st = canvas_compose(st, a, b, c, d, e, f)
+            }
+            .GlobalAlpha { alpha } => {
+                st.alpha = std.num.clamp(alpha, 0.0, 1.0)
+            }
+            .FillRect { rect: cr, color } => {
+                let cs = canvas_scale(st) * tscale
+                let p = canvas_pt(st, cr.x, cr.y, tscale)
+                fill_axis_rect_bgra(
+                    mut tile, cclip, lx + p.x, ly + p.y, cr.width * cs, cr.height * cs, color, opacity * st.alpha,
+                )
+            }
+            .StrokeRect { rect: cr, color, line_width } => {
+                let cs = canvas_scale(st) * tscale
+                let p = canvas_pt(st, cr.x, cr.y, tscale)
+                wayland_shm.stroke_rounded_rect_styled(
+                    mut tile,
+                    64u32,
+                    64u32,
+                    lx + p.x,
+                    ly + p.y,
+                    cr.width * cs,
+                    cr.height * cs,
+                    max_f32(line_width * cs, 1.0),
+                    wayland_shm.CornerRadii.zero(),
+                    .Solid,
+                    rgba_to_argb(color, opacity * st.alpha),
+                    cclip,
+                )
+            }
+            .ClearRect { rect: cr } => {
+                let cs = canvas_scale(st) * tscale
+                let p = canvas_pt(st, cr.x, cr.y, tscale)
+                fill_axis_rect_bgra(mut tile, cclip, lx + p.x, ly + p.y, cr.width * cs, cr.height * cs, dl_bg, 1.0)
+            }
+            .Line { x1, y1, x2, y2, color, line_width } => {
+                let p1 = canvas_pt(st, x1, y1, tscale)
+                let p2 = canvas_pt(st, x2, y2, tscale)
+                rasterize_canvas_line_bgra(
+                    mut tile, cclip, lx + p1.x, ly + p1.y, lx + p2.x, ly + p2.y,
+                    line_width * canvas_scale(st) * tscale, color, opacity * st.alpha,
+                )
+            }
+            .Arc { cx, cy, radius, color, fill, line_width, .. } => {
+                let p = canvas_pt(st, cx, cy, tscale)
+                let cs = canvas_scale(st) * tscale
+                rasterize_canvas_arc_bgra(
+                    mut tile, cclip, lx + p.x, ly + p.y, radius * cs, line_width * cs, fill, color, opacity * st.alpha,
+                )
+            }
+            .FillText { text, x, y, color, font_size } => {
+                let p = canvas_pt(st, x, y, tscale)
+                let fs = font_size * canvas_scale(st) * tscale
+                let eff_a = comp_modulate_alpha(color.a, opacity * st.alpha)
+                rasterize_text_line_bgra(
+                    mut tile, cclip, text, lx + p.x, ly + p.y, ui.FACE_REGULAR, clamp_font_pt(fs),
+                    color, eff_a, fonts, mut glyph_cache, mut glyphs_scratch,
+                )
+            }
+        }
+    }
+}
+
+priv fn find_svg_uploaded_image_id(
+    doc: layout.DisplayDoc,
+    markup: str,
+    gpu_images: Map<str, UploadedImage>,
+) -> Option<ui.ImageId> {
+    if gpu_images.lookup(markup) is .Some(up) {
+        if !up.id.is_none() { return .Some(up.id) }
+    }
+    for bi in 0..doc.blocks.len() {
+        if doc.blocks[bi].svg_markup is .Some(bm) {
+            if bm == markup {
+                if gpu_images.lookup("svg:$bi") is .Some(up) {
+                    if !up.id.is_none() { return .Some(up.id) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn rasterize_image_tile_op_bgra(
+    mut tile: Vec<u8>,
+    rect: layout.Rect,
+    src: str,
+    tf: RenderTransform,
+    tscale: f32,
+    opacity: f32,
+    ox: f32,
+    oy: f32,
+    clip: wayland_shm.DamageRect,
+    gpu_images: Map<str, UploadedImage>,
+    uploaded_images: Map<u64, wayland_shm.UploadedImage>,
+) {
+    let .Some(up) = gpu_images.lookup(src) else { return }
+    if up.id.is_none() { return }
+    let .Some(img) = uploaded_images.get_view(up.id.raw.to_u64()) else { return }
+    let tr = transform_rect(rect, tf)
+    let w = if tr.width >= 1.0 { tr.width } else { max_f32(up.w * tscale, 1.0) }
+    let h = if tr.height >= 1.0 { tr.height } else { max_f32(up.h * tscale, 1.0) }
+    blit_rgba_scaled_to_tile_bgra(
+        mut tile, clip, tr.x - ox, tr.y - oy, w, h,
+        img.width, img.height, img.rgba.view_of(), opacity,
+    )
+}
+
+priv fn rasterize_svg_tile_op_bgra(
+    mut tile: Vec<u8>,
+    doc: layout.DisplayDoc,
+    rect: layout.Rect,
+    markup: str,
+    tf: RenderTransform,
+    tscale: f32,
+    opacity: f32,
+    ox: f32,
+    oy: f32,
+    clip: wayland_shm.DamageRect,
+    gpu_images: Map<str, UploadedImage>,
+    uploaded_images: Map<u64, wayland_shm.UploadedImage>,
+) {
+    let tr = transform_rect(rect, tf)
+    let w = if tr.width >= 1.0 { tr.width } else { 120.0 * tscale }
+    let h = if tr.height >= 1.0 { tr.height } else { 60.0 * tscale }
+    if find_svg_uploaded_image_id(doc, markup, gpu_images) is .Some(img_id) {
+        if uploaded_images.get_view(img_id.raw.to_u64()) is .Some(img) {
+            blit_rgba_scaled_to_tile_bgra(
+                mut tile, clip, tr.x - ox, tr.y - oy, w, h,
+                img.width, img.height, img.rgba.view_of(), opacity,
+            )
+            return
+        }
+    }
+    let rw = std.num.clamp(comp_ceil_i32(w).to_u64(), 1u64, 512u64).to_u32()
+    let rh = std.num.clamp(comp_ceil_i32(h).to_u64(), 1u64, 512u64).to_u32()
+    if paint.rasterize_svg(markup, rw, rh) is .Some(svg_buf) {
+        blit_rgba_scaled_to_tile_bgra(
+            mut tile, clip, tr.x - ox, tr.y - oy, w, h,
+            svg_buf.width, svg_buf.height, svg_buf.rgba.view_of(), opacity,
+        )
+    }
+}
+
+priv fn rasterize_single_tile_op_bgra(
+    mut tile: Vec<u8>,
+    dl_bg: css.Rgba,
+    doc: layout.DisplayDoc,
+    op: paint.Op,
+    iop: paint.IndexedOp,
+    tile_x0: i32,
+    tile_y0: i32,
+    clip: wayland_shm.DamageRect,
+    gpu_images: Map<str, UploadedImage>,
+    uploaded_images: Map<u64, wayland_shm.UploadedImage>,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    mut glyphs_scratch: Vec<font_raster.ShapedGlyph>,
+) {
+    let tf = RenderTransform { tx: iop.tx, ty: iop.ty, sx: iop.sx, sy: iop.sy }
+    let tscale = transform_scale_avg(tf)
+    let ox = tile_x0.to_f32()
+    let oy = tile_y0.to_f32()
+    match op {
+        .FillRect { rect, color, radius } => {
+            let tr = transform_rect(rect, tf)
+            let rad = nonneg_f32(radius * tscale)
+            if rad > 0.5 {
+                wayland_shm.fill_rounded_rect_corners(
+                    mut tile, 64u32, 64u32, tr.x - ox, tr.y - oy, tr.width, tr.height,
+                    wayland_shm.CornerRadii.uniform(rad), rgba_to_argb(color, iop.opacity), clip,
+                )
+            } else {
+                fill_axis_rect_bgra(mut tile, clip, tr.x - ox, tr.y - oy, tr.width, tr.height, color, iop.opacity)
+            }
+        }
+        .Rule { rect, color } => {
+            let tr = transform_rect(rect, tf)
+            fill_axis_rect_bgra(mut tile, clip, tr.x - ox, tr.y - oy, tr.width, max_f32(tr.height, 1.0), color, iop.opacity)
+        }
+        .BorderRect { rect, color, width, radius } => {
+            if width <= 0.0 { return }
+            let tr = transform_rect(rect, tf)
+            wayland_shm.stroke_rounded_rect_styled(
+                mut tile, 64u32, 64u32, tr.x - ox, tr.y - oy, tr.width, tr.height,
+                max_f32(width * tscale, 1.0), wayland_shm.CornerRadii.uniform(nonneg_f32(radius * tscale)),
+                .Solid, rgba_to_argb(color, iop.opacity), clip,
+            )
+        }
+        .LinearGradientRect { .. }
+        | .RadialGradientRect { .. }
+        | .BoxShadow { .. }
+        | .StyledBorderRect { .. }
+        | .OutlineRect { .. } => {
+            let _ = rasterize_rich_paint_op_bgra(
+                op, mut tile, 64u32, 64u32, ox, oy,
+                iop.tx, iop.ty, iop.sx, iop.sy, 1.0, iop.opacity, clip,
+            )
+        }
+        .Text { rect, text, color, font_size, bold, monospace } => {
+            let tr = transform_rect(rect, tf)
+            rasterize_text_op_bgra(
+                mut tile, clip, tr.x - ox, tr.y - oy, tr.height, text, color, font_size,
+                bold, monospace, tscale, iop.opacity, fonts, mut glyph_cache, mut glyphs_scratch,
+            )
+        }
+        .Image { rect, src, .. } => {
+            rasterize_image_tile_op_bgra(
+                mut tile, rect, src, tf, tscale, iop.opacity, ox, oy, clip, gpu_images, uploaded_images,
+            )
+        }
+        .Svg { rect, markup } => {
+            rasterize_svg_tile_op_bgra(
+                mut tile, doc, rect, markup, tf, tscale, iop.opacity, ox, oy, clip, gpu_images, uploaded_images,
+            )
+        }
+        .CanvasDraw { rect, cmds, .. } => {
+            let tr = transform_rect(rect, tf)
+            let w = if tr.width >= 1.0 { tr.width } else { 300.0 * tscale }
+            let h = if tr.height >= 1.0 { tr.height } else { 150.0 * tscale }
+            rasterize_canvas_draw_bgra(
+                mut tile, clip, tr.x - ox, tr.y - oy, w, h, tscale, iop.opacity, dl_bg,
+                cmds, fonts, mut glyph_cache, mut glyphs_scratch,
+            )
+        }
+        _ => {}
+    }
+}
+priv fn rasterize_compositor_tile_bgra(
+    mut tile: Vec<u8>,
     dl: paint.DisplayList,
     doc: layout.DisplayDoc,
-    palette: css.Palette,
-    zoom: f32,
+    index: paint.DisplayListSpatialIndex,
+    dirty_job_ops: Vec<u32>,
+    job: paint.DirtyTileJob,
     gpu_images: Map<str, UploadedImage>,
-    form_inputs: Map<str, str>,
-    mut v: ui.View<Msg>,
+    uploaded_images: Map<u64, wayland_shm.UploadedImage>,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    mut glyphs_scratch: Vec<font_raster.ShapedGlyph>,
 ) {
+    let bg = dl.background
+    let row_y: i32 = 0
+    while row_y < COMP_TILE_SIZE_I32 {
+        paint.fill_span_opaque_simd(mut tile, 0, COMP_TILE_SIZE_I32, row_y.to_u64() * COMP_TILE_STRIDE, bg.b, bg.g, bg.r, bg.a)
+        row_y += 1
+    }
+    for oi in job.ops_start..job.ops_end {
+        let iop = index.ops[dirty_job_ops[oi].to_u64()]
+        let cx0 = comp_i32_max(0, iop.clip_x0 - job.tile_x0)
+        let cy0 = comp_i32_max(0, iop.clip_y0 - job.tile_y0)
+        let cx1 = comp_i32_min(COMP_TILE_SIZE_I32, iop.clip_x1 - job.tile_x0)
+        let cy1 = comp_i32_min(COMP_TILE_SIZE_I32, iop.clip_y1 - job.tile_y0)
+        if cx1 <= cx0 || cy1 <= cy0 { continue }
+        let clip = wayland_shm.DamageRect { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 }
+        rasterize_single_tile_op_bgra(
+            mut tile, bg, doc, dl.ops[iop.op_index.to_u64()], iop, job.tile_x0, job.tile_y0, clip,
+            gpu_images, uploaded_images, fonts, mut glyph_cache, mut glyphs_scratch,
+        )
+    }
+}
+
+/// Rasterize only dirty/newly-exposed 64×64 tiles for `[scroll_x..scroll_x+vp_w,
+/// scroll_y..scroll_y+vp_h)` directly using `wayland_shm` rich CSS primitives +
+/// `font_raster` glyph rasterization + decoded images/SVGs, composite cached tiles into
+/// `comp.tiles.framebuffer`, and record exact `wayland_shm.DamageRect` damage telemetry.
+pub fn render_compositor_viewport(
+    mut comp: ViewportTileCompositor,
+    dl: paint.DisplayList,
+    doc: layout.DisplayDoc,
+    gpu_images: Map<str, UploadedImage>,
+    uploaded_images: Map<u64, wayland_shm.UploadedImage>,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    vp_w: u32,
+    vp_h: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    doc_damage: [paint.DamageRect],
+) -> paint.TileRenderStats {
+    if vp_w == 0u32 || vp_h == 0u32 {
+        comp.last_stats = paint.TileRenderStats {}
+        comp.last_damage = wayland_shm.DamageRect.empty()
+        comp.last_damage_rects.clear()
+        return comp.last_stats
+    }
     let z = if zoom > 0.1 { zoom } else { 1.0 }
-    let surface_w = max_f32(dl.viewport_width * z, 1.0)
-    let surface_h = max_f32(dl.content_height * z + 48.0, 64.0)
+    let sx_i32 = comp_floor_i32(nonneg_f32(scroll_x))
+    let sy_i32 = comp_floor_i32(nonneg_f32(scroll_y))
+    let stats = comp.tiles.plan_viewport(
+        dl, comp.display_rev, sx_i32, sy_i32, vp_w, vp_h, z, doc_damage, comp.assets_rev,
+    )
+
+    if comp.tile_bgra.len() != COMP_TILE_BYTES {
+        comp.tile_bgra = Vec.filled(COMP_TILE_BYTES, 0u8)
+    }
+
+    let n_dirty = comp.tiles.dirty_jobs.len()
+    for ji in 0..n_dirty {
+        let job = comp.tiles.dirty_jobs[ji]
+        rasterize_compositor_tile_bgra(
+            mut comp.tile_bgra,
+            dl,
+            doc,
+            comp.tiles.index,
+            comp.tiles.dirty_job_ops,
+            job,
+            gpu_images,
+            uploaded_images,
+            fonts,
+            mut glyph_cache,
+            mut comp.glyphs_scratch,
+        )
+        comp.tiles.commit_tile_bgra(job, comp.tile_bgra.view_of())
+    }
+
+    let paint_rects = comp.tiles.finish_composite()
+    comp.last_damage_rects.clear()
+    let union_dmg = wayland_shm.DamageRect.empty()
+    for i in 0..paint_rects.len() {
+        let r = paint_rects[i]
+        let wr = wayland_shm.DamageRect { x: r.x, y: r.y, w: r.width, h: r.height }
+        union_dmg = wayland_shm.DamageRect.union(union_dmg, wr)
+        comp.last_damage_rects.push(wr)
+    }
+
+    comp.viewport_w = vp_w
+    comp.viewport_h = vp_h
+    comp.surface_scroll_x = sx_i32.to_f32()
+    comp.surface_scroll_y = sy_i32.to_f32()
+    comp.last_stats = stats
+    comp.last_damage = union_dmg
+    comp.frames_rendered += 1u64
+    stats
+}
+
+priv fn make_dl_surface_styles(
+    dl: paint.DisplayList,
+    palette: css.Palette,
+    mut v: ui.View<Msg>,
+) -> (ui.StyleId, ui.StyleId, ui.StyleId) {
     let surface_bg = v.style(ui.Style {
         bg: .Some(to_ui_color(dl.background))
-    })
-    let placeholder_meta_st = v.style(ui.Style {
-        color: .Some(to_ui_color(palette.muted))
-        font: ui.Font.sized(clamp_font_pt(11.5 * z), ui.FACE_MONO)
     })
     let link_hit_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -1723,6 +2480,326 @@ pub fn draw_display_list(
         hover_bg: .Some(to_ui_color_alpha(palette.ring, 0.14))
         pressed_bg: .Some(to_ui_color_alpha(palette.ring, 0.24))
         radius: 4.0
+    })
+    (surface_bg, link_hit_st, hit_region_st)
+}
+
+priv fn collect_visible_form_controls(
+    doc: layout.DisplayDoc,
+    z: f32,
+    vis_y0_f: f32,
+    vis_y1_f: f32,
+) -> (Set<u32>, Vec<u64>) {
+    let form_control_dom_ids: Set<u32> = Set.new()
+    let visible_form_blocks: Vec<u64> = []
+    for bi in 0..doc.blocks.len() {
+        if doc.blocks[bi].form_control.is_some() {
+            if doc.blocks[bi].dom_id.raw > 0u32 {
+                let _ = form_control_dom_ids.insert(doc.blocks[bi].dom_id.raw)
+            }
+            let by0 = doc.blocks[bi].rect.y * z
+            let by1 = (doc.blocks[bi].rect.y + max_f32(doc.blocks[bi].rect.height, 36.0)) * z
+            if by1 >= vis_y0_f && by0 <= vis_y1_f {
+                visible_form_blocks.push(bi)
+            }
+        }
+    }
+    (move form_control_dom_ids, move visible_form_blocks)
+}
+
+priv fn draw_indexed_interactive_overlays(
+    dl: paint.DisplayList,
+    vis_y0: i32,
+    vis_y1: i32,
+    spatial_index: paint.DisplayListSpatialIndex,
+    form_control_dom_ids: Set<u32>,
+    link_hit_st: ui.StyleId,
+    hit_region_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) -> bool {
+    let saw_link = false
+    let vis_inter: Vec<u32> = []
+    spatial_index.query_interactive_y_range(vis_y0, vis_y1, mut vis_inter)
+    for ii in 0..vis_inter.len() {
+        let iop = spatial_index.interactive_ops[vis_inter[ii].to_u64()]
+        let w = nonneg_f32((iop.x1 - iop.x0).to_f32())
+        let h = nonneg_f32((iop.y1 - iop.y0).to_f32())
+        if w < 1.0 || h < 1.0 { continue }
+        let pad = ui.Insets {
+            left: nonneg_f32(iop.x0.to_f32())
+            top: nonneg_f32(iop.y0.to_f32())
+            right: 0.0
+            bottom: 0.0
+            specified: true
+        }
+        let op_idx = iop.op_index.to_u64()
+        match dl.ops[op_idx] {
+            .LinkOverlay { href, .. } => {
+                saw_link = true
+                if !href.is_empty() {
+                    v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                        v.button_box("hit", "", .Fixed(w), .Fixed(h), link_hit_st, Msg.Navigate(href.clone()))
+                    })
+                }
+            }
+            .HitRegion { dom_id, tag, .. } => {
+                let skip_hit = dom_id == 0u32
+                    || tag == "input"
+                    || tag == "textarea"
+                    || tag == "select"
+                    || form_control_dom_ids.contains(dom_id)
+                if !skip_hit {
+                    v.col_at("op", op_idx, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                        v.button_box("hit", "", .Fixed(w), .Fixed(h), hit_region_st, Msg.DomClick(dom_id))
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_link
+}
+
+priv fn draw_fallback_visible_links(
+    doc: layout.DisplayDoc,
+    z: f32,
+    vis_y0_f: f32,
+    vis_y1_f: f32,
+    link_hit_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let link_ix: u64 = 0u64
+    for bi in 0..doc.blocks.len() {
+        for lb in doc.blocks[bi].link_boxes {
+            let y = nonneg_f32(lb.rect.y * z)
+            let h = nonneg_f32(lb.rect.height * z)
+            let w = nonneg_f32(lb.rect.width * z)
+            if y + h >= vis_y0_f && y <= vis_y1_f && w >= 1.0 && h >= 1.0 && !lb.href.is_empty() {
+                let pad = ui.Insets { left: nonneg_f32(lb.rect.x * z), top: y, right: 0.0, bottom: 0.0, specified: true }
+                v.col_at("dl-link", link_ix, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                    v.button_box("hit", "", .Fixed(w), .Fixed(h), link_hit_st, Msg.Navigate(lb.href.clone()))
+                })
+                link_ix += 1u64
+            }
+        }
+    }
+}
+
+priv fn draw_visible_interactive_overlays(
+    dl: paint.DisplayList,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    z: f32,
+    vis_y0: i32,
+    vis_y1: i32,
+    spatial_index: paint.DisplayListSpatialIndex,
+    use_index: bool,
+    form_inputs: Map<str, str>,
+    link_hit_st: ui.StyleId,
+    hit_region_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let vis_y0_f = vis_y0.to_f32()
+    let vis_y1_f = vis_y1.to_f32()
+    let (form_control_dom_ids, visible_form_blocks) = collect_visible_form_controls(doc, z, vis_y0_f, vis_y1_f)
+    let saw_link = if use_index {
+        draw_indexed_interactive_overlays(
+            dl, vis_y0, vis_y1, spatial_index, form_control_dom_ids, link_hit_st, hit_region_st, mut v,
+        )
+    } else {
+        false
+    }
+    if !saw_link && (!use_index || spatial_index.interactive_ops.is_empty()) {
+        draw_fallback_visible_links(doc, z, vis_y0_f, vis_y1_f, link_hit_st, mut v)
+    }
+    for fi in 0..visible_form_blocks.len() {
+        let bi = visible_form_blocks[fi]
+        if doc.blocks[bi].form_control is .Some(fc) {
+            draw_positioned_form_control(doc, doc.blocks[bi], fc, bi, palette, z, form_inputs, mut v)
+        }
+    }
+}
+
+priv fn draw_composited_viewport_surface(
+    dl: paint.DisplayList,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    z: f32,
+    surf: UploadedImage,
+    surf_scroll_x: f32,
+    surf_scroll_y: f32,
+    spatial_index: paint.DisplayListSpatialIndex,
+    use_index: bool,
+    form_inputs: Map<str, str>,
+    mut v: ui.View<Msg>,
+) {
+    let surface_w = max_f32(max_f32(dl.viewport_width * z, surf.w), 1.0)
+    let surface_h = max_f32(max_f32(dl.content_height * z + 48.0, surf.h), 64.0)
+    let (surface_bg, link_hit_st, hit_region_st) = make_dl_surface_styles(dl, palette, mut v)
+    let sx = nonneg_f32(surf_scroll_x)
+    let sy = nonneg_f32(surf_scroll_y)
+    let vis_y0 = comp_floor_i32(sy) - 64
+    let vis_y1 = comp_ceil_i32(sy + surf.h) + 64
+
+    v.scroll("dl-viewport", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets.xy(24.0, 18.0)
+        style: surface_bg
+    }, { mut v =>
+        v.stack("dl-surface", ui.Box {
+            w: .Fixed(surface_w)
+            h: .Fixed(surface_h)
+            style: surface_bg
+        }, { mut v =>
+            let surf_pad = ui.Insets { left: sx, top: sy, right: 0.0, bottom: 0.0, specified: true }
+            v.col("dl-surf-wrap", ui.Box { w: .Hug, h: .Hug, pad: surf_pad }, { mut v =>
+                v.image("dl-compositor", ui.Size { w: max_f32(surf.w, 1.0), h: max_f32(surf.h, 1.0) }, surf.id)
+            })
+            draw_visible_interactive_overlays(
+                dl, doc, palette, z, vis_y0, vis_y1, spatial_index, use_index,
+                form_inputs, link_hit_st, hit_region_st, mut v,
+            )
+        })
+    })
+}
+
+priv fn try_draw_compositor_surface_key(
+    dl: paint.DisplayList,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    z: f32,
+    gpu_images: Map<str, UploadedImage>,
+    form_inputs: Map<str, str>,
+    mut v: ui.View<Msg>,
+) -> bool {
+    let .Some(surf) = gpu_images.lookup(COMPOSITOR_SURFACE_KEY) else { return false }
+    if surf.id.is_none() { return false }
+    let empty_idx = paint.DisplayListSpatialIndex.new()
+    draw_composited_viewport_surface(
+        dl, doc, palette, z, surf, 0.0, 0.0, empty_idx, false, form_inputs, mut v,
+    )
+    true
+}
+
+/// Present `dl` using the retained `ViewportTileCompositor` single viewport texture surface
+/// (O(1) `ui.View` widget scaling independent of total op count), falling back cleanly to
+/// `draw_display_list` when no compositor surface texture has been uploaded yet.
+pub fn draw_display_list_composited(
+    dl: paint.DisplayList,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    zoom: f32,
+    gpu_images: Map<str, UploadedImage>,
+    form_inputs: Map<str, str>,
+    compositor: ViewportTileCompositor,
+    mut v: ui.View<Msg>,
+) {
+    let z = if zoom > 0.1 { zoom } else { 1.0 }
+    if compositor.is_ready() {
+        draw_composited_viewport_surface(
+            dl,
+            doc,
+            palette,
+            z,
+            compositor.surface_image,
+            compositor.surface_scroll_x,
+            compositor.surface_scroll_y,
+            compositor.tiles.index,
+            true,
+            form_inputs,
+            mut v,
+        )
+        return
+    }
+    draw_display_list(dl, doc, palette, zoom, gpu_images, form_inputs, mut v)
+}
+
+priv fn draw_dl_fallback_svg_overlays(
+    doc: layout.DisplayDoc,
+    z: f32,
+    gpu_images: Map<str, UploadedImage>,
+    drawn_svg_blocks: Set<u64>,
+    mut v: ui.View<Msg>,
+) {
+    for bi in 0..doc.blocks.len() {
+        if drawn_svg_blocks.contains(bi) { continue }
+        let node = doc.blocks[bi]
+        if node.svg_markup.is_none() { continue }
+        let .Some(up) = gpu_images.lookup("svg:$bi") else { continue }
+        if up.id.is_none() { continue }
+        let x = nonneg_f32(node.rect.x * z)
+        let y = nonneg_f32(node.rect.y * z)
+        let w = if node.rect.width >= 1.0 { node.rect.width * z } else { max_f32(up.w * z, 1.0) }
+        let h = if node.rect.height >= 1.0 { node.rect.height * z } else { max_f32(up.h * z, 1.0) }
+        let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+        v.col_at("dl-svg-ovr", bi, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+            v.image("dl-svg", ui.Size { w, h }, up.id)
+        })
+    }
+}
+
+priv fn draw_dl_fallback_links_and_forms(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    z: f32,
+    saw_link_overlay: bool,
+    has_form_controls: bool,
+    form_inputs: Map<str, str>,
+    link_hit_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    if !saw_link_overlay {
+        let link_ix: u64 = 0
+        for bi in 0..doc.blocks.len() {
+            for lb in doc.blocks[bi].link_boxes {
+                let w = nonneg_f32(lb.rect.width * z)
+                let h = nonneg_f32(lb.rect.height * z)
+                if w >= 1.0 && h >= 1.0 && !lb.href.is_empty() {
+                    let x = nonneg_f32(lb.rect.x * z)
+                    let y = nonneg_f32(lb.rect.y * z)
+                    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+                    v.col_at("dl-link", link_ix, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
+                        v.button_box("hit", "", .Fixed(w), .Fixed(h), link_hit_st, Msg.Navigate(lb.href.clone()))
+                    })
+                    link_ix += 1
+                }
+            }
+        }
+    }
+    if has_form_controls {
+        for bi in 0..doc.blocks.len() {
+            if doc.blocks[bi].form_control is .Some(fc) {
+                draw_positioned_form_control(doc, doc.blocks[bi], fc, bi, palette, z, form_inputs, mut v)
+            }
+        }
+    }
+}
+
+/// Direct `pkg/paint.DisplayList` GPU compositor emitting exact positioned quads, borders,
+/// text runs, nested clip/scroll layers, uploaded GPU textures, live GPU Canvas2D surfaces,
+/// interactive DOM hit regions, link overlays, and live form controls.
+/// When a pre-composited single viewport texture is present under `COMPOSITOR_SURFACE_KEY`,
+/// presents the entire viewport as one GPU/Wayland-SHM surface with viewport-culled overlays.
+pub fn draw_display_list(
+    dl: paint.DisplayList,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    zoom: f32,
+    gpu_images: Map<str, UploadedImage>,
+    form_inputs: Map<str, str>,
+    mut v: ui.View<Msg>,
+) {
+    let z = if zoom > 0.1 { zoom } else { 1.0 }
+    if try_draw_compositor_surface_key(dl, doc, palette, z, gpu_images, form_inputs, mut v) {
+        return
+    }
+    let surface_w = max_f32(dl.viewport_width * z, 1.0)
+    let surface_h = max_f32(dl.content_height * z + 48.0, 64.0)
+    let (surface_bg, link_hit_st, hit_region_st) = make_dl_surface_styles(dl, palette, mut v)
+    let placeholder_meta_st = v.style(ui.Style {
+        color: .Some(to_ui_color(palette.muted))
+        font: ui.Font.sized(clamp_font_pt(11.5 * z), ui.FACE_MONO)
     })
     let form_control_dom_ids: Set<u32> = Set.new()
     let has_form_controls = false
@@ -1756,89 +2833,20 @@ pub fn draw_display_list(
             let saw_link_overlay = false
 
             draw_dl_range(
-                dl,
-                doc,
-                palette,
-                z,
-                gpu_images,
-                form_control_dom_ids,
-                0,
-                dl.ops.len(),
-                0.0,
-                0.0,
-                mut opacity_stack,
-                mut transform_stack,
-                mut drawn_svg_blocks,
-                mut saw_link_overlay,
-                placeholder_meta_st,
-                link_hit_st,
-                hit_region_st,
-                mut v,
+                dl, doc, palette, z, gpu_images, form_control_dom_ids, 0, dl.ops.len(), 0.0, 0.0,
+                mut opacity_stack, mut transform_stack, mut drawn_svg_blocks, mut saw_link_overlay,
+                placeholder_meta_st, link_hit_st, hit_region_st, mut v,
             )
 
-            // Fallback overlay for rasterized inline `<svg>` textures not yet emitted as `.Svg` ops.
             if has_svg_blocks {
-                for bi in 0..doc.blocks.len() {
-                    if drawn_svg_blocks.contains(bi) { continue }
-                    let node = doc.blocks[bi]
-                    if node.svg_markup.is_some() {
-                        if gpu_images.lookup("svg:$bi") is .Some(up) {
-                            if !up.id.is_none() {
-                                let x = nonneg_f32(node.rect.x * z)
-                                let y = nonneg_f32(node.rect.y * z)
-                                let w = if node.rect.width >= 1.0 { node.rect.width * z } else { max_f32(up.w * z, 1.0) }
-                                let h = if node.rect.height >= 1.0 { node.rect.height * z } else { max_f32(up.h * z, 1.0) }
-                                let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
-                                v.col_at("dl-svg-ovr", bi, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
-                                    v.image("dl-svg", ui.Size { w, h }, up.id)
-                                })
-                            }
-                        }
-                    }
-                }
+                draw_dl_fallback_svg_overlays(doc, z, gpu_images, drawn_svg_blocks, mut v)
             }
-
-            // Fallback transparent hit buttons when DisplayList did not carry `.LinkOverlay` ops.
-            if !saw_link_overlay {
-                let link_ix: u64 = 0
-                for bi in 0..doc.blocks.len() {
-                    for lb in doc.blocks[bi].link_boxes {
-                        let w = nonneg_f32(lb.rect.width * z)
-                        let h = nonneg_f32(lb.rect.height * z)
-                        if w >= 1.0 && h >= 1.0 && !lb.href.is_empty() {
-                            let x = nonneg_f32(lb.rect.x * z)
-                            let y = nonneg_f32(lb.rect.y * z)
-                            let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
-                            v.col_at("dl-link", link_ix, ui.Box { w: .Hug, h: .Hug, pad }, { mut v =>
-                                v.button_box("hit", "", .Fixed(w), .Fixed(h), link_hit_st, Msg.Navigate(lb.href.clone()))
-                            })
-                            link_ix += 1
-                        }
-                    }
-                }
-            }
-
-            // Interactive `<input>` / `<button>` / `<textarea>` form controls at their laid-out rects.
-            if has_form_controls {
-                for bi in 0..doc.blocks.len() {
-                    if doc.blocks[bi].form_control is .Some(fc) {
-                        draw_positioned_form_control(
-                            doc,
-                            doc.blocks[bi],
-                            fc,
-                            bi,
-                            palette,
-                            z,
-                            form_inputs,
-                            mut v,
-                        )
-                    }
-                }
-            }
+            draw_dl_fallback_links_and_forms(
+                doc, palette, z, saw_link_overlay, has_form_controls, form_inputs, link_hit_st, mut v,
+            )
         })
     })
 }
-
 priv fn contains_ignore_case(haystack: str, needle: str) -> bool {
     let q = web_cap.to_ascii_lower(needle.trim())
     if q.is_empty() { return false }
