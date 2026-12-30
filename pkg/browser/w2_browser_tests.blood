@@ -1,0 +1,139 @@
+namespace browser
+
+priv fn v2_make_multi_sheet_fixture(sections: u64, cards_per_section: u64) -> (str, Vec<str>) {
+    let ext1 = """
+        @layer base, theme;
+        @layer base {
+            :root { --fg: #e2e8f0; --accent: #38bdf8; }
+            body { margin: 0; padding: 12px; color: var(--fg); font-size: 15px; }
+        }
+        @layer theme {
+            .sec { padding: 8px; margin-bottom: 6px; }
+            .card { display: flex; flex-direction: column; padding: 10px; background: #0f172a; }
+        }
+    """
+    let ext2 = """
+        .card > .title { font-size: 17px; font-weight: bold; color: var(--accent); }
+        .card.hot { padding: 22px; background: #1d4ed8; }
+        .card:nth-child(even) { border: 1px solid #334155; }
+    """
+    let sb = std.bytes.Bytes.with_capacity(12 * 1024)
+    sb.push_str("<!doctype html><html><head><title>V2 Parallel Multi-Sheet</title>")
+    sb.push_str("<style>.badge { padding: 2px 6px; font-size: 12px; }</style>")
+    sb.push_str("<style>.card.hot > .title { font-size: 20px; }</style>")
+    sb.push_str("</head><body><main id=\"root\">")
+    for s in 0..sections {
+        sb.push_str("<section class=\"sec\">")
+        for c in 0..cards_per_section {
+            if s == sections / 2 && c == cards_per_section / 2 {
+                sb.push_str("<div id=\"v2-target\" class=\"card\"><span class=\"title\">Target</span><span class=\"badge\">ok</span><p>Body</p></div>")
+            } else {
+                sb.push_str("<div class=\"card\"><span class=\"title\">Card</span><span class=\"badge\">ok</span><p>Body</p></div>")
+            }
+        }
+        sb.push_str("</section>")
+    }
+    sb.push_str("</main></body></html>")
+    (sb.to_str() ?? "<html><body></body></html>", [ext1, ext2])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_hash_dom_range_zero_alloc(dom: web_html.Arena) -> u64 {
+    let acc: u64 = 0
+    for i in 0..dom.nodes.len() {
+        acc ^= hash_dom_node(dom, i)
+    }
+    acc
+}
+
+test "w2-v2 parallel multi-sheet pipeline matches serial bit-for-bit across pool and deterministic schedulers" {
+    let (markup, sheets) = v2_make_multi_sheet_fixture(4, 14)
+    let url = web_cap.Url.parse("https://example.org/v2-par-multi")?
+
+    let serial = State.new(960.0, true)
+    serial.commit_page_with_sheets(url, markup.clone(), sheets.clone(), true, 0)
+
+    let par_pool = State.new(960.0, true)
+    provide { std.tasks.PoolTasks } {
+        par_pool.commit_page_parallel(url, markup.clone(), sheets.clone(), Map.new(), true, 0)
+    }
+
+    let par_det = State.new(960.0, true)
+    provide { std.tasks.Tasks.Deterministic } {
+        par_det.commit_page_parallel(url, markup, sheets, Map.new(), true, 0)
+    }
+
+    assert par_pool.tabs[0].dom.nodes.len() >= 256
+    assert par_pool.tabs[0].parsed_sheets.len() == 4
+    assert par_pool.tabs[0].rule_index.is_some()
+    assert par_pool.tabs[0].styles.styles == serial.tabs[0].styles.styles
+    assert par_det.tabs[0].styles.styles == serial.tabs[0].styles.styles
+    assert par_pool.tabs[0].doc.content_height == serial.tabs[0].doc.content_height
+    assert par_det.tabs[0].doc.content_height == serial.tabs[0].doc.content_height
+    assert par_pool.tabs[0].doc.blocks.len() == serial.tabs[0].doc.blocks.len()
+
+    // Retained RuleIndex + incremental layout work immediately after parallel commit.
+    let .Some(target) = par_pool.tabs[0].dom.get_element_by_id("v2-target") else { assert false; return }
+    par_pool.tabs[0].dom.set_element_attr(target, "class", "card hot")
+    let st = par_pool.restyle_and_relayout_mutation(.Class { node: target, class_name: "hot" })
+    assert st.incremental_style
+    assert st.incremental_layout
+    assert st.full_rebuilds == 0
+    assert par_pool.tabs[0].styles.get(target).padding.top == 22.0
+}
+
+test "w2-v2 parallel small-dom and rerender paths reuse single RuleIndex cleanly" {
+    let (markup, sheets) = v2_make_multi_sheet_fixture(1, 3)
+    let url = web_cap.Url.parse("https://example.org/v2-small")?
+
+    let serial = State.new(800.0, true)
+    serial.commit_page_with_sheets(url, markup.clone(), sheets.clone(), true, 0)
+
+    let par_small = State.new(800.0, true)
+    provide { std.tasks.PoolTasks } {
+        par_small.commit_page_parallel(url, markup, sheets, Map.new(), true, 0)
+    }
+
+    assert par_small.tabs[0].dom.nodes.len() < 256
+    assert par_small.tabs[0].parsed_sheets.len() == 4
+    assert par_small.tabs[0].rule_index.is_some()
+    assert par_small.tabs[0].styles.styles == serial.tabs[0].styles.styles
+    assert par_small.tabs[0].doc.content_height == serial.tabs[0].doc.content_height
+
+    // Viewport resize + dark-mode toggle trigger rerender_tab via resolve_styles_with_index.
+    assert par_small.set_viewport_width(1024.0)
+    assert serial.set_viewport_width(1024.0)
+    assert par_small.tabs[0].styles.styles == serial.tabs[0].styles.styles
+    assert par_small.tabs[0].doc.content_height == serial.tabs[0].doc.content_height
+
+    par_small.toggle_theme()
+    serial.toggle_theme()
+    assert par_small.tabs[0].styles.styles == serial.tabs[0].styles.styles
+    assert par_small.tabs[0].doc.content_height == serial.tabs[0].doc.content_height
+}
+
+test "w2-v2 hash_dom_node is zero-allocation and matches snapshot_dom_node" {
+    let (markup, sheets) = v2_make_multi_sheet_fixture(4, 12)
+    let url = web_cap.Url.parse("https://example.org/v2-hash")?
+
+    let st = State.new(900.0, true)
+    st.commit_page_with_sheets(url, markup, sheets, true, 0)
+    st.ensure_dom_snapshot()
+
+    let dom = st.tabs[0].dom
+    assert dom.nodes.len() >= 256
+    for i in 0..dom.nodes.len() {
+        assert hash_dom_node(dom, i) == st.tabs[0].tick_snapshots[i].node_hash
+    }
+    let xor_sum = v2_hash_dom_range_zero_alloc(dom)
+    assert xor_sum != 0u64
+
+    // Single-node class mutation updates incrementally via hash_dom_node diff.
+    let .Some(target) = st.tabs[0].dom.get_element_by_id("v2-target") else { assert false; return }
+    st.tabs[0].dom.set_element_attr(target, "class", "card hot")
+    st.tabs[0].tick_snapshot_epoch = st.tabs[0].tick_snapshot_epoch + 1
+    let changed = st.sync_dom_mutations_incremental(false)
+    assert changed
+    assert st.tabs[0].last_render_stats.full_rebuilds == 0
+    assert st.tabs[0].styles.get(target).padding.top == 22.0
+}

@@ -25,9 +25,18 @@ priv fn dom_collect_adopted_css(vm: web_js.Vm, web: WebState) -> Vec<str> {
 }
 
 priv fn dom_adopted_css_len(vm: web_js.Vm, web: WebState) -> u64 {
-    let ext = dom_collect_adopted_css(vm, web)
     let tot: u64 = 0
-    for s in ext { tot += s.len() }
+    if web.doc_adopted_sheets.lookup(web.document_obj.raw) is .Some(aid) {
+        let n = vm.heap.array_len(aid)
+        for i in 0..n {
+            if vm.heap.array_get(aid, i) is .Object(soid) {
+                if vm.heap.get_own_prop(soid, "\0sheet_disabled") == .Some(.Bool(true)) { continue }
+                if vm.heap.get_own_prop(soid, "\0css_text") is .Some(.Str(tsid)) {
+                    tot += vm.heap.get_str(tsid).len()
+                }
+            }
+        }
+    }
     tot
 }
 
@@ -70,15 +79,38 @@ priv fn dom_read_cached_box(
     })
 }
 
+priv fn s20_contains_ascii_ci(haystack: str, lower_needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = lower_needle
+    let hl = hb.len()
+    let nl = nb.len()
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let first = nb[0]
+    let limit = hl - nl + 1
+    for i in 0..limit {
+        let c0 = hb[i]
+        let lc0 = if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }
+        if lc0 != first { continue }
+        let matched = for j in 1..nl {
+            let cj = hb[i + j]
+            let lcj = if cj >= 'A' && cj <= 'Z' { cj + 32u8 } else { cj }
+            if lcj != nb[j] { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
 priv fn s20_doc_may_have_at_container(vm: web_js.Vm, web: WebState, dom: web_html.Arena, ext: Vec<str>) -> bool {
     for stxt in dom_collect_style_texts(dom) {
-        if std.text.ascii_lower_str(stxt).contains("@container") { return true }
+        if s20_contains_ascii_ci(stxt, "@container") { return true }
     }
     for es in ext {
-        if std.text.ascii_lower_str(es).contains("@container") { return true }
+        if s20_contains_ascii_ci(es, "@container") { return true }
     }
     for s_css in s16_collect_active_adopted_css(vm, web, dom, web_html.ROOT_NODE, web.viewport_width, web.viewport_height) {
-        if std.text.ascii_lower_str(s_css).contains("@container") { return true }
+        if s20_contains_ascii_ci(s_css, "@container") { return true }
     }
     if web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch {
         for r in web.css_rules_cache {
@@ -89,11 +121,309 @@ priv fn s20_doc_may_have_at_container(vm: web_js.Vm, web: WebState, dom: web_htm
     for snid in dom_collect_style_elements(dom) {
         if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(soid)) {
             if vm.heap.get_own_prop(soid, "\0mutated_css_text") is .Some(.Str(tsid)) {
-                if std.text.ascii_lower_str(vm.heap.get_str(tsid)).contains("@container") { return true }
+                if s20_contains_ascii_ci(vm.heap.get_str(tsid), "@container") { return true }
             }
         }
     }
     false
+}
+
+priv struct CqLayoutRuleMeta {
+    rule_idx: u64
+    leading_id: Option<str>
+    sel_base: str
+    simple_w_cond: bool
+    touches_w: bool
+    touches_max_w: bool
+    touches_min_w: bool
+    touches_h: bool
+    touches_d: bool
+    max_w_all_simple: bool
+    direct_max_w_px: Option<f64>
+    direct_display: Option<str>
+}
+
+/// Returns true when a size container `anc_n` inside a multicol parent with a preceding float
+/// has a first in-flow monolithic descendant taller than the remaining height of column 1,
+/// forcing fragmentation into column 2 where the column-1 float no longer shrinks inline size.
+priv fn s20_multicol_float_remaining_height(
+    dom: web_html.Arena,
+    tree: css.Tree,
+    par: web_html.NodeId,
+    anc_n: web_html.NodeId,
+    pph: f64,
+) -> Option<f64> {
+    let float_w: f64 = 0.0
+    let float_h: f64 = 0.0
+    let flow_y: f64 = 0.0
+    for cid in dom.children_ids(par) {
+        if cid == anc_n { break }
+        let ci = cid.index()
+        if ci >= dom.nodes.len() || ci >= tree.styles.len() { continue }
+        if !(dom.nodes[ci].kind is .Element(_)) { continue }
+        let cst = tree.styles[ci]
+        if cst.display == .None { continue }
+        if cst.float_mode == .Left || cst.float_mode == .Right {
+            if cst.width is .Some(fw) { float_w += fw.to_f64() }
+            if cst.height is .Some(fh) && fh.to_f64() > float_h { float_h = fh.to_f64() }
+        } else if cst.position != .Absolute && cst.position != .Fixed {
+            if cst.height is .Some(sh) { flow_y += sh.to_f64() }
+        }
+    }
+    if float_w > 0.0 && flow_y < float_h { .Some(pph - flow_y) } else { .None }
+}
+
+priv fn s20_is_monolithic_size_contained(
+    cid: web_html.NodeId,
+    cq_cmap_cache: Map<u32, Map<str, str>>,
+) -> bool {
+    let .Some(cmap) = cq_cmap_cache.lookup(cid.raw) else { return false }
+    let ct = std.text.ascii_lower_str((cmap.lookup("contain") ?? "").trim())
+    ct == "strict" || ct == "size" || ct.contains(" size") || ct.contains("size ")
+}
+
+priv fn s20_first_inflow_child(
+    dom: web_html.Arena,
+    tree: css.Tree,
+    cur: web_html.NodeId,
+) -> Option<web_html.NodeId> {
+    for cid in dom.children_ids(cur) {
+        let ci = cid.index()
+        if ci >= dom.nodes.len() || ci >= tree.styles.len() { continue }
+        if !(dom.nodes[ci].kind is .Element(_)) { continue }
+        let cst = tree.styles[ci]
+        if cst.display == .None || cst.position == .Absolute || cst.position == .Fixed { continue }
+        if cst.float_mode == .Left || cst.float_mode == .Right { continue }
+        return .Some(cid)
+    }
+    .None
+}
+
+priv fn s20_first_inflow_monolithic_height(
+    dom: web_html.Arena,
+    tree: css.Tree,
+    anc_n: web_html.NodeId,
+    cq_cmap_cache: Map<u32, Map<str, str>>,
+) -> Option<f64> {
+    let cur = anc_n
+    for _ in 0..8 {
+        let .Some(cid) = s20_first_inflow_child(dom, tree, cur) else { return .None }
+        if s20_is_monolithic_size_contained(cid, cq_cmap_cache) {
+            return match tree.styles[cid.index()].height {
+                .Some(mh) => .Some(mh.to_f64())
+                .None => .None
+            }
+        }
+        cur = cid
+    }
+    .None
+}
+
+priv fn s20_container_breaks_past_multicol_float(
+    dom: web_html.Arena,
+    tree: css.Tree,
+    anc_n: web_html.NodeId,
+    cq_cmap_cache: Map<u32, Map<str, str>>,
+) -> bool {
+    if anc_n.index() >= dom.nodes.len() { return false }
+    let .Some(par) = dom.nodes[anc_n.index()].parent else { return false }
+    let pi = par.index()
+    if pi >= dom.nodes.len() || pi >= tree.styles.len() { return false }
+    let .Some(pph_f32) = tree.styles[pi].height else { return false }
+    let pph = pph_f32.to_f64()
+    if pph <= 0.0 { return false }
+    let has_cols = match cq_cmap_cache.lookup(par.raw) {
+        .Some(pmap) => pmap.contains("columns") || pmap.contains("column-count")
+        .None => false
+    }
+    if !has_cols { return false }
+    let .Some(rem_col_h) = s20_multicol_float_remaining_height(dom, tree, par, anc_n, pph) else { return false }
+    let .Some(mh) = s20_first_inflow_monolithic_height(dom, tree, anc_n, cq_cmap_cache) else { return false }
+    mh > rem_col_h + 0.001
+}
+
+priv fn s20_analyze_cq_rule_meta(ri: u64, cr: CssRawRule) -> Option<CqLayoutRuleMeta> {
+    let (sel_base, rule_pseudo) = css_split_selector_pseudo(cr.selector)
+    if !rule_pseudo.is_empty() { return .None }
+    let tw = false
+    let tmw = false
+    let tmnw = false
+    let th = false
+    let td = false
+    let mw_simple = true
+    let mw_px: Option<f64> = .None
+    let ddisp: Option<str> = .None
+    for cd in cr.decls {
+        let dk = std.text.ascii_lower_str(cd.0.trim())
+        if dk == "width" || dk == "inline-size" { tw = true }
+        else if dk == "max-width" || dk == "max-inline-size" {
+            tmw = true
+            if css.css_parse_number_and_unit(cd.1.trim()) is .Some((px, "px")) {
+                mw_px = .Some(px)
+            } else {
+                mw_simple = false
+            }
+        }
+        else if dk == "min-width" || dk == "min-inline-size" { tmnw = true }
+        else if dk == "height" || dk == "block-size" { th = true }
+        else if dk == "display" {
+            td = true
+            ddisp = .Some(std.text.ascii_lower_str(cd.1.trim()))
+        }
+    }
+    if !(tw || tmw || tmnw || th || td) { return .None }
+    let simple_w_cond = if cr.extra_container_conds.is_empty() && cr.container_cond is .Some(cc) {
+        let clw = std.text.ascii_lower_str(cc)
+        !clw.contains("style(") && !clw.contains("scroll-state(")
+            && !clw.contains("height") && !clw.contains("block-size")
+            && !clw.contains("aspect-ratio") && !clw.contains("orientation")
+    } else { false }
+    if !simple_w_cond { mw_simple = false }
+    .Some(CqLayoutRuleMeta {
+        rule_idx: ri
+        leading_id: s14_selector_leading_id(cr.selector)
+        sel_base: move sel_base
+        simple_w_cond
+        touches_w: tw
+        touches_max_w: tmw
+        touches_min_w: tmnw
+        touches_h: th
+        touches_d: td
+        max_w_all_simple: mw_simple
+        direct_max_w_px: mw_px
+        direct_display: move ddisp
+    })
+}
+
+priv fn s20_build_cq_layout_rule_meta(cq_rules_only: Vec<CssRawRule>) -> (Vec<CqLayoutRuleMeta>, bool) {
+    let cq_meta: Vec<CqLayoutRuleMeta> = Vec.with_capacity(cq_rules_only.len())
+    let any_leading_id = false
+    for ri in 0..cq_rules_only.len() {
+        if s20_analyze_cq_rule_meta(ri, cq_rules_only[ri]) is .Some(meta) {
+            if meta.leading_id.is_some() { any_leading_id = true }
+            cq_meta.push(move meta)
+        }
+    }
+    (move cq_meta, any_leading_id)
+}
+
+priv fn s20_resolve_inline_cq_block_wrappers(
+    dom: web_html.Arena,
+    mut tree: css.Tree,
+    inline_cq_nodes: Vec<web_html.NodeId>,
+) {
+    let n_inl = inline_cq_nodes.len()
+    for step in 0..n_inl {
+        let inid = inline_cq_nodes[n_inl - 1 - step]
+        let ini = inid.index()
+        if ini >= tree.styles.len() { continue }
+        let has_block_child = for cid in dom.children_ids(inid) {
+            if cid.index() < tree.styles.len() && dom.nodes[cid.index()].kind is .Element(_)
+                && tree.styles[cid.index()].display == .Block
+                && tree.styles[cid.index()].table_display == .None
+            { break true }
+        } else { false }
+        if has_block_child {
+            tree.styles[ini].display = .Block
+            tree.styles[ini].display_contents = true
+        }
+    }
+}
+
+priv fn s20_rules_need_vm(rules: Vec<CssRawRule>) -> bool {
+    for r in rules {
+        if !r.selector.starts_with("\0") && r.scopes.is_empty() && s20_selector_needs_vm(r.selector) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s20_collect_cq_cascaded_map(
+    vm: web_js.Vm,
+    web: WebState,
+    dom: web_html.Arena,
+    enid: web_html.NodeId,
+    rules_cq: Vec<CssRawRule>,
+    rules_need_vm: bool,
+    cache_live: bool,
+    mut cq_memo: CssCqMemo,
+    collect_warm: bool,
+    mut warm_cmaps: Vec<(u32, Map<str, str>)>,
+) -> Map<str, str> {
+    if !rules_need_vm {
+        let no_shadow = dom_shadow_root_of_host(vm, web, dom, enid).is_none()
+        let root_ok = no_shadow && css_dom_root_of(dom, enid) == web_html.ROOT_NODE && !css_el_has_shadow_merge_dom(dom, enid, web_html.ROOT_NODE)
+        let mkey = "${web_html.ROOT_NODE.raw}:${web_html.ROOT_NODE.raw}:${enid.raw}"
+        if cache_live && no_shadow {
+            if web.cascaded_map_cache.lookup("${enid.raw}:") is .Some(cached) {
+                if root_ok && !cq_memo.cmaps.contains(mkey) {
+                    cq_memo.cmaps.insert(mkey, cached.clone())
+                }
+                return cached.clone()
+            }
+        }
+        let built = if root_ok {
+            match cq_memo.cmaps.lookup(mkey) {
+                .Some(m) => m.clone()
+                .None => {
+                    let b = css_collect_element_cascaded_map_depth(dom, enid, .None, rules_cq, 0, mut cq_memo, true)
+                    cq_memo.cmaps.insert(mkey, b.clone())
+                    b
+                }
+            }
+        } else {
+            css_collect_element_cascaded_map_depth(dom, enid, .None, rules_cq, 0, mut cq_memo, true)
+        }
+        if collect_warm {
+            warm_cmaps.push((enid.raw, built.clone()))
+        }
+        return built
+    }
+    css_collect_element_cascaded_map_vm(vm, web, dom, enid, .None, rules_cq)
+}
+
+priv fn s20_warm_cascaded_map_cache(
+    vm: web_js.Vm,
+    mut web: WebState,
+    dom: web_html.Arena,
+    eff_vw: f64,
+    eff_vh: f64,
+    warm_cmaps: Vec<(u32, Map<str, str>)>,
+) {
+    if warm_cmaps.is_empty() { return }
+    if !css_rules_cache_matches_root_wh(web, web_html.ROOT_NODE.raw, eff_vw, eff_vh) { return }
+    css_ensure_cascaded_map_cache(mut web, web_html.ROOT_NODE.raw, eff_vw, eff_vh)
+    for (raw_id, cmap) in warm_cmaps {
+        let nid = web_html.NodeId { raw: raw_id }
+        if dom_shadow_root_of_host(vm, web, dom, nid).is_some() { continue }
+        if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(par_n)
+            && dom_shadow_root_of_host(vm, web, dom, par_n).is_some()
+        {
+            continue
+        }
+        let key = "${raw_id}:"
+        if !web.cascaded_map_cache.contains(key) {
+            web.cascaded_map_cache.insert(key, cmap.clone())
+        }
+    }
+}
+
+priv fn s20_apply_at_container_layout_overrides_warm(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    dom: web_html.Arena,
+    ext: Vec<str>,
+    eff_vw: f64,
+    eff_vh: f64,
+    mut tree: css.Tree,
+) -> Option<Vec<CssRawRule>> {
+    if !s20_doc_may_have_at_container(vm, web, dom, ext) { return .None }
+    s13_ensure_rules_cache(mut vm, mut web, dom, web_html.ROOT_NODE)
+    let warm_cmaps: Vec<(u32, Map<str, str>)> = []
+    let rules_opt = s20_apply_at_container_layout_overrides(vm, web, dom, ext, mut tree, true, mut warm_cmaps)
+    s20_warm_cascaded_map_cache(vm, mut web, dom, eff_vw, eff_vh, warm_cmaps)
+    rules_opt
 }
 
 priv fn s20_apply_at_container_layout_overrides(
@@ -101,6 +431,8 @@ priv fn s20_apply_at_container_layout_overrides(
     dom: web_html.Arena,
     ext: Vec<str>,
     mut tree: css.Tree,
+    collect_warm: bool,
+    mut warm_cmaps: Vec<(u32, Map<str, str>)>,
 ) -> Option<Vec<CssRawRule>> {
     if !s20_doc_may_have_at_container(vm, web, dom, ext) { return .None }
     let rules_cq = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
@@ -119,12 +451,18 @@ priv fn s20_apply_at_container_layout_overrides(
         }
     }
     if cq_rules_only.is_empty() { return .Some(rules_cq) }
+    let (cq_meta, any_leading_id) = s20_build_cq_layout_rule_meta(cq_rules_only)
+    let rules_need_vm = s20_rules_need_vm(rules_cq)
+    let cache_live = !rules_need_vm && css_cascaded_map_cache_live(web) && web.css_rules_cache_root == web_html.ROOT_NODE.raw
+    let shared_cq_memo = CssCqMemo {}
     let eff_cq_w: Map<u32, f64> = Map.new()
     let is_size_container: Set<u32> = Set.new()
     let cq_cmap_cache: Map<u32, Map<str, str>> = Map.new()
+    let inline_cq_nodes: Vec<web_html.NodeId> = []
     let empty_m: Map<str, str> = Map.new()
     let empty_rp: Map<str, CssRegPropDef> = Map.new()
     let cctx = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: web.viewport_width, vh: web.viewport_height, ..CssMathCtx {} }
+    let empty_ids: Vec<str> = []
     for enid in dom_preorder_subtree(dom, web_html.ROOT_NODE) {
         let ni = enid.index()
         if ni >= dom.nodes.len() || ni >= tree.styles.len() { continue }
@@ -133,7 +471,14 @@ priv fn s20_apply_at_container_layout_overrides(
         let cmap_e = match cq_cmap_cache.lookup(enid.raw) {
             .Some(m) => m.clone()
             .None => {
-                let built = css_collect_element_cascaded_map(dom, enid, .None, rules_ct_use)
+                let built = if cq_sets_ct {
+                    s20_collect_cq_cascaded_map(
+                        vm, web, dom, enid, rules_cq, rules_need_vm, cache_live,
+                        mut shared_cq_memo, collect_warm, mut warm_cmaps,
+                    )
+                } else {
+                    css_cq_lookup_el_cmap_memo(dom, enid, web_html.ROOT_NODE, rules_cq, true, true, 0, mut shared_cq_memo)
+                }
                 cq_cmap_cache.insert(enid.raw, built.clone())
                 built
             }
@@ -171,23 +516,17 @@ priv fn s20_apply_at_container_layout_overrides(
         let touched_d = false
         let max_w_all_simple = true
         let direct_max_w: Option<f64> = .None
-        let anc_ids_cq = s14_collect_ancestor_ids(dom, enid)
-        for cr in cq_rules_only {
-            if s14_selector_leading_id(cr.selector) is .Some(req_id) {
+        let direct_display: Option<str> = .None
+        let anc_ids_cq = if any_leading_id { s14_collect_ancestor_ids(dom, enid) } else { empty_ids }
+        for cm in cq_meta {
+            if cm.leading_id is .Some(req_id) {
                 if !anc_ids_cq.contains(req_id) { continue }
             }
-            let (sel_base, rule_pseudo) = css_split_selector_pseudo(cr.selector)
-            if !rule_pseudo.is_empty() { continue }
-            if !css_matches_with_scope(dom, enid, sel_base, .None) {
+            if !css_matches_with_scope(dom, enid, cm.sel_base, .None) {
                 continue
             }
-            let simple_w_cond = if cr.extra_container_conds.is_empty() && cr.container_cond is .Some(cc) {
-                let clw = std.text.ascii_lower_str(cc)
-                !clw.contains("style(") && !clw.contains("scroll-state(")
-                    && !clw.contains("height") && !clw.contains("block-size")
-                    && !clw.contains("aspect-ratio") && !clw.contains("orientation")
-            } else { false }
-            let cond_ok_topdown = if simple_w_cond && anc_cq_opt is .Some((anc_n, acw)) {
+            let cr = cq_rules_only[cm.rule_idx]
+            let cond_ok_topdown = if cm.simple_w_cond && anc_cq_opt is .Some((anc_n, acw)) {
                 if cr.container_cond is .Some(ccond) {
                     match css_normalize_container_prelude_list(ccond) {
                         .Some(citems) => for (want_name, norm_q) in citems {
@@ -203,27 +542,34 @@ priv fn s20_apply_at_container_layout_overrides(
                     }
                 } else { false }
             } else { false }
-            for cd in cr.decls {
-                let dk = std.text.ascii_lower_str(cd.0.trim())
-                if dk == "width" || dk == "inline-size" { touched_w = true }
-                else if dk == "max-width" || dk == "max-inline-size" {
-                    touched_max_w = true
-                    if !simple_w_cond { max_w_all_simple = false }
-                    if css.css_parse_number_and_unit(cd.1.trim()) is .Some((px, "px")) {
-                        if cond_ok_topdown {
-                            direct_max_w = .Some(px)
-                        }
-                    } else {
-                        max_w_all_simple = false
-                    }
+            if cm.touches_w { touched_w = true }
+            if cm.touches_max_w {
+                touched_max_w = true
+                if !cm.max_w_all_simple { max_w_all_simple = false }
+                if cond_ok_topdown && cm.direct_max_w_px is .Some(px) {
+                    direct_max_w = .Some(px)
                 }
-                else if dk == "min-width" || dk == "min-inline-size" { touched_min_w = true }
-                else if dk == "height" || dk == "block-size" { touched_h = true }
-                else if dk == "display" { touched_d = true }
+            }
+            if cm.touches_min_w { touched_min_w = true }
+            if cm.touches_h { touched_h = true }
+            if cm.touches_d {
+                touched_d = true
+                if cond_ok_topdown && cm.direct_display is .Some(dd) {
+                    direct_display = .Some(dd.clone())
+                }
             }
         }
+        let need_cq_cmap = touched_w || (touched_max_w && !max_w_all_simple) || touched_min_w || touched_h || touched_d
+        let cmap_cq = if !need_cq_cmap || cq_sets_ct {
+            cmap_e.clone()
+        } else {
+            s20_collect_cq_cascaded_map(
+                vm, web, dom, enid, rules_cq, rules_need_vm, cache_live,
+                mut shared_cq_memo, collect_warm, mut warm_cmaps,
+            )
+        }
         if touched_w {
-            let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_cq, 0, .Some(cmap_e.clone()))
+            let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_cq, 0, .Some(cmap_cq.clone()))
             if cw == "auto" {
                 tree.styles[ni].width = .None
                 tree.styles[ni].width_percent = .None
@@ -244,7 +590,7 @@ priv fn s20_apply_at_container_layout_overrides(
                 cur_w_opt = .Some(dmw)
             }
         } else if touched_max_w && !max_w_all_simple {
-            let mw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "max-width", rules_cq, 0, .Some(cmap_e.clone()))
+            let mw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "max-width", rules_cq, 0, .Some(cmap_cq.clone()))
             if mw == "none" {
                 tree.styles[ni].max_width = .None
                 tree.styles[ni].max_width_mode = .Auto
@@ -262,7 +608,7 @@ priv fn s20_apply_at_container_layout_overrides(
             eff_cq_w.insert(enid.raw, ew)
         }
         if touched_min_w {
-            let mnw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "min-width", rules_cq, 0, .Some(cmap_e.clone()))
+            let mnw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "min-width", rules_cq, 0, .Some(cmap_cq.clone()))
             if mnw == "auto" {
                 tree.styles[ni].min_width = .None
                 tree.styles[ni].min_width_mode = .Auto
@@ -272,7 +618,7 @@ priv fn s20_apply_at_container_layout_overrides(
             }
         }
         if touched_h {
-            let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_cq, 0, .Some(cmap_e.clone()))
+            let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_cq, 0, .Some(cmap_cq.clone()))
             if ch == "auto" {
                 tree.styles[ni].height = .None
                 tree.styles[ni].height_percent = .None
@@ -284,7 +630,12 @@ priv fn s20_apply_at_container_layout_overrides(
             }
         }
         if touched_d {
-            let cd_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, enid, .None, "display", rules_cq, 0, .Some(cmap_e.clone())).trim())
+            let cd_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, enid, .None, "display", rules_cq, 0, .Some(cmap_cq.clone())).trim())
+            if direct_display is .Some(dd) && anc_cq_opt is .Some((anc_n, _)) {
+                if s20_container_breaks_past_multicol_float(dom, tree, anc_n, cq_cmap_cache) {
+                    cd_v = dd
+                }
+            }
             if cd_v == "none" {
                 tree.styles[ni].display = .None
                 tree.styles[ni].display_contents = false
@@ -293,20 +644,10 @@ priv fn s20_apply_at_container_layout_overrides(
                 tree.styles[ni].table_display = .None
                 tree.styles[ni].display_contents = false
             } else if cd_v == "inline" {
-                let has_block_child = for cid in dom.children_ids(enid) {
-                    if cid.index() < tree.styles.len() && dom.nodes[cid.index()].kind is .Element(_)
-                        && tree.styles[cid.index()].display == .Block
-                        && tree.styles[cid.index()].table_display == .None
-                    { break true }
-                } else { false }
-                if has_block_child {
-                    tree.styles[ni].display = .Block
-                    tree.styles[ni].display_contents = true
-                } else {
-                    tree.styles[ni].display = .Inline
-                    tree.styles[ni].display_contents = false
-                }
+                tree.styles[ni].display = .Inline
+                tree.styles[ni].display_contents = false
                 tree.styles[ni].table_display = .None
+                inline_cq_nodes.push(enid)
             } else if cd_v == "flex" || cd_v == "inline-flex" {
                 tree.styles[ni].display = .Flex
                 tree.styles[ni].table_display = .None
@@ -346,6 +687,9 @@ priv fn s20_apply_at_container_layout_overrides(
             }
         }
     }
+    // Resolve inline boxes that wrap block children bottom-up so nested @container
+    // display overrides (e.g. inline -> block -> inline) see their children's final display.
+    s20_resolve_inline_cq_block_wrappers(dom, mut tree, inline_cq_nodes)
     .Some(rules_cq)
 }
 
@@ -458,6 +802,36 @@ priv fn s20_postlayout_cq_display_none(
     }
 }
 
+priv fn dom_fp_matches_cached(cached: str, ext: Vec<str>, inline_texts: Vec<str>) -> bool {
+    let expected_len: u64 = 1
+    for s in ext { expected_len += s.len() + 1 }
+    for s in inline_texts { expected_len += s.len() + 1 }
+    let cb: [u8] = cached
+    if cb.len() != expected_len { return false }
+    let pos: u64 = 0
+    for s in ext {
+        let sb: [u8] = s
+        for i in 0..sb.len() {
+            if cb[pos + i] != sb[i] { return false }
+        }
+        pos += sb.len()
+        if cb[pos] != 0u8 { return false }
+        pos += 1
+    }
+    if cb[pos] != 1u8 { return false }
+    pos += 1
+    for s in inline_texts {
+        let sb: [u8] = s
+        for i in 0..sb.len() {
+            if cb[pos + i] != sb[i] { return false }
+        }
+        pos += sb.len()
+        if cb[pos] != 0u8 { return false }
+        pos += 1
+    }
+    pos == expected_len
+}
+
 priv fn dom_resolve_layout_styles_cached(
     mut web: WebState,
     dom: web_html.Arena,
@@ -468,19 +842,29 @@ priv fn dom_resolve_layout_styles_cached(
         return css.resolve_styles_with_context(dom, ext, css.Palette.light(), media)
     }
     let inline_texts = dom_collect_style_texts(dom)
-    let fp = ""
-    for s in ext { fp.push(s); fp.push("\0") }
-    fp.push("\u{0001}")
-    for s in inline_texts { fp.push(s); fp.push("\0") }
     if web.layout_css_cache_valid
-        && web.layout_css_cache_fp == fp
         && web.layout_css_cache_vw == media.viewport_width
         && web.layout_css_cache_vh == media.viewport_height
+        && dom_fp_matches_cached(web.layout_css_cache_fp, ext, inline_texts)
     {
         if web.layout_css_index is .Some(idx) {
             return css.resolve_styles_with_index(dom, mut web.layout_css_sheets, idx, css.Palette.light(), media)
         }
     }
+    let fp_cap: u64 = 1
+    for s in ext { fp_cap += s.len() + 1 }
+    for s in inline_texts { fp_cap += s.len() + 1 }
+    let fp_buf = std.bytes.Bytes.with_capacity(fp_cap)
+    for s in ext {
+        fp_buf.push_str(s)
+        fp_buf.push_byte(0u8)
+    }
+    fp_buf.push_byte(1u8)
+    for s in inline_texts {
+        fp_buf.push_str(s)
+        fp_buf.push_byte(0u8)
+    }
+    let fp = fp_buf.to_str() ?? ""
     let sheets: Vec<css.Stylesheet> = []
     for raw in ext {
         sheets.push(css.parse_stylesheet_with_context(raw, media))
@@ -499,6 +883,122 @@ priv fn dom_resolve_layout_styles_cached(
         return css.resolve_styles_with_index(dom, mut web.layout_css_sheets, idx2, css.Palette.light(), media)
     }
     css.resolve_styles_with_context(dom, ext, css.Palette.light(), media)
+}
+
+priv fn dom_apply_loaded_font_overrides(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    mut tree: css.Tree,
+) {
+    let .Some(.Object(lf_oid)) = vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") else { return }
+    if vm.heap.object_keys(lf_oid).is_empty() { return }
+    let rules_ff = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+    for ni in 0..dom.nodes.len() {
+        if !(dom.nodes[ni].kind is .Element(_)) { continue }
+        let enid = web_html.NodeId { raw: ni.to_u32() }
+        let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_ff)
+        let .Some(ff) = ecmap.lookup("font-family") else { continue }
+        if !dom_has_loaded_font_family(vm, web, ff) { continue }
+        tree.styles[ni].line_height = 1.5f32
+        if ecmap.lookup("width") is .Some(wraw) && s20_contains_ascii_ci(wraw, "lh") {
+            let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_ff, 0)
+            if css.css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                tree.styles[ni].width = .Some(px.to_f32())
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Length
+            }
+        }
+    }
+}
+
+priv fn dom_apply_keyframe_axis_override(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    enid: web_html.NodeId,
+    ni: u64,
+    is_width: bool,
+    ecmap: Map<str, str>,
+    anim_raw: Map<str, str>,
+    rules_anim: Vec<CssRawRule>,
+    mut tree: css.Tree,
+) {
+    let prop = if is_width { "width" } else { "height" }
+    if anim_raw.lookup(prop) is .Some(av) && std.text.ascii_lower_str(av.trim()) == "revert" {
+        if is_width {
+            tree.styles[ni].width = .None
+            tree.styles[ni].width_percent = .None
+            tree.styles[ni].width_mode = .Auto
+            tree.styles[ni].width_reverted = true
+        } else {
+            tree.styles[ni].height = .None
+            tree.styles[ni].height_percent = .None
+            tree.styles[ni].height_mode = .Auto
+            tree.styles[ni].height_reverted = true
+        }
+        return
+    }
+    if ecmap.lookup(prop).is_none() { return }
+    let cv = compute_element_css_prop_inner(vm, web, dom, enid, .None, prop, rules_anim, 0)
+    if cv == "auto" {
+        if is_width {
+            tree.styles[ni].width = .None
+            tree.styles[ni].width_percent = .None
+            tree.styles[ni].width_mode = .Auto
+        } else {
+            tree.styles[ni].height = .None
+            tree.styles[ni].height_percent = .None
+            tree.styles[ni].height_mode = .Auto
+        }
+    } else if css.css_parse_number_and_unit(cv) is .Some((px, "px")) {
+        if is_width {
+            tree.styles[ni].width = .Some(px.to_f32())
+            tree.styles[ni].width_percent = .None
+            tree.styles[ni].width_mode = .Length
+        } else {
+            tree.styles[ni].height = .Some(px.to_f32())
+            tree.styles[ni].height_percent = .None
+            tree.styles[ni].height_mode = .Length
+        }
+    }
+}
+
+priv fn dom_apply_keyframe_size_overrides(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    mut tree: css.Tree,
+) {
+    let root_kfs = css_collect_keyframes_for_root(dom, web_html.ROOT_NODE)
+    if root_kfs.is_empty() { return }
+    let rules_anim = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+    for ni in 0..dom.nodes.len() {
+        if !(dom.nodes[ni].kind is .Element(_)) { continue }
+        let enid = web_html.NodeId { raw: ni.to_u32() }
+        let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
+        if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
+        let anim_raw = ecmap.clone()
+        css_apply_dom_animations_to_map(dom, web_html.ROOT_NODE, enid, mut anim_raw)
+        dom_apply_keyframe_axis_override(vm, web, dom, enid, ni, true, ecmap, anim_raw, rules_anim, mut tree)
+        dom_apply_keyframe_axis_override(vm, web, dom, enid, ni, false, ecmap, anim_raw, rules_anim, mut tree)
+    }
+}
+
+priv fn dom_finalize_layout_boxes(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    mut tree: css.Tree,
+    rules_cq_opt: Option<Vec<CssRawRule>>,
+) -> Vec<Option<layout.ElementBoxMetrics>> {
+    s20_dedup_before_pseudo_block_height(vm, web, dom, mut tree, rules_cq_opt)
+    s16_apply_zoom_margins(dom, mut tree)
+    let boxes = layout.compute_element_boxes_with_scroll(
+        dom, tree, web.viewport_width.to_f32(), web.viewport_height.to_f32(),
+        dom_build_scroll_offsets_map(vm, web), web.scroll_x.to_f32(), web.scroll_y.to_f32(),
+    )
+    if rules_cq_opt is .Some(rules_cq_all) {
+        s20_postlayout_cq_display_none(vm, web, dom, mut tree, mut boxes, rules_cq_all)
+    }
+    s16_postprocess_layout_boxes(vm, web, dom, tree, mut boxes)
+    move boxes
 }
 
 priv fn dom_ensure_layout_box_cache(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena) -> web_js.ArrId {
@@ -536,85 +1036,10 @@ priv fn dom_ensure_layout_box_cache(mut vm: web_js.Vm, mut web: WebState, dom: w
         dark_mode: false
     }
     let tree = dom_resolve_layout_styles_cached(mut web, dom, ext, media)
-    // Apply loaded FontFace normal line-height multiplier (1.5x vs 1.2x fallback) so `lh` & `normal` line-height update together!
-    if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) && !vm.heap.object_keys(lf_oid).is_empty() {
-        let rules_ff = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
-        for ni in 0..dom.nodes.len() {
-            if !(dom.nodes[ni].kind is .Element(_)) { continue }
-            let enid = web_html.NodeId { raw: ni.to_u32() }
-            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_ff)
-            if ecmap.lookup("font-family") is .Some(ff) && dom_has_loaded_font_family(vm, web, ff) {
-                tree.styles[ni].line_height = 1.5f32
-                if ecmap.lookup("width") is .Some(wraw) && std.text.ascii_lower_str(wraw).contains("lh") {
-                    let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_ff, 0)
-                    if css.css_parse_number_and_unit(cw) is .Some((px, "px")) {
-                        tree.styles[ni].width = .Some(px.to_f32())
-                        tree.styles[ni].width_percent = .None
-                        tree.styles[ni].width_mode = .Length
-                    }
-                }
-            }
-        }
-    }
-    // Apply active @keyframes animated width/height overrides (e.g. guaranteed-invalid animated custom props)
-    let root_kfs = css_collect_keyframes_for_root(dom, web_html.ROOT_NODE)
-    if !root_kfs.is_empty() {
-        let rules_anim = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
-        for ni in 0..dom.nodes.len() {
-            if !(dom.nodes[ni].kind is .Element(_)) { continue }
-            let enid = web_html.NodeId { raw: ni.to_u32() }
-            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
-            if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
-            let anim_raw = ecmap.clone()
-            css_apply_dom_animations_to_map(dom, web_html.ROOT_NODE, enid, mut anim_raw)
-            if anim_raw.lookup("width") is .Some(awv) && std.text.ascii_lower_str(awv.trim()) == "revert" {
-                tree.styles[ni].width = .None
-                tree.styles[ni].width_percent = .None
-                tree.styles[ni].width_mode = .Auto
-                tree.styles[ni].width_reverted = true
-            } else if ecmap.lookup("width").is_some() {
-                let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_anim, 0)
-                if cw == "auto" {
-                    tree.styles[ni].width = .None
-                    tree.styles[ni].width_percent = .None
-                    tree.styles[ni].width_mode = .Auto
-                } else if css.css_parse_number_and_unit(cw) is .Some((px, "px")) {
-                    tree.styles[ni].width = .Some(px.to_f32())
-                    tree.styles[ni].width_percent = .None
-                    tree.styles[ni].width_mode = .Length
-                }
-            }
-            if anim_raw.lookup("height") is .Some(ahv) && std.text.ascii_lower_str(ahv.trim()) == "revert" {
-                tree.styles[ni].height = .None
-                tree.styles[ni].height_percent = .None
-                tree.styles[ni].height_mode = .Auto
-                tree.styles[ni].height_reverted = true
-            } else if ecmap.lookup("height").is_some() {
-                let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_anim, 0)
-                if ch == "auto" {
-                    tree.styles[ni].height = .None
-                    tree.styles[ni].height_percent = .None
-                    tree.styles[ni].height_mode = .Auto
-                } else if css.css_parse_number_and_unit(ch) is .Some((px, "px")) {
-                    tree.styles[ni].height = .Some(px.to_f32())
-                    tree.styles[ni].height_percent = .None
-                    tree.styles[ni].height_mode = .Length
-                }
-            }
-        }
-    }
-    // Apply active @container query layout overrides (width/height/display) into layout tree
-    let rules_cq_opt = s20_apply_at_container_layout_overrides(vm, web, dom, ext, mut tree)
-    s20_dedup_before_pseudo_block_height(vm, web, dom, mut tree, rules_cq_opt)
-    s16_apply_zoom_margins(dom, mut tree)
-    let boxes = layout.compute_element_boxes_with_scroll(
-        dom, tree, web.viewport_width.to_f32(), web.viewport_height.to_f32(),
-        dom_build_scroll_offsets_map(vm, web), web.scroll_x.to_f32(), web.scroll_y.to_f32(),
-    )
-    if rules_cq_opt is .Some(rules_cq_all) {
-        s20_postlayout_cq_display_none(vm, web, dom, mut tree, mut boxes, rules_cq_all)
-    }
-    s16_postprocess_layout_boxes(vm, web, dom, tree, mut boxes)
+    dom_apply_loaded_font_overrides(vm, web, dom, mut tree)
+    dom_apply_keyframe_size_overrides(vm, web, dom, mut tree)
+    let rules_cq_opt = s20_apply_at_container_layout_overrides_warm(mut vm, mut web, dom, ext, eff_vw, eff_vh, mut tree)
+    let boxes = dom_finalize_layout_boxes(vm, web, dom, mut tree, rules_cq_opt)
     let flat: Vec<web_js.Value> = Vec.with_capacity(boxes.len() * 15)
     for b_opt in boxes {
         match b_opt {
@@ -1506,85 +1931,11 @@ priv fn dom_compute_element_metrics(
         dark_mode: false
     }
     let tree = css.resolve_styles_with_context(dom, ext, css.Palette.light(), media)
-    // Apply loaded FontFace normal line-height multiplier (1.5x vs 1.2x fallback) so `lh` & `normal` line-height update together!
-    if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) && !vm.heap.object_keys(lf_oid).is_empty() {
-        let rules_ff = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
-        for ni in 0..dom.nodes.len() {
-            if !(dom.nodes[ni].kind is .Element(_)) { continue }
-            let enid = web_html.NodeId { raw: ni.to_u32() }
-            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_ff)
-            if ecmap.lookup("font-family") is .Some(ff) && dom_has_loaded_font_family(vm, web, ff) {
-                tree.styles[ni].line_height = 1.5f32
-                if ecmap.lookup("width") is .Some(wraw) && std.text.ascii_lower_str(wraw).contains("lh") {
-                    let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_ff, 0)
-                    if css.css_parse_number_and_unit(cw) is .Some((px, "px")) {
-                        tree.styles[ni].width = .Some(px.to_f32())
-                        tree.styles[ni].width_percent = .None
-                        tree.styles[ni].width_mode = .Length
-                    }
-                }
-            }
-        }
-    }
-    // Apply active @keyframes animated width/height overrides (e.g. guaranteed-invalid animated custom props)
-    let root_kfs = css_collect_keyframes_for_root(dom, web_html.ROOT_NODE)
-    if !root_kfs.is_empty() {
-        let rules_anim = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
-        for ni in 0..dom.nodes.len() {
-            if !(dom.nodes[ni].kind is .Element(_)) { continue }
-            let enid = web_html.NodeId { raw: ni.to_u32() }
-            let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
-            if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
-            let anim_raw = ecmap.clone()
-            css_apply_dom_animations_to_map(dom, web_html.ROOT_NODE, enid, mut anim_raw)
-            if anim_raw.lookup("width") is .Some(awv) && std.text.ascii_lower_str(awv.trim()) == "revert" {
-                tree.styles[ni].width = .None
-                tree.styles[ni].width_percent = .None
-                tree.styles[ni].width_mode = .Auto
-                tree.styles[ni].width_reverted = true
-            } else if ecmap.lookup("width").is_some() {
-                let cw = compute_element_css_prop_inner(vm, web, dom, enid, .None, "width", rules_anim, 0)
-                if cw == "auto" {
-                    tree.styles[ni].width = .None
-                    tree.styles[ni].width_percent = .None
-                    tree.styles[ni].width_mode = .Auto
-                } else if css.css_parse_number_and_unit(cw) is .Some((px, "px")) {
-                    tree.styles[ni].width = .Some(px.to_f32())
-                    tree.styles[ni].width_percent = .None
-                    tree.styles[ni].width_mode = .Length
-                }
-            }
-            if anim_raw.lookup("height") is .Some(ahv) && std.text.ascii_lower_str(ahv.trim()) == "revert" {
-                tree.styles[ni].height = .None
-                tree.styles[ni].height_percent = .None
-                tree.styles[ni].height_mode = .Auto
-                tree.styles[ni].height_reverted = true
-            } else if ecmap.lookup("height").is_some() {
-                let ch = compute_element_css_prop_inner(vm, web, dom, enid, .None, "height", rules_anim, 0)
-                if ch == "auto" {
-                    tree.styles[ni].height = .None
-                    tree.styles[ni].height_percent = .None
-                    tree.styles[ni].height_mode = .Auto
-                } else if css.css_parse_number_and_unit(ch) is .Some((px, "px")) {
-                    tree.styles[ni].height = .Some(px.to_f32())
-                    tree.styles[ni].height_percent = .None
-                    tree.styles[ni].height_mode = .Length
-                }
-            }
-        }
-    }
-    // Apply active @container query layout overrides (width/height/display) into layout tree
-    let rules_cq_opt = s20_apply_at_container_layout_overrides(vm, web, dom, ext, mut tree)
-    s20_dedup_before_pseudo_block_height(vm, web, dom, mut tree, rules_cq_opt)
-    s16_apply_zoom_margins(dom, mut tree)
-    let boxes = layout.compute_element_boxes_with_scroll(
-        dom, tree, web.viewport_width.to_f32(), web.viewport_height.to_f32(),
-        dom_build_scroll_offsets_map(vm, web), web.scroll_x.to_f32(), web.scroll_y.to_f32(),
-    )
-    if rules_cq_opt is .Some(rules_cq_all) {
-        s20_postlayout_cq_display_none(vm, web, dom, mut tree, mut boxes, rules_cq_all)
-    }
-    s16_postprocess_layout_boxes(vm, web, dom, tree, mut boxes)
+    dom_apply_loaded_font_overrides(vm, web, dom, mut tree)
+    dom_apply_keyframe_size_overrides(vm, web, dom, mut tree)
+    let cq_warm_unused: Vec<(u32, Map<str, str>)> = []
+    let rules_cq_opt = s20_apply_at_container_layout_overrides(vm, web, dom, ext, mut tree, false, mut cq_warm_unused)
+    let boxes = dom_finalize_layout_boxes(vm, web, dom, mut tree, rules_cq_opt)
     if nid.index() < boxes.len() {
         if boxes[nid.index()] is .Some(m) {
             return m

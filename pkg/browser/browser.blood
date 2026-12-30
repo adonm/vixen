@@ -936,7 +936,7 @@ priv fn diff_class_tokens_invalidation(
 }
 
 @overflow(wrap)
-priv fn snapshot_dom_node(dom: web_html.Arena, idx: u64) -> DomNodeSnapshot {
+priv fn hash_dom_node_header(dom: web_html.Arena, idx: u64) -> u64 {
     let node = dom.nodes[idx]
     let h: u64 = 0xCBF29CE484222325u64
     let p_raw: u64 = match node.parent {
@@ -953,8 +953,31 @@ priv fn snapshot_dom_node(dom: web_html.Arena, idx: u64) -> DomNodeSnapshot {
     }
     h = fnv_mix_u64(h, p_raw)
     h = fnv_mix_u64(h, fc_raw)
-    h = fnv_mix_u64(h, ns_raw)
-    match node.kind {
+    fnv_mix_u64(h, ns_raw)
+}
+
+@overflow(wrap)
+priv fn hash_dom_node(dom: web_html.Arena, idx: u64) -> u64 {
+    let h = hash_dom_node_header(dom, idx)
+    match dom.nodes[idx].kind {
+        .Document => fnv_mix_u64(h, 1u64)
+        .Text(t) => fnv_mix_str(fnv_mix_u64(h, 2u64), t)
+        .Comment(c) => fnv_mix_str(fnv_mix_u64(h, 3u64), c)
+        .Element(el) => {
+            h = fnv_mix_str(fnv_mix_u64(h, 4u64), el.tag)
+            for a in el.attrs {
+                h = fnv_mix_str(h, a.name)
+                h = fnv_mix_str(h, a.value)
+            }
+            h
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn snapshot_dom_node(dom: web_html.Arena, idx: u64) -> DomNodeSnapshot {
+    let h = hash_dom_node_header(dom, idx)
+    match dom.nodes[idx].kind {
         .Document => DomNodeSnapshot { node_hash: fnv_mix_u64(h, 1u64) }
         .Text(t) => DomNodeSnapshot { node_hash: fnv_mix_str(fnv_mix_u64(h, 2u64), t) }
         .Comment(c) => DomNodeSnapshot { node_hash: fnv_mix_str(fnv_mix_u64(h, 3u64), c) }
@@ -1333,21 +1356,20 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
         font_faces = resolve_font_faces_from_parsed(parsed_sheets, base_url)
     }
 
-    let styles = css.Tree { styles: [] }
-    if rule_index_opt is .Some(index) {
+    let styles = if rule_index_opt is .Some(index) {
         if !s.tabs[idx].dom.nodes.is_empty() {
-            css.restyle_dirty_nodes_with_index(
-                mut styles,
+            css.resolve_styles_with_index(
                 s.tabs[idx].dom,
-                [web_html.ROOT_NODE],
                 mut parsed_sheets,
                 index,
                 palette,
                 media,
             )
+        } else {
+            css.Tree { styles: [] }
         }
     } else {
-        styles = css.resolve_styles_with_context(
+        css.resolve_styles_with_context(
             s.tabs[idx].dom,
             s.tabs[idx].external_sheets,
             palette,
@@ -3999,17 +4021,16 @@ priv fn finish_pipeline_from_scripts(
     let has_custom_props = built_idx.4
     let has_container_queries = built_idx.5
 
-    let styles = css.Tree { styles: [] }
-    if !dom.nodes.is_empty() {
-        css.restyle_dirty_nodes_with_index(
-            mut styles,
+    let styles = if !dom.nodes.is_empty() {
+        css.resolve_styles_with_index(
             dom,
-            [web_html.ROOT_NODE],
             mut parsed_sheets,
             rule_index,
             palette,
             media,
         )
+    } else {
+        css.Tree { styles: [] }
     }
 
     finalize_pipeline_result(
@@ -4115,6 +4136,77 @@ pub fn resolve_styles_parallel(
     }
 }
 
+/// Single-parse parallel style + `RuleIndex` builder for `render_page_parallel_core`:
+/// - Parses all external + inline stylesheets once (via `std.tasks.par_map` when >= 2 sheets).
+/// - On serial/small/shadow documents, reuses the single `RuleIndex` directly via `css.resolve_styles_with_index`
+///   (zero double-parse, zero double-index).
+/// - On large documents (`>= 256` nodes, `width > 1`, no shadow DOM), avoids re-parsing external CSS and overlaps
+///   `css.RuleIndex.build` + feature scanning concurrently with `css.prepare_parallel_style_plan` + `par_map`.
+priv fn build_and_resolve_styles_parallel(
+    dom: web_html.Arena,
+    external_sheets: Vec<str>,
+    palette: css.Palette,
+    media: css.MediaContext,
+) -> (css.Tree, Vec<css.Stylesheet>, css.RuleIndex, u64, bool, bool, bool) needs { std.tasks.Tasks } {
+    let inline_info = collect_inline_style_sheets_and_shadow(dom)
+    let inline_sheets = move inline_info.0
+    let has_shadow = inline_info.1
+    let style_hash = hash_raw_stylesheets(external_sheets, inline_sheets)
+    let width = std.tasks.Tasks.width()
+    let ext_n = external_sheets.len()
+    let total_n = ext_n + inline_sheets.len()
+    let parsed_all: Vec<css.Stylesheet> = if width > 1 && total_n >= 2 {
+        let raw_all: Vec<str> = Vec.with_capacity(total_n)
+        for raw in external_sheets { raw_all.push(raw.clone()) }
+        for raw in inline_sheets { raw_all.push(raw.clone()) }
+        std.tasks.par_map(raw_all, { raw => css.parse_stylesheet_with_context(raw, media) })
+    } else {
+        let s: Vec<css.Stylesheet> = Vec.with_capacity(total_n)
+        for raw in external_sheets {
+            s.push(css.parse_stylesheet_with_context(raw, media))
+        }
+        for raw in inline_sheets {
+            s.push(css.parse_stylesheet_with_context(raw, media))
+        }
+        move s
+    }
+    if dom.nodes.len() < 256 || width <= 1 || has_shadow {
+        let feats = scan_sheets_features(parsed_all)
+        let rule_index = css.RuleIndex.build(parsed_all)
+        let styles = if !dom.nodes.is_empty() {
+            css.resolve_styles_with_index(dom, mut parsed_all, rule_index, palette, media)
+        } else {
+            css.Tree { styles: [] }
+        }
+        return (move styles, move parsed_all, move rule_index, style_hash, has_shadow, feats.0, feats.1)
+    }
+    let parsed_ext: Vec<css.Stylesheet> = Vec.with_capacity(ext_n)
+    for i in 0..ext_n {
+        parsed_ext.push(parsed_all[i].clone())
+    }
+    let par_res = scope {
+        let idx_task = fork {
+            let feats = scan_sheets_features(parsed_all)
+            let index = css.RuleIndex.build(parsed_all)
+            (move index, feats.0, feats.1)
+        }
+        let styles = match css.prepare_parallel_style_plan(dom, move parsed_ext, palette, media, width) {
+            .Ready(tree) => tree
+            .Planned(plan) => {
+                let indices: Vec<u64> = Vec.with_capacity(plan.chunk_count())
+                for ci in 0..plan.chunk_count() {
+                    indices.push(ci)
+                }
+                let chunks = std.tasks.par_map(indices, { ci => plan.resolve_chunk(dom, ci) })
+                plan.finish(move chunks)
+            }
+        }
+        let idx_res = std.tasks.Task.join_ok(move idx_task)
+        (move styles, move idx_res.0, idx_res.1, idx_res.2)
+    }
+    (move par_res.0, move parsed_all, move par_res.1, style_hash, has_shadow, par_res.2, par_res.3)
+}
+
 priv fn render_page_parallel_core(
     url: web_cap.Url,
     markup: str,
@@ -4149,14 +4241,14 @@ priv fn render_page_parallel_core(
     let final_base = effective_base_url(url, dom)
     resolve_responsive_images(mut dom, media, 1.0)
 
-    let styles = resolve_styles_parallel(dom, external_sheets, palette, media)
-    let built_idx = build_tab_style_index(dom, external_sheets, media)
-    let parsed_sheets = move built_idx.0
-    let rule_index = move built_idx.1
-    let style_hash = built_idx.2
-    let has_shadow = built_idx.3
-    let has_custom_props = built_idx.4
-    let has_container_queries = built_idx.5
+    let par_styled = build_and_resolve_styles_parallel(dom, external_sheets, palette, media)
+    let styles = move par_styled.0
+    let parsed_sheets = move par_styled.1
+    let rule_index = move par_styled.2
+    let style_hash = par_styled.3
+    let has_shadow = par_styled.4
+    let has_custom_props = par_styled.5
+    let has_container_queries = par_styled.6
 
     finalize_pipeline_result(
         move dom,
