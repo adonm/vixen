@@ -239,6 +239,20 @@ priv fn rebuild_invalidations_from_sheets(mut idx: RuleIndex, sheets: Vec<Styles
 /// Update `RuleIndex` invalidation sets after removing `deleted` from an active sheet.
 /// Uses an O(1) exact fast path for simple single-class/id/tag rules and falls back to
 /// an exact rebuild only for rules containing complex combinators/attributes/pseudos.
+priv fn splice_clear_simple_invalidation_entry(
+    mut inv_map: Map<str, InvalidationSet>,
+    key: str,
+) {
+    if inv_map.get_cloned_str(key) is .Some(inv) {
+        if !inv.affects_descendants && !inv.affects_siblings && !inv.affects_whole_doc {
+            let _ = inv_map.remove(key)
+        } else {
+            inv.affects_self = false
+            inv_map.insert(key.clone(), move inv)
+        }
+    }
+}
+
 priv fn update_invalidations_after_delete(
     mut idx: RuleIndex,
     sheets: Vec<Stylesheet>,
@@ -249,40 +263,26 @@ priv fn update_invalidations_after_delete(
     } else {
         true
     }
-    if all_fast_simple {
-        for sel in deleted.selectors {
-            match sel.fast_single {
-                .SingleClass(cls) => {
-                    if idx.class_buckets.get_view_str(cls).is_none() {
-                        if idx.class_invalidations.get_cloned_str(cls) is .Some(inv) {
-                            if !inv.affects_descendants && !inv.affects_siblings && !inv.affects_whole_doc {
-                                let _ = idx.class_invalidations.remove(cls)
-                            } else {
-                                inv.affects_self = false
-                                idx.class_invalidations.insert(cls.clone(), move inv)
-                            }
-                        }
-                    }
-                }
-                .SingleId(wid) => {
-                    if idx.id_buckets.get_view_str(wid).is_none() {
-                        if idx.id_invalidations.get_cloned_str(wid) is .Some(inv) {
-                            if !inv.affects_descendants && !inv.affects_siblings && !inv.affects_whole_doc {
-                                let _ = idx.id_invalidations.remove(wid)
-                            } else {
-                                inv.affects_self = false
-                                idx.id_invalidations.insert(wid.clone(), move inv)
-                            }
-                        }
-                    }
-                }
-                .SingleTag(_) => {}
-                .Complex => {}
-            }
-        }
+    if !all_fast_simple {
+        rebuild_invalidations_from_sheets(mut idx, sheets)
         return
     }
-    rebuild_invalidations_from_sheets(mut idx, sheets)
+    for sel in deleted.selectors {
+        match sel.fast_single {
+            .SingleClass(cls) => {
+                if idx.class_buckets.get_view_str(cls).is_none() {
+                    splice_clear_simple_invalidation_entry(mut idx.class_invalidations, cls)
+                }
+            }
+            .SingleId(wid) => {
+                if idx.id_buckets.get_view_str(wid).is_none() {
+                    splice_clear_simple_invalidation_entry(mut idx.id_invalidations, wid)
+                }
+            }
+            .SingleTag(_) => {}
+            .Complex => {}
+        }
+    }
 }
 
 priv enum SelectorPrefilter {
@@ -443,6 +443,120 @@ priv fn find_matching_single_tag(dom: web_html.Arena, tag: str) -> Vec<web_html.
     out
 }
 
+priv struct SpliceSelectorListPlan {
+    filters: Vec<CompiledSelectorFilter>
+    all_root: bool
+    any_bloom: bool
+    any_attr_bloom: bool
+    any_sib: bool
+}
+
+priv fn splice_compile_selector_list_plan(sels: Vec<ComplexSelector>) -> SpliceSelectorListPlan {
+    let filters: Vec<CompiledSelectorFilter> = Vec.with_capacity(sels.len())
+    let all_root = true
+    let any_bloom = false
+    let any_attr_bloom = false
+    let any_sib = false
+    for sel in sels {
+        let cf = compile_selector_filter(sel)
+        if !(cf.prefilter is .Root) { all_root = false }
+        if !cf.anc_bloom.is_empty() { any_bloom = true }
+        if cf.anc_has_attr { any_attr_bloom = true }
+        if !cf.is_fast_only
+            && (selector_has_ancestor_pseudo_or_sibling(sel) || selector_rightmost_blocks_sibling_share(sel))
+        {
+            any_sib = true
+        }
+        filters.push(move cf)
+    }
+    SpliceSelectorListPlan {
+        filters: move filters
+        all_root
+        any_bloom
+        any_attr_bloom
+        any_sib
+    }
+}
+
+priv fn splice_find_matching_root_elements(
+    dom: web_html.Arena,
+    sels: Vec<ComplexSelector>,
+) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    let ccur = dom.nodes[web_html.ROOT_NODE.index()].first_child
+    while ccur is .Some(cid) {
+        if dom.nodes[cid.index()].kind is .Element(_) {
+            let ctx = MatchCtx {}
+            for si in 0..sels.len() {
+                if selector_matches_ctx(dom, cid, sels[si], ctx) {
+                    out.push(cid)
+                    break
+                }
+            }
+        }
+        ccur = dom.nodes[cid.index()].next_sibling
+    }
+    out
+}
+
+priv fn splice_element_matches_any_selector(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    item: ScopeStackItem,
+    sels: Vec<ComplexSelector>,
+    filters: Vec<CompiledSelectorFilter>,
+) -> bool {
+    for si in 0..sels.len() {
+        let cf = filters[si]
+        if cf.anc_bloom.w0 != 0u64 && item.ancestor_bloom.rejects(cf.anc_bloom) {
+            continue
+        }
+        if !prefilter_passes(dom, nid, el, cf.prefilter) {
+            continue
+        }
+        if cf.is_fast_only {
+            return true
+        }
+        let ctx = MatchCtx {
+            cached_sib_node: .Some(nid)
+            cached_from_start: item.from_start
+            cached_from_end: item.from_end
+        }
+        if selector_matches_ctx(dom, nid, sels[si], ctx) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn splice_push_scan_children(
+    dom: web_html.Arena,
+    nidx: u64,
+    next_bloom: AncestorBloomMask,
+    any_sib: bool,
+    mut stack: Vec<ScopeStackItem>,
+) {
+    if any_sib {
+        push_children_with_sib_indices(dom, nidx, next_bloom, 0, true, mut stack)
+        return
+    }
+    let kcur = dom.nodes[nidx].last_child
+    while kcur is .Some(kid) {
+        let kidx = kid.index()
+        if dom.nodes[kidx].kind is .Element(_) || dom.nodes[kidx].last_child.is_some() {
+            stack.push(ScopeStackItem {
+                id: kid
+                ancestor_bloom: next_bloom
+                from_start: 0
+                from_end: 0
+                container_depth: 0
+            })
+        }
+        kcur = dom.nodes[kidx].prev_sibling
+    }
+}
+
 priv fn find_matching_selector_list(
     dom: web_html.Arena,
     sels: Vec<ComplexSelector>,
@@ -460,44 +574,14 @@ priv fn find_matching_selector_list(
         }
     }
 
-    let filters: Vec<CompiledSelectorFilter> = Vec.with_capacity(sels.len())
-    let all_root = true
-    let any_bloom = false
-    let any_attr_bloom = false
-    let any_sib = false
-    for sel in sels {
-        let cf = compile_selector_filter(sel)
-        if !(cf.prefilter is .Root) { all_root = false }
-        if !cf.anc_bloom.is_empty() { any_bloom = true }
-        if cf.anc_has_attr { any_attr_bloom = true }
-        if !cf.is_fast_only {
-            if selector_has_ancestor_pseudo_or_sibling(sel) || selector_rightmost_blocks_sibling_share(sel) {
-                any_sib = true
-            }
-        }
-        filters.push(move cf)
-    }
-
+    let plan = splice_compile_selector_list_plan(sels)
     // O(1) fast path for `:root`-only selectors
-    if all_root {
-        let ccur = dom.nodes[web_html.ROOT_NODE.index()].first_child
-        while ccur is .Some(cid) {
-            if dom.nodes[cid.index()].kind is .Element(_) {
-                let ctx = MatchCtx {}
-                for si in 0..sels.len() {
-                    if selector_matches_ctx(dom, cid, sels[si], ctx) {
-                        out.push(cid)
-                        break
-                    }
-                }
-            }
-            ccur = dom.nodes[cid.index()].next_sibling
-        }
-        return out
+    if plan.all_root {
+        return splice_find_matching_root_elements(dom, sels)
     }
 
     let stack: Vec<ScopeStackItem> = Vec.with_capacity(64)
-    push_children_with_sib_indices(dom, web_html.ROOT_NODE.index(), AncestorBloomMask.empty(), 0, any_sib, mut stack)
+    push_children_with_sib_indices(dom, web_html.ROOT_NODE.index(), AncestorBloomMask.empty(), 0, plan.any_sib, mut stack)
 
     while !stack.is_empty() {
         let last = stack.len() - 1
@@ -507,54 +591,15 @@ priv fn find_matching_selector_list(
         let nidx = nid.index()
         let next_bloom = item.ancestor_bloom
         if dom.nodes[nidx].kind is .Element(el) {
-            let matched_any = for si in 0..sels.len() {
-                let cf = filters[si]
-                if cf.anc_bloom.w0 != 0u64 && item.ancestor_bloom.rejects(cf.anc_bloom) {
-                    continue
-                }
-                if !prefilter_passes(dom, nid, el, cf.prefilter) {
-                    continue
-                }
-                if cf.is_fast_only {
-                    break true
-                }
-                let ctx = MatchCtx {
-                    cached_sib_node: .Some(nid)
-                    cached_from_start: item.from_start
-                    cached_from_end: item.from_end
-                }
-                if selector_matches_ctx(dom, nid, sels[si], ctx) {
-                    break true
-                }
-            } else {
-                false
-            }
-            if matched_any {
+            if splice_element_matches_any_selector(dom, nid, el, item, sels, plan.filters) {
                 out.push(nid)
             }
-            if any_bloom && dom.nodes[nidx].last_child.is_some() {
-                next_bloom = item.ancestor_bloom.union(compute_element_bloom_full(el, any_attr_bloom))
+            if plan.any_bloom && dom.nodes[nidx].last_child.is_some() {
+                next_bloom = item.ancestor_bloom.union(compute_element_bloom_full(el, plan.any_attr_bloom))
             }
         }
         if dom.nodes[nidx].last_child.is_some() {
-            if any_sib {
-                push_children_with_sib_indices(dom, nidx, next_bloom, 0, true, mut stack)
-            } else {
-                let kcur = dom.nodes[nidx].last_child
-                while kcur is .Some(kid) {
-                    let kidx = kid.index()
-                    if dom.nodes[kidx].kind is .Element(_) || dom.nodes[kidx].last_child.is_some() {
-                        stack.push(ScopeStackItem {
-                            id: kid
-                            ancestor_bloom: next_bloom
-                            from_start: 0
-                            from_end: 0
-                            container_depth: 0
-                        })
-                    }
-                    kcur = dom.nodes[kidx].prev_sibling
-                }
-            }
+            splice_push_scan_children(dom, nidx, next_bloom, plan.any_sib, mut stack)
         }
     }
     out
@@ -608,24 +653,18 @@ priv fn find_matching_nodes_for_two_rules(
 
 /// Find every connected element in `dom` matched by at least one rule in `sheet`
 /// in a single indexed pre-order DOM traversal.
-priv fn find_matching_nodes_for_sheet(dom: web_html.Arena, sheet: Stylesheet) -> Vec<web_html.NodeId> {
-    let out: Vec<web_html.NodeId> = []
-    if dom.nodes.is_empty() || sheet.rules.is_empty() { return out }
-    if sheet.rules.len() == 1 {
-        return find_matching_nodes_for_rule(dom, sheet.rules[0])
-    }
-    if sheet.rules.len() <= 4 {
-        let combined: Vec<ComplexSelector> = []
-        for r in sheet.rules {
-            if !r.declarations.is_empty() {
-                for s in r.selectors {
-                    combined.push(s.clone())
-                }
-            }
+priv fn splice_collect_small_sheet_selectors(sheet: Stylesheet) -> Vec<ComplexSelector> {
+    let combined: Vec<ComplexSelector> = []
+    for r in sheet.rules {
+        if r.declarations.is_empty() { continue }
+        for s in r.selectors {
+            combined.push(s.clone())
         }
-        return find_matching_selector_list(dom, combined)
     }
+    combined
+}
 
+priv fn splice_build_temp_sheet_index(sheet: Stylesheet) -> Option<(Vec<Stylesheet>, RuleIndex)> {
     // Build a temporary single-sheet RuleIndex (with disabled=false and container queries
     // stripped so `@container` rules are conservatively matched) for O(1) bucketed matching.
     let tmp_rules: Vec<Rule> = Vec.with_capacity(sheet.rules.len())
@@ -636,7 +675,7 @@ priv fn find_matching_nodes_for_sheet(dom: web_html.Arena, sheet: Stylesheet) ->
         rc.has_container_query = false
         tmp_rules.push(move rc)
     }
-    if tmp_rules.is_empty() { return out }
+    if tmp_rules.is_empty() { return .None }
     let tmp_sheet = Stylesheet {
         rules: move tmp_rules
         font_faces: []
@@ -650,7 +689,35 @@ priv fn find_matching_nodes_for_sheet(dom: web_html.Arena, sheet: Stylesheet) ->
     let tmp_sheets: Vec<Stylesheet> = [move tmp_sheet]
     let lt = LayerRankTable { rule_ranks: [move rule_ranks_inner], unlayered_rank: 0 }
     let tmp_index = build_rule_index_ex(tmp_sheets, lt, false)
-    if tmp_index.entries.is_empty() { return out }
+    if tmp_index.entries.is_empty() { return .None }
+    .Some((move tmp_sheets, move tmp_index))
+}
+
+priv fn splice_find_id_and_class_attrs(el: web_html.ElementData) -> (Option<u64>, Option<u64>) {
+    let id_idx: Option<u64> = .None
+    let cls_idx: Option<u64> = .None
+    for ai in 0..el.attrs.len() {
+        let an = el.attrs[ai].name
+        if id_idx.is_none() && (an == "id" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "id"))) {
+            id_idx = .Some(ai)
+        } else if cls_idx.is_none() && (an == "class" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "class"))) {
+            cls_idx = .Some(ai)
+        }
+    }
+    (id_idx, cls_idx)
+}
+
+priv fn find_matching_nodes_for_sheet(dom: web_html.Arena, sheet: Stylesheet) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    if dom.nodes.is_empty() || sheet.rules.is_empty() { return out }
+    if sheet.rules.len() == 1 {
+        return find_matching_nodes_for_rule(dom, sheet.rules[0])
+    }
+    if sheet.rules.len() <= 4 {
+        return find_matching_selector_list(dom, splice_collect_small_sheet_selectors(sheet))
+    }
+
+    let .Some((tmp_sheets, tmp_index)) = splice_build_temp_sheet_index(sheet) else { return out }
 
     let stack: Vec<ScopeStackItem> = Vec.with_capacity(64)
     push_children_with_sib_indices(
@@ -672,16 +739,7 @@ priv fn find_matching_nodes_for_sheet(dom: web_html.Arena, sheet: Stylesheet) ->
         let cidx = cid.index()
         let next_bloom = item.ancestor_bloom
         if dom.nodes[cidx].kind is .Element(el) {
-            let id_idx: Option<u64> = .None
-            let cls_idx: Option<u64> = .None
-            for ai in 0..el.attrs.len() {
-                let an = el.attrs[ai].name
-                if id_idx.is_none() && (an == "id" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "id"))) {
-                    id_idx = .Some(ai)
-                } else if cls_idx.is_none() && (an == "class" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "class"))) {
-                    cls_idx = .Some(ai)
-                }
-            }
+            let (id_idx, cls_idx) = splice_find_id_and_class_attrs(el)
             let ctx = MatchCtx {
                 cached_sib_node: .Some(cid)
                 cached_from_start: item.from_start

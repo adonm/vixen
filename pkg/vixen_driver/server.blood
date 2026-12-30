@@ -285,222 +285,153 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
 }
 
 /// Hosted HTTP router backed by a live `PageNavigator` service layer.
-pub fn route_http_request_hosted(
+priv fn route_ws_upgrade_request(state: DriverState, req: HttpRequest) -> RouteAction {
+    let sec_key = req.header("Sec-WebSocket-Key") ?? ""
+    if req.path == "/session" { return .Upgrade { proto: .Bidi(.None), sec_key } }
+    if extract_session_id_from_path(req.path, "/session/") is .Some(sid) {
+        if state.pool.find_page_index(sid).is_none() {
+            return .Http(HttpResponse.json(404u16, "Not Found", webdriver_error_json("invalid session id", "Unknown WebDriver session: $sid")))
+        }
+        return .Upgrade { proto: .Bidi(.Some(move sid)), sec_key }
+    }
+    if req.path == "/devtools" || req.path == "/devtools/browser" || req.path.starts_with("/devtools/") {
+        return .Upgrade { proto: .Cdp(extract_session_id_from_path(req.path, "/devtools/page/")), sec_key }
+    }
+    if req.path == "/mcp" { return .Upgrade { proto: .Mcp, sec_key } }
+    .Http(HttpResponse.json(404u16, "Not Found", webdriver_error_json("unknown command", "Unknown WebSocket endpoint: ${req.path}")))
+}
+
+priv fn parse_session_initial_url(body_raw: str) -> str {
+    let body = body_raw.trim()
+    if body.is_empty() { return "about:blank" }
+    let .Some(root) = (try std.json.Value.parse(body)).ok() else { return "about:blank" }
+    let .Some(uv) = root.get_view("url") else { return "about:blank" }
+    let .Some(u) = uv.as_str() else { return "about:blank" }
+    if !u.trim().is_empty() { u } else { "about:blank" }
+}
+
+priv fn write_cdp_page_target_obj(mut w: std.json.Writer, pool: automation.SessionPool, authority: str, sid: str) {
+    w.begin_object()
+    w.field_str("id", sid)
+    w.field_str("type", "page")
+    w.field_str("title", page_title_from_pool(pool, sid))
+    w.field_str("url", page_url_from_pool(pool, sid))
+    w.field_str("webSocketDebuggerUrl", "ws://$authority/devtools/page/$sid")
+    w.end_object()
+}
+
+priv fn handle_webdriver_http(
     mut state: DriverState,
     req: HttpRequest,
-) -> RouteAction needs { automation.PageNavigator } {
-    if validate_loopback_request(req) is .Err(msg) {
-        return .Http(HttpResponse.json(
-            403u16,
-            "Forbidden",
-            webdriver_error_json("unknown error", msg),
-        ))
-    }
-
-    // WebSocket upgrade routes
-    if is_ws_upgrade_request(req) {
-        let sec_key = req.header("Sec-WebSocket-Key") ?? ""
-        if req.path == "/session" {
-            return .Upgrade { proto: .Bidi(.None), sec_key }
-        }
-        if extract_session_id_from_path(req.path, "/session/") is .Some(sid) {
-            if state.pool.find_page_index(sid).is_none() {
-                return .Http(HttpResponse.json(
-                    404u16,
-                    "Not Found",
-                    webdriver_error_json("invalid session id", "Unknown WebDriver session: $sid"),
-                ))
-            }
-            return .Upgrade { proto: .Bidi(.Some(move sid)), sec_key }
-        }
-        if req.path == "/devtools" || req.path == "/devtools/browser" || req.path.starts_with("/devtools/") {
-            let target_opt = extract_session_id_from_path(req.path, "/devtools/page/")
-            return .Upgrade { proto: .Cdp(move target_opt), sec_key }
-        }
-        if req.path == "/mcp" {
-            return .Upgrade { proto: .Mcp, sec_key }
-        }
-        return .Http(HttpResponse.json(
-            404u16,
-            "Not Found",
-            webdriver_error_json("unknown command", "Unknown WebSocket endpoint: ${req.path}"),
-        ))
-    }
-
-    let authority = request_authority(state, req)
+    authority: str,
+) -> Option<HttpResponse> needs { automation.PageNavigator } {
     let ident = state.identity
-
-    // W3C WebDriver: GET /status
     if req.method == "GET" && req.path == "/status" {
-        let ready_msg = "${ident.browser_name} ready"
         let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("value")
-        w.begin_object()
+        w.begin_object(); w.key("value"); w.begin_object()
         w.field_bool("ready", true)
-        w.field_str("message", ready_msg)
-        w.end_object()
-        w.end_object()
-        return .Http(HttpResponse.json(200u16, "OK", w.finish()))
+        w.field_str("message", "${ident.browser_name} ready")
+        w.end_object(); w.end_object()
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
     }
-
-    // W3C WebDriver: POST /session
     if req.method == "POST" && req.path == "/session" {
-        let initial_url = "about:blank"
-        let body = req.body_str().trim()
-        if !body.is_empty() {
-            if (try std.json.Value.parse(body)).ok() is .Some(root) {
-                if root.get_view("url") is .Some(uv) {
-                    if uv.as_str() is .Some(u) {
-                        if !u.trim().is_empty() {
-                            initial_url = u
-                        }
-                    }
-                }
-            }
-        }
-        let sid = create_initial_page(mut state, initial_url)
-        let ws_url = "ws://$authority/session/$sid"
+        let sid = create_initial_page(mut state, parse_session_initial_url(req.body_str()))
         let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("value")
-        w.begin_object()
+        w.begin_object(); w.key("value"); w.begin_object()
         w.field_str("sessionId", sid)
-        w.key("capabilities")
-        w.begin_object()
+        w.key("capabilities"); w.begin_object()
         w.field_str("browserName", ident.browser_name)
         w.field_str("browserVersion", ident.browser_version)
         w.field_str("platformName", "linux")
-        w.field_str("webSocketUrl", ws_url)
-        w.end_object()
-        w.end_object()
-        w.end_object()
-        return .Http(HttpResponse.json(200u16, "OK", w.finish()))
+        w.field_str("webSocketUrl", "ws://$authority/session/$sid")
+        w.end_object(); w.end_object(); w.end_object()
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
     }
-
-    // W3C WebDriver: DELETE /session/<id>
     if req.method == "DELETE" && req.path.starts_with("/session/") {
         let .Some(sid) = extract_session_id_from_path(req.path, "/session/") else {
-            return .Http(HttpResponse.json(
-                404u16,
-                "Not Found",
-                webdriver_error_json("invalid session id", "Missing session id"),
-            ))
+            return .Some(HttpResponse.json(404u16, "Not Found", webdriver_error_json("invalid session id", "Missing session id")))
         }
         if !state.pool.close_page(sid) {
-            return .Http(HttpResponse.json(
-                404u16,
-                "Not Found",
-                webdriver_error_json("invalid session id", "Session not found: $sid"),
-            ))
+            return .Some(HttpResponse.json(404u16, "Not Found", webdriver_error_json("invalid session id", "Session not found: $sid")))
         }
-        return .Http(HttpResponse.json(200u16, "OK", "{\"value\":null}"))
+        return .Some(HttpResponse.json(200u16, "OK", "{\"value\":null}"))
     }
+    .None
+}
 
-    // Chrome DevTools Protocol Discovery: GET /json/version
+priv fn handle_cdp_discovery_http(
+    mut state: DriverState,
+    req: HttpRequest,
+    authority: str,
+) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    let ident = state.identity
     if req.method == "GET" && req.path == "/json/version" {
-        let ws_url = "ws://$authority/devtools/browser/${state.browser_id}"
-        let browser_field = if ident.product.trim().is_empty() {
-            "blood-headless/0.1.0"
-        } else {
-            ident.product.clone()
-        }
+        let browser_field = if ident.product.trim().is_empty() { "blood-headless/0.1.0" } else { ident.product.clone() }
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("Browser", browser_field)
         w.field_str("Protocol-Version", "1.3")
         w.field_str("User-Agent", ident.user_agent)
         w.field_str("V8-Version", ident.js_version)
-        w.field_str("webSocketDebuggerUrl", ws_url)
+        w.field_str("webSocketDebuggerUrl", "ws://$authority/devtools/browser/${state.browser_id}")
         w.end_object()
-        return .Http(HttpResponse.json(200u16, "OK", w.finish()))
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
     }
-
-    // Chrome DevTools Protocol Discovery: GET /json/list (and /json alias)
     if req.method == "GET" && (req.path == "/json/list" || req.path == "/json") {
         let ids = state.pool.page_ids()
         let w = std.json.Writer.with_capacity(ids.len() * 192u64 + 32u64)
         w.begin_array()
-        for sid in ids {
-            let title = page_title_from_pool(state.pool, sid)
-            let url = page_url_from_pool(state.pool, sid)
-            let ws_url = "ws://$authority/devtools/page/$sid"
-            w.begin_object()
-            w.field_str("id", sid)
-            w.field_str("type", "page")
-            w.field_str("title", title)
-            w.field_str("url", url)
-            w.field_str("webSocketDebuggerUrl", ws_url)
-            w.end_object()
-        }
+        for sid in ids { write_cdp_page_target_obj(mut w, state.pool, authority, sid) }
         w.end_array()
-        return .Http(HttpResponse.json(200u16, "OK", w.finish()))
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
     }
-
-    // Chrome DevTools Protocol Discovery: PUT/GET /json/new[?<url>]
     if (req.method == "PUT" || req.method == "GET") && req.path == "/json/new" {
-        let initial_url = if !req.query.trim().is_empty() {
-            req.query.trim()
-        } else {
-            "about:blank"
-        }
+        let initial_url = if !req.query.trim().is_empty() { req.query.trim() } else { "about:blank" }
         let sid = create_initial_page(mut state, initial_url)
-        let title = page_title_from_pool(state.pool, sid)
-        let url = page_url_from_pool(state.pool, sid)
-        let ws_url = "ws://$authority/devtools/page/$sid"
         let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("id", sid)
-        w.field_str("type", "page")
-        w.field_str("title", title)
-        w.field_str("url", url)
-        w.field_str("webSocketDebuggerUrl", ws_url)
-        w.end_object()
-        return .Http(HttpResponse.json(200u16, "OK", w.finish()))
+        write_cdp_page_target_obj(mut w, state.pool, authority, sid)
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
     }
-
-    // Chrome DevTools Protocol Discovery: GET/PUT /json/close/<id>
     if (req.method == "GET" || req.method == "PUT") && req.path.starts_with("/json/close/") {
         let .Some(sid) = extract_session_id_from_path(req.path, "/json/close/") else {
-            return .Http(HttpResponse.text(404u16, "Not Found", "No such target id"))
+            return .Some(HttpResponse.text(404u16, "Not Found", "No such target id"))
         }
-        if !state.pool.close_page(sid) {
-            return .Http(HttpResponse.text(404u16, "Not Found", "No such target id"))
-        }
-        return .Http(HttpResponse.text(200u16, "OK", "Target is closing"))
+        if !state.pool.close_page(sid) { return .Some(HttpResponse.text(404u16, "Not Found", "No such target id")) }
+        return .Some(HttpResponse.text(200u16, "OK", "Target is closing"))
     }
-
-    // Chrome DevTools Protocol Discovery: GET /json/protocol
     if req.method == "GET" && req.path == "/json/protocol" {
-        return .Http(HttpResponse.json(200u16, "OK", "{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}"))
+        return .Some(HttpResponse.json(200u16, "OK", "{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}"))
     }
+    .None
+}
 
-    // HTTP POST /mcp convenience endpoint (JSON-RPC 2.0)
-    if req.method == "POST" && req.path == "/mcp" {
-        let frames = automation.handle_mcp_frames(mut state.pool, req.body_str())
-        if frames.is_empty() {
-            return .Http(HttpResponse.text(204u16, "No Content", ""))
-        }
-        if frames.len() == 1u64 {
-            return .Http(HttpResponse.json(200u16, "OK", frames[0].clone()))
-        }
-        let out = std.bytes.Bytes.new()
-        out.push_byte('[')
-        for i in 0..frames.len() {
-            if i > 0 {
-                out.push_byte(',')
-            }
-            out.push_str(frames[i])
-        }
-        out.push_byte(']')
-        return .Http(HttpResponse.json(200u16, "OK", out.into_str_lossy()))
+priv fn handle_mcp_http_post(mut state: DriverState, body: str) -> HttpResponse {
+    let frames = automation.handle_mcp_frames(mut state.pool, body)
+    if frames.is_empty() { return HttpResponse.text(204u16, "No Content", "") }
+    if frames.len() == 1u64 { return HttpResponse.json(200u16, "OK", frames[0].clone()) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..frames.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(frames[i])
     }
+    out.push_byte(']')
+    HttpResponse.json(200u16, "OK", out.into_str_lossy())
+}
 
-    .Http(HttpResponse.json(
-        404u16,
-        "Not Found",
-        webdriver_error_json("unknown command", "No route for ${req.method} ${req.path}"),
-    ))
+pub fn route_http_request_hosted(
+    mut state: DriverState,
+    req: HttpRequest,
+) -> RouteAction needs { automation.PageNavigator } {
+    if validate_loopback_request(req) is .Err(msg) {
+        return .Http(HttpResponse.json(403u16, "Forbidden", webdriver_error_json("unknown error", msg)))
+    }
+    if is_ws_upgrade_request(req) { return route_ws_upgrade_request(state, req) }
+    let authority = request_authority(state, req)
+    if handle_webdriver_http(mut state, req, authority) is .Some(resp) { return .Http(move resp) }
+    if handle_cdp_discovery_http(mut state, req, authority) is .Some(resp) { return .Http(move resp) }
+    if req.method == "POST" && req.path == "/mcp" { return .Http(handle_mcp_http_post(mut state, req.body_str())) }
+    .Http(HttpResponse.json(404u16, "Not Found", webdriver_error_json("unknown command", "No route for ${req.method} ${req.path}")))
 }
 
 /// Dispatch a decoded UTF-8 WebSocket text message using the offline/default service layers.
@@ -615,6 +546,49 @@ priv fn enqueue_ws_dispatch(
     }
 }
 
+priv fn close_ws_conn(mut conn: ClientConn, code: u16, msg: str) {
+    let close_bytes = encode_ws_close(code, msg)
+    enqueue_tx(mut conn, close_bytes.view_of())
+    conn.close_after_flush = true
+}
+
+priv fn handle_ws_data_frame(
+    mut state: DriverState,
+    mut conn: ClientConn,
+    proto: WsProtocol,
+    frame: WsFrame,
+) needs { automation.PageNavigator, automation.PageCapture } {
+    let msg_opcode = frame.opcode
+    if frame.opcode == WS_OP_CONTINUATION {
+        if !conn.frag_active { close_ws_conn(mut conn, 1002u16, "Unexpected continuation frame"); return }
+        if conn.frag_payload.len() + frame.payload.len() > MAX_WS_PAYLOAD_BYTES {
+            close_ws_conn(mut conn, 1009u16, "Fragmented message exceeds maximum size"); return
+        }
+        conn.frag_payload.push_bytes(frame.payload.view_of())
+        msg_opcode = conn.frag_opcode
+    } else if !frame.fin {
+        conn.frag_active = true
+        conn.frag_opcode = frame.opcode
+        conn.frag_payload.clear()
+        conn.frag_payload.push_bytes(frame.payload.view_of())
+        return
+    } else if conn.frag_active {
+        close_ws_conn(mut conn, 1002u16, "Interleaved data frame"); return
+    }
+    if !frame.fin { return }
+    let text_opt: Option<str> = if conn.frag_active {
+        conn.frag_active = false
+        let s = (try conn.frag_payload.to_str()).ok()
+        conn.frag_payload.clear()
+        s
+    } else {
+        (try std.text.from_utf8_slice(frame.payload.view_of())).ok()
+    }
+    if msg_opcode == WS_OP_BINARY { close_ws_conn(mut conn, 1003u16, "Binary frames not supported"); return }
+    let .Some(text) = text_opt else { close_ws_conn(mut conn, 1007u16, "Invalid UTF-8 payload"); return }
+    enqueue_ws_dispatch(mut state, mut conn, proto, text)
+}
+
 priv fn process_ws_buffer(
     mut state: DriverState,
     mut conn: ClientConn,
@@ -623,12 +597,7 @@ priv fn process_ws_buffer(
     while !conn.close_after_flush {
         match decode_ws_frame(conn.rx.view_of()) {
             .Incomplete => break
-            .Invalid(msg) => {
-                let close_bytes = encode_ws_close(1002u16, msg)
-                enqueue_tx(mut conn, close_bytes.view_of())
-                conn.close_after_flush = true
-                return
-            }
+            .Invalid(msg) => { close_ws_conn(mut conn, 1002u16, msg); return }
             .Frame { frame, consumed } => {
                 consume_prefix(mut conn.rx, consumed)
                 if frame.opcode == WS_OP_PING {
@@ -637,68 +606,11 @@ priv fn process_ws_buffer(
                 } else if frame.opcode == WS_OP_PONG {
                     // Ignore unsolicited pongs
                 } else if frame.opcode == WS_OP_CLOSE {
-                    let close_bytes = encode_ws_close(1000u16, "")
-                    enqueue_tx(mut conn, close_bytes.view_of())
-                    conn.close_after_flush = true
-                    return
+                    close_ws_conn(mut conn, 1000u16, ""); return
                 } else if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY || frame.opcode == WS_OP_CONTINUATION {
-                    let msg_opcode = frame.opcode
-                    if frame.opcode == WS_OP_CONTINUATION {
-                        if !conn.frag_active {
-                            let close_bytes = encode_ws_close(1002u16, "Unexpected continuation frame")
-                            enqueue_tx(mut conn, close_bytes.view_of())
-                            conn.close_after_flush = true
-                            return
-                        }
-                        if conn.frag_payload.len() + frame.payload.len() > MAX_WS_PAYLOAD_BYTES {
-                            let close_bytes = encode_ws_close(1009u16, "Fragmented message exceeds maximum size")
-                            enqueue_tx(mut conn, close_bytes.view_of())
-                            conn.close_after_flush = true
-                            return
-                        }
-                        conn.frag_payload.push_bytes(frame.payload.view_of())
-                        msg_opcode = conn.frag_opcode
-                    } else if !frame.fin {
-                        conn.frag_active = true
-                        conn.frag_opcode = frame.opcode
-                        conn.frag_payload.clear()
-                        conn.frag_payload.push_bytes(frame.payload.view_of())
-                        continue
-                    } else if conn.frag_active {
-                        let close_bytes = encode_ws_close(1002u16, "Interleaved data frame")
-                        enqueue_tx(mut conn, close_bytes.view_of())
-                        conn.close_after_flush = true
-                        return
-                    }
-
-                    if frame.fin {
-                        let text_opt: Option<str> = if conn.frag_active {
-                            conn.frag_active = false
-                            let s = (try conn.frag_payload.to_str()).ok()
-                            conn.frag_payload.clear()
-                            s
-                        } else {
-                            (try std.text.from_utf8_slice(frame.payload.view_of())).ok()
-                        }
-                        if msg_opcode == WS_OP_BINARY {
-                            let close_bytes = encode_ws_close(1003u16, "Binary frames not supported")
-                            enqueue_tx(mut conn, close_bytes.view_of())
-                            conn.close_after_flush = true
-                            return
-                        }
-                        let .Some(text) = text_opt else {
-                            let close_bytes = encode_ws_close(1007u16, "Invalid UTF-8 payload")
-                            enqueue_tx(mut conn, close_bytes.view_of())
-                            conn.close_after_flush = true
-                            return
-                        }
-                        enqueue_ws_dispatch(mut state, mut conn, proto, text)
-                    }
+                    handle_ws_data_frame(mut state, mut conn, proto, frame)
                 } else {
-                    let close_bytes = encode_ws_close(1002u16, "Unsupported opcode")
-                    enqueue_tx(mut conn, close_bytes.view_of())
-                    conn.close_after_flush = true
-                    return
+                    close_ws_conn(mut conn, 1002u16, "Unsupported opcode"); return
                 }
             }
         }
@@ -1027,57 +939,77 @@ pub fn run_driver_pipe(
 
 /// Start the loopback-only HTTP/1.1 + WebSocket driver with explicit `DriverState`,
 /// optional initial page (`initial_url`), and live service layers.
+priv fn open_driver_listener(
+    host: str,
+    port: u16,
+) -> Result<std.os.Fd, u8> needs { std.sys.Net, std.sys.Stdio } {
+    let addr = match resolve_loopback_bind_addr(host, port) {
+        .Ok(a) => a
+        .Err(msg) => { std.sys.Stdio.eprintln("driver: $msg"); return .Err(2u8) }
+    }
+    let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})).ok() {
+        .Some(fd) => move fd
+        .None => { std.sys.Stdio.eprintln("driver: failed to listen on $host:$port"); return .Err(1u8) }
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)).ok().is_none() {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("driver: failed to set listener non-blocking")
+        return .Err(1u8)
+    }
+    .Ok(move listener)
+}
+
+priv fn open_driver_poller(
+    listener: std.os.Fd,
+) -> Result<std.sys.Poller, u8> needs { std.sys.Poll, std.sys.Stdio } {
+    let poller = match (try std.sys.Poll.open()).ok() {
+        .Some(p) => move p
+        .None => { std.sys.Stdio.eprintln("driver: failed to open poller"); return .Err(1u8) }
+    }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))).ok().is_none() {
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+        std.sys.Stdio.eprintln("driver: failed to register listener")
+        return .Err(1u8)
+    }
+    .Ok(move poller)
+}
+
+priv fn handle_client_poll_event(
+    mut state: DriverState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    idx: u64,
+    ev: std.sys.PollEvent,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
+    let alive = !ev.error
+    if alive && (ev.readable || ev.hangup) {
+        let read_ok = drain_conn_rx(mut conns[idx])
+        process_conn_rx(mut state, mut conns[idx])
+        if !read_ok && conns[idx].tx_offset >= conns[idx].tx.len() { alive = false }
+        else if !read_ok { conns[idx].close_after_flush = true }
+    }
+    if alive && (ev.writable || conns[idx].tx_offset < conns[idx].tx.len()) {
+        if !flush_conn_tx(mut conns[idx]) { alive = false }
+    }
+    if alive && !update_conn_interest(mut poller, mut conns[idx]) { alive = false }
+    if !alive { close_conn_at(mut poller, mut conns, idx) }
+}
+
 pub fn run_driver_server_with(
     mut state: DriverState,
     user_data_dir: Option<str>,
     initial_url: Option<str>,
 ) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let host = state.host.clone()
-    let port = state.port
-    let addr = match resolve_loopback_bind_addr(host, port) {
-        .Ok(a) => a
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("driver: $msg")
-            return 2u8
-        }
+    let listener = match open_driver_listener(state.host, state.port) {
+        .Ok(fd) => move fd
+        .Err(rc) => return rc
     }
-    let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})).ok() {
-        .Some(fd) => move fd
-        .None => {
-            std.sys.Stdio.eprintln("driver: failed to listen on $host:$port")
-            return 1u8
-        }
+    let poller = match open_driver_poller(listener) {
+        .Ok(p) => move p
+        .Err(rc) => { std.sys.Net.close_quiet(move listener); return rc }
     }
-    if (try std.sys.Net.set_nonblocking(listener, true)).ok().is_none() {
-        std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("driver: failed to set listener non-blocking")
-        return 1u8
-    }
-    let poller = match (try std.sys.Poll.open()).ok() {
-        .Some(p) => move p
-        .None => {
-            std.sys.Net.close_quiet(move listener)
-            std.sys.Stdio.eprintln("driver: failed to open poller")
-            return 1u8
-        }
-    }
-    if (try std.sys.Poll.register_fd(
-        mut poller,
-        listener.borrow(),
-        std.sys.Token { raw: LISTENER_TOKEN },
-        std.sys.Interest.of(.Readable),
-    )).ok().is_none() {
-        let _ = (try std.sys.Poll.close(mut poller)).ok()
-        std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("driver: failed to register listener")
-        return 1u8
-    }
-
-    let actual_port = (try std.sys.Net.local_port(listener)).ok() ?? port
-    state.port = actual_port
-    if initial_url is .Some(url) {
-        let _ = create_initial_page(mut state, url)
-    }
+    state.port = (try std.sys.Net.local_port(listener)).ok() ?? state.port
+    if initial_url is .Some(url) { let _ = create_initial_page(mut state, url) }
     if announce_driver_ready(state, user_data_dir) is .Err(msg) {
         let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
         let _ = (try std.sys.Poll.close(mut poller)).ok()
@@ -1085,51 +1017,18 @@ pub fn run_driver_server_with(
         std.sys.Stdio.eprintln("driver: $msg")
         return 1u8
     }
-
     let conns: Vec<ClientConn> = []
     let next_token: u64 = 1u64
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
-
-    while true {
-        let ready = match (try std.sys.Poll.wait(mut poller, mut events, .None)).ok() {
-            .Some(k) => k
-            .None => break
-        }
-        let _ = ready
+    while (try std.sys.Poll.wait(mut poller, mut events, .None)).ok().is_some() {
         for ev in events {
             if ev.token.raw == LISTENER_TOKEN {
                 accept_pending_conns(listener, mut poller, mut conns, mut next_token)
             } else if find_conn_index(conns, ev.token.raw) is .Some(idx) {
-                let alive = true
-                if ev.error {
-                    alive = false
-                }
-                if alive && (ev.readable || ev.hangup) {
-                    let read_ok = drain_conn_rx(mut conns[idx])
-                    process_conn_rx(mut state, mut conns[idx])
-                    if !read_ok && conns[idx].tx_offset >= conns[idx].tx.len() {
-                        alive = false
-                    } else if !read_ok {
-                        conns[idx].close_after_flush = true
-                    }
-                }
-                if alive && (ev.writable || conns[idx].tx_offset < conns[idx].tx.len()) {
-                    if !flush_conn_tx(mut conns[idx]) {
-                        alive = false
-                    }
-                }
-                if alive {
-                    if !update_conn_interest(mut poller, mut conns[idx]) {
-                        alive = false
-                    }
-                }
-                if !alive {
-                    close_conn_at(mut poller, mut conns, idx)
-                }
+                handle_client_poll_event(mut state, mut poller, mut conns, idx, ev)
             }
         }
     }
-
     for conn in move conns {
         let _ = (try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())).ok()
         let ClientConn { fd, .. } = move conn

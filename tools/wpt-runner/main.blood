@@ -35,41 +35,20 @@ priv fn target_url(raw: str) -> web_cap.Url {
     }
 }
 
-priv fn w3c_light_palette() -> css.Palette {
-    let base = css.Palette.light()
-    css.Palette {
-        bg: css.Rgba.rgb(255, 255, 255)
-        text: css.Rgba.rgb(0, 0, 0)
-        ..base
-    }
-}
-
-priv fn inject_js_telemetry_json(
+priv fn append_js_telemetry_fields(
     base_json: str,
     js_instructions: u64,
     js_logs: Vec<str>,
     js_errors: Vec<str>,
 ) -> str {
-    let trimmed = base_json.trim()
-    if !trimmed.ends_with("}") {
-        return base_json.clone()
-    }
-    let prefix_v: view str = trimmed[0..(trimmed.len() - 1)]
-    let prefix = std.text.trim_end(prefix_v.to_owned())
-    let is_empty_obj = prefix == "{"
-    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 128)
-    out.push_str(prefix)
-    if !is_empty_obj {
-        out.push_byte(',')
-    }
-    out.push_str("\n  \"js_instructions\": ")
-    out.push_u64(js_instructions)
-    out.push_str(",\n  \"js_logs\": ")
-    out.push_str(std.json.encode(js_logs))
-    out.push_str(",\n  \"js_errors\": ")
-    out.push_str(std.json.encode(js_errors))
-    out.push_str("\n}")
-    out.to_str() ?? base_json.clone()
+    let s = base_json.trim()
+    let n = s.len()
+    if n == 0 || s.byte(n - 1) != '}' { return base_json.clone() }
+    let head = std.text.trim_end(s[0..(n - 1)])
+    let sep = if head == "{" { "\n" } else { ",\n" }
+    let logs_json = std.json.encode(js_logs)
+    let errs_json = std.json.encode(js_errors)
+    "${head}${sep}  \"js_instructions\": ${js_instructions},\n  \"js_logs\": ${logs_json},\n  \"js_errors\": ${errs_json}\n}"
 }
 
 priv fn dom_preorder_ids(dom: web_html.Arena) -> Vec<web_html.NodeId> {
@@ -123,71 +102,69 @@ priv struct PlannedScript {
     phase: ScriptPhase
 }
 
+priv fn script_mime_base(raw_type: str) -> str {
+    match (try raw_type.find(";")).ok() {
+        .Some(semi) => raw_type[0..semi].trim()
+        .None => raw_type.trim()
+    }
+}
+
+priv fn resolve_script_phase(
+    is_harness_tail: bool,
+    is_module: bool,
+    has_async: bool,
+    has_defer: bool,
+    has_src: bool,
+) -> ScriptPhase {
+    if is_harness_tail { return ScriptPhase.HarnessTail }
+    if is_module {
+        return if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+    }
+    if has_src {
+        if has_async { return ScriptPhase.Async }
+        if has_defer { return ScriptPhase.Defer }
+    }
+    ScriptPhase.Immediate
+}
+
+priv fn plan_one_script(dom: web_html.Arena, id: web_html.NodeId) -> Option<PlannedScript> {
+    let .Element(el) = dom.nodes[id.index()].kind else { return .None }
+    if !web_cap.eq_ignore_ascii_case(el.tag, "script") || el.attr("nomodule").is_some() {
+        return .None
+    }
+    let raw_type = el.attr("type") ?? ""
+    if !is_executable_script_type(raw_type) { return .None }
+    let is_module = web_cap.eq_ignore_ascii_case(script_mime_base(raw_type), "module")
+    let has_async = el.attr("async").is_some()
+    let has_defer = el.attr("defer").is_some()
+    let is_harness_tail = match el.attr("id") {
+        .Some(sid) => sid == "__wpt_lifecycle__" || sid == "__wpt_epilogue__"
+        .None => false
+    }
+    if el.attr("src") is .Some(raw_src) {
+        let trimmed = raw_src.trim()
+        if trimmed.is_empty() { return .None }
+        let phase = resolve_script_phase(is_harness_tail, is_module, has_async, has_defer, true)
+        return .Some(PlannedScript { node_id: id, src: .Some(move trimmed), inline_code: "", is_module, phase })
+    }
+    let body = dom.text_content(id)
+    if body.trim().is_empty() { return .None }
+    let phase = resolve_script_phase(is_harness_tail, is_module, has_async, has_defer, false)
+    .Some(PlannedScript { node_id: id, src: .None, inline_code: move body, is_module, phase })
+}
+
 priv fn plan_scripts(dom: web_html.Arena) -> Vec<PlannedScript> {
     let immediate: Vec<PlannedScript> = []
     let async_list: Vec<PlannedScript> = []
     let defer_list: Vec<PlannedScript> = []
     let tail_list: Vec<PlannedScript> = []
-    let order = dom_preorder_ids(dom)
-    for id in order {
-        if dom.nodes[id.index()].kind is .Element(el) {
-            if !web_cap.eq_ignore_ascii_case(el.tag, "script") { continue }
-            if el.attr("nomodule").is_some() { continue }
-            let raw_type = el.attr("type") ?? ""
-            if !is_executable_script_type(raw_type) { continue }
-            let base = match (try raw_type.find(";")).ok() {
-                .Some(semi) => {
-                    let v: view str = raw_type[0..semi]
-                    v.to_owned().trim()
-                }
-                .None => raw_type.trim()
-            }
-            let is_module = web_cap.eq_ignore_ascii_case(base, "module")
-            let has_async = el.attr("async").is_some()
-            let has_defer = el.attr("defer").is_some()
-            let is_harness_tail = match el.attr("id") {
-                .Some(sid) => sid == "__wpt_lifecycle__" || sid == "__wpt_epilogue__"
-                .None => false
-            }
-            if el.attr("src") is .Some(raw_src) {
-                let trimmed = raw_src.trim()
-                if trimmed.is_empty() { continue }
-                let phase = if is_harness_tail {
-                    ScriptPhase.HarnessTail
-                } else if is_module {
-                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
-                } else if has_async {
-                    ScriptPhase.Async
-                } else if has_defer {
-                    ScriptPhase.Defer
-                } else {
-                    ScriptPhase.Immediate
-                }
-                let item = PlannedScript { node_id: id, src: .Some(move trimmed), inline_code: "", is_module, phase }
-                match item.phase {
-                    .Immediate => immediate.push(move item)
-                    .Async => async_list.push(move item)
-                    .Defer => defer_list.push(move item)
-                    .HarnessTail => tail_list.push(move item)
-                }
-            } else {
-                let body = dom.text_content(id)
-                if body.trim().is_empty() { continue }
-                let phase = if is_harness_tail {
-                    ScriptPhase.HarnessTail
-                } else if is_module {
-                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
-                } else {
-                    ScriptPhase.Immediate
-                }
-                let item = PlannedScript { node_id: id, src: .None, inline_code: move body, is_module, phase }
-                match item.phase {
-                    .Immediate => immediate.push(move item)
-                    .Async => async_list.push(move item)
-                    .Defer => defer_list.push(move item)
-                    .HarnessTail => tail_list.push(move item)
-                }
-            }
+    for id in dom_preorder_ids(dom) {
+        let .Some(item) = plan_one_script(dom, id) else { continue }
+        match item.phase {
+            .Immediate => immediate.push(move item)
+            .Async => async_list.push(move item)
+            .Defer => defer_list.push(move item)
+            .HarnessTail => tail_list.push(move item)
         }
     }
     let out: Vec<PlannedScript> = []
@@ -356,6 +333,79 @@ priv fn markup_needs_streaming_parse(markup: str) -> bool {
     low.contains("<script") || low.contains("shadowrootmode")
 }
 
+priv fn eval_script_text_recording(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    code: str,
+    mut js_errors: Vec<str>,
+) needs { web_runtime.Fetch } {
+    if code.trim().is_empty() { return }
+    let _ = try { vm.eval_with_fetch(code, mut dom)? } catch {
+        e => { js_errors.push(e.message()); web_js.Value.Undefined }
+    }
+}
+
+priv fn run_planned_scripts(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    url: web_cap.Url,
+    wpt_root: str,
+    mut js_errors: Vec<str>,
+) needs { std.sys.Fs, web_runtime.Fetch } {
+    let mod_idx: u64 = 0
+    for item in plan_scripts(dom) {
+        if vm.is_script_already_started(item.node_id) { continue }
+        if !item.is_module && item.phase is .Immediate { continue }
+        let code_opt: Option<str> = match item.src {
+            .Some(raw_src) => match (try url.resolve(raw_src)).ok() {
+                .Some(resolved) => read_local_url_with_root(resolved, wpt_root)
+                .None => .None
+            }
+            .None => .Some(item.inline_code.clone())
+        }
+        let .Some(code) = move code_opt else { continue }
+        if code.trim().is_empty() { continue }
+        if item.is_module {
+            vm.set_current_script(.None)
+            let spec = "<inline-module-$mod_idx>"
+            mod_idx += 1
+            let _ = try {
+                let _ = vm.eval_module(spec, code, mut dom)?
+                ()
+            } catch {
+                e => { js_errors.push(e.message()); () }
+            }
+        } else {
+            vm.set_current_script(.Some(item.node_id))
+            eval_script_text_recording(mut vm, mut dom, code, mut js_errors)
+            vm.set_current_script(.None)
+        }
+    }
+}
+
+priv fn pump_post_load_timers(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    mut js_errors: Vec<str>,
+) needs { web_runtime.Fetch } {
+    if !vm.web.load_dispatched { return }
+    for step in 0u32..96u32 {
+        let has_frame = vm.has_pending_post_load_frame()
+        if !has_frame && (step >= 32u32 || !vm.has_pending_work()) { break }
+        let target_ms = if has_frame {
+            vm.next_post_load_tick_ms()
+        } else {
+            let delay = vm.next_timer_delay_ms()
+            vm.vm.now_ms + std.num.max(delay, 1u64)
+        }
+        let tick = vm.tick_with_fetch(mut dom, target_ms)
+        for te in tick.errors { js_errors.push(te.clone()) }
+        if !vm.has_pending_post_load_frame() && !vm.has_pending_raf() && tick.fired_timers == 0 {
+            break
+        }
+    }
+}
+
 priv fn parse_and_run_document(
     markup: str,
     url: web_cap.Url,
@@ -377,81 +427,22 @@ priv fn parse_and_run_document(
     vm.set_location(url.to_string())
     let js_errors: Vec<str> = []
     provide { LocalFileFetch(url, wpt_root) } {
-        if fixtures_js is .Some(fcode) && !fcode.trim().is_empty() {
-            let _ = try { vm.eval_with_fetch(fcode, mut dom)? } catch {
-                e => { js_errors.push(e.message()); web_js.Value.Undefined }
-            }
+        if fixtures_js is .Some(fcode) {
+            eval_script_text_recording(mut vm, mut dom, fcode, mut js_errors)
         }
-        let parse_errs = vm.parse_document_with_fetch(clean_markup, mut dom)
-        for pe in parse_errs {
+        for pe in vm.parse_document_with_fetch(clean_markup, mut dom) {
             js_errors.push(pe.clone())
         }
-        let plan = plan_scripts(dom)
-        let mod_idx: u64 = 0
-        for item in plan {
-            if vm.is_script_already_started(item.node_id) {
-                continue
-            }
-            if !item.is_module && item.phase is .Immediate {
-                continue
-            }
-            let code_opt: Option<str> = match item.src {
-                .Some(raw_src) => match (try url.resolve(raw_src)).ok() {
-                    .Some(resolved) => read_local_url_with_root(resolved, wpt_root)
-                    .None => .None
-                }
-                .None => .Some(item.inline_code.clone())
-            }
-            let .Some(code) = move code_opt else { continue }
-            if code.trim().is_empty() { continue }
-            if item.is_module {
-                vm.set_current_script(.None)
-                let spec = "<inline-module-$mod_idx>"
-                mod_idx += 1
-                let _ = try {
-                    let _ = vm.eval_module(spec, code, mut dom)?
-                    ()
-                } catch {
-                    e => { js_errors.push(e.message()); () }
-                }
-            } else {
-                vm.set_current_script(.Some(item.node_id))
-                let _ = try { vm.eval_with_fetch(code, mut dom)? } catch {
-                    e => { js_errors.push(e.message()); web_js.Value.Undefined }
-                }
-                vm.set_current_script(.None)
-            }
-        }
-        let drain_errs = vm.drain_event_loop_with_fetch(mut dom)
-        for de in drain_errs {
+        run_planned_scripts(mut vm, mut dom, url, wpt_root, mut js_errors)
+        for de in vm.drain_event_loop_with_fetch(mut dom) {
             js_errors.push(de.clone())
         }
-        if lifecycle_js is .Some(lcode) && !lcode.trim().is_empty() {
-            let _ = try { vm.eval_with_fetch(lcode, mut dom)? } catch {
-                e => { js_errors.push(e.message()); web_js.Value.Undefined }
-            }
-            if vm.web.load_dispatched && (vm.has_pending_post_load_frame() || vm.has_pending_work()) {
-                let ticks: u32 = 0
-                while ticks < 96 && (vm.has_pending_post_load_frame() || (ticks < 32 && vm.has_pending_work())) {
-                    let next_t: u64 = if vm.has_pending_post_load_frame() {
-                        vm.next_post_load_tick_ms()
-                    } else {
-                        let nd = vm.next_timer_delay_ms()
-                        vm.vm.now_ms + (if nd == 0 { 1 } else { nd })
-                    }
-                    let rep = vm.tick_with_fetch(mut dom, next_t)
-                    for te in rep.errors {
-                        js_errors.push(te.clone())
-                    }
-                    ticks += 1
-                    if !vm.has_pending_post_load_frame() && !vm.has_pending_raf() && rep.fired_timers == 0 { break }
-                }
-            }
+        if lifecycle_js is .Some(lcode) {
+            eval_script_text_recording(mut vm, mut dom, lcode, mut js_errors)
+            pump_post_load_timers(mut vm, mut dom, mut js_errors)
         }
-        if epilogue_js is .Some(ecode) && !ecode.trim().is_empty() {
-            let _ = try { vm.eval_with_fetch(ecode, mut dom)? } catch {
-                e => { js_errors.push(e.message()); web_js.Value.Undefined }
-            }
+        if epilogue_js is .Some(ecode) {
+            eval_script_text_recording(mut vm, mut dom, ecode, mut js_errors)
         }
     }
     (move dom, vm.vm.instructions, vm.vm.console_logs.clone(), js_errors)
@@ -492,7 +483,7 @@ priv fn run_dump_cli(opts: DumpCliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         layout.FontMetricsSpec {},
     )
     if opts.fmt == "json" {
-        let json = inject_js_telemetry_json(doc.dump_json(), js_insns, js_logs, js_errors)
+        let json = append_js_telemetry_fields(doc.dump_json(), js_insns, js_logs, js_errors)
         write_stdout("$json\n")
     } else {
         write_stdout(doc.dump_text())
@@ -513,7 +504,7 @@ priv fn run_paint_cli(target: str, light_mode: bool) -> u8 needs { std.sys.Fs, s
     let url = target_url(target)
     let (dom, _, _, _) = parse_and_run_document(markup, url, "")
     let sheets = load_local_stylesheets(url, "", dom)
-    let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
+    let palette = if light_mode { css.Palette { bg: css.Rgba.rgb(255, 255, 255), text: css.Rgba.rgb(0, 0, 0), ..css.Palette.light() } } else { css.Palette.dark() }
     let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
     let styles = css.resolve_styles_with_context(dom, sheets, palette, media)
     let doc = layout.build_display_doc_with_metrics(

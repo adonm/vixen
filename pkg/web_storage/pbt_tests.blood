@@ -1,0 +1,322 @@
+namespace web_storage
+
+// ============================================================================
+// Wave 1 Track E: Property-Based Tests for Cookie Matching & Storage Isolation
+// ============================================================================
+
+priv fn pbt_pick_cookie_host(mut t: std.Tape) -> str {
+    let hosts: [str; 8] = [
+        "example.com",
+        "sub.example.com",
+        "deep.sub.example.com",
+        "notexample.com",
+        "other.org",
+        "app.example.co.uk",
+        "evil.co.uk",
+        "127.0.0.1",
+    ]
+    hosts[t.pick(8)].clone()
+}
+
+priv fn pbt_pick_cookie_path(mut t: std.Tape) -> str {
+    let paths: [str; 7] = ["/", "/app", "/app/", "/app/v1", "/app/v1/items", "/application", "/docs"]
+    paths[t.pick(7)].clone()
+}
+
+priv fn pbt_is_domain_match(req_host: str, cookie_domain: str) -> bool {
+    if req_host == cookie_domain { return true }
+    if req_host.len() <= cookie_domain.len() { return false }
+    if !req_host.ends_with(cookie_domain) { return false }
+    req_host.byte(req_host.len() - cookie_domain.len() - 1) == '.'
+}
+
+priv fn pbt_is_path_match(req_path: str, cookie_path: str) -> bool {
+    if req_path == cookie_path { return true }
+    if !req_path.starts_with(cookie_path) { return false }
+    if cookie_path.ends_with("/") { return true }
+    req_path.len() > cookie_path.len() && req_path.byte(cookie_path.len()) == '/'
+}
+
+@tag("pbt")
+test "pbt web_storage RFC 6265bis cookie domain, path, secure, and expiry invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let req_host = pbt_pick_cookie_host(mut t)
+    let req_path = pbt_pick_cookie_path(mut t)
+    let scheme = if t.bool() { "https" } else { "http" }
+    let origin_url = web_cap.Url.parse("$scheme://$req_host$req_path")?
+    let now_ms: u64 = 10_000
+
+    // 1. Public suffixes and unrelated domains MUST ALWAYS be rejected by `parse_set_cookie`
+    let bad_domains: [str; 5] = ["com", ".com", "co.uk", ".co.uk", "unrelated.invalid"]
+    for bd in bad_domains {
+        assert parse_set_cookie("a=1; Domain=$bd", origin_url, now_ms).is_none()
+    }
+    if req_host == "notexample.com" {
+        assert parse_set_cookie("a=1; Domain=example.com", origin_url, now_ms).is_none()
+    }
+    if req_host == "127.0.0.1" {
+        assert parse_set_cookie("a=1; Domain=0.0.1", origin_url, now_ms).is_none()
+    }
+
+    // 2. Store a random set of cookies and verify every retrieval invariant across probe URLs
+    let jar = CookieJar.new()
+    let n_cookies = t.uint_span(1, 8)
+    for ci in 0..n_cookies {
+        let cname = "c$ci"
+        let cval = "v${t.uint_span(0, 99)}"
+        let cpath = pbt_pick_cookie_path(mut t)
+        let is_sec = t.bool()
+        let max_age = match t.pick(4) {
+            0 => "; Max-Age=60"
+            1 => "; Max-Age=5"
+            2 => "; Max-Age=0"
+            _ => ""
+        }
+        let dom_attr = if t.bool() && req_host.ends_with(".example.com") {
+            "; Domain=example.com"
+        } else {
+            ""
+        }
+        let sec_attr = if is_sec { "; Secure" } else { "" }
+        let hdr = "$cname=$cval; Path=$cpath$dom_attr$sec_attr$max_age"
+        jar.store_header(hdr, origin_url, now_ms)
+    }
+
+    // Probe across random hosts, schemes, paths, and timestamps
+    for _ in 0..8 {
+        let p_host = pbt_pick_cookie_host(mut t)
+        let p_path = pbt_pick_cookie_path(mut t)
+        let p_scheme = if t.bool() { "https" } else { "http" }
+        let p_time = match t.pick(3) {
+            0 => now_ms + 1_000
+            1 => now_ms + 10_000
+            _ => now_ms + 120_000
+        }
+        let probe_url = web_cap.Url.parse("$p_scheme://$p_host$p_path")?
+        let got = jar.cookie_header_for(probe_url, p_time)
+
+        // Independent oracle checking domain, host-only, path boundary, Secure, expiry, and order
+        let expected_idx: Vec<u64> = []
+        for idx in 0..jar.cookies.len() {
+            let c = jar.cookies[idx]
+            if c.expires_ms is .Some(exp) {
+                if exp <= p_time { continue }
+            }
+            if c.secure && p_scheme != "https" { continue }
+            let dom_ok = if c.host_only {
+                p_host == c.domain
+            } else {
+                pbt_is_domain_match(p_host, c.domain)
+            }
+            if !dom_ok { continue }
+            if !pbt_is_path_match(p_path, c.path) { continue }
+            expected_idx.push(idx)
+        }
+
+        if expected_idx.is_empty() {
+            assert got.is_none()
+        } else {
+            let .Some(got_hdr) = got else {
+                assert false
+                return
+            }
+            // Verify every expected cookie is present and paths are non-increasing in length
+            let parts = got_hdr.split("; ")
+            assert parts.len() == expected_idx.len()
+            let prev_plen: u64 = std.u64.MAX
+            for part in parts {
+                let matched_plen: Option<u64> = .None
+                for idx in expected_idx {
+                    let c = jar.cookies[idx]
+                    if part == "${c.name}=${c.value}" {
+                        matched_plen = .Some(c.path.len())
+                        break
+                    }
+                }
+                let .Some(plen) = matched_plen else {
+                    assert false
+                    return
+                }
+                assert plen <= prev_plen
+                prev_plen = plen
+            }
+        }
+    }
+
+    // 3. Panic-freedom on arbitrary fuzz Set-Cookie headers
+    let fuzz = t.utf8(64)
+    let _ = parse_set_cookie(fuzz, origin_url, now_ms)
+}
+
+@tag("pbt")
+test "pbt web_storage BrowserDb origin isolation, overwrite, and quota invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.sys.MemFs } {
+        let db = BrowserDb.open_memory()?
+        defer BrowserDb.close(move db)
+
+        let origins: [str; 4] = [
+            "https://alpha.example",
+            "https://beta.example",
+            "http://alpha.example",
+            "https://alpha.example:8443",
+        ]
+        let keys: [str; 5] = ["k0", "k1", "theme", "token", "quota_item"]
+
+        // Independent per-origin oracle maps
+        let oracle: Vec<Map<str, str>> = [Map.new(), Map.new(), Map.new(), Map.new()]
+        let max_origin_bytes: u64 = 512
+
+        let ops = t.uint_span(4, 18)
+        for step in 0..ops {
+            let oi = t.pick(4)
+            let k = keys[t.pick(5)]
+            let val_len = t.uint_span(0, 64)
+            let vb = std.bytes.Bytes.with_capacity(val_len + 8)
+            vb.push_str("s$step:")
+            for j in 0..val_len {
+                vb.push_byte((97u64 + (j + step) % 26).to_u8())
+            }
+            let v = vb.to_str() ?? "v"
+
+            // Simulate strict per-origin quota gate before committing write
+            let cur_bytes: u64 = 0
+            for (ok, ov) in oracle[oi].entries() {
+                if ok != k {
+                    cur_bytes += ok.len() + ov.len()
+                }
+            }
+            let next_bytes = cur_bytes + k.len() + v.len()
+            if next_bytes <= max_origin_bytes {
+                db.storage_set(origins[oi], k, v)?
+                oracle[oi].insert(k.clone(), v.clone())
+            }
+        }
+
+        // Verify strict origin isolation, exact key/value parity, and bounded byte totals
+        for oi in 0..4 {
+            let loaded = db.storage_load_origin(origins[oi])?
+            assert loaded.len() == oracle[oi].len()
+            let total_bytes: u64 = 0
+            for (k, v) in oracle[oi].entries() {
+                assert loaded.get_cloned(k) == .Some(v.clone())
+                total_bytes += k.len() + v.len()
+            }
+            assert total_bytes <= max_origin_bytes
+        }
+
+        // Verify cookie jar DB persistence round-trip preserves exact request headers
+        let jar = CookieJar.new()
+        let u1 = web_cap.Url.parse("https://alpha.example/app/home")?
+        let u2 = web_cap.Url.parse("https://beta.example/app/home")?
+        jar.store_header("sid=a1; Path=/app; Secure", u1, 1_000)
+        jar.store_header("sid=b2; Path=/; Secure", u2, 1_000)
+        db.save_cookie_jar(jar)?
+        let reloaded = db.load_cookie_jar()?
+        assert reloaded.cookie_header_for(u1, 2_000) == jar.cookie_header_for(u1, 2_000)
+        assert reloaded.cookie_header_for(u2, 2_000) == jar.cookie_header_for(u2, 2_000)
+        // Cross-origin cookie isolation: alpha never sees beta's cookie
+        assert reloaded.cookie_header_for(u1, 2_000) == .Some("sid=a1")
+        assert reloaded.cookie_header_for(u2, 2_000) == .Some("sid=b2")
+    }
+}
+// ============================================================================
+// Wave 1 Track E: Pure VM-Lane Settings TOML Round-Trip PBT & `@budget` Gates
+// ============================================================================
+
+@tag("pbt")
+test "pbt web_storage Settings to_toml parse_toml and update_toml round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pages: [str; 5] = [
+        "about:blank",
+        "https://example.com/",
+        "https://docs.example.org/guide?v=1&lang=en",
+        "https://news.example.net/top#main",
+        "http://127.0.0.1:8080/dashboard",
+    ]
+    let engines: [str; 3] = [
+        "https://html.duckduckgo.com/html/?q=",
+        "https://kagi.com/search?q=",
+        "https://search.example.org/?query=",
+    ]
+    let zooms: [f32; 5] = [0.75, 0.9, 1.0, 1.25, 1.75]
+
+    let s = Settings {
+        dark_mode: t.bool()
+        default_scripting: t.bool()
+        homepage: pages[t.pick(5)].clone()
+        default_zoom: zooms[t.pick(5)]
+        render_compositor: t.bool()
+        search_engine: engines[t.pick(3)].clone()
+    }
+
+    let serialized = s.to_toml()
+    let parsed = try { Settings.parse_toml(serialized)? } catch {
+        Error.Sql(_) | Error.InvalidData(_) => {
+            assert false
+            return
+        }
+    }
+    assert parsed == s
+
+    // Updating a commented TOML document must preserve comments and parse back identically.
+    let existing = "# user header comment\n[appearance]\ndark_mode = false\n"
+    let updated = Settings.update_toml(existing, s)
+    assert updated.contains("# user header comment")
+    let reparsed = try { Settings.parse_toml(updated)? } catch {
+        Error.Sql(_) | Error.InvalidData(_) => {
+            assert false
+            return
+        }
+    }
+    assert reparsed == s
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_cookie_jar_empty_zero_alloc(jar: CookieJar, url: web_cap.Url, now_ms: u64) -> Option<str> {
+    jar.cookie_header_for(url, now_ms)
+}
+
+@budget(max_heap_allocs: 8)
+priv fn run_cookie_jar_miss_bounded(jar: CookieJar, url: web_cap.Url, now_ms: u64) -> Option<str> {
+    jar.cookie_header_for(url, now_ms)
+}
+
+@budget(max_heap_allocs: 16)
+priv fn run_cookie_jar_hit_bounded(jar: CookieJar, url: web_cap.Url, now_ms: u64) -> Option<str> {
+    jar.cookie_header_for(url, now_ms)
+}
+
+test "web_storage @budget gates on CookieJar lookup empty, miss, and hit paths" {
+    let empty_jar = CookieJar.new()
+    let req_url = match (try web_cap.Url.parse("https://app.example.com/v1/items")) {
+        .Ok(u) => move u
+        .Err(_) => { assert false; return }
+    }
+    let other_url = match (try web_cap.Url.parse("https://unrelated.org/index")) {
+        .Ok(u) => move u
+        .Err(_) => { assert false; return }
+    }
+
+    // 1. Empty jar lookup: strictly 0 heap allocations.
+    assert run_cookie_jar_empty_zero_alloc(empty_jar, req_url, 2_000).is_none()
+
+    // Populate warm jar with 16 cookies across multiple domains & paths.
+    let jar = CookieJar.new()
+    for i in 0..14 {
+        let u = match (try web_cap.Url.parse("https://host$i.other.net/p")) {
+            .Ok(parsed) => move parsed
+            .Err(_) => { assert false; return }
+        }
+        jar.store_header("k$i=v$i; Path=/; Secure", u, 1_000)
+    }
+    jar.store_header("sid=abc123; Domain=example.com; Path=/; Secure", req_url, 1_000)
+    jar.store_header("theme=dark; Path=/v1; Secure", req_url, 1_000)
+
+    // 2. Populated jar non-matching domain lookup: tightly bounded allocations.
+    assert run_cookie_jar_miss_bounded(jar, other_url, 2_000).is_none()
+
+    // 3. Populated jar matching lookup: tightly bounded allocations & RFC 6265 path order.
+    let hdr = run_cookie_jar_hit_bounded(jar, req_url, 2_000)
+    assert hdr == .Some("theme=dark; sid=abc123")
+}

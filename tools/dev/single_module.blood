@@ -440,6 +440,108 @@ priv fn generate_symbol_ordering_file(
     .Some(order_path.clone())
 }
 
+priv fn recreate_clean_dir(label: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if is_dir(dir) {
+        try { std.sys.Fs.remove_tree(dir)? } catch {
+            std.sys.IoError { .. } => write_err("[$label] warning: could not clear $dir")
+        }
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => {
+            write_err("[$label] failed to create $dir")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn compile_manifest_native_objs(
+    label: str,
+    root: str,
+    env_list: Vec<str>,
+    ir_dir: str,
+    native_sources: Vec<NativeSourceSpec>,
+) -> Result<Vec<str>, u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let native_objs: Vec<str> = []
+    let ni: u64 = 0
+    for ns in native_sources {
+        ni += 1
+        let src_path = if ns.path.starts_with("/") { ns.path.clone() } else { std.path.join(ir_dir, ns.path) }
+        let obj_path = std.path.join(ir_dir, "native-$ni.o")
+        let c_args: Vec<str> = ["-c"]
+        for cf in ns.cflags { c_args.push(cf.clone()) }
+        c_args.push(src_path)
+        c_args.push("-o")
+        c_args.push(obj_path.clone())
+        let rc_c = run_inherit("clang", c_args, root, env_list)
+        if rc_c != 0u8 {
+            write_err("[$label] error: compiling native source ${ns.path} failed")
+            return .Err(rc_c)
+        }
+        native_objs.push(obj_path)
+    }
+    .Ok(move native_objs)
+}
+
+priv fn collect_single_module_pgo_profile(
+    root: str,
+    env_map: Map<str, str>,
+    env_list: Vec<str>,
+    label: str,
+    out_prefix: str,
+    tmp_dir: str,
+    manifest: IrManifest,
+    merged_bc: str,
+    native_objs: Vec<str>,
+    profdata: str,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let pgo_raw_dir = std.path.join(tmp_dir, "pgo-single-$out_prefix")
+    let rc_dir = recreate_clean_dir(label, pgo_raw_dir)
+    if rc_dir != 0u8 { return rc_dir }
+
+    let gen_bin = std.path.join(tmp_dir, "$out_prefix-single-pgo-gen")
+    write_out("[$label] (single-pgo) step 3a: building instrumented single-module binary -> $gen_bin\n")
+    let t_gen_0 = std.sys.Clock.now()
+    let gen_args = build_single_module_clang_args(ClangLinkSpec {
+        manifest_cflags: manifest.cflags.clone(), opt_override: "-O3", use_tail_dup: false,
+        pgo_flag: "-fprofile-generate=$pgo_raw_dir", order_file: "",
+        link_target: manifest.link_target.clone(), bc_path: merged_bc.clone(),
+        native_objs: native_objs.clone(), out_bin: gen_bin.clone(),
+    })
+    let rc_gen = run_inherit("clang", gen_args, root, env_list)
+    if rc_gen != 0u8 { return rc_gen }
+    write_out("[$label] (single-pgo) instrumented build finished in ${format_fixed_2(elapsed_secs(t_gen_0, std.sys.Clock.now()))}s\n")
+
+    write_out("[$label] (single-pgo) step 3b: collecting training profile...\n")
+    let train_env_map = env_map.clone()
+    train_env_map.insert("LLVM_PROFILE_FILE", "$pgo_raw_dir/default_%p_%m.profraw")
+    let train_env = env_map_to_list(train_env_map)
+    if out_prefix == "wpt-runner" {
+        let train_rc = cmd_wpt(root, train_env_map, ["--bin", gen_bin.clone(), "--no-build", "--smoke", "--jobs", "4"])
+        if train_rc != 0u8 { write_err("[$label] (single-pgo) training run returned $train_rc (continuing profile merge)") }
+    } else if out_prefix == "js-bench" {
+        let _ = run_inherit(gen_bin, ["--suite", "--realworld"], root, train_env)
+    } else {
+        let _ = run_inherit(gen_bin, [], root, train_env)
+    }
+
+    let profraws: Vec<str> = []
+    if (try std.sys.Fs.list(pgo_raw_dir)).ok() is .Some(entries) {
+        for ent in entries {
+            if ent.name.ends_with(".profraw") { profraws.push(std.path.join(pgo_raw_dir, ent.name)) }
+        }
+    }
+    if profraws.is_empty() {
+        write_err("[$label] (single-pgo) error: no .profraw files produced in $pgo_raw_dir")
+        return 1u8
+    }
+    let merge_args: Vec<str> = ["merge", "-o", profdata.clone()]
+    for pr in profraws { merge_args.push(pr.clone()) }
+    let rc_merge = run_inherit("llvm-profdata", merge_args, root, env_list)
+    if rc_merge != 0u8 { write_err("[$label] (single-pgo) error: llvm-profdata merge failed") }
+    rc_merge
+}
+
 pub fn build_single_module_binary(
     root: str,
     env_map: Map<str, str>,
@@ -453,226 +555,74 @@ pub fn build_single_module_binary(
 
     let tmp_dir = std.path.join(root, ".tmp")
     try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
-        std.sys.IoError { .. } => {
-            write_err("[$label] failed to create $tmp_dir")
-            return 1u8
-        }
+        std.sys.IoError { .. } => { write_err("[$label] failed to create $tmp_dir"); return 1u8 }
     }
-
     let out_bin = std.path.join(tmp_dir, "$out_prefix-$mode_tag")
     let ir_dir = std.path.join(tmp_dir, "ir-$out_prefix")
     let t_total_0 = std.sys.Clock.now()
 
-    // Stage 1: Emit all LLVM IR shards
-    if is_dir(ir_dir) {
-        try { std.sys.Fs.remove_tree(ir_dir)? } catch {
-            std.sys.IoError { .. } => write_err("[$label] warning: could not clear $ir_dir")
-        }
-    }
-    try { std.sys.Fs.make_dir_all(ir_dir)? } catch {
-        std.sys.IoError { .. } => {
-            write_err("[$label] failed to create $ir_dir")
-            return 1u8
-        }
-    }
+    let rc_ir = recreate_clean_dir(label, ir_dir)
+    if rc_ir != 0u8 { return rc_ir }
 
     write_out("[$label] ($mode_tag) step 1: emitting LLVM IR shards -> $ir_dir\n")
     let t_emit_0 = std.sys.Clock.now()
-    let emit_args: Vec<str> = ["build", "--release", "--emit", "ir", entry.clone(), "-o", ir_dir.clone()]
-    let rc_emit = run_inherit("blood", emit_args, root, env_list)
+    let rc_emit = run_inherit("blood", ["build", "--release", "--emit", "ir", entry.clone(), "-o", ir_dir.clone()], root, env_list)
     if rc_emit != 0u8 { return rc_emit }
     let t_emit_1 = std.sys.Clock.now()
 
-    // Parse MANIFEST.txt for exact compiler flags, shards, and optional native C sources
-    let manifest_path = std.path.join(ir_dir, "MANIFEST.txt")
-    let manifest_text = read_text_lossy(manifest_path) ?? ""
-    let manifest = parse_ir_manifest(manifest_text)
+    let manifest = parse_ir_manifest(read_text_lossy(std.path.join(ir_dir, "MANIFEST.txt")) ?? "")
     let ll_paths = collect_sorted_ll_files(ir_dir, manifest.ll_files)
-    if ll_paths.is_empty() {
-        write_err("[$label] error: no .ll IR shards found in $ir_dir")
-        return 1u8
+    if ll_paths.is_empty() { write_err("[$label] error: no .ll IR shards found in $ir_dir"); return 1u8 }
+    let native_objs = match compile_manifest_native_objs(label, root, env_list, ir_dir, manifest.native_sources) {
+        .Ok(objs) => objs
+        .Err(rc) => return rc
     }
 
-    // Compile any native C sources listed in MANIFEST.txt
-    let native_objs: Vec<str> = []
-    let ni: u64 = 0
-    for ns in manifest.native_sources {
-        ni += 1
-        let src_path = if ns.path.starts_with("/") { ns.path.clone() } else { std.path.join(ir_dir, ns.path) }
-        let obj_path = std.path.join(ir_dir, "native-$ni.o")
-        let c_args: Vec<str> = ["-c"]
-        for cf in ns.cflags {
-            c_args.push(cf.clone())
-        }
-        c_args.push(src_path)
-        c_args.push("-o")
-        c_args.push(obj_path.clone())
-        let rc_c = run_inherit("clang", c_args, root, env_list)
-        if rc_c != 0u8 {
-            write_err("[$label] error: compiling native source ${ns.path} failed")
-            return rc_c
-        }
-        native_objs.push(obj_path)
-    }
-
-    // Stage 2: Link all IR shards into a single monolithic bitcode module
     let merged_bc = std.path.join(ir_dir, "merged.bc")
     write_out("[$label] ($mode_tag) step 2: llvm-link (${ll_paths.len()} shards) -> $merged_bc\n")
     let t_link_0 = std.sys.Clock.now()
     let link_args: Vec<str> = ["-o", merged_bc.clone()]
-    for lp in ll_paths {
-        link_args.push(lp.clone())
-    }
+    for lp in ll_paths { link_args.push(lp.clone()) }
     let rc_link = run_inherit("llvm-link", link_args, root, env_list)
-    if rc_link != 0u8 {
-        write_err("[$label] error: llvm-link failed")
-        return rc_link
-    }
+    if rc_link != 0u8 { write_err("[$label] error: llvm-link failed"); return rc_link }
     let t_link_1 = std.sys.Clock.now()
 
     if !spec.use_pgo {
-        // Non-PGO single-module build: clang -O3 + tail-dup + lld
         write_out("[$label] (single) step 3: clang -O3 + tail-dup + lld -> $out_bin\n")
         let t_cc_0 = std.sys.Clock.now()
         let cc_args = build_single_module_clang_args(ClangLinkSpec {
-            manifest_cflags: manifest.cflags
-            opt_override: "-O3"
-            use_tail_dup: true
-            pgo_flag: ""
-            order_file: ""
-            link_target: manifest.link_target
-            bc_path: merged_bc
-            native_objs
-            out_bin: out_bin.clone()
+            manifest_cflags: manifest.cflags, opt_override: "-O3", use_tail_dup: true,
+            pgo_flag: "", order_file: "", link_target: manifest.link_target,
+            bc_path: merged_bc, native_objs, out_bin: out_bin.clone(),
         })
         let rc_cc = run_inherit("clang", cc_args, root, env_list)
         if rc_cc != 0u8 { return rc_cc }
         let t_cc_1 = std.sys.Clock.now()
-        let emit_s = format_fixed_2(elapsed_secs(t_emit_0, t_emit_1))
-        let link_s = format_fixed_2(elapsed_secs(t_link_0, t_link_1))
-        let cc_s = format_fixed_2(elapsed_secs(t_cc_0, t_cc_1))
-        let tot_s = format_fixed_2(elapsed_secs(t_total_0, t_cc_1))
-        write_out(
-            "[$label] built (single: ${ll_paths.len()} shards) -> $out_bin (emit=${emit_s}s, link=${link_s}s, clang=${cc_s}s, total=${tot_s}s)\n",
-        )
+        write_out("[$label] built (single: ${ll_paths.len()} shards) -> $out_bin (emit=${format_fixed_2(elapsed_secs(t_emit_0, t_emit_1))}s, link=${format_fixed_2(elapsed_secs(t_link_0, t_link_1))}s, clang=${format_fixed_2(elapsed_secs(t_cc_0, t_cc_1))}s, total=${format_fixed_2(elapsed_secs(t_total_0, t_cc_1))}s)\n")
         return 0u8
     }
 
-    // 2-stage PGO + hot-function linker ordering on the monolithic module
-    let profdata = if !spec.profdata_override.is_empty() {
-        spec.profdata_override.clone()
-    } else {
-        std.path.join(tmp_dir, "$out_prefix-single.profdata")
-    }
-
+    let profdata = if !spec.profdata_override.is_empty() { spec.profdata_override.clone() } else { std.path.join(tmp_dir, "$out_prefix-single.profdata") }
     if !is_file(profdata) {
-        let pgo_raw_dir = std.path.join(tmp_dir, "pgo-single-$out_prefix")
-        if is_dir(pgo_raw_dir) {
-            try { std.sys.Fs.remove_tree(pgo_raw_dir)? } catch {
-                std.sys.IoError { .. } => write_err("[$label] warning: could not clear $pgo_raw_dir")
-            }
-        }
-        try { std.sys.Fs.make_dir_all(pgo_raw_dir)? } catch {
-            std.sys.IoError { .. } => {
-                write_err("[$label] failed to create $pgo_raw_dir")
-                return 1u8
-            }
-        }
-
-        let gen_bin = std.path.join(tmp_dir, "$out_prefix-single-pgo-gen")
-        write_out("[$label] (single-pgo) step 3a: building instrumented single-module binary -> $gen_bin\n")
-        let t_gen_0 = std.sys.Clock.now()
-        let gen_args = build_single_module_clang_args(ClangLinkSpec {
-            manifest_cflags: manifest.cflags.clone()
-            opt_override: "-O3"
-            use_tail_dup: false
-            pgo_flag: "-fprofile-generate=$pgo_raw_dir"
-            order_file: ""
-            link_target: manifest.link_target.clone()
-            bc_path: merged_bc.clone()
-            native_objs: native_objs.clone()
-            out_bin: gen_bin.clone()
-        })
-        let rc_gen = run_inherit("clang", gen_args, root, env_list)
-        if rc_gen != 0u8 { return rc_gen }
-        let t_gen_1 = std.sys.Clock.now()
-        write_out("[$label] (single-pgo) instrumented build finished in ${format_fixed_2(elapsed_secs(t_gen_0, t_gen_1))}s\n")
-
-        write_out("[$label] (single-pgo) step 3b: collecting training profile...\n")
-        let train_env_map = env_map.clone()
-        train_env_map.insert("LLVM_PROFILE_FILE", "$pgo_raw_dir/default_%p_%m.profraw")
-        let train_env = env_map_to_list(train_env_map)
-        if out_prefix == "wpt-runner" {
-            let train_rc = cmd_wpt(
-                root,
-                train_env_map,
-                ["--bin", gen_bin.clone(), "--no-build", "--smoke", "--jobs", "4"],
-            )
-            if train_rc != 0u8 {
-                write_err("[$label] (single-pgo) training run returned $train_rc (continuing profile merge)")
-            }
-        } else if out_prefix == "js-bench" {
-            let _ = run_inherit(gen_bin, ["--suite", "--realworld"], root, train_env)
-        } else {
-            let _ = run_inherit(gen_bin, [], root, train_env)
-        }
-
-        let profraws: Vec<str> = []
-        if (try std.sys.Fs.list(pgo_raw_dir)).ok() is .Some(entries) {
-            for ent in entries {
-                if ent.name.ends_with(".profraw") {
-                    profraws.push(std.path.join(pgo_raw_dir, ent.name))
-                }
-            }
-        }
-        if profraws.is_empty() {
-            write_err("[$label] (single-pgo) error: no .profraw files produced in $pgo_raw_dir")
-            return 1u8
-        }
-
-        let merge_args: Vec<str> = ["merge", "-o", profdata.clone()]
-        for pr in profraws {
-            merge_args.push(pr.clone())
-        }
-        let rc_merge = run_inherit("llvm-profdata", merge_args, root, env_list)
-        if rc_merge != 0u8 {
-            write_err("[$label] (single-pgo) error: llvm-profdata merge failed")
-            return rc_merge
-        }
+        let rc_pgo = collect_single_module_pgo_profile(root, env_map, env_list, label, out_prefix, tmp_dir, manifest, merged_bc, native_objs, profdata)
+        if rc_pgo != 0u8 { return rc_pgo }
     }
-
-    let order_file = ""
-    if spec.use_order {
-        let order_path = std.path.join(tmp_dir, "$out_prefix-single.order")
-        if generate_symbol_ordering_file(label, root, env_list, profdata, order_path) is .Some(p) {
-            order_file = p
-        }
+    let order_file = if spec.use_order {
+        generate_symbol_ordering_file(label, root, env_list, profdata, std.path.join(tmp_dir, "$out_prefix-single.order")) ?? ""
+    } else {
+        ""
     }
-
     write_out("[$label] (single-pgo) step 4: clang -O3 + PGO + tail-dup + lld -> $out_bin\n")
     let t_use_0 = std.sys.Clock.now()
     let use_args = build_single_module_clang_args(ClangLinkSpec {
-        manifest_cflags: manifest.cflags
-        opt_override: "-O3"
-        use_tail_dup: true
-        pgo_flag: "-fprofile-use=$profdata"
-        order_file: order_file.clone()
-        link_target: manifest.link_target
-        bc_path: merged_bc
-        native_objs
-        out_bin: out_bin.clone()
+        manifest_cflags: manifest.cflags, opt_override: "-O3", use_tail_dup: true,
+        pgo_flag: "-fprofile-use=$profdata", order_file: order_file.clone(),
+        link_target: manifest.link_target, bc_path: merged_bc, native_objs, out_bin: out_bin.clone(),
     })
     let rc_use = run_inherit("clang", use_args, root, env_list)
     if rc_use != 0u8 { return rc_use }
     let t_use_1 = std.sys.Clock.now()
-
     let order_tag = if order_file.is_empty() { "no-order" } else { "ordered" }
-    let emit_s = format_fixed_2(elapsed_secs(t_emit_0, t_emit_1))
-    let link_s = format_fixed_2(elapsed_secs(t_link_0, t_link_1))
-    let final_s = format_fixed_2(elapsed_secs(t_use_0, t_use_1))
-    let tot_s = format_fixed_2(elapsed_secs(t_total_0, t_use_1))
-    write_out(
-        "[$label] built (single-pgo/$order_tag: ${ll_paths.len()} shards) -> $out_bin (emit=${emit_s}s, link=${link_s}s, final=${final_s}s, total=${tot_s}s)\n",
-    )
+    write_out("[$label] built (single-pgo/$order_tag: ${ll_paths.len()} shards) -> $out_bin (emit=${format_fixed_2(elapsed_secs(t_emit_0, t_emit_1))}s, link=${format_fixed_2(elapsed_secs(t_link_0, t_link_1))}s, final=${format_fixed_2(elapsed_secs(t_use_0, t_use_1))}s, total=${format_fixed_2(elapsed_secs(t_total_0, t_use_1))}s)\n")
     0u8
 }
