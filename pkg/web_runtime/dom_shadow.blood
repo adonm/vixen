@@ -619,7 +619,7 @@ priv fn install_s12_dom_extensions(mut heap: web_js.Heap, sym_tag: web_js.SymId,
         heap.set_prop(global_obj, "\0main_ce_registry", .Object(main_cer))
         if heap.get_own_prop(global_obj, "document") is .Some(.Object(main_doc)) {
             heap.set_prop(main_cer, "\0ce_doc_oid", .Object(main_doc))
-            heap.set_prop(main_doc, "customElementRegistry", .Object(main_cer))
+            heap.set_prop(main_doc, "\0ce_reg_state", .Object(main_cer))
         }
     }
 
@@ -849,13 +849,41 @@ priv fn s12_detach_all_children(mut dom: web_html.Arena, parent: web_html.NodeId
     removed
 }
 
+priv fn s12_reuse_declarative_shadow_root(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    nid: web_html.NodeId,
+    existing_sr: web_html.NodeId,
+    mode: str,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let existing_mode = s12_sr_mode(vm, web, dom, existing_sr)
+    if existing_mode != mode {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Shadow root mode mismatch with declarative shadow root."))
+    }
+    // WHATWG DOM attachShadow step 10.3: clear children, unset declarative flag, return existing shadow root.
+    let removed = s12_detach_all_children(mut dom, existing_sr)
+    for r in removed {
+        s12_ce_notify_disconnected_subtree(mut vm, mut web, mut dom, r)?
+    }
+    dom.nodes[existing_sr.index()].shadow_declarative = false
+    web.node_owner_doc.insert(existing_sr.raw, dom_owner_doc_oid(vm, web, nid))
+    web.shadow_roots.insert(nid.raw, existing_sr)
+    web.shadow_root_hosts.insert(existing_sr.raw, nid)
+    web.shadow_root_modes.insert(existing_sr.raw, existing_mode)
+    web.dom_mutation_epoch += 1
+    if !removed.is_empty() {
+        notify_mutation_full(mut vm, mut web, dom, "childList", existing_sr, [], removed, .None, .None, .None, .None, .None)
+    }
+    dom_node_value(existing_sr)
+}
+
 priv fn s12_attach_shadow(
     mut vm: web_js.Vm, mut web: WebState,
     nid: web_html.NodeId,
     args: Vec<web_js.Value>,
     mut dom: web_html.Arena,
     has_dom: bool,
-) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     if !has_dom || nid.index() >= dom.nodes.len() {
         fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
     }
@@ -933,22 +961,7 @@ priv fn s12_attach_shadow(
     let existing_opt = dom_shadow_root_of_host(vm, web, dom, nid)
     if existing_opt is .Some(existing_sr) {
         if existing_sr.index() < dom.nodes.len() && dom.nodes[existing_sr.index()].shadow_declarative {
-            let existing_mode = s12_sr_mode(vm, web, dom, existing_sr)
-            if existing_mode != mode {
-                fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Shadow root mode mismatch with declarative shadow root."))
-            }
-            // WHATWG DOM attachShadow step 10.3: clear children, unset declarative flag, return existing shadow root.
-            let removed = s12_detach_all_children(mut dom, existing_sr)
-            dom.nodes[existing_sr.index()].shadow_declarative = false
-            web.node_owner_doc.insert(existing_sr.raw, dom_owner_doc_oid(vm, web, nid))
-            web.shadow_roots.insert(nid.raw, existing_sr)
-            web.shadow_root_hosts.insert(existing_sr.raw, nid)
-            web.shadow_root_modes.insert(existing_sr.raw, existing_mode)
-            web.dom_mutation_epoch += 1
-            if !removed.is_empty() {
-                notify_mutation_full(mut vm, mut web, dom, "childList", existing_sr, [], removed, .None, .None, .None, .None, .None)
-            }
-            return dom_node_value(existing_sr)
+            return s12_reuse_declarative_shadow_root(mut vm, mut web, mut dom, nid, existing_sr, mode)?
         }
         fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree."))
     }
@@ -1036,128 +1049,18 @@ priv fn s12_attach_shadow(
     dom_node_value(sr)
 }
 
-/// Deep-clone a subtree from a parsed fragment `src` arena into `dst` arena,
-/// preserving `template_content` and (when `copy_shadows` is true) declarative shadow roots.
-priv fn s12_import_subtree_from_arena(
-    mut vm: web_js.Vm, mut web: WebState,
-    mut dst: web_html.Arena,
-    src: web_html.Arena,
-    src_root: web_html.NodeId,
-    doc_oid: web_js.ObjId,
-    copy_shadows: bool,
-) -> Vec<web_html.NodeId> {
-    let top_kids = src.children_ids(src_root)
-    let imported: Vec<web_html.NodeId> = Vec.with_capacity(top_kids.len())
-    let stack: Vec<(web_html.NodeId, web_html.NodeId, web_js.ObjId)> = []
-
-    for top_src in top_kids {
-        let top_new = dst.alloc(src.nodes[top_src.index()].kind.clone())
-        web.node_owner_doc.insert(top_new.raw, doc_oid)
-        dst.nodes[top_new.index()].parsed_ce_registry_null = src.nodes[top_src.index()].parsed_ce_registry_null
-        if src.nodes[top_src.index()].is_doctype {
-            dst.nodes[top_new.index()].is_doctype = true
-            dst.nodes[top_new.index()].doctype_public_id = src.nodes[top_src.index()].doctype_public_id.clone()
-            dst.nodes[top_new.index()].doctype_system_id = src.nodes[top_src.index()].doctype_system_id.clone()
-        }
-        if src.nodes[top_src.index()].pi_target is .Some(pt) {
-            dst.nodes[top_new.index()].pi_target = .Some(pt.clone())
-        }
-        imported.push(top_new)
-        stack.push((top_src, top_new, doc_oid))
-    }
-
-    while !stack.is_empty() {
-        let last = stack.len() - 1
-        let (s_id, d_id, cur_doc) = stack[last]
-        stack.truncate(last)
-
-        // Clone template_content into inert template-contents document (null registry!)
-        if src.nodes[s_id.index()].template_content is .Some(src_tc) {
-            let dst_tc = dst.create_document_fragment()
-            let inert_doc = s13_inert_template_doc_for(mut vm, mut web, mut dst, cur_doc)
-            web.node_owner_doc.insert(dst_tc.raw, inert_doc)
-            dst.nodes[d_id.index()].template_content = .Some(dst_tc)
-            stack.push((src_tc, dst_tc, inert_doc))
-        }
-
-        // Clone declarative shadow root if present and requested
-        if copy_shadows {
-            if src.nodes[s_id.index()].shadow_root is .Some(src_sr) {
-                let dst_sr = dst.create_document_fragment()
-                let is_open = src.nodes[src_sr.index()].shadow_open
-                let del_focus = src.nodes[src_sr.index()].shadow_delegates_focus
-                let clon = src.nodes[src_sr.index()].shadow_clonable
-                let ser = src.nodes[src_sr.index()].shadow_serializable
-                let decl = src.nodes[src_sr.index()].shadow_declarative
-                let slot_man = src.nodes[src_sr.index()].shadow_slot_manual
-                let cer_null = src.nodes[src_sr.index()].shadow_custom_element_registry_null
-                let ref_tgt = src.nodes[src_sr.index()].shadow_reference_target.clone()
-                dst.nodes[dst_sr.index()].shadow_host = .Some(d_id)
-                dst.nodes[dst_sr.index()].shadow_open = is_open
-                dst.nodes[dst_sr.index()].shadow_delegates_focus = del_focus
-                dst.nodes[dst_sr.index()].shadow_clonable = clon
-                dst.nodes[dst_sr.index()].shadow_serializable = ser
-                dst.nodes[dst_sr.index()].shadow_declarative = decl
-                dst.nodes[dst_sr.index()].shadow_slot_manual = slot_man
-                dst.nodes[dst_sr.index()].shadow_custom_element_registry_null = cer_null
-                dst.nodes[dst_sr.index()].shadow_reference_target = move ref_tgt
-                dst.nodes[d_id.index()].shadow_root = .Some(dst_sr)
-                dst.nodes[d_id.index()].shadow_open = is_open
-                web.node_owner_doc.insert(dst_sr.raw, cur_doc)
-                web.shadow_roots.insert(d_id.raw, dst_sr)
-                web.shadow_root_hosts.insert(dst_sr.raw, d_id)
-                web.shadow_root_modes.insert(dst_sr.raw, if is_open { "open" } else { "closed" })
-                if slot_man {
-                    vm.heap.set_prop(vm.global_obj, "\0sr_manual_${dst_sr.raw}", .Bool(true))
-                }
-                if cer_null {
-                    s13_set_node_cer_force(mut vm, mut web, dst_sr, .None)
-                }
-                stack.push((src_sr, dst_sr, cur_doc))
-            }
-        }
-
-        // Clone children in forward order
-        let sub_kids = src.children_ids(s_id)
-        let child_pairs: Vec<(web_html.NodeId, web_html.NodeId)> = Vec.with_capacity(sub_kids.len())
-        for sk in sub_kids {
-            let dk = dst.alloc(src.nodes[sk.index()].kind.clone())
-            web.node_owner_doc.insert(dk.raw, cur_doc)
-            dst.nodes[dk.index()].parsed_ce_registry_null = src.nodes[sk.index()].parsed_ce_registry_null
-            if src.nodes[sk.index()].is_doctype {
-                dst.nodes[dk.index()].is_doctype = true
-                dst.nodes[dk.index()].doctype_public_id = src.nodes[sk.index()].doctype_public_id.clone()
-                dst.nodes[dk.index()].doctype_system_id = src.nodes[sk.index()].doctype_system_id.clone()
-            }
-            if src.nodes[sk.index()].pi_target is .Some(pt) {
-                dst.nodes[dk.index()].pi_target = .Some(pt.clone())
-            }
-            dst.append_child(d_id, dk)
-            child_pairs.push((sk, dk))
-        }
-        loop (i: u64 = child_pairs.len()) {
-            if i == 0 { break }
-            let k = i - 1
-            let (sk, dk) = child_pairs[k]
-            stack.push((sk, dk, cur_doc))
-            continue(k)
-        }
-    }
-    imported
-}
-
 priv fn s12_set_html_unsafe(
     mut vm: web_js.Vm, mut web: WebState,
     nid: web_html.NodeId,
     markup: str,
     mut dom: web_html.Arena,
-) {
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     if nid.index() >= dom.nodes.len() { return }
     let doc_oid = dom_owner_doc_oid(vm, web, nid)
     let parse_doc_oid = doc_oid
     let target_nid = nid
     let ctx_tag = "div"
-    let ctx_ns = "http://www.w3.org/1999/xhtml"
+    let ctx_ns = web_html.HTML_NS
 
     if dom_is_shadow_root_in(vm, web, dom, nid) {
         if dom_shadow_host_of(vm, web, dom, nid) is .Some(host_nid) {
@@ -1188,13 +1091,16 @@ priv fn s12_set_html_unsafe(
         }
     }
 
+    let was_connected = dom_is_shadow_connected(vm, web, dom, target_nid)
     let removed = s12_detach_all_children(mut dom, target_nid)
-    let imported: Vec<web_html.NodeId> = if markup.is_empty() {
-        []
-    } else {
-        let frag = web_html.parse_html_fragment_with_context(markup, ctx_tag, ctx_ns)
-        s12_import_subtree_from_arena(mut vm, mut web, mut dom, frag, web_html.ROOT_NODE, parse_doc_oid, true)
+    if was_connected {
+        for r in removed {
+            s12_ce_notify_disconnected_subtree(mut vm, mut web, mut dom, r)?
+        }
     }
+    let imported = dom_parse_fragment_via_session(
+        mut vm, mut web, mut dom, parse_doc_oid, ctx_tag, ctx_ns, true, markup,
+    )?
     let parent_cer = s13_node_effective_cer(vm, web, dom, target_nid)
     let parent_null = parent_cer.is_none()
     for n in imported {
@@ -1973,7 +1879,7 @@ priv fn call_s12_dom_native(
         }
         let html_str = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
         if has_dom {
-            s12_set_html_unsafe(mut vm, mut web, nid, html_str, mut dom)
+            s12_set_html_unsafe(mut vm, mut web, nid, html_str, mut dom)?
             let is_conn = dom_is_shadow_connected(vm, web, dom, nid)
             for c in dom.children_ids(nid) {
                 ce_upgrade_subtree(mut vm, mut web, mut dom, c, is_conn)?
@@ -1988,11 +1894,15 @@ priv fn call_s12_dom_native(
         let html_str = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
         let (doc_oid, doc_nid) = alloc_sub_document(mut vm, mut web, mut dom, false, "text/html", "about:blank")
         if has_dom {
-            let parsed = web_html.parse_html(html_str)
-            let top = s12_import_subtree_from_arena(mut vm, mut web, mut dom, parsed, web_html.ROOT_NODE, doc_oid, true)
-            for n in top {
-                dom.append_child(doc_nid, n)
+            let errs: Vec<str> = []
+            let parse_opts = web_html.ParseOptions {
+                scripting: false,
+                allow_declarative_shadow: true,
+                yield_custom_elements: false,
+                yield_scripts: false,
+                track_effects: true,
             }
+            dom_parse_document_with_opts(mut vm, mut web, mut dom, doc_oid, doc_nid, html_str, parse_opts, mut errs)?
         }
         return .Some(.Object(doc_oid))
     }
