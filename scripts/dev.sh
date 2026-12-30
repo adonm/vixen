@@ -33,7 +33,7 @@ Commands:
   audit-safety       Capability/unsafe/FFI workspace audit (tools/dev)
   quality            Run bandage against bandage.toml + baseline (tools/dev)
   wpt-build|wpt      Build/run the unified WPT runner (tools/dev)
-  bench-build|bench|bench-all  JS engine/DOM benchmarks (tools/dev)
+  bench-build|bench|bench-all|bench-browser  JS/engine/whole-browser benchmarks (tools/dev)
   worktree|worktree-clean      Isolated swarm worktrees at ../.vixen-wt (tools/dev)
   build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
   build-dev [TARGET...]  Fast local dev build (--dev); defaults to all three binaries
@@ -346,7 +346,7 @@ case "$cmd" in
   fetch)
     blood pkg fetch
     ;;
-  check|test-fast|test-io|test-changed|pbt|test-native|wpt-build|wpt|bench-build|bench|bench-all|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
+  check|test-fast|test-io|test-changed|pbt|test-native|wpt-build|wpt|bench-build|bench|bench-all|bench-browser|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
     ensure_vixen_dev
     exec .tmp/vixen-dev "$cmd" "$@"
     ;;

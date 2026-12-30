@@ -14,6 +14,8 @@ pub struct BenchAllConfig {
     pub json_out: str
     pub md_out: str
     pub diff_baseline: str
+    pub fail_on_regression: bool = false
+    pub max_regression_pct: f64 = 10.0
     pub help: bool
 }
 
@@ -78,17 +80,19 @@ priv fn bench_all_usage_text() -> str {
     r#"Usage: dev bench-all [options]
 
 Unified full-engine benchmark runner executing curated Blood benchmarks across
-engine subsystems (web_cap, web_html, css, layout, paint, webidl, automation, browser_ipc, browser).
+engine subsystems (web_cap, web_html, browser_ipc, css, layout, paint, webidl, web_runtime, browser, automation).
 
 Options:
-  --samples N            Samples per benchmark (default: 3)
-  --only PKG1,PKG2       Comma-separated subsystem filter (e.g. web_cap,paint)
-                         Also accepts pkg/<name> (e.g. pkg/web_cap or pkg/browser)
-  -k, --filter SUBSTR    Optional benchmark name substring filter passed to blood bench
-  --out PATH             Write structured JSON scorecard to PATH (alias: --json)
-  --md PATH              Write unified Markdown scorecard to PATH
-  --diff BASELINE.JSON   Compare against baseline JSON (delta % & geomean speedup)
-  -h, --help             Show this help text"#
+  --samples N                Samples per benchmark (default: 3)
+  --only PKG1,PKG2           Comma-separated subsystem filter (e.g. web_cap,paint)
+                             Also accepts pkg/<name> (e.g. pkg/web_cap or pkg/browser)
+  -k, --filter SUBSTR        Optional benchmark name substring filter passed to blood bench
+  --out PATH                 Write structured JSON scorecard to PATH (alias: --json)
+  --md PATH                  Write unified Markdown scorecard to PATH
+  --diff BASELINE.JSON       Compare against baseline JSON (delta % & geomean speedup)
+  --fail-on-regression       Exit non-zero if --diff detects a regression above threshold
+  --max-regression-pct PCT   Regression threshold percent for --fail-on-regression (default: 10.0)
+  -h, --help                 Show this help text"#
 }
 
 pub fn default_bench_subsystems() -> Vec<str> {
@@ -96,11 +100,12 @@ pub fn default_bench_subsystems() -> Vec<str> {
         "web_cap",
         "web_html",
         "browser_ipc",
-        "html",
         "css",
         "layout",
         "paint",
         "webidl",
+        "web_runtime",
+        "browser",
         "automation",
     ]
 }
@@ -180,16 +185,50 @@ priv fn parse_bench_all_step(args: Vec<str>, mut i: u64, mut cfg: BenchAllConfig
         cfg.diff_baseline = match consume_nonempty_opt(args, mut i, "--diff", "bench-all: --diff path cannot be empty") { .Ok(v) => v, .Err(e) => return .Err(e) }
         return .Ok(())
     }
+    parse_bench_all_regression_opt(args, mut i, mut cfg)
+}
+
+priv fn parse_bench_all_regression_opt(args: Vec<str>, mut i: u64, mut cfg: BenchAllConfig) -> Result<(), str> {
+    let a = args[i]
+    if a == "--fail-on-regression" {
+        cfg.fail_on_regression = true
+        i += 1
+        return .Ok(())
+    }
+    if match_opt(a, "--max-regression-pct") {
+        let val = match consume_opt_value(args, mut i, "--max-regression-pct") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let parsed = (try std.num.parse_f64(val)).ok() ?? return .Err("bench-all: invalid --max-regression-pct: $val")
+        if parsed < 0.0 { return .Err("bench-all: --max-regression-pct must be >= 0") }
+        cfg.max_regression_pct = parsed
+        return .Ok(())
+    }
     .Err("bench-all: unknown option: $a")
 }
 
 pub fn parse_bench_all_args(args: Vec<str>) -> Result<BenchAllConfig, str> {
-    let cfg = BenchAllConfig { samples: 3u64, only: [], filter: "", json_out: "", md_out: "", diff_baseline: "", help: false }
+    let cfg = BenchAllConfig {
+        samples: 3u64, only: [], filter: "", json_out: "", md_out: "", diff_baseline: "",
+        fail_on_regression: false, max_regression_pct: 10.0, help: false,
+    }
     let i: u64 = 0
     while i < args.len() {
         if parse_bench_all_step(args, mut i, mut cfg) is .Err(e) { return .Err(e) }
     }
     .Ok(move cfg)
+}
+
+pub fn is_no_matching_bench_output(stdout_text: str, stderr_text: str) -> bool {
+    stdout_text.contains("no matching benchmark functions")
+        || stderr_text.contains("no matching benchmark functions")
+}
+
+pub fn has_bench_regression(diff: BenchDiffSummary, max_regression_pct: f64) -> bool {
+    for r in diff.rows {
+        if r.delta_pct > max_regression_pct {
+            return true
+        }
+    }
+    false
 }
 
 priv fn is_size_unit(tok: str) -> bool {
@@ -697,6 +736,10 @@ priv fn run_one_bench_subsystem(
     let dt_s = elapsed_secs(t0, std.sys.Clock.now())
     let rc = exit_to_u8(out.status)
     if rc != 0u8 {
+        if is_no_matching_bench_output(out.stdout, out.stderr) {
+            write_err("[bench-all] $pkg_path: 0 benchmarks (no matching bench_* functions)")
+            return .Ok(BenchSubsystemSummary { subsystem: sub.clone(), pkg_path, count: 0u64, elapsed_s: dt_s, max_rss_mib: 0.0 })
+        }
         write_err("bench-all: blood bench failed for $pkg_path (exit $rc)")
         if !out.stdout.trim().is_empty() { write_err(out.stdout.trim()) }
         if !out.stderr.trim().is_empty() { write_err(out.stderr.trim()) }
@@ -774,6 +817,12 @@ priv fn cmd_bench_all(
         match write_artifact_file(resolve_artifact_path(root, cfg.md_out), md) {
             .Ok(p) => write_out("[bench-all] wrote Markdown scorecard -> $p\n")
             .Err(e) => { write_err(e); return 1u8 }
+        }
+    }
+    if cfg.fail_on_regression {
+        if diff_opt is .Some(d) && has_bench_regression(d, cfg.max_regression_pct) {
+            write_err("[bench-all] REGRESSION GATE FAILED: benchmark regressed beyond +${format_fixed_1(cfg.max_regression_pct)}%")
+            return 1u8
         }
     }
     0u8
