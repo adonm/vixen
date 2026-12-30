@@ -57,7 +57,8 @@ pub enum ElementCreation {
     Uncustomized
     /// Host already performed DOM "create an element for a token" (including constructor/upgrade,
     /// token attribute delivery or fallback `HTMLUnknownElement`). Parser does NOT re-append attrs
-    /// and inserts `node` at the freshly recomputed adjusted insertion location if still unparented.
+    /// and inserts `node` at the freshly recomputed adjusted insertion location (moving it from any
+    /// prior parent per DOM insert, unless doing so would create a cycle or invalid second root).
     Handled { node: NodeId, will_execute_script: bool, ce_state: u8 }
     /// Host dropped the element; parser skips insertion and stack push.
     Dropped
@@ -141,6 +142,9 @@ pub enum ParseEffect {
 
 priv struct InputFrame {
     buf: std.bytes.Bytes
+    cursor: u64 = 0
+    text_cache: str = ""
+    text_valid: bool = false
     utf8_pending: Vec<u8>
     pending_cr: bool = false
     eof: bool = false
@@ -155,6 +159,57 @@ priv fn InputFrame.new(cap: u64, is_inserted: bool) -> InputFrame {
     }
 }
 
+priv fn InputFrame.remaining_len(f: InputFrame) -> u64 {
+    let n = f.buf.len()
+    if f.cursor >= n { 0 } else { n - f.cursor }
+}
+
+priv fn InputFrame.is_empty_remaining(f: InputFrame) -> bool {
+    f.cursor >= f.buf.len()
+}
+
+priv fn InputFrame.invalidate_text(mut f: InputFrame) {
+    f.text_valid = false
+    f.text_cache = ""
+}
+
+priv fn InputFrame.compact(mut f: InputFrame) {
+    if f.cursor == 0 { return }
+    let n = f.buf.len()
+    f.invalidate_text()
+    if f.cursor >= n {
+        f.buf.clear()
+        f.cursor = 0
+        return
+    }
+    let rem = n - f.cursor
+    let next = std.bytes.Bytes.with_capacity(rem)
+    let v = f.buf.view_of()
+    next.push_bytes(v[f.cursor..n])
+    f.buf = move next
+    f.cursor = 0
+}
+
+priv fn InputFrame.maybe_compact(mut f: InputFrame) {
+    let n = f.buf.len()
+    if f.cursor >= n {
+        if n > 0 || f.cursor > 0 {
+            f.buf.clear()
+            f.cursor = 0
+            f.invalidate_text()
+        }
+    } else if f.cursor >= 4096 && f.cursor * 2 >= n {
+        f.compact()
+    }
+}
+
+priv fn InputFrame.ensure_text(mut f: InputFrame) {
+    if f.text_valid { return }
+    f.maybe_compact()
+    f.text_cache = f.buf.to_str() ?? ""
+    f.text_valid = true
+}
+
 @overflow(wrap)
 priv fn InputFrame.append_normalized(mut f: InputFrame, raw: [u8]) {
     let n = raw.len
@@ -167,6 +222,11 @@ priv fn InputFrame.append_normalized(mut f: InputFrame, raw: [u8]) {
         }
     }
     if start >= n { return }
+    if f.cursor > 0 && f.cursor >= f.buf.len() {
+        f.buf.clear()
+        f.cursor = 0
+    }
+    f.invalidate_text()
     let first_cr = find_byte_simd(raw, start, n, '\r')
     if first_cr >= n {
         f.buf.push_bytes(raw[start..n])
@@ -195,16 +255,23 @@ priv fn InputFrame.append_normalized(mut f: InputFrame, raw: [u8]) {
 
 priv fn InputFrame.prepend_bytes(mut f: InputFrame, prefix: [u8]) {
     if prefix.len == 0 { return }
-    let merged = std.bytes.Bytes.with_capacity(prefix.len + f.buf.len())
+    let n = f.buf.len()
+    let rem = if f.cursor < n { n - f.cursor } else { 0 }
+    let merged = std.bytes.Bytes.with_capacity(prefix.len + rem)
     merged.push_bytes(prefix)
-    merged.push_bytes(f.buf.view_of())
+    if rem > 0 {
+        let v = f.buf.view_of()
+        merged.push_bytes(v[f.cursor..n])
+    }
     f.buf = move merged
+    f.cursor = 0
+    f.invalidate_text()
 }
 
 @overflow(wrap)
-priv fn count_newlines_simd(b: [u8], end: u64) -> u32 {
+priv fn count_newlines_simd_range(b: [u8], start: u64, end: u64) -> u32 {
     let count: u32 = 0
-    let i: u64 = 0
+    let i = start
     while i < end {
         let nl = find_byte_simd(b, i, end, '\n')
         if nl >= end { break }
@@ -274,6 +341,7 @@ pub fn ParseSession.feed(mut s: ParseSession, chunk: str) {
     if !s.frames[0].utf8_pending.is_empty() {
         s.frames[0].utf8_pending.clear()
         s.frames[0].buf.push_str("\u{FFFD}")
+        s.frames[0].invalidate_text()
     }
     let raw: [u8] = chunk
     s.frames[0].append_normalized(raw)
@@ -311,6 +379,7 @@ pub fn ParseSession.finish_input(mut s: ParseSession) {
     if !s.frames[0].utf8_pending.is_empty() {
         s.frames[0].utf8_pending.clear()
         s.frames[0].buf.push_str("\u{FFFD}")
+        s.frames[0].invalidate_text()
     }
     s.frames[0].eof = true
 }
@@ -322,6 +391,7 @@ pub fn ParseSession.abort(mut s: ParseSession) {
     s.parser.pending_token = .None
     s.parser.pending_yield = .None
     s.parser.resolved_element = .None
+    s.parser.pre_steps_done = false
 }
 
 /// Supply the host's answer to a `ParseStep.NeedElement` yield before calling `step` again.
@@ -376,6 +446,11 @@ pub fn ParseSession.has_insertion_point(s: ParseSession) -> bool {
     !s.active_scripts.is_empty() || s.frames.len() > 1
 }
 
+/// Return true if a parser-inserted `<script>` is currently executing (strict HTML script insertion point).
+pub fn ParseSession.has_script_insertion_point(s: ParseSession) -> bool {
+    !s.active_scripts.is_empty()
+}
+
 /// Record whether preparing a script left a pending parsing-blocking script.
 pub fn ParseSession.note_script_prepared(mut s: ParseSession, pending_blocking: bool) {
     s.paused = pending_blocking
@@ -408,16 +483,31 @@ pub fn ParseSession.source_line(s: ParseSession) -> u32 {
 priv fn ParseSession.pop_and_merge_top_frame(mut s: ParseSession) {
     if s.frames.len() <= 1 { return }
     let top_idx = s.frames.len() - 1
-    let tail_len = s.frames[top_idx].buf.len()
-    if tail_len > 0 {
-        let tail = s.frames[top_idx].buf.to_str() ?? ""
-        let tb: [u8] = tail
-        s.frames[top_idx - 1].prepend_bytes(tb)
+    let rem = s.frames[top_idx].remaining_len()
+    if rem > 0 {
+        let cur = s.frames[top_idx].cursor
+        let n = s.frames[top_idx].buf.len()
+        let tail = std.bytes.Bytes.with_capacity(rem)
+        let v = s.frames[top_idx].buf.view_of()
+        tail.push_bytes(v[cur..n])
+        s.frames[top_idx - 1].prepend_bytes(tail.view_of())
     }
     if s.frames[top_idx].pending_cr {
         s.frames[top_idx - 1].pending_cr = true
     }
     s.frames.truncate(top_idx)
+}
+
+priv fn ParseSession.take_yield_step(mut s: ParseSession) -> Option<ParseStep> {
+    if !s.parser.pending_yield.is_some() { return .None }
+    let y = std.mem.replace(mut s.parser.pending_yield, .None)
+    if y is .Some(step) {
+        if step is .NeedElement(req) {
+            s.awaiting_element = .Some(req.clone())
+        }
+        return .Some(step)
+    }
+    .None
 }
 
 priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> ParseStep {
@@ -441,15 +531,7 @@ priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> Par
         if ptok_opt is .Some(ptok) {
             let foreign = parser_in_foreign(s.parser)
             let done = parser_ingest_token(mut s.parser, move ptok, foreign)
-            if s.parser.pending_yield.is_some() {
-                let y = std.mem.replace(mut s.parser.pending_yield, .None)
-                if y is .Some(step) {
-                    if step is .NeedElement(req) {
-                        s.awaiting_element = .Some(req.clone())
-                    }
-                    return step
-                }
-            }
+            if s.take_yield_step() is .Some(step) { return step }
             if done {
                 s.finished = true
                 return .Done
@@ -466,7 +548,8 @@ priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> Par
         }
         let frame_eof = !is_ins && s.frames[top_idx].eof
 
-        if s.frames[top_idx].buf.is_empty() {
+        if s.frames[top_idx].is_empty_remaining() {
+            s.frames[top_idx].maybe_compact()
             if is_ins {
                 if inserted_only || !s.active_scripts.is_empty() {
                     return .NeedMoreInput
@@ -480,63 +563,79 @@ priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> Par
             if !s.frames[0].utf8_pending.is_empty() {
                 s.frames[0].utf8_pending.clear()
                 s.frames[0].buf.push_str("\u{FFFD}")
+                s.frames[0].invalidate_text()
                 continue
             }
             s.parser.in_inserted_input = false
             let foreign = parser_in_foreign(s.parser)
-            let _ = parser_ingest_token(mut s.parser, .Eof, foreign)
+            let done = parser_ingest_token(mut s.parser, .Eof, foreign)
+            if s.take_yield_step() is .Some(step) { return step }
+            if done {
+                s.finished = true
+                return .Done
+            }
             s.finished = true
             return .Done
         }
 
-        let input = s.frames[top_idx].buf.to_str() ?? ""
+        s.frames[top_idx].ensure_text()
+        let input = std.mem.replace(mut s.frames[top_idx].text_cache, "")
         let b: [u8] = input
-        s.parser.tok.pos = 0
+        s.parser.tok.pos = s.frames[top_idx].cursor
         s.parser.in_inserted_input = is_ins
-        let foreign = parser_in_foreign(s.parser)
-        match next_token_stream(mut s.parser.tok, input, b, foreign, frame_eof) {
-            .NeedMore => {
-                if is_ins {
-                    if inserted_only || !s.active_scripts.is_empty() {
-                        return .NeedMoreInput
-                    }
-                    s.pop_and_merge_top_frame()
-                    continue
-                }
-                return .NeedMoreInput
-            }
-            .Ready(tok) => {
-                let consumed = s.parser.tok.pos
-                if !is_ins && consumed > 0 {
-                    s.parser.source_line += count_newlines_simd(b, consumed)
-                }
-                if consumed >= b.len {
-                    s.frames[top_idx].buf.clear()
-                } else if consumed > 0 {
-                    s.frames[top_idx].buf.clear()
-                    s.frames[top_idx].buf.push_bytes(b[consumed..b.len])
-                }
-                s.parser.tok.pos = 0
 
-                let done = parser_ingest_token(mut s.parser, move tok, foreign)
-                if s.parser.pending_yield.is_some() {
-                    let y = std.mem.replace(mut s.parser.pending_yield, .None)
-                    if y is .Some(step) {
-                        if step is .NeedElement(req) {
-                            s.awaiting_element = .Some(req.clone())
-                        }
-                        return step
+        let step_out: Option<ParseStep> = .None
+        let hit_need_more = false
+        while s.parser.tok.pos < b.len {
+            let tok_start = s.parser.tok.pos
+            let foreign = parser_in_foreign(s.parser)
+            match next_token_stream(mut s.parser.tok, input, b, foreign, frame_eof) {
+                .NeedMore => {
+                    hit_need_more = true
+                    break
+                }
+                .Ready(tok) => {
+                    let tok_end = s.parser.tok.pos
+                    if !is_ins && tok_end > tok_start {
+                        s.parser.source_line += count_newlines_simd_range(b, tok_start, tok_end)
+                    }
+                    let done = parser_ingest_token(mut s.parser, move tok, foreign)
+                    if s.take_yield_step() is .Some(step) {
+                        step_out = .Some(step)
+                        break
+                    }
+                    if done {
+                        s.finished = true
+                        step_out = .Some(.Done)
+                        break
+                    }
+                    steps += 1
+                    if s.max_steps > 0 && steps >= s.max_steps {
+                        step_out = .Some(.StepBudgetReached)
+                        break
                     }
                 }
-                if done {
-                    s.finished = true
-                    return .Done
-                }
-                steps += 1
-                if s.max_steps > 0 && steps >= s.max_steps {
-                    return .StepBudgetReached
-                }
             }
+        }
+
+        let final_pos = s.parser.tok.pos
+        s.parser.tok.pos = 0
+        s.frames[top_idx].cursor = final_pos
+        s.frames[top_idx].text_cache = move input
+        s.frames[top_idx].maybe_compact()
+
+        if step_out is .Some(ret) {
+            return ret
+        }
+        if hit_need_more {
+            if is_ins {
+                if inserted_only || !s.active_scripts.is_empty() {
+                    return .NeedMoreInput
+                }
+                s.pop_and_merge_top_frame()
+                continue
+            }
+            return .NeedMoreInput
         }
     }
     .Done

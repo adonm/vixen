@@ -1,0 +1,401 @@
+namespace web_runtime
+
+// =========================================================================
+// Wave 1 Track A (feat/w1-parse-session) Targeted Runtime Verification Tests
+// =========================================================================
+
+test "W1 CE sync construction order: WebIDL post-ctor microtask checkpoint when JS stack empty vs non-empty" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let doc_html = """
+        <!doctype html><html><body>
+        <script>
+            globalThis.__order = [];
+            class OrderEl extends HTMLElement {
+                static observedAttributes = ["data-k"];
+                constructor() {
+                    super();
+                    globalThis.__order.push("ctor");
+                    Promise.resolve().then(() => { globalThis.__order.push("micro"); });
+                }
+                attributeChangedCallback(name, oldV, newV) {
+                    globalThis.__order.push("attr:" + name + "=" + newV);
+                }
+                connectedCallback() {
+                    globalThis.__order.push("conn");
+                }
+            }
+            customElements.define("order-el", OrderEl);
+            // Non-empty JS stack (document.write): microtask defers past attr + conn.
+            document.write('<order-el data-k="dw"></order-el>');
+            globalThis.__dw_order = globalThis.__order.join(",");
+            globalThis.__order = [];
+        </script>
+        <order-el data-k="ok"></order-el>
+        </body></html>
+        """
+    let errs = rt.parse_document(doc_html, mut dom)
+    assert errs.is_empty()
+    let dw_out = rt.eval("globalThis.__dw_order", mut dom) catch { e => fail e }
+    assert dw_out.to_display(rt.vm.heap) == "ctor,attr:data-k=dw,conn"
+    let out = rt.eval("globalThis.__order.join(',')", mut dom) catch { e => fail e }
+    // The microtask queued during document.write() fires at the </script> checkpoint ("micro"),
+    // followed by the top-level <order-el> whose WebIDL post-ctor checkpoint runs immediately after ctor.
+    assert out.to_display(rt.vm.heap) == "micro,ctor,micro,attr:data-k=ok,conn"
+    let scripts = dom.tags("script")
+    assert scripts.len() == 1 && rt.is_script_already_started(scripts[0].node)
+}
+
+test "W1 CE reparenting during reaction moves to parser location, skips cycles, and does not leak Arena nodes" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let doc_html = """
+        <!doctype html><html><body>
+        <div id="stash"></div>
+        <script>
+            class MoveEl extends HTMLElement {
+                static observedAttributes = ["data-move"];
+                constructor() { super(); }
+                attributeChangedCallback() {
+                    document.getElementById("stash").appendChild(this);
+                }
+            }
+            customElements.define("move-el", MoveEl);
+            class CycleEl extends HTMLElement {
+                static observedAttributes = ["data-cyc"];
+                constructor() { super(); }
+                attributeChangedCallback() {
+                    this.appendChild(document.getElementById("cyc-host"));
+                }
+            }
+            customElements.define("cycle-el", CycleEl);
+            class LeanEl extends HTMLElement {
+                constructor() { super(); }
+            }
+            customElements.define("lean-el", LeanEl);
+        </script>
+        <div id="host"><move-el id="m1" data-move="1"></move-el></div>
+        <div id="cyc-host"><cycle-el id="c1" data-cyc="1"></cycle-el></div>
+        <lean-el></lean-el><lean-el></lean-el><lean-el></lean-el><lean-el></lean-el><lean-el></lean-el>
+        </body></html>
+        """
+    let errs = rt.parse_document(doc_html, mut dom)
+    assert errs.is_empty()
+    let check_js = """
+        (() => {
+            const m1 = document.getElementById("m1");
+            const stash = document.getElementById("stash");
+            const host = document.getElementById("host");
+            const cycHost = document.getElementById("cyc-host");
+            return [
+                m1 !== null,
+                m1.parentElement === host,
+                stash.children.length === 0,
+                host.children.length === 1,
+                cycHost === null,
+                document.querySelectorAll("lean-el").length === 5,
+            ].join("|");
+        })()
+        """
+    let out = rt.eval(check_js, mut dom) catch { e => fail e }
+    assert out.to_display(rt.vm.heap) == "true|true|true|true|true|true"
+
+    // Compare Arena node counts: 20 autonomous CEs vs 20 ordinary divs must allocate the exact same count.
+    let rt_ce = WebRuntime.new()
+    let dom_ce = web_html.Arena.new()
+    let ce_html = "<!doctype html><html><body><script>class A extends HTMLElement { constructor() { super(); } } customElements.define('a-el', A);</script>"
+    let div_html = "<!doctype html><html><body><script>1;</script>"
+    for _ in 0..20u64 {
+        ce_html.push("<a-el></a-el>")
+        div_html.push("<div></div>")
+    }
+    ce_html.push("</body></html>")
+    div_html.push("</body></html>")
+    let errs_ce = rt_ce.parse_document(ce_html, mut dom_ce)
+    assert errs_ce.is_empty()
+    let rt_div = WebRuntime.new()
+    let dom_div = web_html.Arena.new()
+    let errs_div = rt_div.parse_document(div_html, mut dom_div)
+    assert errs_div.is_empty()
+    assert dom_ce.nodes.len() == dom_div.nodes.len()
+}
+
+test "W1 failed autonomous CE does not inherit disabledFeatures shadow and Document.prototype.customElementRegistry has no own shadow" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let doc_html = """
+        <!doctype html><html><body>
+        <script>
+            window.addEventListener("error", (e) => e.preventDefault());
+            class BadNoShadow extends HTMLElement {
+                static disabledFeatures = ["shadow"];
+                constructor() { super(); throw new Error("fail-ctor"); }
+            }
+            customElements.define("bad-noshadow", BadNoShadow);
+            class GoodNoShadow extends HTMLElement {
+                static disabledFeatures = ["shadow"];
+                constructor() { super(); }
+            }
+            customElements.define("good-noshadow", GoodNoShadow);
+        </script>
+        <bad-noshadow id="bad"><template shadowrootmode="open"><p>ok</p></template></bad-noshadow>
+        <good-noshadow id="good"><template shadowrootmode="open"><p>blocked</p></template></good-noshadow>
+        </body></html>
+        """
+    let errs = rt.parse_document(doc_html, mut dom)
+    assert errs.is_empty()
+    let bad_nid = dom.get_element_by_id("bad")
+    let good_nid = dom.get_element_by_id("good")
+    assert bad_nid is .Some(bn) && !dom.nodes[bn.index()].shadow_disabled
+    assert good_nid is .Some(gn) && dom.nodes[gn.index()].shadow_disabled
+
+    let check_js = """
+        (() => {
+            const bad = document.getElementById("bad");
+            const good = document.getElementById("good");
+            const desc = Object.getOwnPropertyDescriptor(Document.prototype, "customElementRegistry");
+            const sub = document.implementation.createHTMLDocument("t");
+            const scoped = new CustomElementRegistry();
+            scoped.initialize(sub);
+            return [
+                bad instanceof HTMLUnknownElement,
+                good.shadowRoot === null,
+                !Object.prototype.hasOwnProperty.call(document, "customElementRegistry"),
+                typeof (desc && desc.get) === "function",
+                document.customElementRegistry === customElements,
+                !Object.prototype.hasOwnProperty.call(sub, "customElementRegistry"),
+                sub.customElementRegistry === scoped,
+            ].join("|");
+        })()
+        """
+    let out = rt.eval(check_js, mut dom) catch { e => fail e }
+    assert out.to_display(rt.vm.heap) == "true|true|true|true|true|true|true"
+}
+
+test "W1 DSD policy across setHTMLUnsafe, Document.parseHTMLUnsafe, DOMParser, innerHTML, and attachShadow" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let errs = rt.parse_document("<!doctype html><html><body><div id=\"box\"></div><table id=\"tbl\"></table></body></html>", mut dom)
+    assert errs.is_empty()
+
+    let js = """
+        (() => {
+            globalThis.__disc = 0;
+            class DiscEl extends HTMLElement {
+                disconnectedCallback() { globalThis.__disc++; }
+            }
+            customElements.define("disc-el", DiscEl);
+
+            // 1. Document.parseHTMLUnsafe: scripting=false (<noscript> in <body> parsed as DOM), dsd=true
+            const unsafeDoc = Document.parseHTMLUnsafe('<body><noscript><b id="ns">ok</b></noscript><div id="h"><template shadowrootmode="open"><p id="in">sd</p></template></div></body>');
+            const unsafeNs = !!unsafeDoc.querySelector("noscript b#ns");
+            const unsafeDsd = !!(unsafeDoc.getElementById("h").shadowRoot && unsafeDoc.getElementById("h").shadowRoot.getElementById("in"));
+
+            // 2. DOMParser.parseFromString: scripting=false (<noscript> in <body> parsed as DOM), dsd=false
+            const dpDoc = new DOMParser().parseFromString('<body><noscript><b id="ns">ok</b></noscript><div id="h"><template shadowrootmode="open"><p>no</p></template></div></body>', 'text/html');
+            const dpNs = !!dpDoc.querySelector("noscript b#ns");
+            const dpNoDsd = dpDoc.getElementById("h").shadowRoot === null && !!dpDoc.querySelector("#h template");
+
+            // 3. setHTMLUnsafe: dsd=true and fires disconnectedCallback on replaced CEs
+            const box = document.getElementById("box");
+            box.appendChild(document.createElement("disc-el"));
+            box.setHTMLUnsafe('<div id="sh"><template shadowrootmode="open"><disc-el></disc-el></template></div>');
+            const afterSetDisc = globalThis.__disc;
+            const sh = document.getElementById("sh");
+            const setHasDsd = !!(sh && sh.shadowRoot && sh.shadowRoot.querySelector("disc-el"));
+
+            // 4. attachShadow over declarative shadow root notifies CE disconnectedCallback
+            sh.attachShadow({ mode: "open" });
+            const afterAttachDisc = globalThis.__disc;
+
+            // 5. table.innerHTML disables DSD and preserves <template>.content
+            const tbl = document.getElementById("tbl");
+            tbl.innerHTML = '<tr><td id="td1"><template shadowrootmode="open"><span>kept</span></template></td></tr>';
+            const td1 = document.getElementById("td1");
+            const tblNoDsd = td1 && td1.shadowRoot === null && !!td1.querySelector("template") && td1.querySelector("template").content.children.length === 1;
+
+            return [unsafeNs, unsafeDsd, dpNs, dpNoDsd, afterSetDisc === 1, setHasDsd, afterAttachDisc === 2, tblNoDsd].join("|");
+        })()
+        """
+    let out = rt.eval(js, mut dom) catch { e => fail e }
+    assert out.to_display(rt.vm.heap) == "true|true|true|true|true|true|true|true"
+}
+
+test "W1 re-entrant document.write, implicit open on main document, and re-entrant document.close" {
+    // 1. Initial load: document.close() inside parser script is a no-op, nested document.write works
+    let rt1 = WebRuntime.new()
+    let dom1 = web_html.Arena.new()
+    let html1 = """
+        <!doctype html><html><body>
+        <script>
+            document.close();
+            document.write('<script>document.write("<span id=nested>ok</span>");</scr' + 'ipt>');
+        </script>
+        <p id="after">still-parsed</p>
+        </body></html>
+        """
+    let errs1 = rt1.parse_document(html1, mut dom1)
+    assert errs1.is_empty()
+    let r1 = rt1.eval(
+        "!!document.getElementById('nested') + '|' + (document.getElementById('after') ? document.getElementById('after').textContent : 'missing')",
+        mut dom1,
+    ) catch { e => fail e }
+    assert r1.to_display(rt1.vm.heap) == "true|still-parsed"
+
+    // 2. Post-load main document document.write triggers implicit open() and replaces previous content
+    let r2 = rt1.eval("""
+        (() => {
+            document.write('<div id="fresh">replaced</div>');
+            document.close();
+            return [
+                document.getElementById("after") === null,
+                document.getElementById("fresh") && document.getElementById("fresh").textContent === "replaced",
+            ].join("|");
+        })()
+        """, mut dom1) catch { e => fail e }
+    assert r2.to_display(rt1.vm.heap) == "true|true"
+
+    // 3. Re-entrant document.close() inside a script run by document.open()/write() defers EOF cleanly
+    let r3 = rt1.eval("""
+        (() => {
+            document.open();
+            document.write('<script>document.close();</scr' + 'ipt><p id="tail">done</p>');
+            return document.getElementById("tail") && document.getElementById("tail").textContent === "done";
+        })()
+        """, mut dom1) catch { e => fail e }
+    assert r3.to_display(rt1.vm.heap) == "true"
+}
+
+test "W1 referenceTarget Arena sync, retargeting on label/form/list/ARIA, focus delegation, and cycle guard" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let doc_html = """
+        <!doctype html><html><body>
+        <label id="lbl" for="hostIn">Name</label>
+        <div id="hostIn"><template shadowrootmode="open" shadowrootreferencetarget="innerIn"><input id="innerIn" type="text"></template></div>
+        <div id="hostForm"><template shadowrootmode="open" shadowrootreferencetarget="innerForm"><form id="innerForm"></form></template></div>
+        <input id="extIn" form="hostForm" list="hostDl">
+        <div id="hostDl"><template shadowrootmode="open" shadowrootreferencetarget="innerDl"><datalist id="innerDl"></datalist></template></div>
+        <div id="ariaSrc" aria-activedescendant="hostIn" aria-controls="hostIn hostDl"></div>
+        <div id="cyc"><template shadowrootmode="open" shadowrootreferencetarget="cycInner"><div id="cycInner"></div></template></div>
+        </body></html>
+        """
+    let errs = rt.parse_document(doc_html, mut dom)
+    assert errs.is_empty()
+
+    let js = """
+        (() => {
+            const lbl = document.getElementById("lbl");
+            const hostIn = document.getElementById("hostIn");
+            const innerIn = hostIn.shadowRoot.getElementById("innerIn");
+            const extIn = document.getElementById("extIn");
+            const ariaSrc = document.getElementById("ariaSrc");
+            const hostDl = document.getElementById("hostDl");
+
+            // label.control retargets to host (no shadow leak), while innerIn.labels still sees lbl!
+            const ctrlIsHost = lbl.control === hostIn;
+            const labelsHasLbl = innerIn.labels.length === 1 && innerIn.labels[0] === lbl;
+
+            // el.form and input.list must NOT leak shadow-internal <form> / <datalist>
+            const formNoLeak = extIn.form === null;
+            const listNoLeak = extIn.list === null;
+
+            // ARIA element reflection resolves referenceTarget and retargets to hosts
+            const ariaAdOk = ariaSrc.ariaActiveDescendantElement === hostIn;
+            const ariaCtrl = ariaSrc.ariaControlsElements;
+            const ariaCtrlOk = Array.isArray(ariaCtrl) && ariaCtrl.length === 2 && ariaCtrl[0] === hostIn && ariaCtrl[1] === hostDl;
+
+            // focus() delegates through referenceTarget
+            hostIn.focus();
+            const focusOk = document.activeElement === hostIn && hostIn.shadowRoot.activeElement === innerIn;
+
+            // Setter syncs referenceTarget dynamically
+            hostIn.shadowRoot.referenceTarget = "missing";
+            const clearedCtrl = lbl.control === null;
+            hostIn.shadowRoot.referenceTarget = "innerIn";
+
+            return [ctrlIsHost, labelsHasLbl, formNoLeak, listNoLeak, ariaAdOk, ariaCtrlOk, focusOk, clearedCtrl].join("|");
+        })()
+        """
+    let out = rt.eval(js, mut dom) catch { e => fail e }
+    assert out.to_display(rt.vm.heap) == "true|true|true|true|true|true|true|true"
+
+    // Verify NAT_S14_SR_REFTGT_SET synced directly to dom.nodes[sr].shadow_reference_target!
+    let _ = rt.eval("document.getElementById('hostIn').shadowRoot.referenceTarget = 'syncedId'", mut dom) catch { e => fail e }
+    let synced_ok = match dom.get_element_by_id("hostIn") {
+        .Some(hn) => match dom.nodes[hn.index()].shadow_root {
+            .Some(srn) => dom.nodes[srn.index()].shadow_reference_target == .Some("syncedId")
+            .None => false
+        }
+        .None => false
+    }
+    assert synced_ok
+}
+
+test "W1 caretPositionFromPoint prototype getters, viewport bounds, UTF-16 offsets, input, slot, and iframe doc" {
+    let rt = WebRuntime.new()
+    let dom = web_html.Arena.new()
+    let doc_html = """
+        <!doctype html><html><body style="margin:0">
+        <div id="emoji" style="position:absolute;left:0;top:0;width:60px;height:20px;font-size:16px">😀a</div>
+        <input id="inp" value="abcdef" style="position:absolute;left:0;top:30px;width:120px;height:24px;font-size:16px">
+        <div id="slotHost" style="position:absolute;left:0;top:70px;width:100px;height:20px"><template shadowrootmode="open"><slot></slot></template>slotted</div>
+        <iframe id="fr" srcdoc="<!doctype html><html><body style='margin:0'><div id='fbox' style='position:absolute;left:0;top:0;width:100px;height:30px'>inside</div></body></html>" style="position:absolute;left:0;top:110px;width:120px;height:40px"></iframe>
+        </body></html>
+        """
+    let errs = rt.parse_document(doc_html, mut dom)
+    assert errs.is_empty()
+
+    let js = """
+        (() => {
+            // 1. CaretPosition.prototype readonly getters & illegal invocation
+            const onDesc = Object.getOwnPropertyDescriptor(CaretPosition.prototype, "offsetNode");
+            const offDesc = Object.getOwnPropertyDescriptor(CaretPosition.prototype, "offset");
+            let illegalThrew = false;
+            try { offDesc.get.call({}); } catch (e) { illegalThrew = e instanceof TypeError; }
+
+            // 2. Non-finite coordinates throw TypeError; out-of-viewport bounds return null
+            let nanThrew = false;
+            try { document.caretPositionFromPoint(NaN, 5); } catch (e) { nanThrew = e instanceof TypeError; }
+            const negNull = nanThrew && document.caretPositionFromPoint(-1, 5) === null;
+            const farNull = document.caretPositionFromPoint(99999, 5) === null && document.caretPositionFromPoint(5, 99999) === null;
+
+            // 3. UTF-16 offset on astral emoji "😀a" (UTF-16 len = 3, UTF-8 len = 5): clicking far right clamps to 3, NOT 5!
+            const cpEmoji = document.caretPositionFromPoint(58, 10);
+            const noOwnProps = cpEmoji !== null
+                && !Object.prototype.hasOwnProperty.call(cpEmoji, "offsetNode")
+                && !Object.prototype.hasOwnProperty.call(cpEmoji, "offset");
+            const utf16Ok = cpEmoji !== null && cpEmoji.offsetNode.nodeType === 3 && cpEmoji.offset === 3;
+
+            // 4. <input> returns non-zero offset when clicking inside text
+            const cpInp = document.caretPositionFromPoint(40, 40);
+            const inpOk = cpInp !== null && cpInp.offsetNode === document.getElementById("inp") && cpInp.offset > 0 && cpInp.offset <= 6;
+
+            // 5. <slot> traversal descends into slotted light-DOM text
+            const slotHost = document.getElementById("slotHost");
+            const cpSlot = document.caretPositionFromPoint(20, 80, { shadowRoots: [slotHost.shadowRoot] });
+            const slotOk = cpSlot !== null && cpSlot.offsetNode.nodeType === 3 && cpSlot.offsetNode.data === "slotted";
+
+            // 6. iframe.contentDocument.caretPositionFromPoint hit-tests the iframe's own document, NOT parent!
+            const fr = document.getElementById("fr");
+            const fdoc = fr.contentDocument;
+            const cpIf = fdoc.caretPositionFromPoint(10, 10);
+            const ifOk = cpIf !== null && cpIf.offsetNode.ownerDocument === fdoc;
+
+            return [
+                typeof (onDesc && onDesc.get) === "function" && onDesc.set === undefined,
+                typeof (offDesc && offDesc.get) === "function" && offDesc.set === undefined,
+                illegalThrew,
+                negNull,
+                farNull,
+                noOwnProps,
+                utf16Ok,
+                inpOk,
+                slotOk,
+                ifOk,
+            ].join("|");
+        })()
+        """
+    let out = rt.eval(js, mut dom) catch { e => fail e }
+    assert out.to_display(rt.vm.heap) == "true|true|true|true|true|true|true|true|true|true"
+}

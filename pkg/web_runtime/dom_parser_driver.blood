@@ -266,6 +266,7 @@ priv fn dom_parser_apply_effects(
             .NodeRemoved { parent, node, prev, next } => {
                 if node.index() < dom.nodes.len() && parent.index() < dom.nodes.len() {
                     notify_mutation_full(mut vm, mut web, dom, "childList", parent, [], [node], prev, next, .None, .None, .None)
+                    s12_check_slot_changes(mut vm, mut web, dom, parent)
                     web.dom_mutation_epoch += 1
                 }
             }
@@ -401,6 +402,31 @@ priv fn dom_parser_append_token_attrs(
     }
 }
 
+priv fn dom_parser_prealloc_builtin_ce(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    owner_doc_oid: web_js.ObjId,
+    eff_cer: Option<web_js.ObjId>,
+    local_lw: str,
+    is_value: Option<str>,
+) -> web_html.NodeId {
+    let nid = dom.alloc(.Element(web_html.ElementData {
+        tag: local_lw.clone()
+        r#namespace: ""
+        namespace_uri: web_html.HTML_NS
+        ce_state: 1
+    }))
+    web.node_owner_doc.insert(nid.raw, owner_doc_oid)
+    if is_value is .Some(iv) {
+        let ep0 = ce_ensure_extra_props(mut vm, mut web, nid)
+        vm.heap.set_prop(ep0, "\0ce_is", .Str(vm.heap.alloc_str(iv)))
+    }
+    if eff_cer is .Some(cer_o) && s13_cer_is_scoped(vm, web, cer_o) {
+        s13_set_node_cer(mut vm, mut web, nid, .Some(cer_o))
+    }
+    nid
+}
+
 priv fn dom_parser_create_element_for_token(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -491,26 +517,22 @@ priv fn dom_parser_create_element_for_token(
     }
     let _ = ce_rq_push_element_queue(mut vm, mut web)
 
-    let nid = dom.alloc(.Element(web_html.ElementData {
-        tag: local_lw.clone()
-        r#namespace: ""
-        namespace_uri: web_html.HTML_NS
-        ce_state: 1
-    }))
-    web.node_owner_doc.insert(nid.raw, owner_doc_oid)
-    if req.is_value is .Some(iv) {
-        let ep0 = ce_ensure_extra_props(mut vm, mut web, nid)
-        vm.heap.set_prop(ep0, "\0ce_is", .Str(vm.heap.alloc_str(iv)))
-    }
-    if eff_cer is .Some(cer_o) && s13_cer_is_scoped(vm, web, cer_o) {
-        s13_set_node_cer(mut vm, mut web, nid, .Some(cer_o))
+    // Only pre-allocate a node for customized built-ins; autonomous CEs allocate their own
+    // node in new Ctor() (fallback HTMLUnknownElement is allocated lazily only on failure).
+    let pre_nid_opt: Option<web_html.NodeId> = if is_customized_builtin {
+        .Some(dom_parser_prealloc_builtin_ce(mut vm, mut web, mut dom, owner_doc_oid, eff_cer, local_lw, req.is_value))
+    } else {
+        .None
     }
 
     let sync_is_opt: Option<str> = if is_customized_builtin { req.is_value.clone() } else { .None }
-    let drain_after_ctor = vm.call_depth <= base_call_depth
+    // WebIDL "construct" -> "clean up after running script": when the JS execution context stack
+    // is empty (top-level parser, vm.call_depth == 0), perform a microtask checkpoint immediately
+    // after constructor return and BEFORE DOM "create an element" validates no attributes/children/parent.
+    let drain_after_ctor = vm.call_depth == 0
     let create_res = try s14_ce_create_element_sync(
         mut vm, mut web, mut dom,
-        nid, owner_doc_oid, eff_cer, local_lw, sync_is_opt, drain_after_ctor,
+        pre_nid_opt, owner_doc_oid, eff_cer, local_lw, sync_is_opt, drain_after_ctor, true,
     )
     let final_nid = match move create_res {
         .Ok(fnid) => fnid
@@ -525,7 +547,7 @@ priv fn dom_parser_create_element_for_token(
     }
 
     if final_nid.index() < dom.nodes.len() {
-        if dom_parser_ce_def_disables_shadow(vm, def_oid) {
+        if ce_el_state(dom, final_nid) == 2 && dom_parser_ce_def_disables_shadow(vm, def_oid) {
             dom.nodes[final_nid.index()].shadow_disabled = true
         }
         if eff_cer is .Some(cer_o) && s13_cer_is_scoped(vm, web, cer_o) {
@@ -576,12 +598,6 @@ priv fn dom_parser_create_element_for_token(
     }
     if pop_res is .Err(e) {
         fail e
-    }
-
-    if final_nid.index() < dom.nodes.len() {
-        if dom.nodes[final_nid.index()].parent is .Some(old_p) {
-            let _ = dom.remove_child(old_p, final_nid)
-        }
     }
 
     .Handled {
@@ -712,11 +728,21 @@ priv fn dom_parser_run_script(
     if exec_realm.is_some() {
         vm.current_realm_global = exec_realm
     }
+    let prev_idw = if has_src {
+        let pv = (vm.heap.get_own_prop(owner_doc, "\0ignore_destructive_writes") ?? .Number(0.0)).to_number(vm.heap)
+        vm.heap.set_prop(owner_doc, "\0ignore_destructive_writes", .Number(pv + 1.0))
+        pv
+    } else {
+        0.0
+    }
 
     let comp_res = try web_js.compile_source(code, mut vm.ast, mut vm.chunks, mut vm.heap)
     match move comp_res {
         .Ok(cid) => {
             let run_res = try dom_run_chunk(mut vm, mut web, mut dom, cid, exec_env, exec_env)
+            if has_src {
+                vm.heap.set_prop(owner_doc, "\0ignore_destructive_writes", .Number(prev_idw))
+            }
             vm.heap.set_prop(owner_doc, "currentScript", prev_cs)
             vm.current_realm_global = prev_realm
             match move run_res {
@@ -729,6 +755,9 @@ priv fn dom_parser_run_script(
             }
         }
         .Err(err) => {
+            if has_src {
+                vm.heap.set_prop(owner_doc, "\0ignore_destructive_writes", .Number(prev_idw))
+            }
             vm.heap.set_prop(owner_doc, "currentScript", prev_cs)
             vm.current_realm_global = prev_realm
             js_errors.push(err.message())
@@ -818,6 +847,27 @@ priv fn dom_drive_parse_session(
 /// Synchronously parse a full HTML document into `doc_nid` in the live `dom` Arena using
 /// `html.ParseSession`, executing parser-time custom element constructors, start-tag DSD,
 /// MutationObserver microtask checkpoints, and parser-inserted scripts in exact HTML5 order.
+priv fn dom_parse_document_with_opts(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    doc_oid: web_js.ObjId,
+    doc_nid: web_html.NodeId,
+    markup: str,
+    opts: web_html.ParseOptions,
+    mut js_errors: Vec<str>,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !web.node_owner_doc.contains(doc_nid.raw) {
+        web.node_owner_doc.insert(doc_nid.raw, doc_oid)
+    }
+    let session = web_html.ParseSession.new_document(doc_nid, opts)
+    session.feed(markup)
+    session.finish_input()
+    let base_depth = vm.call_depth
+    web.parser_sessions.insert(doc_nid.raw, move session)
+    let _ = dom_drive_parse_session(mut vm, mut web, mut dom, doc_oid, doc_nid, false, false, base_depth, mut js_errors)?
+    web.dom_mutation_epoch += 1
+}
+
 priv fn dom_parse_document_into(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -829,9 +879,6 @@ priv fn dom_parse_document_into(
     yield_scripts: bool,
     mut js_errors: Vec<str>,
 ) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
-    if !web.node_owner_doc.contains(doc_nid.raw) {
-        web.node_owner_doc.insert(doc_nid.raw, doc_oid)
-    }
     let opts = web_html.ParseOptions {
         scripting,
         allow_declarative_shadow,
@@ -839,13 +886,59 @@ priv fn dom_parse_document_into(
         yield_scripts,
         track_effects: true,
     }
-    let session = web_html.ParseSession.new_document(doc_nid, opts)
-    session.feed(markup)
-    session.finish_input()
-    let base_depth = vm.call_depth
-    web.parser_sessions.insert(doc_nid.raw, move session)
-    let _ = dom_drive_parse_session(mut vm, mut web, mut dom, doc_oid, doc_nid, false, false, base_depth, mut js_errors)?
-    web.dom_mutation_epoch += 1
+    dom_parse_document_with_opts(mut vm, mut web, mut dom, doc_oid, doc_nid, markup, opts, mut js_errors)?
+}
+
+/// Parse an HTML fragment directly into the live Arena using `ParseSession.new_fragment`,
+/// applying start-tag DSD and metadata effects without cloning a separate Arena.
+priv fn dom_parse_fragment_via_session(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    parse_doc_oid: web_js.ObjId,
+    ctx_tag: str,
+    ctx_ns_uri: str,
+    allow_declarative_shadow: bool,
+    markup: str,
+) -> Vec<web_html.NodeId> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if markup.is_empty() { return [] }
+    let tmp_frag = dom.create_document_fragment()
+    web.node_owner_doc.insert(tmp_frag.raw, parse_doc_oid)
+    let ns_enum: web_html.ElementNamespace = if ctx_ns_uri == web_html.SVG_NS {
+        .Svg
+    } else if ctx_ns_uri == web_html.MATHML_NS {
+        .MathMl
+    } else {
+        .Html
+    }
+    let ctx = web_html.FragmentContext {
+        tag: ctx_tag.clone(),
+        ns: ns_enum,
+        element: .None,
+        allow_scripting: true,
+    }
+    let opts = web_html.ParseOptions {
+        scripting: true,
+        allow_declarative_shadow,
+        yield_custom_elements: false,
+        yield_scripts: false,
+        track_effects: true,
+    }
+    let sess = web_html.ParseSession.new_fragment(tmp_frag, ctx, opts)
+    sess.feed(markup)
+    sess.finish_input()
+    let guard: u32 = 0
+    while guard < 100_000 {
+        guard += 1
+        let step = sess.step(mut dom)
+        let effs = sess.take_effects()
+        if !effs.is_empty() {
+            dom_parser_apply_effects(mut vm, mut web, mut dom, parse_doc_oid, tmp_frag, effs)?
+        }
+        if step is .Done | .Aborted | .NeedMoreInput {
+            break
+        }
+    }
+    s12_detach_all_children(mut dom, tmp_frag)
 }
 
 /// If `iframe_nid` has a `srcdoc` attribute with `<script` or `shadowrootmode` that has not yet
