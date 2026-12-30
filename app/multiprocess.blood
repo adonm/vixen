@@ -232,6 +232,16 @@ pub fn read_net_wire_frame(
     vixen.net_ipc.decode_wire_response(payload.view_of())?
 }
 
+/// Read one `vixen-tab` IPC frame, decoding either standard JSON or `VTB\x01` binary frames.
+pub fn read_tab_wire_frame(
+    mut child: std.sys.PipeChild,
+    mut fb: browser_ipc.FrameBuffer,
+    timeout_ns: u64,
+) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+    let payload = read_raw_frame_payload(mut child, mut fb, timeout_ns)?
+    browser_ipc.decode_tab_resp_wire(payload.view_of())?
+}
+
 /// Validate whether a `vixen-tab` `SubFetchReq` URL is permitted to be brokered through `vixen-net`.
 pub fn is_allowed_subfetch_url(raw_url: str) -> Result<web_cap.Url, str> {
     let parsed = try web_cap.Url.parse(raw_url.trim())
@@ -243,7 +253,141 @@ pub fn is_allowed_subfetch_url(raw_url: str) -> Result<web_cap.Url, str> {
     if scheme != "http" && scheme != "https" {
         return .Err("blocked sub-fetch scheme `${url.scheme}` (only http/https permitted)")
     }
+    if url.host.trim().is_empty() {
+        return .Err("blocked sub-fetch with empty host")
+    }
+    if !url.username.is_empty() || !url.password.is_empty() {
+        return .Err("blocked sub-fetch URL containing embedded credentials")
+    }
     .Ok(move url)
+}
+
+priv fn is_ipv6_mapped_loopback_suffix(rest: str) -> bool {
+    if rest == "0:0" || rest.starts_with("127.") {
+        return true
+    }
+    rest.len() >= 5u64 && rest.starts_with("7f") && rest.byte(4u64) == ':'
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let raw = web_cap.to_ascii_lower(host.trim())
+    let unwrapped = if raw.starts_with("[") && raw.ends_with("]") && raw.len() >= 2u64 {
+        let inner: view str = raw[1..(raw.len() - 1u64)]
+        inner.to_owned()
+    } else {
+        raw
+    }
+    let lo = if unwrapped.ends_with(".") && unwrapped.len() >= 1u64 {
+        let trimmed: view str = unwrapped[0..(unwrapped.len() - 1u64)]
+        trimmed.to_owned()
+    } else {
+        unwrapped
+    }
+    if lo == "localhost"
+        || lo.ends_with(".localhost")
+        || lo == "127.0.0.1"
+        || lo.starts_with("127.")
+        || lo == "::1"
+        || lo == "0.0.0.0"
+        || lo == "::"
+    {
+        return true
+    }
+    if lo.starts_with("::ffff:") && lo.len() > 7u64 {
+        let rest_v: view str = lo[7..]
+        return is_ipv6_mapped_loopback_suffix(rest_v.to_owned())
+    }
+    if lo.starts_with("::") && lo.len() > 2u64 {
+        let rest_v: view str = lo[2..]
+        return is_ipv6_mapped_loopback_suffix(rest_v.to_owned())
+    }
+    false
+}
+
+priv fn has_header_ctl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_forbidden_subfetch_header(name: str, is_cross_origin: bool) -> bool {
+    let lo = web_cap.to_ascii_lower(name.trim())
+    if lo.is_empty() || has_header_ctl(name) {
+        return true
+    }
+    if is_cross_origin && lo == "authorization" {
+        return true
+    }
+    if lo.starts_with("sec-") || lo.starts_with("proxy-") || lo.starts_with("x-forwarded-") {
+        return true
+    }
+    lo == "cookie"
+        || lo == "cookie2"
+        || lo == "set-cookie"
+        || lo == "host"
+        || lo == "origin"
+        || lo == "referer"
+        || lo == "connection"
+        || lo == "keep-alive"
+        || lo == "transfer-encoding"
+        || lo == "upgrade"
+        || lo == "te"
+        || lo == "trailer"
+        || lo == "content-length"
+        || lo == "expect"
+        || lo == "via"
+}
+
+/// Validate request headers sent by a sandboxed `vixen-tab` `SubFetchReq`, rejecting Fetch-forbidden
+/// headers, CRLF injection, and cross-origin credential (`Authorization`/`Cookie`) leakage.
+pub fn validate_subfetch_headers(
+    headers: Vec<browser_ipc.KeyValue>,
+    is_cross_origin: bool,
+) -> Result<(), str> {
+    for kv in headers {
+        if has_header_ctl(kv.value) {
+            return .Err("blocked sub-fetch header `${kv.key}` containing control bytes")
+        }
+        if is_forbidden_subfetch_header(kv.key, is_cross_origin) {
+            return .Err("blocked forbidden sub-fetch request header `${kv.key}`")
+        }
+    }
+    .Ok(())
+}
+
+/// Enforce URL scheme, per-origin `web_cap.PermissionPolicy` (`SiteCapability.Network`),
+/// cross-origin loopback SSRF protection, and header/credential sanitization before brokering
+/// any sandboxed `vixen-tab` `SubFetchReq` to `vixen-net`.
+pub fn validate_subfetch_request(
+    page_url: web_cap.Url,
+    raw_sub_url: str,
+    headers: Vec<browser_ipc.KeyValue>,
+    mut policy: web_cap.PermissionPolicy,
+) -> Result<web_cap.Url, str> {
+    let parsed_sub = match is_allowed_subfetch_url(raw_sub_url) {
+        .Ok(u) => u
+        .Err(msg) => return .Err(msg)
+    }
+    let page_origin = page_url.origin()
+    if policy.check(page_origin, web_cap.SiteCapability.Network, 0u64) == .Deny {
+        return .Err("sub-fetch blocked by PermissionPolicy for page origin `$page_origin`")
+    }
+    let target_origin = parsed_sub.origin()
+    if policy.check(target_origin, web_cap.SiteCapability.Network, 0u64) == .Deny {
+        return .Err("sub-fetch blocked by PermissionPolicy for target origin `$target_origin`")
+    }
+    let is_cross_origin = !browser_ipc.is_same_site(page_url, parsed_sub)
+    if is_cross_origin && is_loopback_host(parsed_sub.host) && !is_loopback_host(page_url.host) {
+        return .Err("blocked cross-origin sub-fetch to loopback host `${parsed_sub.host}`")
+    }
+    if validate_subfetch_headers(headers, is_cross_origin) is .Err(hdr_err) {
+        return .Err(hdr_err)
+    }
+    .Ok(move parsed_sub)
 }
 
 /// Seed `state.process_table` with the running `vixen-ui` coordinator PID and capability label.
@@ -285,6 +429,7 @@ pub struct TabProc {
     pub pid: u32
     pub site_key: str
     pub caps: str
+    pub binary_framing: bool = false
 }
 
 /// Entry binding a canonical origin `site_key` to its live `vixen-tab` worker process.
@@ -303,6 +448,7 @@ pub struct ProcessSupervisor {
     pub net_proc: Option<NetProc>
     pub tab_procs: Vec<TabProcEntry>
     pub table: browser_ipc.ProcessTable
+    pub policy: web_cap.PermissionPolicy
     pub next_req_id: u64 = 1
 }
 
@@ -314,6 +460,7 @@ pub fn ProcessSupervisor.new(net_bin: str, tab_bin: str) -> ProcessSupervisor {
         net_proc: .None
         tab_procs: Vec.new_linear<TabProcEntry>()
         table: browser_ipc.ProcessTable.new()
+        policy: web_cap.PermissionPolicy.reading_default()
         next_req_id: 1
     }
 }
@@ -363,7 +510,7 @@ priv fn drop_opt_net_proc(move opt: Option<NetProc>) needs { std.sys.Process } {
 }
 
 priv fn shutdown_tab_proc(move tp: TabProc) -> bool needs { std.sys.Process } {
-    let TabProc { child, fb: _, pid: _, site_key: _, caps: _ } = move tp
+    let TabProc { child, fb: _, pid: _, site_key: _, caps: _, binary_framing: _ } = move tp
     if (try write_frame(mut child, browser_ipc.TabReq.Shutdown)).is_ok() {
         return (try std.sys.PipeChild.close_exit(move child)).is_ok()
     }
@@ -372,7 +519,7 @@ priv fn shutdown_tab_proc(move tp: TabProc) -> bool needs { std.sys.Process } {
 }
 
 priv fn abort_tab_proc(move tp: TabProc) needs { std.sys.Process } {
-    let TabProc { child, fb: _, pid: _, site_key: _, caps: _ } = move tp
+    let TabProc { child, fb: _, pid: _, site_key: _, caps: _, binary_framing: _ } = move tp
     std.sys.PipeChild.abort(move child)
 }
 
@@ -404,6 +551,40 @@ pub fn ProcessSupervisor.tab_caps_for_site(sup: ProcessSupervisor, site_key: str
         }
     }
     .None
+}
+
+/// Return whether the active `vixen-tab` process for `site_key` negotiated `VTB\x01` binary framing.
+pub fn ProcessSupervisor.tab_binary_framing_for_site(sup: ProcessSupervisor, site_key: str) -> bool {
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    for i in 0..entries.len() {
+        if entries[i].site_key == site_key {
+            return entries[i].proc.binary_framing
+        }
+    }
+    false
+}
+
+/// Force-kill and cleanly reap the `vixen-tab` OS process for `site_key`, recording its crash in
+/// `sup.table` while leaving all other origins' live workers untouched.
+pub fn ProcessSupervisor.kill_tab_for_site(
+    mut sup: ProcessSupervisor,
+    site_key: str,
+) -> Option<u32> needs { std.sys.Process } {
+    let found_idx: Option<u64> = .None
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    for i in 0..entries.len() {
+        if entries[i].site_key == site_key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return .None }
+    let .Some(entry) = Vec.try_remove<TabProcEntry>(mut sup.tab_procs, idx) else { return .None }
+    let TabProcEntry { site_key: _, proc } = move entry
+    let pid = proc.pid
+    abort_tab_proc(move proc)
+    sup.table.mark_crashed(pid)
+    .Some(pid)
 }
 
 /// Lazily spawn the isolated `vixen-net` OS process, verify its `Pong` handshake, and register it.
@@ -490,18 +671,42 @@ pub fn ProcessSupervisor.ping_net(
     }
 }
 
+priv fn negotiate_tab_binary_framing(
+    neg_id: u64,
+    mut child: std.sys.PipeChild,
+    mut fb: browser_ipc.FrameBuffer,
+) -> bool needs { std.sys.Process } fails { browser_ipc.Error } {
+    write_frame(mut child, browser_ipc.TabReq.NegotiateBinary { id: neg_id })?
+    let reply = read_tab_wire_frame(mut child, mut fb, IPC_PING_TIMEOUT_NS)?
+    match reply {
+        .BinaryReady { id, protocol_version, .. } => {
+            id == neg_id && protocol_version == browser_ipc.TAB_BINARY_PROTOCOL_VERSION
+        }
+        _ => false
+    }
+}
+
 /// Return the index of the live `vixen-tab` process for `site_key` (same-origin reuse), or spawn
-/// a brand-new sandboxed `vixen-tab` OS process (`caps: [.Stdio]`), ping it, and register it.
+/// a brand-new sandboxed `vixen-tab` OS process (`caps: [.Stdio]`), ping it, negotiate `VTB\x01`
+/// binary framing, and register it.
 pub fn ProcessSupervisor.ensure_tab_for_site(
     mut sup: ProcessSupervisor,
     site_key: str,
 ) -> u64 needs { std.sys.Process } fails { browser_ipc.Error } {
     let existing_len = Vec.len_linear<TabProcEntry>(sup.tab_procs)
+    let found_pid: Option<(u64, u32)> = .None
     let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
     for i in 0..existing_len {
         if entries[i].site_key == site_key {
-            return i
+            found_pid = .Some((i, entries[i].proc.pid))
+            break
         }
+    }
+    if found_pid is .Some((idx, pid)) {
+        if (try std.sys.Process.kill(pid.to_u64(), 0i32)).is_ok() {
+            return idx
+        }
+        let _ = sup.kill_tab_for_site(site_key)
     }
 
     std.sys.Process.ignore_sigpipe()
@@ -515,10 +720,19 @@ pub fn ProcessSupervisor.ensure_tab_for_site(
 
     let ping_res: Result<browser_ipc.TabResp, browser_ipc.Error> = try {
         write_frame(mut child, browser_ipc.TabReq.Ping { id: ping_id })?
-        read_frame<browser_ipc.TabResp>(mut child, mut fb, IPC_PING_TIMEOUT_NS)?
+        read_tab_wire_frame(mut child, mut fb, IPC_PING_TIMEOUT_NS)?
     }
     match move ping_res {
         .Ok(.Pong { id, caps, .. }) if id == ping_id => {
+            let neg_id = sup.alloc_req_id()
+            let neg_res = try negotiate_tab_binary_framing(neg_id, mut child, mut fb)
+            let binary_framing = match move neg_res {
+                .Ok(ok) => ok
+                .Err(e) => {
+                    std.sys.PipeChild.abort(move child)
+                    fail e
+                }
+            }
             sup.table.register(pid, "vixen-tab", site_key, caps)
             let idx = Vec.len_linear<TabProcEntry>(sup.tab_procs)
             Vec.push_linear<TabProcEntry>(
@@ -531,6 +745,7 @@ pub fn ProcessSupervisor.ensure_tab_for_site(
                         pid
                         site_key: site_key.clone()
                         caps
+                        binary_framing
                     }
                 },
             )
@@ -687,7 +902,59 @@ pub fn ProcessSupervisor.fetch_bytes(
     vixen.net_ipc.to_legacy_response(resp)
 }
 
-priv fn ProcessSupervisor.exchange_tab_req(
+priv fn subfetch_err_reply(req_id: u64, error: str) -> browser_ipc.TabReq {
+    browser_ipc.TabReq.SubFetchResp {
+        req_id
+        ok: false
+        status: 0u16
+        content_type: ""
+        body: ""
+        error: error.clone()
+    }
+}
+
+priv fn ProcessSupervisor.broker_subfetch_req(
+    mut sup: ProcessSupervisor,
+    page_url: web_cap.Url,
+    sub_id: u64,
+    sub_url: str,
+    method: str,
+    headers: Vec<browser_ipc.KeyValue>,
+    body: str,
+    sub_fetches: u64,
+) -> browser_ipc.TabReq needs { std.sys.Process } {
+    if sub_fetches > MAX_SUB_FETCHES_PER_RENDER {
+        return subfetch_err_reply(sub_id, "sub-fetch limit ($MAX_SUB_FETCHES_PER_RENDER) exceeded")
+    }
+    let parsed_sub = match validate_subfetch_request(page_url, sub_url, headers, mut sup.policy) {
+        .Ok(u) => u
+        .Err(deny_msg) => return subfetch_err_reply(sub_id, deny_msg)
+    }
+    let net_res = try sup.fetch_text(
+        parsed_sub.to_string(),
+        method,
+        headers,
+        body,
+        page_url.origin(),
+    )
+    match move net_res {
+        .Ok(.TextResult { ok, status, content_type, body: net_body, error, .. }) => {
+            browser_ipc.TabReq.SubFetchResp {
+                req_id: sub_id
+                ok
+                status
+                content_type
+                body: net_body
+                error
+            }
+        }
+        .Ok(.Error { message, .. }) => subfetch_err_reply(sub_id, message)
+        .Ok(other) => subfetch_err_reply(sub_id, "unexpected vixen-net reply: ${std.text.show(other)}")
+        .Err(ne) => subfetch_err_reply(sub_id, ne.message())
+    }
+}
+
+priv fn ProcessSupervisor.exchange_tab_req_once(
     mut sup: ProcessSupervisor,
     url: web_cap.Url,
     req: browser_ipc.TabReq,
@@ -700,8 +967,7 @@ priv fn ProcessSupervisor.exchange_tab_req(
     }
     let pid = entry.proc.pid
 
-    let send_res = try write_frame(mut entry.proc.child, req)
-    if move send_res is .Err(e) {
+    if (try write_frame(mut entry.proc.child, req)) is .Err(e) {
         sup.table.mark_crashed(pid)
         abort_tab_proc(move entry.proc)
         fail e
@@ -709,7 +975,7 @@ priv fn ProcessSupervisor.exchange_tab_req(
 
     let sub_fetches: u64 = 0
     loop {
-        let resp_res = try read_frame<browser_ipc.TabResp>(mut entry.proc.child, mut entry.proc.fb, IPC_TAB_TIMEOUT_NS)
+        let resp_res = try read_tab_wire_frame(mut entry.proc.child, mut entry.proc.fb, IPC_TAB_TIMEOUT_NS)
         let resp = match move resp_res {
             .Ok(r) => r
             .Err(e) => {
@@ -721,74 +987,16 @@ priv fn ProcessSupervisor.exchange_tab_req(
         match resp {
             .SubFetchReq { req_id: sub_id, url: sub_url, method, headers, body } => {
                 sub_fetches += 1
-                let sub_reply = if sub_fetches > MAX_SUB_FETCHES_PER_RENDER {
-                    browser_ipc.TabReq.SubFetchResp {
-                        req_id: sub_id
-                        ok: false
-                        status: 0u16
-                        content_type: ""
-                        body: ""
-                        error: "sub-fetch limit ($MAX_SUB_FETCHES_PER_RENDER) exceeded"
-                    }
-                } else {
-                    match is_allowed_subfetch_url(sub_url) {
-                        .Err(deny_msg) => browser_ipc.TabReq.SubFetchResp {
-                            req_id: sub_id
-                            ok: false
-                            status: 0u16
-                            content_type: ""
-                            body: ""
-                            error: deny_msg
-                        }
-                        .Ok(parsed_sub) => {
-                            let net_res = try sup.fetch_text(
-                                parsed_sub.to_string(),
-                                method,
-                                headers,
-                                body,
-                                url.origin(),
-                            )
-                            match move net_res {
-                                .Ok(.TextResult { ok, status, content_type, body: net_body, error, .. }) => {
-                                    browser_ipc.TabReq.SubFetchResp {
-                                        req_id: sub_id
-                                        ok
-                                        status
-                                        content_type
-                                        body: net_body
-                                        error
-                                    }
-                                }
-                                .Ok(.Error { message, .. }) => browser_ipc.TabReq.SubFetchResp {
-                                    req_id: sub_id
-                                    ok: false
-                                    status: 0u16
-                                    content_type: ""
-                                    body: ""
-                                    error: message
-                                }
-                                .Ok(other) => browser_ipc.TabReq.SubFetchResp {
-                                    req_id: sub_id
-                                    ok: false
-                                    status: 0u16
-                                    content_type: ""
-                                    body: ""
-                                    error: "unexpected vixen-net reply: ${std.text.show(other)}"
-                                }
-                                .Err(ne) => browser_ipc.TabReq.SubFetchResp {
-                                    req_id: sub_id
-                                    ok: false
-                                    status: 0u16
-                                    content_type: ""
-                                    body: ""
-                                    error: ne.message()
-                                }
-                            }
-                        }
-                    }
-                }
-                let reply_res = try write_frame(mut entry.proc.child, sub_reply)
-                if move reply_res is .Err(e) {
+                let sub_reply = sup.broker_subfetch_req(
+                    url,
+                    sub_id,
+                    sub_url,
+                    method,
+                    headers,
+                    body,
+                    sub_fetches,
+                )
+                if (try write_frame(mut entry.proc.child, sub_reply)) is .Err(e) {
                     sup.table.mark_crashed(pid)
                     abort_tab_proc(move entry.proc)
                     fail e
@@ -808,8 +1016,30 @@ priv fn ProcessSupervisor.exchange_tab_req(
     }
 }
 
+priv fn ProcessSupervisor.exchange_tab_req(
+    mut sup: ProcessSupervisor,
+    url: web_cap.Url,
+    req: browser_ipc.TabReq,
+    op_name: str,
+    allow_respawn_retry: bool,
+) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+    let site_key = browser_ipc.site_key_for_url(url)
+    let had_existing = sup.tab_pid_for_site(site_key).is_some()
+    let first = try sup.exchange_tab_req_once(url, req, op_name)
+    match move first {
+        .Ok(resp) => resp
+        .Err(e) => {
+            if allow_respawn_retry && had_existing {
+                return sup.exchange_tab_req_once(url, req, op_name)?
+            }
+            fail e
+        }
+    }
+}
+
 /// Render a page inside its origin-isolated `vixen-tab` (`caps: [.Stdio]`) OS process,
 /// brokering any JS `fetch()` `TabResp.SubFetchReq` roundtrips through `vixen-net`.
+/// If the cached origin worker crashed before or mid-render, transparently respawns a fresh PID once.
 pub fn ProcessSupervisor.render_isolated(
     mut sup: ProcessSupervisor,
     url: web_cap.Url,
@@ -833,7 +1063,21 @@ pub fn ProcessSupervisor.render_isolated(
         allow_storage: opts.allow_storage
         include_debug_dumps: opts.include_debug_dumps
     }
-    sup.exchange_tab_req(url, req, "RenderPage")?
+    sup.exchange_tab_req(url, req, "RenderPage", true)?
+}
+
+/// Evaluate JavaScript inside the origin-isolated `vixen-tab` (`caps: [.Stdio]`) OS process.
+pub fn ProcessSupervisor.eval_js_isolated(
+    mut sup: ProcessSupervisor,
+    url: web_cap.Url,
+    source: str,
+) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    let req = browser_ipc.TabReq.EvalJs {
+        id: req_id
+        source: source.clone()
+    }
+    sup.exchange_tab_req(url, req, "EvalJs", false)?
 }
 
 /// Dispatch a live interactive DOM event (`click`, `input`, `keydown`, etc.) to the origin's
@@ -857,7 +1101,7 @@ pub fn ProcessSupervisor.dispatch_event(
         value: value.clone()
         include_debug_dumps
     }
-    sup.exchange_tab_req(url, req, "DispatchEvent")?
+    sup.exchange_tab_req(url, req, "DispatchEvent", false)?
 }
 
 /// Advance timers (`setTimeout`/`setInterval`) and `requestAnimationFrame` callbacks inside the
@@ -875,7 +1119,7 @@ pub fn ProcessSupervisor.tick_tab(
         now_ms
         include_debug_dumps
     }
-    sup.exchange_tab_req(url, req, "Tick")?
+    sup.exchange_tab_req(url, req, "Tick", false)?
 }
 
 /// Gracefully shut down and reap `vixen-net` and every live `vixen-tab` child process.
@@ -886,6 +1130,7 @@ pub fn ProcessSupervisor.shutdown(move sup: ProcessSupervisor) needs { std.sys.P
         net_proc,
         tab_procs,
         table: _,
+        policy: _,
         next_req_id: _,
     } = move sup
     for entry in move tab_procs {
@@ -1153,13 +1398,94 @@ pub fn format_process_table_text(table: browser_ipc.ProcessTable) -> str {
         let status = if r.alive { "alive" } else { "crashed" }
         out.push_str("${r.pid}\t${r.role}\t${r.site_key}\t${r.requests_served}\t${r.crashes}\t$status\t${r.caps}\n")
     }
+    if !table.sandbox_attestation.is_empty() {
+        out.push_str("Sandbox: ${table.sandbox_attestation}\n")
+    }
     out.to_str() ?? ""
 }
 
-priv fn verify_sandbox_and_shm_ipc(site_key: str) fails { browser_ipc.Error } {
+priv fn verify_shm_authenticated_roundtrip(
+    site_key: str,
+    tab_pid: u32,
+    sample_dl: Vec<u8>,
+) fails { browser_ipc.Error } {
+    let auth = browser_ipc.CapAuthority.from_seed(std.bytes.of_str("vixen-v9-proc-attest").view_of())
+    let epoch = 1u32
+    let now_ms = 5_000u64
+    let ok = try {
+        let ring = browser_ipc.ShmRing.create_loopback(4096u64, epoch)?
+        defer ring.close()
+        let tok0 = auth.mint_shm_token(site_key, tab_pid, epoch, browser_ipc.CAP_STORAGE, 1000u64, 60_000u64, 0u64)
+        ring.push_tab_req_authenticated(tok0, 0u64, browser_ipc.TabReq.Ping { id: 1u64 })?
+        let req_ok = match ring.pop_tab_req_authenticated(auth, site_key, tab_pid, browser_ipc.CAP_STORAGE, now_ms)? {
+            .Some(.Ping { id: 1u64 }) => true
+            _ => false
+        }
+        let blob_backing = std.bytes.Bytes.new()
+        let tok1 = auth.mint_shm_token(site_key, tab_pid, epoch, browser_ipc.CAP_STORAGE, 1000u64, 60_000u64, 1u64)
+        let sample_resp = browser_ipc.TabResp.FrameUpdate {
+            id: 2u64
+            site_key: site_key.clone()
+            dirty: true
+            default_prevented: false
+            listeners_invoked: 0u64
+            fired_timers: 0u64
+            fired_raf: 0u64
+            pending_work: false
+            next_delay_ms: 0u64
+            title: "SHM Attest"
+            display_list_bin: sample_dl.clone()
+            display_list_json: ""
+            layout_text: ""
+            layout_json: ""
+            canvas_cmd_count: 0u64
+            storage_updates: []
+            js_logs: []
+            js_errors: []
+            dom_nodes: 1u64
+            layout_blocks: 1u64
+            js_instructions: 0u64
+        }
+        let bref = ring.push_tab_resp_authenticated(tok1, 1u64, sample_resp, mut blob_backing)?
+        let popped = ring.pop_tab_resp_authenticated(
+            auth,
+            site_key,
+            tab_pid,
+            browser_ipc.CAP_STORAGE,
+            now_ms,
+            blob_backing.view_of(),
+        )?
+        let resp_ok = match popped {
+            .Some(pkt) => {
+                pkt.seq == 1u64
+                    && pkt.epoch == epoch
+                    && pkt.blob_ref == bref
+                    && pkt.resp == sample_resp
+            }
+            .None => false
+        }
+        req_ok && resp_ok
+    } catch {
+        e => fail browser_ipc.Error.InvalidBinary("ShmRing auth roundtrip failed: ${e.message()}")
+    }
+    if !ok {
+        fail browser_ipc.Error.InvalidBinary("ShmRing authenticated TabReq/TabResp BlobRef mismatch")
+    }
+}
+
+priv fn verify_sandbox_and_shm_ipc(
+    site_key: str,
+    tab_pid: u32,
+    sample_dl: Vec<u8>,
+) -> str fails { browser_ipc.Error } {
     let sb_plan = browser_ipc.SandboxPlan.for_tab(site_key, 1u64, .X86_64)
     if sb_plan.validate() is .Some(sb_err) {
         fail browser_ipc.Error.InvalidJson("SandboxPlan validation failed: ${sb_err.message()}")
+    }
+    let att = sb_plan.attestation()
+    let att_json = sb_plan.attestation_json()
+    if !att.verified || !att_json.contains("\"verified\":true") {
+        fail browser_ipc.Error.InvalidJson("SandboxPlan attestation verification failed")
     }
     let sb_bpf = try { sb_plan.seccomp_filter(browser_ipc.AUDIT_ARCH_X86_64)? } catch {
         e => fail browser_ipc.Error.InvalidJson("seccomp_filter failed: ${e.message()}")
@@ -1183,22 +1509,8 @@ priv fn verify_sandbox_and_shm_ipc(site_key: str) fails { browser_ipc.Error } {
     if !sb_eval {
         fail browser_ipc.Error.InvalidJson("seccomp-BPF allow/deny enforcement check failed")
     }
-    let shm_ok = try {
-        let ring = browser_ipc.ShmRing.create_loopback(256u64, 1u32)?
-        defer ring.close()
-        let probe_bytes = std.bytes.of_str("vixen-shm-ok")
-        ring.try_push_frame(1u16, 0u16, 0u64, 42u64, probe_bytes.view_of())?
-        let out_payload = std.bytes.Bytes.new()
-        match ring.try_pop_frame_into(mut out_payload)? {
-            .Some(hdr) => hdr.seq == 0u64 && hdr.nonce == 42u64 && (out_payload.to_str() ?? "") == "vixen-shm-ok"
-            .None => false
-        }
-    } catch {
-        e => fail browser_ipc.Error.InvalidJson("ShmRing loopback failed: ${e.message()}")
-    }
-    if !shm_ok {
-        fail browser_ipc.Error.InvalidJson("ShmRing loopback payload mismatch")
-    }
+    verify_shm_authenticated_roundtrip(site_key, tab_pid, sample_dl)?
+    sb_plan.attestation_summary()
 }
 
 /// CLI handler for `--processes [text|json]`: exercises real OS `vixen-net` + 2 isolated `vixen-tab`
@@ -1245,12 +1557,14 @@ pub fn run_processes_cli(
             [],
             IsolatedRenderOptions { include_debug_dumps: true },
         )?
+        let sample_dl_a: Vec<u8> = []
         match res_a1 {
             .RenderResult { layout_text, display_list_bin, display_list_json, js_instructions, .. } => {
                 let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
                 if !layout_text.contains("alpha-42") || !dl_ok || display_list_json.is_empty() || js_instructions == 0 {
                     fail browser_ipc.Error.InvalidJson("origin A1 render verification failed")
                 }
+                sample_dl_a = display_list_bin.clone()
             }
             other => fail browser_ipc.Error.InvalidJson("origin A1 failed: ${std.text.show(other)}")
         }
@@ -1261,6 +1575,9 @@ pub fn run_processes_cli(
         let caps_a = sup.tab_caps_for_site(site_a) ?? ""
         if caps_a != "[.Stdio]" {
             fail browser_ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps_a")
+        }
+        if !sup.tab_binary_framing_for_site(site_a) {
+            fail browser_ipc.Error.InvalidBinary("origin A worker did not negotiate VTB binary framing")
         }
 
         // 3. Same-origin second render https://example.com/second MUST reuse the same PID,
@@ -1365,8 +1682,20 @@ pub fn run_processes_cli(
             fail browser_ipc.Error.InvalidJson("cross-origin isolation violated: pids net=$net_pid a=$pid_a1 b=$pid_b")
         }
 
-        // 5. Verify kernel SandboxPlan (Landlock ABI + seccomp-BPF) and authenticated ShmRing framing
-        verify_sandbox_and_shm_ipc(site_a)?
+        if !sup.tab_binary_framing_for_site(site_b) {
+            fail browser_ipc.Error.InvalidBinary("origin B worker did not negotiate VTB binary framing")
+        }
+        match sup.eval_js_isolated(url_a2, "6 * 7")? {
+            .EvalJsResult { ok: true, value: "42", .. } => ()
+            other => fail browser_ipc.Error.InvalidJson("origin A2 EvalJs verification failed: ${std.text.show(other)}")
+        }
+
+        // 5. Verify kernel SandboxPlan (Landlock ABI + seccomp-BPF) and authenticated ShmRing + BlobRef framing
+        let att_summary = verify_sandbox_and_shm_ipc(site_a, pid_a1, sample_dl_a)?
+        sup.table.set_sandbox_attestation(att_summary)
+        if sup.table.total_crashes() != 0u64 || sup.table.crash_count_for_site(site_a) != 0u64 {
+            fail browser_ipc.Error.InvalidJson("unexpected worker crashes during --processes self-check")
+        }
         ""
     } catch {
         e => e.message()
