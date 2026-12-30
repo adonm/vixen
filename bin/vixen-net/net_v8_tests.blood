@@ -1,0 +1,511 @@
+namespace vixen_net
+
+priv fn stub_hdrs(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs {
+        assert (try h.append(p.0, p.1)).is_ok()
+    }
+    h
+}
+
+priv fn handle_fetch_batch_wire_at(
+    batch_id: u64,
+    requests: Vec<vixen.net_ipc.FetchSpec>,
+    now_ms: u64,
+    mut svc: NetService,
+    limits: BatchLimits,
+) -> (vixen.net_ipc.WireResponse, BatchStats) needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let adc = open_active_disk_cache(mut svc)
+    defer close_active_disk_cache(move adc)
+    handle_fetch_batch_internal(batch_id, requests, now_ms, mut svc, mut adc, limits)
+}
+
+test "v8 FetchBatch executes 32-asset multi-origin burst with per-origin cap, priority ordering, and binary framing parity" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // Register 32 distinct assets across 4 origins with mixed priorities (HTML, CSS, JS, Font, Image)
+        let origins: Vec<str> = [
+            "https://origin-a.test",
+            "https://origin-b.test",
+            "https://origin-c.test",
+            "https://origin-d.test",
+        ]
+        let specs: Vec<vixen.net_ipc.FetchSpec> = []
+        let expected_bodies: Vec<Vec<u8>> = []
+
+        // Deliberately submit lowest priorities FIRST (images/fonts) and highest priorities LAST (CSS/HTML)
+        // so priority ordering is genuinely exercised!
+        for i in 0..32u64 {
+            let orig = origins[i % 4u64]
+            let (ext, prio, is_bin, ct) = if i < 12u64 {
+                ("png", vixen.net_ipc.FetchPriority.Image, true, "image/png")
+            } else if i < 18u64 {
+                ("woff2", vixen.net_ipc.FetchPriority.Font, true, "font/woff2")
+            } else if i < 24u64 {
+                ("js", vixen.net_ipc.FetchPriority.Script, false, "application/javascript")
+            } else if i < 29u64 {
+                ("css", vixen.net_ipc.FetchPriority.Style, false, "text/css")
+            } else {
+                ("html", vixen.net_ipc.FetchPriority.Document, false, "text/html")
+            }
+            let path = "/asset-$i.$ext"
+            let url = "$orig$path"
+            let payload: Vec<u8> = if is_bin {
+                let b: Vec<u8> = Vec.with_capacity(256u64)
+                for k in 0..256u64 {
+                    b.push(((i * 31u64 + k) % 256u64).to_u8())
+                }
+                move b
+            } else {
+                std.bytes.of_str("asset-$i-$ext-content")
+            }
+            expected_bodies.push(payload.clone())
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Url { url: url.clone() }
+                reply: .Ok {
+                    status: 200u16
+                    headers: stub_hdrs([
+                        ("Content-Type", ct),
+                        ("Cache-Control", "public, max-age=300"),
+                        ("ETag", "\"etag-$i\""),
+                    ])
+                    body: move payload
+                }
+            })
+            specs.push(vixen.net_ipc.FetchSpec {
+                id: 100u64 + i
+                url
+                method: "GET"
+                headers: []
+                body: ""
+                body_b64: ""
+                body_binary: false
+                origin: ""
+                binary_response: is_bin
+                priority: prio
+            })
+        }
+
+        let svc = NetService.new(128u64)
+        svc.binary_framing = true
+
+        let limits = BatchLimits { max_per_origin: 6u64, max_total: 16u64 }
+        let (wire, stats) = handle_fetch_batch_wire_at(
+            900u64,
+            specs,
+            50_000u64,
+            mut svc,
+            limits,
+        )
+
+        // Verify concurrency bounds and full 32-asset completion
+        assert stats.total_requests == 32u64
+        assert stats.cache_hits == 0u64
+        assert stats.network_fetches == 32u64
+        assert stats.peak_per_origin_in_flight >= 1u64
+        assert stats.peak_per_origin_in_flight <= 6u64
+        assert stats.peak_total_in_flight >= 1u64
+        assert stats.peak_total_in_flight <= 16u64
+        assert stats.dispatch_order.len() == 32u64
+        assert http.ClientStubCtrl.request_count() == 32u64
+
+        // First dispatched IDs must come from highest-priority Document (129..131) and Style (124..128)
+        let first_id = stats.dispatch_order[0]
+        assert first_id >= 129u64 && first_id <= 131u64
+
+        // Round-trip the RawBatch through VNB\x01 binary wire framing (zero base64!)
+        let wire_frame = vixen.net_ipc.encode_wire_frame(wire)?
+        let fb = browser_ipc.FrameBuffer.new()
+        fb.push_bytes(wire_frame.view_of())
+        let .Some(frame_payload) = fb.next_frame()? else {
+            assert false
+            return
+        }
+        assert vixen.net_ipc.is_binary_wire_payload(frame_payload.view_of())
+        let decoded_wire = vixen.net_ipc.decode_wire_response(frame_payload.view_of())?
+
+        let .RawBatch { id: batch_id, items } = decoded_wire else {
+            assert false
+            return
+        }
+        assert batch_id == 900u64
+        assert items.len() == 32u64
+
+        // Verify 32/32 exact input order, IDs, binary raw-bytes vs text parity!
+        for i in 0..32u64 {
+            let want_id = 100u64 + i
+            let want_bin = i < 18u64
+            if want_bin {
+                let .RawBytes(raw) = items[i] else {
+                    assert false
+                    return
+                }
+                assert raw.id == want_id
+                assert raw.ok
+                assert raw.status == 200u16
+                assert raw.body == expected_bodies[i]
+            } else {
+                let .Json(.TextResult { id, ok, status, body, .. }) = items[i] else {
+                    assert false
+                    return
+                }
+                assert id == want_id
+                assert ok
+                assert status == 200u16
+                assert std.bytes.of_str(body) == expected_bodies[i]
+            }
+        }
+
+        // Second identical FetchBatch hits cache 32/32 with ZERO additional network requests!
+        let (wire2, stats2) = handle_fetch_batch_wire_at(
+            901u64,
+            specs,
+            60_000u64,
+            mut svc,
+            limits,
+        )
+        assert stats2.cache_hits == 32u64
+        assert stats2.network_fetches == 0u64
+        assert http.ClientStubCtrl.request_count() == 32u64
+        assert wire2 is .RawBatch { id: 901u64, .. }
+    }
+}
+
+test "v8 NetService integrates DiskHttpCache for persistent caching, 304 revalidation, Vary star refusal, and SWR" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("vixen-net-disk-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache_dir = tmp.join("http-cache")?
+
+        // 1. Seed cacheable, no-store, Vary: *, and SWR routes
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/app.js" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([
+                    ("Content-Type", "application/javascript"),
+                    ("Cache-Control", "max-age=60"),
+                    ("ETag", "\"js-v1\""),
+                ])
+                body: std.bytes.of_str("console.log('persisted');")
+            }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/swr.json" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "max-age=10, stale-while-revalidate=60"),
+                    ("ETag", "\"swr-1\""),
+                ])
+                body: std.bytes.of_str("{\"gen\":1}")
+            }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/nostore" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([("Cache-Control", "no-store")])
+                body: std.bytes.of_str("ephemeral")
+            }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/vary-star" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([("Cache-Control", "max-age=300"), ("Vary", "*")])
+                body: std.bytes.of_str("star")
+            }
+        })
+
+        // First service instance populates disk cache
+        {
+            let svc1 = NetService.new(64u64)
+            svc1.with_http_cache(.Some(cache_dir.clone()), web_storage.DEFAULT_DISK_CACHE_MAX_BYTES)
+            let specs: Vec<vixen.net_ipc.FetchSpec> = [
+                vixen.net_ipc.FetchSpec { id: 1u64, url: "https://disk.test/app.js", priority: .Script },
+                vixen.net_ipc.FetchSpec { id: 2u64, url: "https://disk.test/swr.json", priority: .Other },
+                vixen.net_ipc.FetchSpec { id: 3u64, url: "https://disk.test/nostore", priority: .Other },
+                vixen.net_ipc.FetchSpec { id: 4u64, url: "https://disk.test/vary-star", priority: .Other },
+            ]
+            let (_, st1) = handle_fetch_batch_wire_at(1u64, specs, 10_000u64, mut svc1, BatchLimits {})
+            assert st1.network_fetches == 4u64
+        }
+        assert http.ClientStubCtrl.request_count() == 4u64
+
+        // Fresh NetService instance (simulating vixen-net restart!) gets disk cache hit for /app.js
+        // and misses for /nostore and /vary-star
+        http.ClientStubCtrl.clear_requests()
+        {
+            let svc2 = NetService.new(64u64)
+            svc2.with_http_cache(.Some(cache_dir.clone()), web_storage.DEFAULT_DISK_CACHE_MAX_BYTES)
+            let hit = handle_ipc_req_at(
+                vixen.net_ipc.Request.Fetch {
+                    id: 10u64
+                    url: "https://disk.test/app.js"
+                    method: "GET"
+                    headers: []
+                    body: ""
+                    body_b64: ""
+                    body_binary: false
+                    origin: ""
+                    binary_response: false
+                },
+                30_000u64,
+                mut svc2,
+            )
+            assert hit is vixen.net_ipc.Response.TextResult { ok: true, body: "console.log('persisted');", .. }
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // `no-store` and `Vary: *` were NOT persisted to disk
+            let _ = handle_ipc_req_at(
+                vixen.net_ipc.Request.Fetch {
+                    id: 11u64
+                    url: "https://disk.test/nostore"
+                    method: "GET"
+                    headers: []
+                    body: ""
+                    body_b64: ""
+                    body_binary: false
+                    origin: ""
+                    binary_response: false
+                },
+                30_000u64,
+                mut svc2,
+            )
+            let _ = handle_ipc_req_at(
+                vixen.net_ipc.Request.Fetch {
+                    id: 12u64
+                    url: "https://disk.test/vary-star"
+                    method: "GET"
+                    headers: []
+                    body: ""
+                    body_b64: ""
+                    body_binary: false
+                    origin: ""
+                    binary_response: false
+                },
+                30_000u64,
+                mut svc2,
+            )
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+
+        // Test SWR: update upstream /swr.json to gen:2; request at t=35s (inside SWR window [20s, 80s))
+        // returns stale gen:1 immediately AND revalidates in background so next request gets gen:2!
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Exact { path: "/swr.json" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "max-age=60"),
+                    ("ETag", "\"swr-2\""),
+                ])
+                body: std.bytes.of_str("{\"gen\":2}")
+            }
+        })
+        {
+            let svc3 = NetService.new(64u64)
+            svc3.with_http_cache(.Some(cache_dir.clone()), web_storage.DEFAULT_DISK_CACHE_MAX_BYTES)
+            let (swr_wire, swr_stats) = handle_fetch_batch_wire_at(
+                20u64,
+                [vixen.net_ipc.FetchSpec { id: 21u64, url: "https://disk.test/swr.json" }],
+                35_000u64,
+                mut svc3,
+                BatchLimits {},
+            )
+            assert swr_stats.swr_hits == 1u64
+            let .Json(.BatchResult { results, .. }) = swr_wire else {
+                assert false
+                return
+            }
+            assert results.len() == 1u64
+            assert results[0] is vixen.net_ipc.Response.TextResult { ok: true, body: "{\"gen\":1}", .. }
+            // Revalidation sent If-None-Match: "swr-1" and stored gen:2!
+            assert http.ClientStubCtrl.request_count() == 1u64
+            assert http.ClientStubCtrl.requests()[0].headers.get("if-none-match") == .Some("\"swr-1\"")
+
+            // Subsequent fetch at t=40s gets fresh gen:2 from disk cache with ZERO network I/O!
+            http.ClientStubCtrl.clear_requests()
+            let fresh_v2 = handle_ipc_req_at(
+                vixen.net_ipc.Request.Fetch {
+                    id: 22u64
+                    url: "https://disk.test/swr.json"
+                    method: "GET"
+                    headers: []
+                    body: ""
+                    body_b64: ""
+                    body_binary: false
+                    origin: ""
+                    binary_response: false
+                },
+                40_000u64,
+                mut svc3,
+            )
+            assert fresh_v2 is vixen.net_ipc.Response.TextResult { ok: true, body: "{\"gen\":2}", .. }
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+}
+
+test "v8 resolve_http_cache_dir and resolve_http_cache_max_bytes honor env and flags" {
+    provide { std.sys.Env.Test } {
+        assert resolve_http_cache_dir([]) == .None
+        assert resolve_http_cache_max_bytes() == web_storage.DEFAULT_DISK_CACHE_MAX_BYTES
+
+        std.sys.Env.Test.set("VIXEN_HTTP_CACHE_DIR", "/var/cache/vixen-http")
+        std.sys.Env.Test.set("VIXEN_HTTP_CACHE_MAX_BYTES", "67108864")
+        assert resolve_http_cache_dir([]) == .Some("/var/cache/vixen-http")
+        assert resolve_http_cache_max_bytes() == 67_108_864u64
+        assert resolve_http_cache_dir(["--no-http-cache"]) == .None
+        assert resolve_http_cache_dir(["--http-cache-dir=/custom/cache"]) == .Some("/custom/cache")
+        assert resolve_http_cache_dir(["--http-cache-dir", "/alt/cache"]) == .Some("/alt/cache")
+
+        std.sys.Env.Test.set("VIXEN_HTTP_CACHE_DIR", ":memory:")
+        assert resolve_http_cache_dir([]) == .None
+        std.sys.Env.Test.unset("VIXEN_HTTP_CACHE_DIR")
+        std.sys.Env.Test.unset("VIXEN_HTTP_CACHE_MAX_BYTES")
+    }
+}
+test "v8 run_ipc_loop negotiates binary framing and streams Ping, Fetch, FetchBatch, and Shutdown frames" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Capture,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let bin_payload: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Url { url: "https://loop.test/logo.png" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([("Content-Type", "image/png"), ("Cache-Control", "max-age=60")])
+                body: bin_payload.clone()
+            }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Url { url: "https://loop.test/app.css" }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([("Content-Type", "text/css"), ("Cache-Control", "max-age=60")])
+                body: std.bytes.of_str("body { display: grid; }")
+            }
+        })
+
+        let stdin_stream: Vec<u8> = []
+        let frames: Vec<Vec<u8>> = [
+            browser_ipc.encode_json_frame(vixen.net_ipc.Request.Ping { id: 1u64 })?,
+            browser_ipc.encode_json_frame(vixen.net_ipc.Request.NegotiateBinary { id: 2u64, enabled: true })?,
+            browser_ipc.encode_json_frame(vixen.net_ipc.Request.Fetch {
+                id: 3u64
+                url: "https://loop.test/logo.png"
+                method: "GET"
+                headers: []
+                body: ""
+                body_b64: ""
+                body_binary: false
+                origin: ""
+                binary_response: true
+            })?,
+            browser_ipc.encode_json_frame(vixen.net_ipc.Request.FetchBatch {
+                id: 4u64
+                requests: [
+                    vixen.net_ipc.FetchSpec {
+                        id: 41u64
+                        url: "https://loop.test/app.css"
+                        method: "GET"
+                        headers: []
+                        body: ""
+                        body_b64: ""
+                        body_binary: false
+                        origin: ""
+                        binary_response: false
+                        priority: .Style
+                    },
+                    vixen.net_ipc.FetchSpec {
+                        id: 42u64
+                        url: "https://loop.test/logo.png"
+                        method: "GET"
+                        headers: []
+                        body: ""
+                        body_b64: ""
+                        body_binary: false
+                        origin: ""
+                        binary_response: true
+                        priority: .Image
+                    },
+                ]
+            })?,
+            browser_ipc.encode_json_frame(vixen.net_ipc.Request.Shutdown)?,
+        ]
+        for f in frames {
+            for b in f { stdin_stream.push(b) }
+        }
+        std.sys.Stdio.Capture.feed(stdin_stream.view_of())
+
+        let svc = NetService.new(DEFAULT_CACHE_ENTRIES)
+        let exit_code = run_ipc_loop(mut svc)
+        assert exit_code == 0u8
+
+        let out_bytes = std.sys.Stdio.Capture.stdout_bytes()
+        let fb = browser_ipc.FrameBuffer.new()
+        fb.push_bytes(out_bytes.view_of())
+
+        // Frame 1: Pong
+        let .Some(p1) = fb.next_frame()? else { assert false; return }
+        assert vixen.net_ipc.decode_wire_response(p1.view_of())? is .Json(.Pong { id: 1u64, .. })
+
+        // Frame 2: NegotiateBinary Ack
+        let .Some(p2) = fb.next_frame()? else { assert false; return }
+        assert vixen.net_ipc.decode_wire_response(p2.view_of())? is .Json(.Ack { id: 2u64, ok: true })
+
+        // Frame 3: RawBytes (VNB binary frame — zero base64)
+        let .Some(p3) = fb.next_frame()? else { assert false; return }
+        assert vixen.net_ipc.is_binary_wire_payload(p3.view_of())
+        let w3 = vixen.net_ipc.decode_wire_response(p3.view_of())?
+        assert w3 is .RawBytes(vixen.net_ipc.RawBytesResult { id: 3u64, ok: true, .. })
+        if w3 is .RawBytes(raw3) {
+            assert raw3.body == bin_payload
+        }
+
+        // Frame 4: RawBatch (VNB binary frame with CSS text + cached PNG raw bytes)
+        let .Some(p4) = fb.next_frame()? else { assert false; return }
+        assert vixen.net_ipc.is_binary_wire_payload(p4.view_of())
+        let w4 = vixen.net_ipc.decode_wire_response(p4.view_of())?
+        if w4 is .RawBatch { id: 4u64, items } {
+            assert items.len() == 2u64
+            assert items[0] is .Json(.TextResult { id: 41u64, ok: true, body: "body { display: grid; }", .. })
+            assert items[1] is .RawBytes(vixen.net_ipc.RawBytesResult { id: 42u64, ok: true, .. })
+        } else {
+            assert false
+        }
+
+        // No trailing frames after Shutdown
+        assert fb.next_frame()?.is_none()
+        // Logo was fetched once and served from cache on the batch!
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}

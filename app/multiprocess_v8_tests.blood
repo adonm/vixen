@@ -1,0 +1,160 @@
+namespace vixen
+
+test "v8 build_subresource_batch_plan deduplicates HTTP(S) CSS/JS into one prioritized FetchBatch" {
+    let page_url = web_cap.Url.parse("https://app.example.test/docs/index.html")?
+    let markup = """
+        <!doctype html>
+        <html>
+          <head>
+            <link rel="stylesheet" href="/css/reset.css">
+            <link rel="stylesheet" href="/css/theme.css">
+            <link rel="stylesheet" href="/css/reset.css#dup">
+            <link rel="stylesheet" media="print" href="/css/print.css">
+            <script src="/js/vendor.js"></script>
+            <script src="/js/app.js"></script>
+            <script src="/js/vendor.js#dup"></script>
+          </head>
+          <body><h1>Hello</h1></body>
+        </html>
+    """
+    let probe = web_html.parse_html(markup)
+    let plan = build_subresource_batch_plan(page_url, probe, page_url.origin())
+
+    // 2 unique stylesheets + 2 unique scripts = 4 deduplicated specs in ONE batch
+    assert plan.http_specs.len() == 4u64
+    assert plan.http_specs[0].url == "https://app.example.test/css/reset.css"
+    assert plan.http_specs[0].priority == vixen.net_ipc.FetchPriority.Style
+    assert plan.http_specs[1].url == "https://app.example.test/css/theme.css"
+    assert plan.http_specs[1].priority == vixen.net_ipc.FetchPriority.Style
+    assert plan.http_specs[2].url == "https://app.example.test/js/vendor.js"
+    assert plan.http_specs[2].priority == vixen.net_ipc.FetchPriority.Script
+    assert plan.http_specs[3].url == "https://app.example.test/js/app.js"
+    assert plan.http_specs[3].priority == vixen.net_ipc.FetchPriority.Script
+
+    // Simulate a mixed batch wire response (including duplicate script reuse in document order)
+    let wire_replies: Vec<vixen.net_ipc.WireResponse> = [
+        .Json(.TextResult {
+            id: plan.http_specs[0].id
+            ok: true
+            status: 200u16
+            final_url: plan.http_specs[0].url.clone()
+            content_type: "text/css"
+            headers: []
+            body: "/* reset */"
+            error: ""
+        }),
+        .Json(.TextResult {
+            id: plan.http_specs[1].id
+            ok: true
+            status: 200u16
+            final_url: plan.http_specs[1].url.clone()
+            content_type: "text/css"
+            headers: []
+            body: "/* theme */"
+            error: ""
+        }),
+        .Json(.TextResult {
+            id: plan.http_specs[2].id
+            ok: true
+            status: 200u16
+            final_url: plan.http_specs[2].url.clone()
+            content_type: "application/javascript"
+            headers: []
+            body: "window.v = 1;"
+            error: ""
+        }),
+        .Json(.TextResult {
+            id: plan.http_specs[3].id
+            ok: true
+            status: 200u16
+            final_url: plan.http_specs[3].url.clone()
+            content_type: "application/javascript"
+            headers: []
+            body: "window.app = 2;"
+            error: ""
+        }),
+    ]
+    let by_key = index_batch_text_results(plan.http_keys, wire_replies)
+    let (sheets, scripts) = assemble_subresources_from_map(plan, by_key)
+    assert sheets.len() == 2u64
+    assert sheets[0] == "/* reset */"
+    assert sheets[1] == "/* theme */"
+    // Duplicate <script src="/js/vendor.js"> is preserved in execution order from 1 fetched copy
+    assert scripts.len() == 3u64
+    assert scripts[0].key == "/js/vendor.js"
+    assert scripts[0].value == "window.v = 1;"
+    assert scripts[1].key == "/js/app.js"
+    assert scripts[1].value == "window.app = 2;"
+    assert scripts[2].key == "/js/vendor.js#dup"
+    assert scripts[2].value == "window.v = 1;"
+}
+
+test "v8 unpack_batch_wire_response handles VNB RawBatch, JSON BatchResult, and error frames" {
+    let raw_bin: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0xFFu8]
+    let raw_wire = vixen.net_ipc.WireResponse.RawBatch {
+        id: 55u64
+        items: [
+            .RawBytes(vixen.net_ipc.RawBytesResult {
+                id: 1u64
+                ok: true
+                status: 200u16
+                content_type: "image/png"
+                headers: []
+                body: move raw_bin
+                error: ""
+            }),
+            .Json(.TextResult {
+                id: 2u64
+                ok: true
+                status: 200u16
+                final_url: "https://cdn.test/a.css"
+                content_type: "text/css"
+                headers: []
+                body: "h1 { color: red; }"
+                error: ""
+            }),
+        ]
+    }
+    let unpacked = unpack_batch_wire_response(raw_wire)?
+    assert unpacked.len() == 2u64
+    assert unpacked[0] is .RawBytes(vixen.net_ipc.RawBytesResult { id: 1u64, ok: true, .. })
+    assert extract_wire_text_ok(unpacked[1]) == .Some("h1 { color: red; }")
+
+    // Legacy JSON BatchResult also unpacks seamlessly
+    let legacy_wire = vixen.net_ipc.WireResponse.Json(.BatchResult {
+        id: 56u64
+        results: [
+            .TextResult {
+                id: 3u64
+                ok: true
+                status: 200u16
+                final_url: "https://cdn.test/b.js"
+                content_type: "application/javascript"
+                headers: []
+                body: "1+1"
+                error: ""
+            },
+        ]
+    })
+    let legacy_items = unpack_batch_wire_response(legacy_wire)?
+    assert legacy_items.len() == 1u64
+    assert extract_wire_text_ok(legacy_items[0]) == .Some("1+1")
+
+    // Error frame fails cleanly
+    let err_wire = vixen.net_ipc.WireResponse.Json(.Error { id: 57u64, message: "boom" })
+    assert (try unpack_batch_wire_response(err_wire)).is_err()
+}
+
+test "v8 ProcessSupervisor negotiates binary framing and executes empty FetchBatch cleanly when vixen-net is built" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+        if !(std.sys.Fs.exists(net_bin) ?? false) {
+            return
+        }
+        let sup = ProcessSupervisor.new(net_bin, "")
+        defer ProcessSupervisor.shutdown(move sup)
+        let _ = sup.ensure_net()?
+        let empty = sup.fetch_batch([])?
+        assert empty.is_empty()
+    }
+}

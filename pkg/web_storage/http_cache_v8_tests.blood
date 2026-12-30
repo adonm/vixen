@@ -1,0 +1,287 @@
+namespace web_storage
+
+priv fn make_filled_bytes(len: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(fill)
+    }
+    out
+}
+
+test "v8 DiskHttpCache enforces no-store, max-age, immutable, and persists across reopen in TempDir" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("vixen-http-cache-persist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+
+        let big_body = make_filled_bytes(24_000u64, 0x5Au8)
+        let small_body = std.bytes.of_str("body { margin: 0; }")
+
+        {
+            let cache = DiskHttpCache.open_dir(dir, DEFAULT_DISK_CACHE_MAX_BYTES)?
+            defer DiskHttpCache.close(move cache)
+
+            // 1. `no-store` is refused (both response and request)
+            assert !cache.store_with_expires(
+                "GET",
+                "https://bank.test/secret",
+                200u16,
+                [],
+                [("Cache-Control", "no-store, max-age=3600")],
+                std.bytes.of_str("top-secret"),
+                10_000u64,
+                .None,
+            )?
+            assert !cache.store_with_expires(
+                "GET",
+                "https://bank.test/req-nostore",
+                200u16,
+                [("Cache-Control", "no-store")],
+                [("Cache-Control", "max-age=3600")],
+                std.bytes.of_str("nope"),
+                10_000u64,
+                .None,
+            )?
+
+            // 2. Small entry stored inline; large entry (> 16 KiB) stored as content-addressed blob file
+            assert cache.store_with_expires(
+                "GET",
+                "https://cdn.test/style.css",
+                200u16,
+                [],
+                [
+                    ("Content-Type", "text/css"),
+                    ("Cache-Control", "public, max-age=60, immutable"),
+                    ("ETag", "\"css-1\""),
+                ],
+                small_body,
+                10_000u64,
+                .None,
+            )?
+            assert cache.store_with_expires(
+                "GET",
+                "https://cdn.test/hero.bin",
+                200u16,
+                [],
+                [
+                    ("Content-Type", "application/octet-stream"),
+                    ("Cache-Control", "max-age=120"),
+                    ("ETag", "\"hero-1\""),
+                ],
+                big_body,
+                10_000u64,
+                .None,
+            )?
+
+            let st = cache.stats()?
+            assert st.entry_count == 2u64
+            assert st.inline_entries == 1u64
+            assert st.blob_file_entries == 1u64
+            assert st.total_bytes == small_body.len() + big_body.len()
+        }
+
+        // 3. Reopen from disk — both inline SQLite entry and content-addressed blob survive!
+        {
+            let cache = DiskHttpCache.open_dir(dir, DEFAULT_DISK_CACHE_MAX_BYTES)?
+            defer DiskHttpCache.close(move cache)
+
+            assert cache.lookup("GET", "https://bank.test/secret", [], 11_000u64)? == .Miss
+
+            // Fresh immutable entry ignores max-age=0 reload
+            match cache.lookup("GET", "https://cdn.test/style.css", [("Cache-Control", "max-age=0")], 40_000u64)? {
+                .Fresh(e) => {
+                    assert e.body == small_body
+                    assert e.etag == .Some("\"css-1\"")
+                }
+                _ => assert false
+            }
+
+            // Large blob entry loaded intact from disk blob file
+            match cache.lookup("GET", "https://cdn.test/hero.bin", [], 50_000u64)? {
+                .Fresh(e) => {
+                    assert e.body.len() == 24_000u64
+                    assert e.body == big_body
+                }
+                _ => assert false
+            }
+
+            // After max-age=60 expires at t=70s -> Stale with conditional headers
+            match cache.lookup("GET", "https://cdn.test/style.css", [], 70_000u64)? {
+                .Stale { entry, conditional } => {
+                    assert entry.body == small_body
+                    assert conditional.if_none_match == .Some("\"css-1\"")
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "v8 DiskHttpCache handles ETag 304 revalidation, Vary multi-variant, Vary star refusal, and SWR" {
+    provide { std.sys.MemFs } {
+        let cache = DiskHttpCache.open_dir("/cache-rfc", DEFAULT_DISK_CACHE_MAX_BYTES)?
+        defer DiskHttpCache.close(move cache)
+
+        // 1. Refuse `Vary: *` completely (never written to SQLite)
+        assert !cache.store_with_expires(
+            "GET",
+            "https://vary.test/star",
+            200u16,
+            [],
+            [("Cache-Control", "max-age=3600"), ("Vary", "*")],
+            std.bytes.of_str("unmatchable"),
+            1_000u64,
+            .None,
+        )?
+        assert cache.stats()?.entry_count == 0u64
+
+        // 2. Multi-variant Vary keying (`Accept-Encoding` + `Accept-Language`)
+        let url = "https://vary.test/page"
+        assert cache.store_with_expires(
+            "GET",
+            url,
+            200u16,
+            [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")],
+            [
+                ("Cache-Control", "max-age=60"),
+                ("Vary", "Accept-Language, Accept-Encoding"),
+                ("ETag", "\"en-gz\""),
+            ],
+            std.bytes.of_str("hello-en-gzip"),
+            10_000u64,
+            .None,
+        )?
+        assert cache.store_with_expires(
+            "GET",
+            url,
+            200u16,
+            [("Accept-Encoding", "br"), ("Accept-Language", "fr")],
+            [
+                ("Cache-Control", "max-age=60"),
+                ("Vary", "Accept-Encoding, Accept-Language"),
+                ("ETag", "\"fr-br\""),
+            ],
+            std.bytes.of_str("bonjour-fr-br"),
+            10_000u64,
+            .None,
+        )?
+        assert cache.stats()?.entry_count == 2u64
+
+        match cache.lookup("GET", url, [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")], 20_000u64)? {
+            .Fresh(e) => assert e.body_text() == "hello-en-gzip"
+            _ => assert false
+        }
+        match cache.lookup("GET", url, [("Accept-Encoding", "br"), ("Accept-Language", "fr")], 20_000u64)? {
+            .Fresh(e) => assert e.body_text() == "bonjour-fr-br"
+            _ => assert false
+        }
+        assert cache.lookup("GET", url, [("Accept-Encoding", "br"), ("Accept-Language", "en-US")], 20_000u64)? == .Miss
+
+        // 3. Stale at t=80s -> 304 Not Modified refreshes headers & max-age while preserving body
+        let stale_hit = cache.lookup("GET", url, [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")], 80_000u64)?
+        assert stale_hit is .Stale { .. }
+
+        let .Some(merged) = cache.merge_not_modified(
+            url,
+            [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")],
+            [
+                ("Cache-Control", "max-age=120"),
+                ("ETag", "\"en-gz\""),
+                ("X-Reval", "ok"),
+            ],
+            80_000u64,
+        )? else {
+            assert false
+            return
+        }
+        assert merged.body_text() == "hello-en-gzip"
+        assert web_cap.header_get(merged.headers, "x-reval") == .Some("ok")
+        match cache.lookup("GET", url, [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")], 150_000u64)? {
+            .Fresh(e) => {
+                assert e.body_text() == "hello-en-gzip"
+                assert web_cap.header_get(e.headers, "x-reval") == .Some("ok")
+            }
+            _ => assert false
+        }
+
+        // 4. `stale-while-revalidate` lifecycle: Fresh -> SWR -> Stale
+        let swr_url = "https://swr.test/feed.json"
+        assert cache.store_with_expires(
+            "GET",
+            swr_url,
+            200u16,
+            [],
+            [
+                ("Cache-Control", "max-age=30, stale-while-revalidate=60"),
+                ("ETag", "\"feed-1\""),
+                ("Last-Modified", "Wed, 30 Dec 2026 00:00:00 GMT"),
+            ],
+            std.bytes.of_str("{\"v\":1}"),
+            100_000u64,
+            .None,
+        )?
+        assert cache.lookup("GET", swr_url, [], 120_000u64)? is .Fresh(_)
+        match cache.lookup("GET", swr_url, [], 150_000u64)? {
+            .StaleWhileRevalidate { entry, conditional } => {
+                assert entry.body_text() == "{\"v\":1}"
+                assert conditional.if_none_match == .Some("\"feed-1\"")
+                assert conditional.if_modified_since == .Some("Wed, 30 Dec 2026 00:00:00 GMT")
+            }
+            _ => assert false
+        }
+        assert cache.lookup("GET", swr_url, [], 190_000u64)? is .Stale { .. }
+    }
+}
+
+test "v8 DiskHttpCache enforces configurable LRU eviction and cleans up unreferenced blob files" {
+    provide { std.sys.MemFs } {
+        // Default constant is exactly 256 MiB
+        assert DEFAULT_DISK_CACHE_MAX_BYTES == 268_435_456u64
+
+        // Configure small budget (1000 bytes) and small inline threshold (100 bytes) to exercise blob-file LRU eviction
+        let cfg = DiskHttpCacheConfig {
+            max_bytes: 1_000u64
+            inline_threshold_bytes: 100u64
+            is_shared: false
+        }
+        let cache = DiskHttpCache.open_dir_with_config("/cache-lru", cfg)?
+        defer DiskHttpCache.close(move cache)
+
+        let b1 = make_filled_bytes(400u64, 0x11u8)
+        let b2 = make_filled_bytes(400u64, 0x22u8)
+        let b3 = make_filled_bytes(400u64, 0x33u8)
+
+        assert cache.store_with_expires("GET", "https://lru.test/a", 200u16, [], [("Cache-Control", "max-age=600")], b1, 1_000u64, .None)?
+        assert cache.store_with_expires("GET", "https://lru.test/b", 200u16, [], [("Cache-Control", "max-age=600")], b2, 2_000u64, .None)?
+        assert cache.stats()?.entry_count == 2u64
+        assert cache.stats()?.blob_file_entries == 2u64
+        assert cache.stats()?.total_bytes == 800u64
+
+        // Touch `/a` at t=3000 so `/b` becomes least-recently-used!
+        assert cache.lookup("GET", "https://lru.test/a", [], 3_000u64)? is .Fresh(_)
+
+        // Storing `/c` (400B -> total 1200B > 1000B) MUST evict `/b`, keeping `/a` and `/c`!
+        assert cache.store_with_expires("GET", "https://lru.test/c", 200u16, [], [("Cache-Control", "max-age=600")], b3, 4_000u64, .None)?
+        let st = cache.stats()?
+        assert st.entry_count == 2u64
+        assert st.total_bytes == 800u64
+        assert cache.lookup("GET", "https://lru.test/b", [], 5_000u64)? == .Miss
+        assert cache.lookup("GET", "https://lru.test/a", [], 5_000u64)? is .Fresh(_)
+        assert cache.lookup("GET", "https://lru.test/c", [], 5_000u64)? is .Fresh(_)
+
+        // Oversized single entry (> max_bytes) is refused without wiping existing cache
+        let huge = make_filled_bytes(1_500u64, 0xFFu8)
+        assert !cache.store_with_expires("GET", "https://lru.test/huge", 200u16, [], [("Cache-Control", "max-age=600")], huge, 6_000u64, .None)?
+        assert cache.stats()?.entry_count == 2u64
+
+        // Evicted `/b` blob file was removed from disk (only 2 blob files remain across blobs/*)
+        let b2_hash = blake3_hex(b2.view_of())
+        let b2_path = std.path.join("/cache-lru", blob_rel_path(b2_hash))
+        assert !(std.sys.Fs.exists(b2_path) ?? false)
+
+        // Unsafe POST invalidates `/a` and cleans up its blob file
+        assert !cache.store_with_expires("POST", "https://lru.test/a", 200u16, [], [], [], 7_000u64, .None)?
+        assert cache.lookup("GET", "https://lru.test/a", [], 7_000u64)? == .Miss
+        assert cache.stats()?.entry_count == 1u64
+    }
+}

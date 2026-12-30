@@ -1,0 +1,104 @@
+namespace vixen.net_ipc
+
+test "v8 FetchPriority rank and infer_priority classify HTML/CSS > JS > font > image" {
+    assert FetchPriority.Document.rank() < FetchPriority.Style.rank()
+    assert FetchPriority.Style.rank() < FetchPriority.Script.rank()
+    assert FetchPriority.Script.rank() < FetchPriority.Font.rank()
+    assert FetchPriority.Font.rank() < FetchPriority.Image.rank()
+    assert FetchPriority.Image.rank() < FetchPriority.Other.rank()
+
+    assert infer_priority("https://a.test/index.html?v=1#top", [], false) == .Document
+    assert infer_priority("https://a.test/assets/app.CSS", [], false) == .Style
+    assert infer_priority("https://a.test/js/bundle.mjs?h=123", [], false) == .Script
+    assert infer_priority("https://a.test/fonts/inter.woff2", [], true) == .Font
+    assert infer_priority("https://a.test/img/hero.webp", [], true) == .Image
+    assert infer_priority("https://a.test/api/data", [Header { key: "Accept", value: "text/css,*/*;q=0.1" }], false) == .Style
+    assert infer_priority("https://a.test/blob", [], true) == .Image
+    assert infer_priority("https://a.test/api/data", [], false) == .Other
+}
+
+test "v8 binary wire framing round-trips raw bytes and mixed batches without base64 bloat" {
+    let raw_bytes: Vec<u8> = Vec.with_capacity(4096u64)
+    for i in 0..4096u64 {
+        raw_bytes.push((i % 251u64).to_u8())
+    }
+    let raw_item = RawBytesResult {
+        id: 42u64
+        ok: true
+        status: 200u16
+        content_type: "image/png"
+        headers: [Header { key: "Cache-Control", value: "max-age=3600" }]
+        body: raw_bytes.clone()
+        error: ""
+    }
+
+    // 1. Single RawBytes frame round-trip and wire size strictly smaller than JSON+base64
+    let bin_payload = encode_wire_payload(.RawBytes(raw_item.clone()))?
+    assert is_binary_wire_payload(bin_payload.view_of())
+    let json_payload = encode_wire_payload(.Json(wire_to_response(.RawBytes(raw_item.clone()))))?
+    assert !is_binary_wire_payload(json_payload.view_of())
+    // Base64 inflates 4096B -> 5464B (+1368B); binary frame adds only tiny metadata header!
+    assert bin_payload.len() + 1000u64 < json_payload.len()
+
+    let decoded = decode_wire_response(bin_payload.view_of())?
+    assert decoded == .RawBytes(raw_item.clone())
+    assert wire_response_id(decoded) == 42u64
+
+    // 2. Mixed RawBatch frame (TextResult JSON + RawBytes raw binary)
+    let text_item = WireResponse.Json(.TextResult {
+        id: 10u64
+        ok: true
+        status: 200u16
+        final_url: "https://cdn.test/app.css"
+        content_type: "text/css"
+        headers: [Header { key: "ETag", value: "\"c1\"" }]
+        body: "body { color: #0f172a; }"
+        error: ""
+    })
+    let batch = WireResponse.RawBatch {
+        id: 99u64
+        items: [move text_item, .RawBytes(raw_item.clone())]
+    }
+    let framed = encode_wire_frame(batch)?
+    let fb = browser_ipc.FrameBuffer.new()
+    fb.push_bytes(framed.view_of())
+    let .Some(extracted) = fb.next_frame()? else {
+        assert false
+        return
+    }
+    assert is_binary_wire_payload(extracted.view_of())
+    let decoded_batch = decode_wire_response(extracted.view_of())?
+    assert decoded_batch == batch
+    assert wire_response_id(decoded_batch) == 99u64
+
+    // 3. Standard JSON Request.FetchBatch + Request.NegotiateBinary round-trip cleanly
+    let batch_req = Request.FetchBatch {
+        id: 7u64
+        requests: [
+            FetchSpec {
+                id: 71u64
+                url: "https://cdn.test/a.css"
+                priority: .Style
+            },
+            FetchSpec {
+                id: 72u64
+                url: "https://cdn.test/b.png"
+                binary_response: true
+                priority: .Image
+            },
+        ]
+    }
+    let encoded_req = browser_ipc.encode_json_frame(batch_req.clone())?
+    let req_fb = browser_ipc.FrameBuffer.new()
+    req_fb.push_bytes(encoded_req.view_of())
+    let .Some(req_payload) = req_fb.next_frame()? else {
+        assert false
+        return
+    }
+    let decoded_req = browser_ipc.decode_json_payload<Request>(req_payload.view_of())?
+    assert decoded_req == batch_req
+
+    // 4. Truncated binary frames fail cleanly without panicking
+    let truncated: Vec<u8> = [BINARY_FRAME_MAGIC_0, BINARY_FRAME_MAGIC_1, BINARY_FRAME_MAGIC_2, BINARY_FRAME_VERSION, BINARY_TAG_RAW_BYTES, 0u8, 0u8]
+    assert (try decode_wire_response(truncated.view_of())).is_err()
+}

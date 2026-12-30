@@ -1,0 +1,164 @@
+namespace web_cap
+
+test "v8 RFC 5861 stale-while-revalidate window, deadlines, and must-revalidate guard" {
+    let entry = build_cached_response(
+        "https://cdn.example.test/app.css",
+        200u16,
+        [],
+        [
+            ("Cache-Control", "max-age=60, stale-while-revalidate=30"),
+            ("ETag", "\"css-v1\""),
+        ],
+        std.bytes.of_str("body { color: #fff; }"),
+        1_000u64,
+        .None,
+    )
+    assert entry.fresh_until_secs(false) == .Some(1_060u64)
+    assert entry.stale_while_revalidate_until_secs(false) == .Some(1_090u64)
+
+    // Fresh before t=1060 -> not SWR
+    assert entry.is_fresh(1_059u64, false)
+    assert !entry.can_serve_stale_while_revalidate(1_059u64, false)
+
+    // Inside SWR window [1060, 1090) -> stale yet servable while revalidating
+    assert !entry.is_fresh(1_060u64, false)
+    assert entry.can_serve_stale_while_revalidate(1_060u64, false)
+    assert entry.can_serve_stale_while_revalidate(1_089u64, false)
+
+    // Past SWR window at t=1090 -> hard stale
+    assert !entry.can_serve_stale_while_revalidate(1_090u64, false)
+
+    // `must-revalidate` disables SWR
+    let mr_entry = build_cached_response(
+        "https://cdn.example.test/strict.js",
+        200u16,
+        [],
+        [("Cache-Control", "max-age=60, must-revalidate, stale-while-revalidate=30")],
+        std.bytes.of_str("strict"),
+        1_000u64,
+        .None,
+    )
+    assert mr_entry.stale_while_revalidate_until_secs(false) == .None
+    assert !mr_entry.can_serve_stale_while_revalidate(1_065u64, false)
+
+    // `no-cache` disables SWR
+    let nc_entry = build_cached_response(
+        "https://cdn.example.test/nc.js",
+        200u16,
+        [],
+        [("Cache-Control", "no-cache, max-age=60, stale-while-revalidate=30")],
+        std.bytes.of_str("nc"),
+        1_000u64,
+        .None,
+    )
+    assert nc_entry.stale_while_revalidate_until_secs(false) == .None
+    assert !nc_entry.can_serve_stale_while_revalidate(1_065u64, false)
+}
+
+test "v8 RFC 8246 immutable skips max-age=0 reload while honoring no-cache and expiry" {
+    let cache = HttpCache.new()
+    let url = "https://static.example.test/chunk.a1b2c3.js"
+    assert cache.store(
+        "GET",
+        url,
+        200u16,
+        [],
+        [("Cache-Control", "public, max-age=3600, immutable"), ("ETag", "\"chunk1\"")],
+        std.bytes.of_str("export const v = 1;"),
+        1_000u64,
+    )
+
+    // Browser reload sends `Cache-Control: max-age=0`: fresh immutable response stays Fresh
+    match cache.lookup("GET", url, [("Cache-Control", "max-age=0")], 2_000u64) {
+        .Fresh(e) => {
+            assert e.is_immutable_fresh(2_000u64, false)
+            assert e.body_text() == "export const v = 1;"
+        }
+        _ => assert false
+    }
+
+    // Explicit `no-cache` still forces conditional revalidation
+    assert cache.lookup("GET", url, [("Cache-Control", "no-cache")], 2_000u64) is .Stale { .. }
+
+    // After max-age expires at t=4600, immutable entry becomes Stale
+    assert cache.lookup("GET", url, [], 4_600u64) is .Stale { .. }
+}
+
+test "v8 RFC 9110 HTTP-date parsing and Expires header freshness" {
+    // IMF-fixdate, RFC 850, and asctime all parse to the exact same Unix second
+    assert parse_http_date_secs("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777u64)
+    assert parse_http_date_secs("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784_111_777u64)
+    assert parse_http_date_secs("Sun Nov  6 08:49:37 1994") == .Some(784_111_777u64)
+    assert parse_http_date_secs("not-a-date") == .None
+
+    // Expires header automatically populates expires_secs
+    let cache = HttpCache.new()
+    let url = "https://legacy.example.test/banner.png"
+    assert cache.store(
+        "GET",
+        url,
+        200u16,
+        [],
+        [("Expires", "Sun, 06 Nov 1994 08:49:37 GMT"), ("ETag", "\"b1\"")],
+        std.bytes.of_str("pngdata"),
+        784_111_700u64,
+    )
+    assert cache.lookup("GET", url, [], 784_111_750u64) is .Fresh(_)
+    assert cache.lookup("GET", url, [], 784_111_777u64) is .Stale { .. }
+
+    // RFC 9111 §5.3: Expires: 0 means already expired
+    let expired = build_cached_response(
+        "https://legacy.example.test/zero",
+        200u16,
+        [],
+        [("Expires", "0")],
+        std.bytes.of_str("z"),
+        1_000u64,
+        .None,
+    )
+    assert expired.expires_secs == .Some(0u64)
+    assert !expired.is_fresh(1_000u64, false)
+}
+
+test "v8 canonical Vary sorting, s-maxage, and 304 Expires merge" {
+    let (star1, fields1) = parse_vary_headers([("Vary", "Accept-Language, Accept-Encoding")])
+    let (star2, fields2) = parse_vary_headers([("Vary", "accept-encoding"), ("Vary", "Accept-Language")])
+    assert !star1 && !star2
+    assert fields1 == fields2
+    assert fields1 == ["accept-encoding", "accept-language"]
+
+    let req_hdrs: Vec<(str, str)> = [
+        ("Accept-Encoding", "  gzip ,  br "),
+        ("Accept-Language", "en-US"),
+    ]
+    assert canonical_vary_pairs(fields1, req_hdrs) == canonical_vary_pairs(fields2, req_hdrs)
+
+    let (is_star, _) = parse_vary_headers([("Vary", "Accept-Encoding, *")])
+    assert is_star
+
+    // Shared cache honors s-maxage over max-age; private cache ignores s-maxage
+    let entry = build_cached_response(
+        "https://api.example.test/items",
+        200u16,
+        [],
+        [("Cache-Control", "max-age=10, s-maxage=120"), ("ETag", "W/\"e1\"")],
+        std.bytes.of_str("[]"),
+        1_000u64,
+        .None,
+    )
+    assert etags_weak_match("W/\"e1\"", "\"e1\"")
+    assert evaluate_entry_freshness(entry, false, [], 1_015u64) is .Stale { .. }
+    assert evaluate_entry_freshness(entry, true, [], 1_015u64) is .Fresh(_)
+
+    // 304 merge updates Expires header and refreshes stored_at_secs
+    let merged = merge_not_modified_entry(
+        entry,
+        [],
+        [("Cache-Control", "max-age=60"), ("Expires", "Sun, 06 Nov 1994 08:49:37 GMT")],
+        1_020u64,
+    )
+    assert merged.stored_at_secs == 1_020u64
+    assert merged.cache_control.max_age == .Some(60u64)
+    assert merged.expires_secs == .Some(784_111_777u64)
+    assert merged.body_text() == "[]"
+}

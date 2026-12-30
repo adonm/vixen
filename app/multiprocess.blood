@@ -187,16 +187,15 @@ pub fn write_frame<T: std.Json>(
     }
 }
 
-/// Read length-prefixed JSON IPC bytes from `child`'s stdout pipe into `fb` until one full frame decodes.
-pub fn read_frame<T: std.Json>(
+priv fn read_raw_frame_payload(
     mut child: std.sys.PipeChild,
     mut fb: browser_ipc.FrameBuffer,
     timeout_ns: u64,
-) -> T needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> Vec<u8> needs { std.sys.Process } fails { browser_ipc.Error } {
     let tmp = std.bytes.Bytes.with_capacity(4096)
     loop {
         if fb.next_frame()? is .Some(payload) {
-            return browser_ipc.decode_json_payload<T>(payload.view_of())?
+            return payload
         }
         tmp.clear()
         let n = try { child.read_within(mut tmp, timeout_ns)? } catch {
@@ -211,6 +210,26 @@ pub fn read_frame<T: std.Json>(
         }
         fb.push_bytes(tmp.view_of())
     }
+}
+
+/// Read length-prefixed JSON IPC bytes from `child`'s stdout pipe into `fb` until one full frame decodes.
+pub fn read_frame<T: std.Json>(
+    mut child: std.sys.PipeChild,
+    mut fb: browser_ipc.FrameBuffer,
+    timeout_ns: u64,
+) -> T needs { std.sys.Process } fails { browser_ipc.Error } {
+    let payload = read_raw_frame_payload(mut child, mut fb, timeout_ns)?
+    browser_ipc.decode_json_payload<T>(payload.view_of())?
+}
+
+/// Read one `vixen-net` IPC frame, decoding either standard JSON or zero-base64 `VNB\x01` binary frames.
+pub fn read_net_wire_frame(
+    mut child: std.sys.PipeChild,
+    mut fb: browser_ipc.FrameBuffer,
+    timeout_ns: u64,
+) -> vixen.net_ipc.WireResponse needs { std.sys.Process } fails { browser_ipc.Error } {
+    let payload = read_raw_frame_payload(mut child, mut fb, timeout_ns)?
+    vixen.net_ipc.decode_wire_response(payload.view_of())?
 }
 
 /// Validate whether a `vixen-tab` `SubFetchReq` URL is permitted to be brokered through `vixen-net`.
@@ -256,6 +275,7 @@ pub struct NetProc {
     pub fb: browser_ipc.FrameBuffer
     pub pid: u32
     pub caps: str
+    pub binary_framing: bool = false
 }
 
 /// Live handle to one per-origin sandboxed `vixen-tab` OS child process (`caps: [.Stdio]`).
@@ -323,7 +343,7 @@ priv fn ProcessSupervisor.alloc_req_id(mut sup: ProcessSupervisor) -> u64 {
 }
 
 priv fn shutdown_net_proc(move np: NetProc) -> bool needs { std.sys.Process } {
-    let NetProc { child, fb: _, pid: _, caps: _ } = move np
+    let NetProc { child, fb: _, pid: _, caps: _, binary_framing: _ } = move np
     if (try write_frame(mut child, vixen.net_ipc.Request.Shutdown)).is_ok() {
         return (try std.sys.PipeChild.close_exit(move child)).is_ok()
     }
@@ -332,7 +352,7 @@ priv fn shutdown_net_proc(move np: NetProc) -> bool needs { std.sys.Process } {
 }
 
 priv fn abort_net_proc(move np: NetProc) needs { std.sys.Process } {
-    let NetProc { child, fb: _, pid: _, caps: _ } = move np
+    let NetProc { child, fb: _, pid: _, caps: _, binary_framing: _ } = move np
     std.sys.PipeChild.abort(move child)
 }
 
@@ -412,8 +432,22 @@ pub fn ProcessSupervisor.ensure_net(
     }
     match move ping_res {
         .Ok(.Pong { id, role, caps }) if id == ping_id && role == "vixen-net" => {
+            let neg_id = sup.alloc_req_id()
+            let neg_res: Result<vixen.net_ipc.Response, browser_ipc.Error> = try {
+                write_frame(mut child, vixen.net_ipc.Request.NegotiateBinary { id: neg_id, enabled: true })?
+                read_frame<vixen.net_ipc.Response>(mut child, mut fb, IPC_PING_TIMEOUT_NS)?
+            }
+            let binary_framing = match move neg_res {
+                .Ok(.Ack { id: ack_id, ok: true }) if ack_id == neg_id => true
+                .Ok(.Error { .. }) => false
+                .Ok(_) => false
+                .Err(e) => {
+                    std.sys.PipeChild.abort(move child)
+                    fail e.clone()
+                }
+            }
             sup.table.register(pid, role, "global", caps)
-            let np = NetProc { child, fb, pid, caps }
+            let np = NetProc { child, fb, pid, caps, binary_framing }
             drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
             pid
         }
@@ -513,25 +547,26 @@ pub fn ProcessSupervisor.ensure_tab_for_site(
     }
 }
 
-/// Exchange one rich IPC request with the live `vixen-net` process, lazily spawning it.
-pub fn ProcessSupervisor.fetch_ipc(
+/// Exchange one rich IPC request with the live `vixen-net` process, returning either a JSON
+/// `Response` or a zero-base64 `VNB\x01` binary `WireResponse`.
+pub fn ProcessSupervisor.fetch_wire(
     mut sup: ProcessSupervisor,
     req: vixen.net_ipc.Request,
-) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> vixen.net_ipc.WireResponse needs { std.sys.Process } fails { browser_ipc.Error } {
     let _ = sup.ensure_net()?
     let opt = std.mem.replace(mut sup.net_proc, .None)
     let .Some(np) = move opt else {
         fail browser_ipc.Error.Disconnected("vixen-net worker unavailable")
     }
-    let io_res: Result<vixen.net_ipc.Response, browser_ipc.Error> = try {
+    let io_res: Result<vixen.net_ipc.WireResponse, browser_ipc.Error> = try {
         write_frame(mut np.child, req)?
-        read_frame<vixen.net_ipc.Response>(mut np.child, mut np.fb, IPC_NET_TIMEOUT_NS)?
+        read_net_wire_frame(mut np.child, mut np.fb, IPC_NET_TIMEOUT_NS)?
     }
     match move io_res {
-        .Ok(resp) => {
+        .Ok(wire) => {
             sup.table.record_request(np.pid)
             drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
-            resp
+            wire
         }
         .Err(e) => {
             sup.table.mark_crashed(np.pid)
@@ -539,6 +574,67 @@ pub fn ProcessSupervisor.fetch_ipc(
             fail e
         }
     }
+}
+
+/// Exchange one rich IPC request with the live `vixen-net` process, lazily spawning it.
+pub fn ProcessSupervisor.fetch_ipc(
+    mut sup: ProcessSupervisor,
+    req: vixen.net_ipc.Request,
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let wire = sup.fetch_wire(req)?
+    vixen.net_ipc.wire_to_response(wire)
+}
+
+priv fn unpack_batch_wire_response(
+    wire: vixen.net_ipc.WireResponse,
+) -> Vec<vixen.net_ipc.WireResponse> fails { browser_ipc.Error } {
+    match wire {
+        .RawBatch { items, .. } => items.clone()
+        .Json(.BatchResult { results, .. }) => {
+            let out: Vec<vixen.net_ipc.WireResponse> = Vec.with_capacity(results.len())
+            for i in 0..results.len() { out.push(.Json(results[i].clone())) }
+            out
+        }
+        .Json(.Error { message, .. }) => {
+            fail browser_ipc.Error.Disconnected("vixen-net batch error: $message")
+        }
+        other => {
+            fail browser_ipc.Error.InvalidJson(
+                "unexpected vixen-net batch reply: ${std.text.show(other)}",
+            )
+        }
+    }
+}
+
+/// Dispatch a burst of HTTP subresource fetches to `vixen-net` in a single multiplexed
+/// `Request.FetchBatch` round-trip, preserving input order and returning zero-base64 binary frames.
+pub fn ProcessSupervisor.fetch_batch(
+    mut sup: ProcessSupervisor,
+    specs: Vec<vixen.net_ipc.FetchSpec>,
+) -> Vec<vixen.net_ipc.WireResponse> needs { std.sys.Process } fails { browser_ipc.Error } {
+    if specs.is_empty() { return [] }
+    let batch_id = sup.alloc_req_id()
+    let tagged: Vec<vixen.net_ipc.FetchSpec> = Vec.with_capacity(specs.len())
+    for s in specs {
+        let item_id = if s.id == 0u64 { sup.alloc_req_id() } else { s.id }
+        tagged.push(vixen.net_ipc.FetchSpec {
+            id: item_id
+            url: s.url.clone()
+            method: s.method.clone()
+            headers: s.headers.clone()
+            body: s.body.clone()
+            body_b64: s.body_b64.clone()
+            body_binary: s.body_binary
+            origin: s.origin.clone()
+            binary_response: s.binary_response
+            priority: s.priority
+        })
+    }
+    let wire = sup.fetch_wire(vixen.net_ipc.Request.FetchBatch {
+        id: batch_id
+        requests: move tagged
+    })?
+    unpack_batch_wire_response(wire)?
 }
 
 /// Send `NetReq.FetchText` over IPC to the isolated `vixen-net` worker process.
@@ -821,28 +917,168 @@ priv fn read_local_file_for_url(url: web_cap.Url) -> str needs { std.sys.Fs } fa
     }
 }
 
-priv fn fetch_subresource_text(
-    mut sup: ProcessSupervisor,
+priv struct SubresourceBatchPlan {
+    sheet_keys: Vec<str>
+    script_refs: Vec<(str, str)>
+    file_urls: Vec<(str, web_cap.Url)>
+    http_keys: Vec<str>
+    http_specs: Vec<vixen.net_ipc.FetchSpec>
+}
+
+priv fn plan_add_subresource(
+    mut plan: SubresourceBatchPlan,
+    mut seen_http: Set<str>,
+    mut seen_file: Set<str>,
     res_url: web_cap.Url,
     origin: str,
-) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    priority: vixen.net_ipc.FetchPriority,
+) -> str {
+    let key = res_url.without_fragment()
     if res_url.scheme == "http" || res_url.scheme == "https" {
-        let fetched = try sup.fetch_text(res_url.to_string(), "GET", [], "", origin)
-        if move fetched is .Ok(.TextResult { ok: true, status, body, .. }) {
-            if status >= 200u16 && status < 300u16 && !body.is_empty() {
-                return .Some(move body)
-            }
+        if !seen_http.contains(key) {
+            let _ = seen_http.insert(key.clone())
+            let spec_id = plan.http_specs.len() + 1u64
+            plan.http_keys.push(key.clone())
+            plan.http_specs.push(vixen.net_ipc.FetchSpec {
+                id: spec_id
+                url: res_url.to_string()
+                method: "GET"
+                headers: []
+                body: ""
+                body_b64: ""
+                body_binary: false
+                origin: origin.clone()
+                binary_response: false
+                priority
+            })
         }
-        return .None
+    } else if res_url.scheme == "file" {
+        if !seen_file.contains(key) {
+            let _ = seen_file.insert(key.clone())
+            plan.file_urls.push((key.clone(), res_url.clone()))
+        }
     }
-    if res_url.scheme == "file" {
-        if (try read_local_file_for_url(res_url)).ok() is .Some(body) {
-            if !body.is_empty() {
-                return .Some(move body)
-            }
+    key
+}
+
+priv fn build_subresource_batch_plan(
+    final_url: web_cap.Url,
+    probe: web_html.Arena,
+    page_origin: str,
+) -> SubresourceBatchPlan {
+    let plan = SubresourceBatchPlan {
+        sheet_keys: []
+        script_refs: []
+        file_urls: []
+        http_keys: []
+        http_specs: []
+    }
+    let seen_sheets: Set<str> = Set.new()
+    let seen_http: Set<str> = Set.new()
+    let seen_file: Set<str> = Set.new()
+
+    for raw_href in collect_screen_stylesheet_hrefs(probe) {
+        if seen_sheets.len() >= browser.MAX_EXTERNAL_STYLESHEETS { break }
+        if (try final_url.resolve(raw_href)).ok() is .Some(css_url) {
+            let key = css_url.without_fragment()
+            if seen_sheets.contains(key) { continue }
+            let _ = seen_sheets.insert(key.clone())
+            let added_key = plan_add_subresource(
+                mut plan,
+                mut seen_http,
+                mut seen_file,
+                css_url,
+                page_origin,
+                vixen.net_ipc.FetchPriority.Style,
+            )
+            plan.sheet_keys.push(move added_key)
+        }
+    }
+
+    for raw_src in collect_external_script_srcs(probe) {
+        if (try final_url.resolve(raw_src)).ok() is .Some(js_url) {
+            let added_key = plan_add_subresource(
+                mut plan,
+                mut seen_http,
+                mut seen_file,
+                js_url,
+                page_origin,
+                vixen.net_ipc.FetchPriority.Script,
+            )
+            plan.script_refs.push((raw_src.clone(), move added_key))
+        }
+    }
+    plan
+}
+
+priv fn extract_wire_text_ok(wire: vixen.net_ipc.WireResponse) -> Option<str> {
+    if wire is .Json(.TextResult { ok: true, status, body, .. }) {
+        if status >= 200u16 && status < 300u16 && !body.is_empty() {
+            return .Some(body.clone())
         }
     }
     .None
+}
+
+priv fn index_batch_text_results(
+    http_keys: Vec<str>,
+    replies: Vec<vixen.net_ipc.WireResponse>,
+) -> Map<str, str> {
+    let by_key: Map<str, str> = Map.new()
+    let count = if http_keys.len() < replies.len() { http_keys.len() } else { replies.len() }
+    for i in 0..count {
+        if extract_wire_text_ok(replies[i]) is .Some(body) {
+            by_key.insert(http_keys[i].clone(), move body)
+        }
+    }
+    by_key
+}
+
+priv fn assemble_subresources_from_map(
+    plan: SubresourceBatchPlan,
+    by_key: Map<str, str>,
+) -> (Vec<str>, Vec<browser_ipc.KeyValue>) {
+    let external_sheets: Vec<str> = []
+    for key in plan.sheet_keys {
+        if by_key.lookup(key) is .Some(css) {
+            external_sheets.push(move css)
+        }
+    }
+    let external_scripts: Vec<browser_ipc.KeyValue> = []
+    for pair in plan.script_refs {
+        if by_key.lookup(pair.1) is .Some(code) {
+            external_scripts.push(browser_ipc.KeyValue {
+                key: pair.0.clone()
+                value: move code
+            })
+        }
+    }
+    (move external_sheets, move external_scripts)
+}
+
+priv fn fetch_subresources_batched(
+    mut sup: ProcessSupervisor,
+    final_url: web_cap.Url,
+    probe: web_html.Arena,
+    page_origin: str,
+) -> (Vec<str>, Vec<browser_ipc.KeyValue>) needs { std.sys.Process, std.sys.Fs } {
+    let plan = build_subresource_batch_plan(final_url, probe, page_origin)
+    let by_key: Map<str, str> = if plan.http_specs.is_empty() {
+        Map.new()
+    } else {
+        match try sup.fetch_batch(plan.http_specs) {
+            .Ok(replies) => index_batch_text_results(plan.http_keys, replies)
+            .Err(_) => Map.new()
+        }
+    }
+    for pair in plan.file_urls {
+        if (try read_local_file_for_url(pair.1)).ok() is .Some(body) {
+            if !body.is_empty() {
+                by_key.insert(pair.0.clone(), move body)
+            }
+        }
+    }
+    assemble_subresources_from_map(plan, by_key)
 }
 
 /// Resolve `target`, fetch HTTP(S) HTML + linked stylesheets + external scripts via `vixen-net`,
@@ -892,46 +1128,12 @@ pub fn fetch_and_render_isolated(
 
     let probe = web_html.parse_html(markup)
     let page_origin = final_url.origin()
-
-    let external_sheets: Vec<str> = []
-    let seen_sheets: Set<str> = Set.new()
-    for raw_href in collect_screen_stylesheet_hrefs(probe) {
-        if seen_sheets.len() >= browser.MAX_EXTERNAL_STYLESHEETS { break }
-        if (try final_url.resolve(raw_href)).ok() is .Some(css_url) {
-            let key = css_url.without_fragment()
-            if seen_sheets.contains(key) { continue }
-            let _ = seen_sheets.insert(move key)
-            if fetch_subresource_text(mut sup, css_url, page_origin) is .Some(css) {
-                external_sheets.push(move css)
-            }
-        }
-    }
-
-    let external_scripts: Vec<browser_ipc.KeyValue> = []
-    let fetched_scripts: Map<str, str> = Map.new()
-    let attempted_scripts: Set<str> = Set.new()
-    let script_srcs = collect_external_script_srcs(probe)
-    for raw_src in script_srcs {
-        if (try final_url.resolve(raw_src)).ok() is .Some(js_url) {
-            let key = js_url.without_fragment()
-            let code_opt = if attempted_scripts.contains(key) {
-                fetched_scripts.lookup(key)
-            } else {
-                let _ = attempted_scripts.insert(key.clone())
-                let fetched = fetch_subresource_text(mut sup, js_url, page_origin)
-                if fetched is .Some(ref_code) {
-                    fetched_scripts.insert(key.clone(), ref_code.clone())
-                }
-                fetched
-            }
-            if move code_opt is .Some(code) {
-                external_scripts.push(browser_ipc.KeyValue {
-                    key: raw_src.clone()
-                    value: move code
-                })
-            }
-        }
-    }
+    let (external_sheets, external_scripts) = fetch_subresources_batched(
+        mut sup,
+        final_url,
+        probe,
+        page_origin,
+    )
 
     sup.render_isolated(
         final_url,

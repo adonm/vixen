@@ -21,6 +21,45 @@ pub struct Header {
     pub value: str = ""
 }
 
+/// Subresource fetch priority class used to schedule concurrent `FetchBatch` bursts.
+/// Scheduling priority order: `Document` > `Style` > `Script` > `Font` > `Image` > `Other`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FetchPriority {
+    Document
+    Style
+    Script
+    Font
+    Image
+    Other
+}
+
+/// Numeric priority rank (lower values dispatch first).
+pub fn FetchPriority.rank(p: FetchPriority) -> u8 {
+    match p {
+        .Document => 0u8
+        .Style => 1u8
+        .Script => 2u8
+        .Font => 3u8
+        .Image => 4u8
+        .Other => 5u8
+    }
+}
+
+/// One HTTP fetch specification inside `Request.FetchBatch`.
+@derive(Eq, Show, std.Json)
+pub struct FetchSpec {
+    pub id: u64
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Vec<Header> = []
+    pub body: str = ""
+    pub body_b64: str = ""
+    pub body_binary: bool = false
+    pub origin: str = ""
+    pub binary_response: bool = false
+    pub priority: FetchPriority = .Other
+}
+
 /// Request frame sent from the UI coordinator to the isolated `vixen-net` worker.
 @derive(Eq, Show, std.Json)
 pub enum Request {
@@ -35,6 +74,14 @@ pub enum Request {
         body_binary: bool
         origin: str
         binary_response: bool
+    }
+    FetchBatch {
+        id: u64
+        requests: Vec<FetchSpec>
+    }
+    NegotiateBinary {
+        id: u64
+        enabled: bool
     }
     GetCookieHeader { id: u64, url: str }
     SetCookie { id: u64, url: str, set_cookie: str }
@@ -64,9 +111,63 @@ pub enum Response {
         body_b64: str
         error: str
     }
+    BatchResult {
+        id: u64
+        results: Vec<Response>
+    }
     CookieHeader { id: u64, header: str }
     Ack { id: u64, ok: bool }
     Error { id: u64, message: str }
+}
+
+/// Binary wire framing magic (`"VNB\x01"`), unambiguous against JSON (`'{'`).
+pub const BINARY_FRAME_MAGIC_0: u8 = 0x56u8
+pub const BINARY_FRAME_MAGIC_1: u8 = 0x4Eu8
+pub const BINARY_FRAME_MAGIC_2: u8 = 0x42u8
+pub const BINARY_FRAME_VERSION: u8 = 0x01u8
+
+/// Binary frame tag for a single raw-bytes response.
+pub const BINARY_TAG_RAW_BYTES: u8 = 0x01u8
+
+/// Binary frame tag for a batch mixing JSON and raw-bytes responses.
+pub const BINARY_TAG_RAW_BATCH: u8 = 0x02u8
+
+priv const BATCH_ITEM_JSON: u8 = 0x00u8
+priv const BATCH_ITEM_RAW_BYTES: u8 = 0x01u8
+
+/// Raw binary response payload avoiding base64 inflation and CPU overhead over IPC.
+@derive(Eq, Show)
+pub struct RawBytesResult {
+    pub id: u64
+    pub ok: bool
+    pub status: u16
+    pub content_type: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub error: str
+}
+
+/// Header-only JSON metadata block paired with raw bytes in a `VNB\x01` binary frame.
+@derive(Eq, Show, std.Json)
+priv struct RawBytesMeta {
+    id: u64
+    ok: bool
+    status: u16
+    content_type: str
+    headers: Vec<Header>
+    error: str
+}
+
+/// Wire-level response frame exchanged with `vixen-net`:
+/// either standard JSON `Response`, a zero-base64 `RawBytesResult`, or a mixed `RawBatch`.
+@derive(Eq, Show)
+pub enum WireResponse {
+    Json(Response)
+    RawBytes(RawBytesResult)
+    RawBatch {
+        id: u64
+        items: Vec<WireResponse>
+    }
 }
 
 /// Format an `http.ClientError` for user-visible diagnostics.
@@ -215,10 +316,294 @@ pub fn to_legacy_response(resp: Response) -> browser_ipc.NetResp {
             id
             header: header.clone()
         }
+        .BatchResult { id, results } => browser_ipc.NetResp.Ack {
+            id
+            ok: !results.is_empty()
+        }
         .Ack { id, ok } => browser_ipc.NetResp.Ack { id, ok }
         .Error { id, message } => browser_ipc.NetResp.Error {
             id
             message: message.clone()
         }
+    }
+}
+
+priv fn strip_url_query_fragment(url: str) -> str {
+    let end = url.len()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let sv: view str = url[0..end]
+    web_cap.to_ascii_lower(sv.to_owned())
+}
+
+/// Classify a subresource fetch into a `FetchPriority` using URL extension and `Accept` hints.
+pub fn infer_priority(
+    url: str,
+    headers: Vec<Header>,
+    binary_response: bool,
+) -> FetchPriority {
+    let p = strip_url_query_fragment(url)
+    if p.ends_with(".html") || p.ends_with(".htm") || p.ends_with(".xhtml") {
+        return .Document
+    }
+    if p.ends_with(".css") {
+        return .Style
+    }
+    if p.ends_with(".js") || p.ends_with(".mjs") || p.ends_with(".cjs") {
+        return .Script
+    }
+    if p.ends_with(".woff2") || p.ends_with(".woff") || p.ends_with(".ttf")
+        || p.ends_with(".otf") || p.ends_with(".eot")
+    {
+        return .Font
+    }
+    if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg")
+        || p.ends_with(".webp") || p.ends_with(".gif") || p.ends_with(".avif")
+        || p.ends_with(".svg") || p.ends_with(".ico") || p.ends_with(".bmp")
+    {
+        return .Image
+    }
+    let pairs = ipc_headers_to_pairs(headers)
+    if header_get(pairs, "accept") is .Some(acc) {
+        let lo = web_cap.to_ascii_lower(acc)
+        if lo.contains("text/html") { return .Document }
+        if lo.contains("text/css") { return .Style }
+        if lo.contains("font/") { return .Font }
+        if lo.contains("image/") { return .Image }
+    }
+    if binary_response { .Image } else { .Other }
+}
+
+/// Return `true` when `payload` begins with the `VNB\x01` binary wire framing magic.
+pub fn is_binary_wire_payload(payload: [u8]) -> bool {
+    payload.len() >= 5u64
+        && payload[0] == BINARY_FRAME_MAGIC_0
+        && payload[1] == BINARY_FRAME_MAGIC_1
+        && payload[2] == BINARY_FRAME_MAGIC_2
+        && payload[3] == BINARY_FRAME_VERSION
+}
+
+priv fn read_u32_be(buf: [u8], pos: u64) -> u64 fails { browser_ipc.Error } {
+    if pos + 4u64 > buf.len() {
+        fail browser_ipc.Error.InvalidJson("truncated binary IPC u32 at offset $pos")
+    }
+    let b0 = buf[pos].to_u64()
+    let b1 = buf[pos + 1u64].to_u64()
+    let b2 = buf[pos + 2u64].to_u64()
+    let b3 = buf[pos + 3u64].to_u64()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_u64_be(buf: [u8], pos: u64) -> u64 fails { browser_ipc.Error } {
+    if pos + 8u64 > buf.len() {
+        fail browser_ipc.Error.InvalidJson("truncated binary IPC u64 at offset $pos")
+    }
+    let hi = read_u32_be(buf, pos)?
+    let lo = read_u32_be(buf, pos + 4u64)?
+    (hi << 32) | lo
+}
+
+priv fn copy_slice_vec(buf: [u8], start: u64, len: u64) -> Vec<u8> fails { browser_ipc.Error } {
+    if start > buf.len() || len > buf.len() - start {
+        fail browser_ipc.Error.InvalidJson("truncated binary IPC slice ($len bytes at $start)")
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in start..(start + len) {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn append_raw_bytes_body(mut out: std.bytes.Bytes, raw: RawBytesResult) {
+    let meta = RawBytesMeta {
+        id: raw.id
+        ok: raw.ok
+        status: raw.status
+        content_type: raw.content_type.clone()
+        headers: raw.headers.clone()
+        error: raw.error.clone()
+    }
+    let meta_json = std.json.encode(meta)
+    let meta_bytes = std.bytes.of_str(meta_json)
+    out.push_u32_be(meta_bytes.len().to_u32())
+    out.push_bytes(meta_bytes.view_of())
+    out.push_u32_be(raw.body.len().to_u32())
+    out.push_bytes(raw.body.view_of())
+}
+
+priv fn decode_raw_bytes_at(
+    buf: [u8],
+    start: u64,
+) -> (RawBytesResult, u64) fails { browser_ipc.Error } {
+    let meta_len = read_u32_be(buf, start)?
+    let meta_start = start + 4u64
+    let meta_slice = copy_slice_vec(buf, meta_start, meta_len)?
+    let meta = browser_ipc.decode_json_payload<RawBytesMeta>(meta_slice.view_of())?
+    let body_len_pos = meta_start + meta_len
+    let body_len = read_u32_be(buf, body_len_pos)?
+    let body_start = body_len_pos + 4u64
+    let body = copy_slice_vec(buf, body_start, body_len)?
+    let result = RawBytesResult {
+        id: meta.id
+        ok: meta.ok
+        status: meta.status
+        content_type: meta.content_type
+        headers: meta.headers
+        body: move body
+        error: meta.error
+    }
+    (move result, body_start + body_len)
+}
+
+/// Encode a `WireResponse` into its IPC frame payload (JSON bytes or `VNB\x01` binary payload).
+pub fn encode_wire_payload(resp: WireResponse) -> Vec<u8> fails { browser_ipc.Error } {
+    let payload: Vec<u8> = match resp {
+        .Json(r) => std.bytes.of_str(std.json.encode(r))
+        .RawBytes(raw) => {
+            let out = std.bytes.Bytes.with_capacity(64u64 + raw.body.len())
+            out.push_byte(BINARY_FRAME_MAGIC_0)
+            out.push_byte(BINARY_FRAME_MAGIC_1)
+            out.push_byte(BINARY_FRAME_MAGIC_2)
+            out.push_byte(BINARY_FRAME_VERSION)
+            out.push_byte(BINARY_TAG_RAW_BYTES)
+            append_raw_bytes_body(mut out, raw)
+            std.bytes.Bytes.into_vec(move out)
+        }
+        .RawBatch { id, items } => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_byte(BINARY_FRAME_MAGIC_0)
+            out.push_byte(BINARY_FRAME_MAGIC_1)
+            out.push_byte(BINARY_FRAME_MAGIC_2)
+            out.push_byte(BINARY_FRAME_VERSION)
+            out.push_byte(BINARY_TAG_RAW_BATCH)
+            out.push_u64_be(id)
+            out.push_u32_be(items.len().to_u32())
+            for item in items {
+                match item {
+                    .RawBytes(raw) => {
+                        out.push_byte(BATCH_ITEM_RAW_BYTES)
+                        append_raw_bytes_body(mut out, raw)
+                    }
+                    .Json(r) => {
+                        out.push_byte(BATCH_ITEM_JSON)
+                        let jb = std.bytes.of_str(std.json.encode(r))
+                        out.push_u32_be(jb.len().to_u32())
+                        out.push_bytes(jb.view_of())
+                    }
+                    nested => {
+                        out.push_byte(BATCH_ITEM_JSON)
+                        let jb = std.bytes.of_str(std.json.encode(wire_to_response(nested)))
+                        out.push_u32_be(jb.len().to_u32())
+                        out.push_bytes(jb.view_of())
+                    }
+                }
+            }
+            std.bytes.Bytes.into_vec(move out)
+        }
+    }
+    if payload.len() > browser_ipc.MAX_FRAME_BYTES {
+        fail browser_ipc.Error.FrameTooLarge(payload.len())
+    }
+    payload
+}
+
+/// Encode a `WireResponse` as a 4-byte length-prefixed IPC pipe frame.
+pub fn encode_wire_frame(resp: WireResponse) -> Vec<u8> fails { browser_ipc.Error } {
+    let payload = encode_wire_payload(resp)?
+    let out = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a `vixen-net` IPC frame payload (auto-detecting JSON vs `VNB\x01` binary framing).
+pub fn decode_wire_response(payload: [u8]) -> WireResponse fails { browser_ipc.Error } {
+    if !is_binary_wire_payload(payload) {
+        let json_resp = browser_ipc.decode_json_payload<Response>(payload)?
+        return .Json(move json_resp)
+    }
+    let tag = payload[4]
+    if tag == BINARY_TAG_RAW_BYTES {
+        let (raw, end_pos) = decode_raw_bytes_at(payload, 5u64)?
+        if end_pos != payload.len() {
+            fail browser_ipc.Error.InvalidJson("trailing bytes in binary RawBytes frame")
+        }
+        return .RawBytes(move raw)
+    }
+    if tag == BINARY_TAG_RAW_BATCH {
+        let batch_id = read_u64_be(payload, 5u64)?
+        let count = read_u32_be(payload, 13u64)?
+        let pos: u64 = 17u64
+        let items: Vec<WireResponse> = Vec.with_capacity(count)
+        for _ in 0..count {
+            if pos >= payload.len() {
+                fail browser_ipc.Error.InvalidJson("truncated binary RawBatch item header")
+            }
+            let kind = payload[pos]
+            pos += 1u64
+            if kind == BATCH_ITEM_JSON {
+                let item_len = read_u32_be(payload, pos)?
+                pos += 4u64
+                let slice = copy_slice_vec(payload, pos, item_len)?
+                pos += item_len
+                let decoded_item = browser_ipc.decode_json_payload<Response>(slice.view_of())?
+                items.push(.Json(move decoded_item))
+            } else if kind == BATCH_ITEM_RAW_BYTES {
+                let (raw, next_pos) = decode_raw_bytes_at(payload, pos)?
+                pos = next_pos
+                items.push(.RawBytes(move raw))
+            } else {
+                fail browser_ipc.Error.InvalidJson("unknown binary RawBatch item kind $kind")
+            }
+        }
+        if pos != payload.len() {
+            fail browser_ipc.Error.InvalidJson("trailing bytes in binary RawBatch frame")
+        }
+        return .RawBatch { id: batch_id, items: move items }
+    }
+    fail browser_ipc.Error.InvalidJson("unknown binary IPC frame tag $tag")
+}
+
+/// Convert any `WireResponse` into a standard JSON-compatible `Response` (encoding raw bytes to
+/// base64 only when a legacy `Response`-only caller requires it).
+pub fn wire_to_response(wire: WireResponse) -> Response {
+    match wire {
+        .Json(r) => r.clone()
+        .RawBytes(raw) => Response.BytesResult {
+            id: raw.id
+            ok: raw.ok
+            status: raw.status
+            content_type: raw.content_type.clone()
+            headers: raw.headers.clone()
+            body_b64: browser_ipc.encode_base64(raw.body.view_of())
+            error: raw.error.clone()
+        }
+        .RawBatch { id, items } => {
+            let out: Vec<Response> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(wire_to_response(items[i]))
+            }
+            Response.BatchResult { id, results: move out }
+        }
+    }
+}
+
+/// Return the request correlation `id` carried by any `WireResponse`.
+pub fn wire_response_id(wire: WireResponse) -> u64 {
+    match wire {
+        .RawBytes(raw) => raw.id
+        .RawBatch { id, .. } => id
+        .Json(.Pong { id, .. }) => id
+        .Json(.TextResult { id, .. }) => id
+        .Json(.BytesResult { id, .. }) => id
+        .Json(.BatchResult { id, .. }) => id
+        .Json(.CookieHeader { id, .. }) => id
+        .Json(.Ack { id, .. }) => id
+        .Json(.Error { id, .. }) => id
     }
 }
