@@ -268,7 +268,7 @@ priv fn drain_event_loop(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html
                         match move disp_res {
                             .Ok(_) => {}
                             .Err(.VmError(e)) => fail e
-                            .Err(.JsThrow(thrown)) => fail web_js.Error.Runtime(web_js.format_uncaught(vm.heap, thrown))
+                            .Err(.JsThrow(thrown)) => fail web_js.Error.Runtime(format_thrown_with_stack(vm, thrown))
                         }
                         dom_drain_microtasks(mut vm, mut web, mut dom)?
                         continue
@@ -293,7 +293,7 @@ priv fn drain_event_loop(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html
                 match move ro_res {
                     .Ok(_) => {}
                     .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail web_js.Error.Runtime(web_js.format_uncaught(vm.heap, thrown))
+                    .Err(.JsThrow(thrown)) => fail web_js.Error.Runtime(format_thrown_with_stack(vm, thrown))
                 }
                 dom_drain_microtasks(mut vm, mut web, mut dom)?
                 if idx >= web.timers.len() || web.timers[idx].cancelled {
@@ -487,7 +487,7 @@ priv fn tick_event_loop_fetch(
                     match move bres {
                         .Ok(_) => {}
                         .Err(.VmError(e)) => errors.push(e.message())
-                        .Err(.JsThrow(thrown)) => errors.push(web_js.format_uncaught(vm.heap, thrown))
+                        .Err(.JsThrow(thrown)) => errors.push(format_thrown_with_stack(vm, thrown))
                     }
                     let mt_b = try dom_drain_microtasks(mut vm, mut web, mut dom)
                     if mt_b is .Err(e) {
@@ -523,7 +523,7 @@ priv fn tick_event_loop_fetch(
                     errors.push(e.message())
                     if e == .FuelExhausted { break }
                 }
-                .Err(.JsThrow(thrown)) => errors.push(web_js.format_uncaught(vm.heap, thrown))
+                .Err(.JsThrow(thrown)) => errors.push(format_thrown_with_stack(vm, thrown))
             }
             let mt = try dom_drain_microtasks(mut vm, mut web, mut dom)
             if mt is .Err(e) {
@@ -549,7 +549,7 @@ priv fn tick_event_loop_fetch(
         match move af_res {
             .Ok(_) => {}
             .Err(.VmError(e)) => errors.push(e.message())
-            .Err(.JsThrow(thrown)) => errors.push(web_js.format_uncaught(vm.heap, thrown))
+            .Err(.JsThrow(thrown)) => errors.push(format_thrown_with_stack(vm, thrown))
         }
         let obs_res = try s12_run_observers_step(mut vm, mut web, mut dom, true)
         match move obs_res {
@@ -557,7 +557,7 @@ priv fn tick_event_loop_fetch(
             .Err(.VmError(e)) => {
                 errors.push(e.message())
             }
-            .Err(.JsThrow(thrown)) => errors.push(web_js.format_uncaught(vm.heap, thrown))
+            .Err(.JsThrow(thrown)) => errors.push(format_thrown_with_stack(vm, thrown))
         }
     }
 
@@ -664,6 +664,94 @@ priv fn report_uncaught_event_error(
     report_uncaught_error_in_realm(mut vm, mut web, go, thrown, mut dom, has_dom)
 }
 
+priv fn parse_ascii_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 9 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn rfind_colon(s: str, end_excl: u64) -> Option<u64> {
+    let i = end_excl
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 58u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_location_triple(loc: str) -> (str, u32, u32) {
+    let trimmed = loc.trim()
+    if trimmed.is_empty() || trimmed == "native" || trimmed == "<anonymous>" {
+        return ("", 0u32, 0u32)
+    }
+    let .Some(c2) = rfind_colon(trimmed, trimmed.len()) else {
+        return (trimmed, 0u32, 0u32)
+    }
+    let .Some(n2) = parse_ascii_u32(trimmed[c2 + 1..trimmed.len()].clone()) else {
+        return (trimmed, 0u32, 0u32)
+    }
+    if rfind_colon(trimmed, c2) is .Some(c1) {
+        if parse_ascii_u32(trimmed[c1 + 1..c2].clone()) is .Some(n1) {
+            let fname = trimmed[0..c1].clone()
+            let clean = if fname == "<anonymous>" || fname == "native" { "" } else { fname }
+            return (clean, n1, n2)
+        }
+    }
+    let fname = trimmed[0..c2].clone()
+    let clean = if fname == "<anonymous>" || fname == "native" { "" } else { fname }
+    (clean, n2, 0u32)
+}
+
+priv fn parse_stack_top_frame(stack_str: str) -> (str, u32, u32) {
+    let lines = stack_str.lines()
+    for line in lines {
+        let t = line.trim()
+        if !t.starts_with("at ") { continue }
+        let rest = t[3..t.len()].trim()
+        let loc = if rest.ends_with(")") && (try rest.find("(")) is .Ok(lp) {
+            rest[lp + 1..rest.len() - 1].clone()
+        } else if rest.starts_with("async ") {
+            rest[6..rest.len()].trim()
+        } else {
+            rest
+        }
+        let (fname, ln, cn) = parse_location_triple(loc)
+        if !fname.is_empty() || ln > 0u32 {
+            return (fname, ln, cn)
+        }
+    }
+    ("", 0u32, 0u32)
+}
+
+priv fn extract_error_top_frame(vm: web_js.Vm, thrown: web_js.Value, formatted: str) -> (str, u32, u32) {
+    if thrown is .Object(oid) {
+        if vm.heap.get_own_prop(oid, "\0stack_trace") is .Some(.Number(n)) {
+            if !std.f64.is_nan(n) && n >= 0.0 {
+                let idx = n.to_u32().to_u64()
+                if idx < vm.error_traces.len() && vm.error_traces[idx].alive {
+                    let frames = vm.error_traces[idx].frames
+                    for fr in frames {
+                        if !fr.is_native && (!fr.file_name.is_empty() || fr.line > 0u32) {
+                            return (fr.file_name.clone(), fr.line, fr.col)
+                        }
+                    }
+                    if !frames.is_empty() {
+                        return (frames[0].file_name.clone(), frames[0].line, frames[0].col)
+                    }
+                }
+            }
+        }
+    }
+    parse_stack_top_frame(formatted)
+}
+
 priv fn report_uncaught_error_in_realm(
     mut vm: web_js.Vm, mut web: WebState,
     target_global: web_js.ObjId,
@@ -671,22 +759,23 @@ priv fn report_uncaught_error_in_realm(
     mut dom: web_html.Arena,
     has_dom: bool,
 ) needs { Fetch, web_js.HostBridge, WebHostSlot } {
-    if (vm.heap.get_own_prop(target_global, "\0reporting_error") ?? .Bool(false)).is_truthy(vm.heap) {
+    if web_js.to_boolean_value(vm, vm.heap.get_own_prop(target_global, "\0reporting_error") ?? .Bool(false)) {
         return
     }
     vm.heap.set_prop(target_global, "\0reporting_error", .Bool(true))
-    let msg_str = web_js.format_uncaught(vm.heap, thrown)
+    let msg_str = format_thrown_with_stack(vm, thrown)
+    let (fname_str, lineno_u32, colno_u32) = extract_error_top_frame(vm, thrown, msg_str)
     let msg_sid = vm.heap.alloc_str(msg_str)
-    let empty_sid = vm.heap.alloc_str("")
+    let fname_sid = vm.heap.alloc_str(fname_str)
     let ev_oid = make_event_object(mut vm, mut web, "error", false, true, false, false, .Undefined, true)
     if vm.heap.get_own_prop(vm.global_obj, "\0error_event_proto") is .Some(.Object(eep)) {
         vm.heap.set_proto(ev_oid, .Some(eep))
     }
     vm.heap.set_prop(ev_oid, "error", thrown)
     vm.heap.set_prop(ev_oid, "message", .Str(msg_sid))
-    vm.heap.set_prop(ev_oid, "filename", .Str(empty_sid))
-    vm.heap.set_prop(ev_oid, "lineno", .Number(0.0))
-    vm.heap.set_prop(ev_oid, "colno", .Number(0.0))
+    vm.heap.set_prop(ev_oid, "filename", .Str(fname_sid))
+    vm.heap.set_prop(ev_oid, "lineno", .Number(lineno_u32.to_f64()))
+    vm.heap.set_prop(ev_oid, "colno", .Number(colno_u32.to_f64()))
 
     let dispatched = try {
         let _ = obj_dispatch_event(mut vm, mut web, target_global, [.Object(ev_oid)], mut dom, has_dom)?
@@ -1826,7 +1915,7 @@ priv fn invoke_user_event_listener(
     match move call_res {
         .Ok(_) => false
         .Err(.JsThrow(thrown)) => {
-            errors.push(web_js.format_uncaught(vm.heap, thrown))
+            errors.push(format_thrown_with_stack(vm, thrown))
             false
         }
         .Err(.VmError(e)) => {
@@ -1927,7 +2016,7 @@ priv fn invoke_inline_event_handler(
                     }
                     .Ok(_) => return false
                     .Err(.JsThrow(thrown)) => {
-                        errors.push(web_js.format_uncaught(vm.heap, thrown))
+                        errors.push(format_thrown_with_stack(vm, thrown))
                         return false
                     }
                     .Err(.VmError(e)) => {
@@ -1959,7 +2048,7 @@ priv fn invoke_inline_event_handler(
     let handler_fn = match move fn_res {
         .Ok(v) => v
         .Err(.JsThrow(thrown)) => {
-            errors.push(web_js.format_uncaught(vm.heap, thrown))
+            errors.push(format_thrown_with_stack(vm, thrown))
             return false
         }
         .Err(.VmError(e)) => {
@@ -1981,7 +2070,7 @@ priv fn invoke_inline_event_handler(
         }
         .Ok(_) => false
         .Err(.JsThrow(thrown)) => {
-            errors.push(web_js.format_uncaught(vm.heap, thrown))
+            errors.push(format_thrown_with_stack(vm, thrown))
             false
         }
         .Err(.VmError(e)) => {
@@ -3289,44 +3378,6 @@ priv fn call_phase12_native(
         }
         web.dom_mutation_epoch += 1
         return .Some(.Undefined)
-    }
-    if native_id == NAT_SHADOW_REALM_CTOR {
-        let (goid, _) = web_js.create_isolated_realm(mut vm)
-        let sr_oid = vm.heap.alloc_object_with_proto(.Some(web.shadow_realm_proto))
-        vm.realm_globals.insert(sr_oid.raw, goid)
-        return .Some(.Object(sr_oid))
-    }
-    if native_id == NAT_SHADOW_REALM_EVALUATE {
-        let .Object(sr_oid) = receiver else {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on ShadowRealm"))
-        }
-        let .Some(goid) = vm.realm_globals.lookup(sr_oid.raw) else {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on ShadowRealm"))
-        }
-        let .Some(renv) = vm.realm_envs.lookup(goid.raw) else {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "ShadowRealm has no environment"))
-        }
-        let src = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? }
-        let cid = try { web_js.compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
-            e => fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "SyntaxError", e.message()))
-        }
-        let val = dom_run_chunk(mut vm, mut web, mut dom, cid, renv, renv)?
-        return .Some(val)
-    }
-    if native_id == NAT_SHADOW_REALM_IMPORT_VALUE {
-        let pid = vm.heap.alloc_promise()
-        let spec = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? }
-        let exp_name = if args.len() < 2 { "default" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[1])? }
-        let mod_res = try dom_load_or_eval_module(mut vm, mut web, mut dom, spec)
-        match move mod_res {
-            .Ok(ns_oid) => {
-                let v = vm.heap.get_own_prop(ns_oid, exp_name) ?? .Undefined
-                web_js.fulfill_promise(mut vm, pid, v)
-            }
-            .Err(.JsThrow(thrown)) => web_js.reject_promise(mut vm, pid, thrown)
-            .Err(.VmError(e)) => fail web_js.ExecError.VmError(e)
-        }
-        return .Some(.Promise(pid))
     }
     .None
 }
