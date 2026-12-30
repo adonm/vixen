@@ -212,6 +212,82 @@ pub fn fetch_and_parse_webfonts(
     }
 }
 
+priv struct RawFontFetch {
+    family: str
+    bold: bool
+    italic: bool
+    font_display: str
+    bytes: Vec<u8>
+}
+
+priv fn parse_raw_webfont(raw: RawFontFetch) -> Option<PendingFontFace> {
+    if (try font_raster.Font.parse(raw.bytes.view_of(), 0u32)).ok() is .Some(font) {
+        return .Some(PendingFontFace {
+            family: raw.family.clone()
+            bold: raw.bold
+            italic: raw.italic
+            font_display: raw.font_display.clone()
+            font: move font
+        })
+    }
+    .None
+}
+
+/// Concurrently fetch and parse up to 8 unique @font-face webfonts over web_cap.AssetNet (HTTP) or
+/// std.sys.Fs (file://): raw bytes are gathered first (AssetNet is service-local), then parsed and
+/// shaped-font tables decoded in parallel across std.tasks.par_map workers.
+pub fn fetch_and_parse_webfonts_parallel(
+    faces: Vec<browser.ResolvedFontFace>,
+    mut pending_fonts: Vec<PendingFontFace>,
+) needs { web_cap.AssetNet, std.sys.Fs, std.tasks.Tasks } {
+    let seen: Set<str> = Set.new()
+    let raws: Vec<RawFontFetch> = []
+    for face in faces {
+        if raws.len() >= 8u64 { break }
+        let raw_url = face.url.trim()
+        if raw_url.is_empty() || seen.contains(raw_url) { continue }
+        let .Some(u) = (try web_cap.Url.parse(raw_url)).ok() else { continue }
+        let _ = seen.insert(raw_url.clone())
+        if u.scheme == "http" || u.scheme == "https" {
+            if (try web_cap.AssetNet.get_bytes(u)).ok() is .Some(raw) {
+                if raw.status >= 200u16 && raw.status < 300u16 {
+                    raws.push(RawFontFetch {
+                        family: face.family.clone()
+                        bold: face.bold
+                        italic: face.italic
+                        font_display: face.font_display.clone()
+                        bytes: move raw.body
+                    })
+                }
+            }
+        } else if u.scheme == "file" {
+            let path = resolve_local_asset_path(u)
+            if (try std.sys.Fs.read(path)).ok() is .Some(bytes) {
+                raws.push(RawFontFetch {
+                    family: face.family.clone()
+                    bold: face.bold
+                    italic: face.italic
+                    font_display: face.font_display.clone()
+                    bytes: move bytes
+                })
+            }
+        }
+    }
+    if raws.is_empty() { return }
+    if raws.len() == 1u64 {
+        if parse_raw_webfont(raws[0]) is .Some(pf) {
+            pending_fonts.push(pf.clone())
+        }
+        return
+    }
+    let results = std.tasks.par_map(raws, { raw => parse_raw_webfont(raw) })
+    for r in results {
+        if r is .Some(pf) {
+            pending_fonts.push(pf.clone())
+        }
+    }
+}
+
 /// Extract resolved `@font-face` rules (`http://`, `https://`, `file://`) from `html` + `external_sheets`
 /// for off-thread background prefetching in `run_nav_worker`.
 pub fn extract_html_font_faces(
@@ -1139,7 +1215,7 @@ pub fn submit_http_post(
 /// Execute a single `NavRequest` (GET or POST page + concurrent external CSS/JS + decoded `<img>` RGBA textures + `@font-face` webfonts).
 pub fn execute_nav_request(
     req: NavRequest,
-) -> NavResult needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+) -> NavResult needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let policy = web_cap.PermissionPolicy.reading_default()
     policy.default_scripting = req.allow_scripting
     let fetched = match req.post_submission {
@@ -1154,7 +1230,7 @@ pub fn execute_nav_request(
             let img_urls = extract_html_image_urls(page.final_url, page.html)
             fetch_and_decode_images(img_urls, mut image_info, mut decoded_textures)
             let font_faces = extract_html_font_faces(page.final_url, page.html, page.external_sheets)
-            fetch_and_parse_webfonts(font_faces, mut decoded_fonts)
+            fetch_and_parse_webfonts_parallel(font_faces, mut decoded_fonts)
             NavResult {
                 ticket_raw: req.ticket_raw
                 tab_id: req.tab_id
@@ -1185,7 +1261,7 @@ pub fn execute_nav_request(
 pub fn run_nav_worker(
     req_ch: std.sync.Channel<NavRequest>,
     res_ch: std.sync.Channel<NavResult>,
-) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     provide { LiveNet, LiveAssetNet } {
         loop {
             let req = try { req_ch.recv()? } catch {
