@@ -175,7 +175,430 @@ priv fn lookup_external_script(
     .None
 }
 
+
+
+priv struct StaticModuleImport {
+    specifier: str
+    attr_type: str = ""
+}
+
+priv fn is_js_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+priv fn skip_js_ws_and_comments(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if is_ascii_ws_byte(b) {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn read_js_quoted_string(src: str, start: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if start >= n { return .None }
+    let q = src.byte(start)
+    if q != '"' && q != '\'' { return .None }
+    let i = start + 1
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            out.push_byte(src.byte(i + 1))
+            i += 2
+            continue
+        }
+        if b == q {
+            return .Some((out.to_str() ?? "", i + 1))
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn read_js_attr_key(src: str, pos: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if pos >= n { return .None }
+    let b = src.byte(pos)
+    if b == '"' || b == '\'' {
+        return read_js_quoted_string(src, pos)
+    }
+    let j = pos
+    while j < n && is_js_ident_byte(src.byte(j)) { j += 1 }
+    if j == pos { return .None }
+    let kv: view str = src[pos..j]
+    .Some((kv.to_owned(), j))
+}
+
+priv fn scan_import_attr_type(src: str, start: u64) -> (str, u64) {
+    let i = skip_js_ws_and_comments(src, start)
+    let n = src.len()
+    if i + 4 > n { return ("", start) }
+    let kw_v: view str = src[i..(i + 4)]
+    if kw_v != "with" || (i + 4 < n && is_js_ident_byte(src.byte(i + 4))) {
+        return ("", start)
+    }
+    let j = skip_js_ws_and_comments(src, i + 4)
+    if j >= n || src.byte(j) != '{' { return ("", start) }
+    j += 1
+    while j < n && src.byte(j) != '}' {
+        j = skip_js_ws_and_comments(src, j)
+        if j >= n || src.byte(j) == '}' { break }
+        let .Some((key, after_k)) = read_js_attr_key(src, j) else { break }
+        j = skip_js_ws_and_comments(src, after_k)
+        if j >= n || src.byte(j) != ':' { break }
+        j = skip_js_ws_and_comments(src, j + 1)
+        let .Some((val, next_j)) = read_js_quoted_string(src, j) else { break }
+        j = next_j
+        if key == "type" {
+            return (web_cap.to_ascii_lower(val.trim()), j)
+        }
+        j = skip_js_ws_and_comments(src, j)
+        if j < n && src.byte(j) == ',' { j += 1 }
+    }
+    ("", start)
+}
+
+/// Scan `from "spec"` after an `import` / `export` keyword starting at `pos`.
+priv fn scan_from_specifier(src: str, pos: u64) -> Option<(StaticModuleImport, u64)> {
+    let n = src.len()
+    let k = pos
+    let brace_depth: u32 = 0
+    while k < n {
+        k = skip_js_ws_and_comments(src, k)
+        if k >= n { break }
+        let kb = src.byte(k)
+        if kb == ';' || (kb == '\n' && brace_depth == 0) { break }
+        if kb == '{' { brace_depth += 1; k += 1; continue }
+        if kb == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            k += 1
+            continue
+        }
+        if kb == '"' || kb == '\'' {
+            if read_js_quoted_string(src, k) is .Some((_, nk)) { k = nk } else { break }
+            continue
+        }
+        if brace_depth == 0 && is_js_ident_byte(kb) {
+            let ws = k
+            while k < n && is_js_ident_byte(src.byte(k)) { k += 1 }
+            let kv: view str = src[ws..k]
+            if kv == "from" {
+                let sp_pos = skip_js_ws_and_comments(src, k)
+                if read_js_quoted_string(src, sp_pos) is .Some((spec, after_s)) {
+                    let (attr_type, after_a) = scan_import_attr_type(src, after_s)
+                    return .Some((StaticModuleImport { specifier: move spec, attr_type }, after_a))
+                }
+                break
+            }
+            continue
+        }
+        k += 1
+    }
+    .None
+}
+
+/// Extract static `import ... from "spec"`, `import "spec"`, and `export ... from "spec"`
+/// specifiers from ES module source while skipping comments and string literals.
+priv fn skip_js_template_literal(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        if src.byte(i) == '\\' && i + 1 < n { i += 2; continue }
+        if src.byte(i) == '`' { return i + 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn scan_import_or_export_stmt(
+    src: str,
+    is_import: bool,
+    pos: u64,
+) -> Option<(StaticModuleImport, u64)> {
+    let j = skip_js_ws_and_comments(src, pos)
+    if j >= src.len() { return .None }
+    let jb = src.byte(j)
+    if is_import && (jb == '(' || jb == '.') { return .None }
+    if is_import && (jb == '"' || jb == '\'') {
+        let .Some((spec, after_s)) = read_js_quoted_string(src, j) else { return .None }
+        let (attr_type, after_a) = scan_import_attr_type(src, after_s)
+        return .Some((StaticModuleImport { specifier: move spec, attr_type }, after_a))
+    }
+    scan_from_specifier(src, j)
+}
+
+priv fn collect_static_module_imports(src: str) -> Vec<StaticModuleImport> {
+    let out: Vec<StaticModuleImport> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        i = skip_js_ws_and_comments(src, i)
+        if i >= n { break }
+        let b = src.byte(i)
+        if b == '"' || b == '\'' {
+            let .Some((_, next_i)) = read_js_quoted_string(src, i) else { break }
+            i = next_i
+            continue
+        }
+        if b == '`' {
+            i = skip_js_template_literal(src, i)
+            continue
+        }
+        if !is_js_ident_byte(b) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && is_js_ident_byte(src.byte(i)) { i += 1 }
+        let word_v: view str = src[start..i]
+        let prev_is_dot = start > 0 && src.byte(start - 1) == '.'
+        if prev_is_dot || (word_v != "import" && word_v != "export") { continue }
+        if scan_import_or_export_stmt(src, word_v == "import", i) is .Some((imp, after_a)) {
+            out.push(move imp)
+            i = after_a
+        }
+    }
+    out
+}
+
+priv fn lookup_reply_content_type(headers: Vec<(str, str)>) -> str {
+    for pair in headers {
+        if web_cap.eq_ignore_ascii_case(pair.0, "content-type") {
+            return pair.1.clone()
+        }
+    }
+    ""
+}
+
+/// Pre-fetch and validate static ES module graph dependencies over `web_runtime.Fetch`,
+/// rejecting non-2xx HTTP status codes and non-JS MIME types (unless matching import attributes)
+/// before `vm.eval_module` links and executes the graph.
+priv fn prefetch_and_validate_module_graph(
+    mut vm: web_runtime.WebRuntime,
+    entry_spec: str,
+    entry_code: str,
+    base_url: web_cap.Url,
+    external_scripts: Map<str, str>,
+    mut registered_sources: Map<str, str>,
+    mut visited: Set<str>,
+    depth: u32,
+) -> Result<(), str> needs { web_runtime.Fetch } {
+    if depth >= 16u32 || visited.len() >= 64 {
+        return .Ok(())
+    }
+    let referrer_url = (try web_cap.Url.parse(entry_spec)).ok() ?? base_url.clone()
+    let imports = collect_static_module_imports(entry_code)
+    for imp in imports {
+        let raw_spec = imp.specifier.trim()
+        if raw_spec.is_empty() { continue }
+        let resolved_spec = match (try referrer_url.resolve(raw_spec)).ok() {
+            .Some(u) => u.to_string()
+            .None => raw_spec.clone()
+        }
+        if visited.contains(resolved_spec) { continue }
+        let _ = visited.insert(resolved_spec.clone())
+        if registered_sources.lookup(resolved_spec) is .Some(existing) {
+            tab_plan.register_module_with_aliases(mut vm, resolved_spec, existing)
+            prefetch_and_validate_module_graph(
+                mut vm, resolved_spec, existing, base_url, external_scripts, mut registered_sources, mut visited, depth + 1u32,
+            )?
+            continue
+        }
+        if registered_sources.lookup(raw_spec).is_some() {
+            continue
+        }
+        if lookup_external_script(external_scripts, raw_spec, referrer_url) is .Some(pre) {
+            tab_plan.register_module_with_aliases(mut vm, resolved_spec, pre)
+            registered_sources.insert(resolved_spec.clone(), pre.clone())
+            if raw_spec != resolved_spec {
+                vm.register_module(raw_spec, pre)
+            }
+            prefetch_and_validate_module_graph(
+                mut vm, resolved_spec, pre, base_url, external_scripts, mut registered_sources, mut visited, depth + 1u32,
+            )?
+            continue
+        }
+        let fetched = match try web_runtime.Fetch.fetch(resolved_spec, "GET", "") {
+            .Ok(rep) => rep
+            .Err(e) => return .Err("module fetch failed for $resolved_spec: ${e.message()}")
+        }
+        if fetched.status < 200u16 || fetched.status >= 300u16 {
+            return .Err("module fetch failed for $resolved_spec: HTTP ${fetched.status}")
+        }
+        let ct = lookup_reply_content_type(fetched.headers)
+        if !tab_plan.is_valid_module_mime_for_type(ct, imp.attr_type) {
+            return .Err("module fetch failed for $resolved_spec: unsupported MIME type '$ct'")
+        }
+        let body = fetched.body
+        tab_plan.register_module_with_aliases(mut vm, resolved_spec, body)
+        registered_sources.insert(resolved_spec.clone(), body.clone())
+        if raw_spec != resolved_spec && !raw_spec.starts_with("./") && !raw_spec.starts_with("../") {
+            vm.register_module(raw_spec, body)
+        }
+        if imp.attr_type.is_empty() {
+            prefetch_and_validate_module_graph(
+                mut vm, resolved_spec, body, base_url, external_scripts, mut registered_sources, mut visited, depth + 1u32,
+            )?
+        }
+    }
+    .Ok(())
+}
+
+priv fn has_pending_promises_since(vm: web_runtime.WebRuntime, start_idx: u64) -> bool {
+    let n = vm.vm.heap.promises.len()
+    let i = start_idx
+    while i < n {
+        let p = vm.vm.heap.promises[i]
+        if p.alive && p.state == .Pending {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn collect_unhandled_rejected_promises_since(
+    vm: web_runtime.WebRuntime,
+    start_idx: u64,
+    mut js_errors: Vec<str>,
+) {
+    let n = vm.vm.heap.promises.len()
+    let i = start_idx
+    while i < n {
+        let p = vm.vm.heap.promises[i]
+        if p.alive && p.state == .Rejected && p.reaction0.is_none() && p.reactions.is_empty() {
+            js_errors.push(p.value.to_display(vm.vm.heap))
+        }
+        i += 1
+    }
+}
+
+priv fn next_event_loop_tick_ms(vm: web_runtime.WebRuntime) -> u64 {
+    if vm.has_pending_post_load_frame() {
+        vm.next_post_load_tick_ms()
+    } else {
+        let nd = vm.next_timer_delay_ms()
+        vm.vm.now_ms + std.num.max(nd, 1u64)
+    }
+}
+
+/// Flush bounded post-script animation frames, timers, and microtasks so top-level `await`
+/// modules (awaiting `setTimeout` / `fetch` / `requestAnimationFrame`) and post-load scripts settle cleanly.
+pub fn flush_post_script_event_loop(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    awaiting_tla: bool,
+    prom_start: u64,
+    mut js_errors: Vec<str>,
+) needs { web_runtime.Fetch } {
+    if vm.vm.has_pending_microtasks() {
+        let mres = try vm.drain_microtasks(mut dom, true)
+        if move mres is .Err(me) {
+            js_errors.push(me.message())
+        }
+    }
+    let ticks: u32 = 0
+    while ticks < 96 {
+        let tla_pending = awaiting_tla && has_pending_promises_since(vm, prom_start)
+        let post_load = vm.web.load_dispatched
+            && (vm.has_pending_post_load_frame() || (ticks < 32 && vm.has_pending_work()))
+        if !tla_pending && !post_load {
+            break
+        }
+        if !vm.has_pending_post_load_frame() && !vm.has_pending_work() && !vm.has_pending_raf() {
+            break
+        }
+        let rep = vm.tick_with_fetch(mut dom, next_event_loop_tick_ms(vm))
+        for te in rep.errors {
+            js_errors.push(te.clone())
+        }
+        ticks += 1
+        if !vm.has_pending_post_load_frame()
+            && !vm.has_pending_raf()
+            && rep.fired_timers == 0
+            && !vm.vm.has_pending_microtasks()
+        {
+            break
+        }
+    }
+}
+
+/// Build an O(1) lookup table mapping raw and resolved script URLs to pre-fetched JS source
+/// so `WebRuntime.parse_document_with_fetch` serves pre-fetched blocking `<script src>`
+/// without duplicate network roundtrips or failing under `Fetch.Offline`.
+pub fn build_preloaded_script_map(
+    url: web_cap.Url,
+    markup: str,
+    external_scripts: Map<str, str>,
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if external_scripts.is_empty() { return out }
+    let base_url = if markup.contains("<base") || markup.contains("<BASE") {
+        effective_base_url(url, web_html.parse_html(markup))
+    } else {
+        url.clone()
+    }
+    let keys = external_scripts.keys_view()
+    for k in keys {
+        if external_scripts.lookup(k) is .Some(code) {
+            out.insert(k.clone(), code.clone())
+            if (try base_url.resolve(k)).ok() is .Some(resolved) {
+                out.insert(resolved.to_string(), code.clone())
+                out.insert(resolved.without_fragment(), code.clone())
+            }
+            if (try url.resolve(k)).ok() is .Some(resolved_u) {
+                out.insert(resolved_u.to_string(), code.clone())
+                out.insert(resolved_u.without_fragment(), code.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Delegating `web_runtime.Fetch` layer that serves pre-fetched `<script src>` responses in memory
+/// during `WebRuntime.parse_document_with_fetch` and forwards all other requests to the outer `Fetch`.
+pub layer PreloadedScriptFetch(
+    preloaded: Map<str, str>,
+): web_runtime.Fetch needs { web_runtime.Fetch } {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
+        let norm_method = web_cap.to_ascii_lower(method.trim())
+        if norm_method.is_empty() || norm_method == "get" {
+            let trimmed = url.trim()
+            if preloaded.lookup(trimmed) is .Some(code) {
+                return web_runtime.FetchReply {
+                    status: 200u16
+                    status_text: "OK"
+                    url: trimmed
+                    headers: [("content-type", "application/javascript")]
+                    body: move code
+                }
+            }
+        }
+        web_runtime.Fetch.fetch(url, method, body)?
+    }
+}
+
 /// Execute planned scripts in spec order with `document.currentScript` tracking and `type="module"` support.
+/// Skips scripts already started during streaming `ParseSession` execution.
 pub fn execute_planned_scripts(
     mut vm: web_runtime.WebRuntime,
     mut dom: web_html.Arena,
@@ -184,15 +607,18 @@ pub fn execute_planned_scripts(
     external_scripts: Map<str, str>,
     mut js_errors: Vec<str>,
 ) needs { web_runtime.Fetch } {
-    // Register fetched external scripts as ES module specifiers so static `import` works.
+    // Register fetched external scripts as ES module specifiers (plus normalized aliases) so static `import` works.
+    let registered_sources: Map<str, str> = Map.new()
     let ext_keys = external_scripts.keys_view()
     for k in ext_keys {
         if external_scripts.lookup(k) is .Some(code) {
-            vm.register_module(k, code)
+            tab_plan.register_module_with_aliases(mut vm, k, code)
+            registered_sources.insert(k.clone(), code.clone())
             if (try base_url.resolve(k)).ok() is .Some(resolved) {
                 let abs = resolved.to_string()
                 if abs != k {
-                    vm.register_module(abs, code)
+                    tab_plan.register_module_with_aliases(mut vm, abs, code)
+                    registered_sources.insert(abs, code.clone())
                 }
             }
         }
@@ -200,6 +626,9 @@ pub fn execute_planned_scripts(
 
     let mod_idx: u64 = 0
     for item in plan {
+        if vm.is_script_already_started(item.node_id) {
+            continue
+        }
         let code_opt: Option<str> = match item.src {
             .Some(raw_src) => lookup_external_script(external_scripts, raw_src, base_url)
             .None => .Some(item.inline_code.clone())
@@ -216,19 +645,32 @@ pub fn execute_planned_scripts(
                     .None => raw_src.clone()
                 }
                 .None => {
-                    let s = "<inline-module-$mod_idx>"
+                    let s = tab_plan.inline_module_specifier(base_url, mod_idx)
                     mod_idx += 1
                     s
                 }
             }
-            let _ = try {
+            let visited: Set<str> = Set.new()
+            let _ = visited.insert(spec.clone())
+            if prefetch_and_validate_module_graph(
+                mut vm, spec, code, base_url, external_scripts, mut registered_sources, mut visited, 0u32,
+            ) is .Err(fetch_err) {
+                js_errors.push(move fetch_err)
+                continue
+            }
+            let prom_start = vm.vm.heap.promises.len()
+            let eval_ok = try {
                 let _ = vm.eval_module(spec, code, mut dom)?
-                ()
+                true
             } catch {
                 e => {
                     js_errors.push(e.message())
-                    ()
+                    false
                 }
+            }
+            if eval_ok {
+                flush_post_script_event_loop(mut vm, mut dom, true, prom_start, mut js_errors)
+                collect_unhandled_rejected_promises_since(vm, prom_start, mut js_errors)
             }
         } else {
             vm.set_current_script(.Some(item.node_id))
@@ -239,25 +681,7 @@ pub fn execute_planned_scripts(
                 }
             }
             vm.set_current_script(.None)
-            // After window `load` has been dispatched, flush bounded post-load animation frames & timers
-            // so async frame/observer/timer tests settle before later scripts.
-            if vm.web.load_dispatched && (vm.has_pending_post_load_frame() || vm.has_pending_work()) {
-                let ticks: u32 = 0
-                while ticks < 96 && (vm.has_pending_post_load_frame() || (ticks < 32 && vm.has_pending_work())) {
-                    let next_t: u64 = if vm.has_pending_post_load_frame() {
-                        vm.next_post_load_tick_ms()
-                    } else {
-                        let nd = vm.next_timer_delay_ms()
-                        vm.vm.now_ms + (if nd == 0 { 1 } else { nd })
-                    }
-                    let rep = vm.tick_with_fetch(mut dom, next_t)
-                    for te in rep.errors {
-                        js_errors.push(te.clone())
-                    }
-                    ticks += 1
-                    if !vm.has_pending_post_load_frame() && !vm.has_pending_raf() && rep.fired_timers == 0 { break }
-                }
-            }
+            flush_post_script_event_loop(mut vm, mut dom, false, vm.vm.heap.promises.len(), mut js_errors)
         }
     }
 }

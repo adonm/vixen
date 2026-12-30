@@ -1211,3 +1211,184 @@ test "vixen-tab honors base href, defer/async/module/currentScript order, and pi
         _ => assert false
     }
 }
+
+priv layer TabModuleFetch: web_runtime.Fetch {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
+        let _ = method
+        let _ = body
+        let norm = tab_plan.normalize_mangled_module_url(url)
+        if norm == "https://mod.tab.test/sub/helper.mjs" {
+            return web_runtime.FetchReply {
+                status: 200
+                status_text: "OK"
+                url: norm
+                headers: [("content-type", "application/javascript")]
+                body: "export const msg = 'mod-tla-ok';"
+            }
+        }
+        fail web_js.Error.Runtime("unexpected tab module fetch: $url")
+    }
+}
+
+test "vixen-tab LiveTabSession incremental DispatchEvent, Tick, and TileCache rasterization" {
+    let session = LiveTabSession.new()
+    let html = """
+        <!doctype html>
+        <html>
+          <head>
+            <title>Incremental Tab</title>
+            <style>
+              body { margin: 0; padding: 0; background: #101418; }
+              .card { display: block; width: 240px; height: 48px; margin: 4px; background: #223344; color: #ffffff; }
+              .active { background: #cc4422; }
+            </style>
+          </head>
+          <body>
+            <button id="btn">Toggle</button>
+            <div id="c0" class="card">Card 0</div>
+            <div id="c1" class="card">Card 1</div>
+            <div id="c2" class="card">Card 2</div>
+            <div id="c3" class="card">Card 3</div>
+            <div id="c4" class="card">Card 4</div>
+            <div id="c5" class="card">Card 5</div>
+            <script>
+              document.getElementById("btn").addEventListener("click", () => {
+                const c2 = document.getElementById("c2");
+                c2.setAttribute("class", "card active");
+                c2.firstChild.data = "Card 2 Active";
+              });
+              setTimeout(() => {
+                const c4 = document.getElementById("c4");
+                c4.setAttribute("style", "background: #22aa55;");
+                c4.firstChild.data = "Card 4 Timer";
+              }, 25);
+            </script>
+          </body>
+        </html>
+    """
+    let r_init = provide { web_runtime.Fetch.Offline } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 80
+                url: "https://inc.tab.test/cards"
+                html
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 256.0
+                dark_mode: true
+                font_metrics: browser_ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: false
+                include_debug_dumps: true
+            },
+            mut session,
+        )
+    }
+    assert r_init is .RenderResult { id: 80, .. }
+    assert session.rule_index.is_some()
+
+    let cache = paint.TileCache.new(256u32, 384u32)
+    let t1 = paint.rasterize_incremental_with_damage(mut cache, session.display_list, [])
+    assert t1.stats.total_tiles > 1u64
+    assert t1.stats.tiles_repainted == t1.stats.total_tiles
+    assert t1.stats.tiles_reused == 0u64
+
+    let t2 = paint.rasterize_incremental_with_damage(mut cache, session.display_list, [])
+    assert t2.stats.tiles_repainted == 0u64
+    assert t2.stats.tiles_reused == t2.stats.total_tiles
+    assert t2.damage_rects.is_empty()
+
+    let .Some(btn) = session.dom.get_element_by_id("btn") else { assert false; return }
+    let r_click = provide { web_runtime.Fetch.Offline } {
+        handle_tab_req_session(
+            .DispatchEvent { id: 81, dom_id: btn.raw, event_type: "click", key: "", value: "", include_debug_dumps: true },
+            mut session,
+        )
+    }
+    match r_click {
+        .FrameUpdate { id, dirty, layout_text, js_errors, .. } => {
+            assert id == 81
+            assert dirty
+            assert js_errors.is_empty()
+            assert layout_text.contains("Card 2 Active")
+        }
+        _ => assert false
+    }
+    assert session.last_incremental_style
+    assert session.last_incremental_layout
+    assert session.last_full_rebuilds == 0u64
+    assert session.last_reused_subtrees > 0u64
+
+    let t3 = paint.rasterize_incremental_with_damage(mut cache, session.display_list, [])
+    assert t3.stats.tiles_repainted > 0u64
+    assert t3.stats.tiles_repainted < t3.stats.total_tiles
+    assert t3.stats.tiles_reused > 0u64
+    let full3 = paint.rasterize_display_list(session.display_list, 256u32, 384u32)
+    assert cache.framebuffer.rgba == full3.rgba
+
+    let r_tick = provide { web_runtime.Fetch.Offline } {
+        handle_tab_req_session(.Tick { id: 82, now_ms: 50, include_debug_dumps: true }, mut session)
+    }
+    match r_tick {
+        .FrameUpdate { id, dirty, fired_timers, layout_text, js_errors, .. } => {
+            assert id == 82
+            assert dirty
+            assert fired_timers >= 1u64
+            assert js_errors.is_empty()
+            assert layout_text.contains("Card 4 Timer")
+        }
+        _ => assert false
+    }
+    assert session.last_incremental_style
+    assert session.last_incremental_layout
+    assert session.last_full_rebuilds == 0u64
+    assert session.last_reused_subtrees > 0u64
+}
+
+test "vixen-tab RenderPage streams document.write and settles ES module relative import with top-level await" {
+    let session = LiveTabSession.new()
+    let html = """
+        <!doctype html>
+        <html>
+          <head><title>Tab Stream Mod</title></head>
+          <body>
+            <script>document.write("<p id='dw'>tab-streamed</p>");</script>
+            <p id="out">pending</p>
+            <script type="module">
+              import { msg } from './helper.mjs';
+              const v = await new Promise(r => setTimeout(() => r(msg), 10));
+              document.getElementById('out').textContent = v;
+            </script>
+          </body>
+        </html>
+    """
+    let resp = provide { TabModuleFetch } {
+        handle_tab_req_session(
+            .RenderPage {
+                id: 83
+                url: "https://mod.tab.test/sub/index.html"
+                html
+                external_sheets: []
+                external_scripts: []
+                viewport_width: 800.0
+                dark_mode: true
+                font_metrics: browser_ipc.FontMetricsWire {}
+                origin_storage: []
+                allow_js: true
+                allow_storage: false
+                include_debug_dumps: true
+            },
+            mut session,
+        )
+    }
+    match resp {
+        .RenderResult { id, layout_text, js_errors, .. } => {
+            assert id == 83
+            assert js_errors.is_empty()
+            assert layout_text.contains("tab-streamed")
+            assert layout_text.contains("mod-tla-ok")
+        }
+        _ => assert false
+    }
+}

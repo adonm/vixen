@@ -49,6 +49,7 @@ pub struct RenderStats {
     pub restyle_ms: f64 = 0.0
     pub layout_ms: f64 = 0.0
     pub paint_mode: paint.Mode = .Full
+    pub fragment_paint: bool = false
 }
 
 /// Describes a localized DOM mutation on a single node so `browser` can compute the exact
@@ -88,8 +89,11 @@ pub struct TabState {
     pub layout_state: layout.IncrementalLayoutState = layout.IncrementalLayoutState.new()
     pub doc: layout.DisplayDoc
     pub display_list: paint.DisplayList
+    pub tile_cache: paint.TileCache = paint.TileCache.new(0u32, 0u32)
+    pub last_tile_result: paint.TileIncrementalResult = paint.TileIncrementalResult {}
     pub paint_mode: paint.Mode = .Full
     pub headless_no_paint: bool = false
+    pub fragment_paint: bool = false
     pub last_render_stats: RenderStats = RenderStats {}
     pub canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
     pub forms: Vec<web_storage.FormInfo> = []
@@ -174,6 +178,36 @@ pub fn TabState.hit_test(t: TabState, x: f32, y: f32) -> Option<web_html.NodeId>
 /// Telemetry from the most recent frame / incremental restyle+relayout on this tab.
 pub fn TabState.last_frame_stats(t: TabState) -> RenderStats {
     t.last_render_stats
+}
+
+/// Enable or disable direct `FragmentTree -> DisplayList` painting (`paint.build_display_list_from_fragments`)
+/// on incremental frames when the document does not require rich `DisplayDoc` ops.
+pub fn TabState.set_fragment_paint(mut t: TabState, enabled: bool) {
+    t.fragment_paint = enabled
+}
+
+/// Invalidate all tiles in the tab's retained 64x64 `paint.TileCache`.
+pub fn TabState.invalidate_tile_cache(mut t: TabState) {
+    t.tile_cache.invalidate_all()
+}
+
+/// Incrementally rasterize the tab's current `DisplayList` into its retained `paint.TileCache`,
+/// resizing the cache if `width`/`height` changed and recording coalesced dirty-tile damage telemetry.
+pub fn TabState.rasterize_incremental(
+    mut t: TabState,
+    width: u32,
+    height: u32,
+    damage: [paint.DamageRect],
+) -> paint.TileIncrementalResult {
+    if t.tile_cache.width != width || t.tile_cache.height != height {
+        t.tile_cache.resize(width, height)
+    }
+    let res = paint.rasterize_incremental_with_damage(mut t.tile_cache, t.display_list, damage)
+    t.last_tile_result = paint.TileIncrementalResult {
+        stats: res.stats
+        damage_rects: res.damage_rects.clone()
+    }
+    res
 }
 
 pub struct PipelineResult {
@@ -291,6 +325,27 @@ pub struct State {
     pub tz_offset_minutes: i32 = 0
     pub headless_no_paint: bool = false
     pub paint_mode: paint.Mode = .Full
+    pub fragment_paint: bool = false
+}
+
+/// Enable or disable direct `FragmentTree -> DisplayList` incremental painting on this browser state.
+pub fn State.set_fragment_paint(mut s: State, enabled: bool) {
+    s.fragment_paint = enabled
+    for i in 0..s.tabs.len() {
+        s.tabs[i].fragment_paint = enabled
+    }
+}
+
+/// Incrementally rasterize the active tab's current `DisplayList` using its retained `paint.TileCache`.
+pub fn State.rasterize_active_tab_incremental(
+    mut s: State,
+    width: u32,
+    height: u32,
+    damage: [paint.DamageRect],
+) -> Option<paint.TileIncrementalResult> {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return .None }
+    .Some(s.tabs[idx].rasterize_incremental(width, height, damage))
 }
 
 /// Create a new headless browser state starting on `about:blank`.
@@ -680,31 +735,7 @@ priv fn record_display_list_for_mode(
 }
 
 priv fn inherited_style_changed(a: css.ComputedStyle, b: css.ComputedStyle) -> bool {
-    a.color != b.color
-        || a.font_size != b.font_size
-        || a.line_height != b.line_height
-        || a.font_weight != b.font_weight
-        || a.italic != b.italic
-        || a.underline != b.underline
-        || a.line_through != b.line_through
-        || a.monospace != b.monospace
-        || a.ahem != b.ahem
-        || a.preserve_ws != b.preserve_ws
-        || a.nowrap != b.nowrap
-        || a.text_align != b.text_align
-        || a.text_transform != b.text_transform
-        || a.visibility_hidden != b.visibility_hidden
-        || a.visibility_collapse != b.visibility_collapse
-        || a.cursor_pointer != b.cursor_pointer
-        || a.break_word != b.break_word
-        || a.break_all != b.break_all
-        || a.direction != b.direction
-        || a.writing_mode != b.writing_mode
-        || a.zoom != b.zoom
-        || a.border_collapse != b.border_collapse
-        || a.caption_side_bottom != b.caption_side_bottom
-        || a.border_spacing_h != b.border_spacing_h
-        || a.border_spacing_v != b.border_spacing_v
+    css.inherited_style_changed(a, b)
 }
 
 priv fn push_unique_str_vec(mut dst: Vec<str>, s: str) {
@@ -948,39 +979,15 @@ priv fn has_only_text_children(dom: web_html.Arena, nid: web_html.NodeId) -> boo
 }
 
 priv fn sync_paragraph_runs_for_block(mut doc: layout.DisplayDoc, bi: u64) {
-    if bi >= doc.blocks.len() { return }
-    let st = doc.blocks[bi].style
-    let old_kind = std.mem.replace(mut doc.blocks[bi].kind, .Rule)
-    match move old_kind {
-        .Paragraph { text, runs, links, list_marker } => {
-            for run in mut runs {
-                run.color = st.color
-                run.bold = st.font_weight == .Bold
-                run.italic = st.italic
-                run.underline = st.underline
-                run.monospace = st.monospace
-                run.ahem = st.ahem
-                run.font_size = st.font_size
-            }
-            doc.blocks[bi].kind = .Paragraph {
-                text: move text
-                runs: move runs
-                links: move links
-                list_marker: move list_marker
-            }
-        }
-        other => {
-            doc.blocks[bi].kind = move other
-        }
-    }
+    tab_plan.sync_paragraph_runs_for_block(mut doc, bi)
 }
 
 priv fn is_full_fallback_tag(tag: str) -> bool {
-    tag == "style" || tag == "meta" || tag == "base" || tag == "img" || tag == "picture" || tag == "source" || tag == "title"
+    tab_plan.is_full_fallback_tag(tag)
 }
 
 priv fn is_form_tag(tag: str) -> bool {
-    tag == "form" || tag == "input" || tag == "select" || tag == "textarea" || tag == "button" || tag == "option"
+    tab_plan.is_form_tag(tag)
 }
 
 priv fn root_or_body_requires_full_fallback(
@@ -1047,6 +1054,19 @@ priv fn build_layout_doc_with_state(
     (move doc, pass, true)
 }
 
+/// Returns `true` when the tab holds a coherent incremental style+layout cache.
+///
+/// Handled incrementally in-place:
+/// - DOM class / id / attribute / inline-style / text mutations (`RuleIndex` + `InvalidationSet`)
+/// - CSSOM rule property edits (`apply_stylesheet_rule_mutation[_in_sheet]`, `apply_stylesheet_decl_block`)
+/// - CSSOM stylesheet splicing (`insert_stylesheet_rule`, `delete_stylesheet_rule`,
+///   `replace_stylesheet_rule`, `set_stylesheet_disabled` via `css/splice.blood`)
+/// - Bounded live JS timer / event DOM diffs (`tick_incremental`, `dispatch_dom_event_incremental[_live]`)
+///
+/// Full-rebuild fallback triggers:
+/// - Shadow DOM roots (`cache_has_shadow`; `restyle_dirty_nodes_with_index` does not traverse shadow trees)
+/// - Viewport, color-scheme, or font-metrics changes, or structural DOM node count changes
+/// - Mutations on `ROOT_NODE`, `<style>`, `<meta>`, `<base>`, `<img>`, `<picture>`, `<source>`, `<title>`
 priv fn State.tab_incremental_cache_ready(s: State, idx: u64) -> bool {
     if idx >= s.tabs.len() { return false }
     s.tabs[idx].rule_index.is_some()
@@ -1057,6 +1077,32 @@ priv fn State.tab_incremental_cache_ready(s: State, idx: u64) -> bool {
         && s.tabs[idx].cache_dark_mode == s.dark_mode
         && s.tabs[idx].layout_state.font_metrics == s.font_metrics
         && s.tabs[idx].cache_font_metrics == s.font_metrics
+}
+
+/// Returns `true` when `paint.build_display_list_from_fragments_with_palette` can paint the
+/// document directly from `layout.FragmentTree` without losing rich `DisplayDoc` ops
+/// (canvases, inline SVGs, native form controls, gradients, or outlines).
+priv fn can_paint_fragments_directly(
+    dom: web_html.Arena,
+    canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>>,
+) -> bool {
+    if !canvas_cmds.is_empty() { return false }
+    for n in dom.nodes {
+        if n.kind is .Element(el) {
+            let t = el.tag
+            if t == "svg" || t == "canvas" || t == "input" || t == "select"
+                || t == "textarea" || t == "button" || t == "progress" || t == "meter"
+            {
+                return false
+            }
+            if el.attr("style") is .Some(raw_st) {
+                if raw_st.contains("gradient(") || raw_st.contains("outline") {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 priv fn State.rerender_tab_canvas_only(mut s: State, idx: u64) {
@@ -1302,23 +1348,40 @@ priv fn State.finish_incremental_layout_and_paint(
         },
     )
 
-    if sync_doc {
-        if pass.full_rebuilds > 0 {
-            s.tabs[idx].patched_para_blocks.clear()
-        } else {
-            for dn in layout_dirty {
-                let ni = dn.index()
-                if ni < layout_state.cache.tree.node_to_frag.len() {
-                    let fraw = layout_state.cache.tree.node_to_frag[ni]
-                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
-                        let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
-                        if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
-                            s.tabs[idx].patched_para_blocks.push(bi)
-                        }
+    if pass.full_rebuilds > 0 {
+        s.tabs[idx].patched_para_blocks.clear()
+    } else {
+        for dn in layout_dirty {
+            let ni = dn.index()
+            if ni < layout_state.cache.tree.node_to_frag.len() {
+                let fraw = layout_state.cache.tree.node_to_frag[ni]
+                if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
+                    let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
+                    if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
+                        s.tabs[idx].patched_para_blocks.push(bi)
                     }
                 }
             }
         }
+    }
+
+    let use_direct_fragment_paint = !sync_doc
+        || (pass.full_rebuilds == 0
+            && (eff_mode == .HitTestOnly
+                || ((s.fragment_paint || s.tabs[idx].fragment_paint)
+                    && can_paint_fragments_directly(s.tabs[idx].dom, canvas_cmds))))
+
+    if use_direct_fragment_paint {
+        let direct_mode = if !sync_doc { paint.Mode.HeadlessNoPaint } else { eff_mode }
+        dl = paint.build_display_list_from_fragments_with_palette(
+            layout_state.cache.tree,
+            s.tabs[idx].dom,
+            styles,
+            palette,
+            direct_mode,
+        )
+        s.tabs[idx].metrics.dom_nodes = s.tabs[idx].dom.nodes.len()
+    } else {
         if pass.relaid_out_blocks > 0 || pass.paint_only_skips > 0 || pass.full_rebuilds > 0 {
             let next_doc = layout_state.to_display_doc()
             for bi in s.tabs[idx].patched_para_blocks {
@@ -1341,29 +1404,6 @@ priv fn State.finish_incremental_layout_and_paint(
             eff_mode,
             mut dl,
         )
-    } else {
-        if pass.full_rebuilds > 0 {
-            s.tabs[idx].patched_para_blocks.clear()
-        } else {
-            for dn in layout_dirty {
-                let ni = dn.index()
-                if ni < layout_state.cache.tree.node_to_frag.len() {
-                    let fraw = layout_state.cache.tree.node_to_frag[ni]
-                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
-                        let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
-                        if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
-                            s.tabs[idx].patched_para_blocks.push(bi)
-                        }
-                    }
-                }
-            }
-        }
-        dl.ops.clear()
-        dl.viewport_width = layout_state.cache.tree.viewport_width
-        dl.content_height = layout_state.cache.tree.content_height
-        dl.background = s.tabs[idx].doc.canvas_background ?? palette.bg
-        dl.svg_count = 0
-        dl.image_count = 0
     }
 
     if any_form_dirty {
@@ -1389,6 +1429,7 @@ priv fn State.finish_incremental_layout_and_paint(
         restyle_ms: 0.0
         layout_ms: 0.0
         paint_mode: eff_mode
+        fragment_paint: use_direct_fragment_paint
     }
     s.tabs[idx].last_render_stats = stats
     stats
@@ -3054,13 +3095,13 @@ priv fn fetch_external_scripts(
     let probe = web_html.parse_html(markup)
     let base_url = effective_base_url(doc_url, probe)
     let plan = plan_document_scripts(probe)
-    let srcs: Vec<str> = []
+    let srcs: Vec<(str, bool)> = []
     let seen: Set<str> = Set.new()
     for item in plan {
         if item.src is .Some(raw_src) {
             if !seen.contains(raw_src) {
                 let _ = seen.insert(raw_src.clone())
-                srcs.push(raw_src.clone())
+                srcs.push((raw_src.clone(), item.is_module))
                 if srcs.len() >= MAX_EXTERNAL_SCRIPTS { break }
             }
         }
@@ -3070,11 +3111,14 @@ priv fn fetch_external_scripts(
     if policy.check(doc_url.origin(), .Scripting, now_ms) != .Allow {
         return scripts
     }
-    for raw_src in srcs {
+    for entry in srcs {
+        let raw_src = entry.0
+        let is_mod = entry.1
         if (try base_url.resolve(raw_src)).ok() is .Some(js_url) {
             let fetched = try fetch_url(js_url, mut policy)
             if move fetched is .Ok(js_resp) {
-                if js_resp.status >= 200 && js_resp.status < 300 && !js_resp.body.is_empty() {
+                let mime_ok = !is_mod || tab_plan.is_valid_js_module_mime(js_resp.content_type)
+                if js_resp.status >= 200 && js_resp.status < 300 && mime_ok && !js_resp.body.is_empty() {
                     scripts.insert(raw_src.clone(), move js_resp.body)
                 }
             }
@@ -3217,6 +3261,7 @@ priv fn http_status_text(status: u16) -> str {
 
 /// Live `web_runtime.Fetch` bridge resolving relative URLs against `base_url`, checking
 /// `PermissionPolicy`, and fetching via typed `web_cap.Net` / `std.sys.Fs` capabilities.
+/// Repairs relative module URLs from `web_js` and rejects non-2xx / non-JS MIME for those module fetches.
 pub layer BrowserJsFetch(
     base_url: web_cap.Url,
     policy_snapshot: web_cap.PermissionPolicy,
@@ -3227,13 +3272,23 @@ pub layer BrowserJsFetch(
         if !norm_method.is_empty() && norm_method != "get" && norm_method != "head" {
             fail web_js.Error.Runtime("fetch: HTTP method `$method` is not supported by read-only Net")
         }
-        let target = url.trim()
+        let raw_trimmed = url.trim()
+        let target = tab_plan.normalize_mangled_module_url(raw_trimmed)
+        let was_mangled_mod = target != raw_trimmed
         let resolved = try { base_url.resolve(target)? } catch {
             e => fail web_js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
         }
         let local_policy = policy_snapshot.clone()
         let resp = try { fetch_url(resolved, mut local_policy)? } catch {
             e => fail web_js.Error.Runtime(e.message())
+        }
+        if was_mangled_mod {
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail web_js.Error.Runtime("module fetch failed: HTTP ${resp.status} for ${resolved.to_string()}")
+            }
+            if !tab_plan.is_valid_js_module_mime(resp.content_type) {
+                fail web_js.Error.Runtime("module fetch failed: unsupported MIME type '${resp.content_type}' for ${resolved.to_string()}")
+            }
         }
         let headers: Vec<(str, str)> = []
         if !resp.content_type.is_empty() {
@@ -3331,6 +3386,105 @@ priv struct ScriptPhaseResult {
     js_errors: Vec<str> = []
 }
 
+priv fn init_page_vm(
+    url: web_cap.Url,
+    origin: str,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    allow_storage: bool,
+    origin_storage: Map<str, Map<str, str>>,
+) -> web_runtime.WebRuntime {
+    let vm = web_runtime.WebRuntime.new()
+    vm.vm.max_instructions = 100_000_000
+    let eff_ua = if user_agent.trim().is_empty() { DEFAULT_USER_AGENT } else { user_agent }
+    vm.set_user_agent(eff_ua)
+    vm.set_location(url.to_string())
+    vm.set_timezone(tz_name, tz_offset_minutes)
+    if allow_storage {
+        if origin_storage.lookup(origin) is .Some(saved) {
+            vm.web.storage = move saved
+        }
+    }
+    vm
+}
+
+priv fn sync_origin_storage(
+    mut origin_storage: Map<str, Map<str, str>>,
+    origin: str,
+    vm: web_runtime.WebRuntime,
+    allow_storage: bool,
+) {
+    if !allow_storage { return }
+    if vm.web.storage.is_empty() {
+        let _ = origin_storage.remove(origin)
+    } else {
+        origin_storage.insert(origin.clone(), vm.web.storage.clone())
+    }
+}
+
+priv fn run_streaming_scripts_phase(
+    url: web_cap.Url,
+    origin: str,
+    markup: str,
+    external_scripts: Map<str, str>,
+    palette: css.Palette,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+) -> ScriptPhaseResult needs { web_runtime.Fetch } {
+    if policy.check(origin, .Scripting, load_ms) != .Allow {
+        let dom = web_html.parse_html(markup)
+        let base_url = effective_base_url(url, dom)
+        let meta_refresh = parse_meta_refresh(dom, base_url)
+        return ScriptPhaseResult {
+            dom: move dom
+            vm: .None
+            canvas_cmds: Map.new()
+            meta_refresh: move meta_refresh
+        }
+    }
+
+    let dom = web_html.Arena.new()
+    let allow_storage = policy.check(origin, .LocalStorage, load_ms) == .Allow
+    let vm = init_page_vm(url, origin, tz_name, tz_offset_minutes, user_agent, allow_storage, origin_storage)
+    let parse_errs = if external_scripts.is_empty() {
+        vm.parse_document_with_fetch(markup, mut dom)
+    } else {
+        let preloaded = build_preloaded_script_map(url, markup, external_scripts)
+        provide { PreloadedScriptFetch(preloaded) } {
+            vm.parse_document_with_fetch(markup, mut dom)
+        }
+    }
+    let js_errors: Vec<str> = []
+    for pe in parse_errs {
+        js_errors.push(pe.clone())
+    }
+    let base_url = effective_base_url(url, dom)
+    let meta_refresh = parse_meta_refresh(dom, base_url)
+    let plan = plan_document_scripts(dom)
+    execute_planned_scripts(mut vm, mut dom, plan, base_url, external_scripts, mut js_errors)
+    let gc_stats = vm.collect_garbage()
+    sync_origin_storage(mut origin_storage, origin, vm, allow_storage)
+    let canvas_cmds = convert_canvas_cmds(vm.web.canvas_cmds, palette)
+    let js_instructions = vm.vm.instructions
+    let js_logs = vm.vm.console_logs.clone()
+    ScriptPhaseResult {
+        dom: move dom
+        vm: .Some(move vm)
+        canvas_cmds: move canvas_cmds
+        meta_refresh: move meta_refresh
+        js_instructions
+        js_live_objects: gc_stats.live_objects
+        js_reclaimed_objects: gc_stats.reclaimed_objects
+        js_logs: move js_logs
+        js_errors: move js_errors
+    }
+}
+
 priv fn run_pipeline_scripts_phase(
     url: web_cap.Url,
     markup: str,
@@ -3343,82 +3497,55 @@ priv fn run_pipeline_scripts_phase(
     tz_offset_minutes: i32,
     user_agent: str,
 ) -> ScriptPhaseResult needs { web_runtime.Fetch } {
+    let origin = url.origin()
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    if tab_plan.markup_may_have_scripts_or_dsd(markup) {
+        return run_streaming_scripts_phase(
+            url,
+            origin,
+            markup,
+            external_scripts,
+            palette,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+            user_agent,
+        )
+    }
+
+    // Pure no-script / no-DSD fast path: batch SIMD HTML parse without ParseSession overhead.
     let dom = web_html.parse_html(markup)
     let base_url = effective_base_url(url, dom)
     let meta_refresh = parse_meta_refresh(dom, base_url)
-    let origin = url.origin()
-    let plan = plan_document_scripts(dom)
-
-    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
-    let has_scripts = !plan.is_empty()
-    let has_inline_handlers = !has_scripts && has_inline_event_handlers(dom)
-    let allow_js = if has_scripts || has_inline_handlers {
+    let has_inline_handlers = has_inline_event_handlers(dom)
+    let allow_js = if has_inline_handlers {
         policy.check(origin, .Scripting, load_ms) == .Allow
     } else {
         policy.default_scripting
     }
-
-    let live_vm: Option<web_runtime.WebRuntime> = .None
-    let canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
-    let js_instructions: u64 = 0
-    let js_live_objects: u64 = 0
-    let js_reclaimed_objects: u64 = 0
-    let js_logs: Vec<str> = []
-    let js_errors: Vec<str> = []
-
-    if allow_js {
-        let vm = web_runtime.WebRuntime.new()
-        vm.vm.max_instructions = 100_000_000
-        let eff_ua = if user_agent.trim().is_empty() { DEFAULT_USER_AGENT } else { user_agent }
-        vm.set_user_agent(eff_ua)
-        vm.set_location(url.to_string())
-        vm.set_timezone(tz_name, tz_offset_minutes)
-        let allow_storage = if has_scripts || has_inline_handlers {
-            policy.check(origin, .LocalStorage, load_ms) == .Allow
-        } else {
-            false
+    if !allow_js {
+        return ScriptPhaseResult {
+            dom: move dom
+            vm: .None
+            canvas_cmds: Map.new()
+            meta_refresh: move meta_refresh
         }
-        if allow_storage {
-            if origin_storage.lookup(origin) is .Some(saved) {
-                vm.web.storage = move saved
-            }
-        }
-        execute_planned_scripts(
-            mut vm,
-            mut dom,
-            plan,
-            base_url,
-            external_scripts,
-            mut js_errors,
-        )
-        if has_scripts {
-            let gc_stats = vm.collect_garbage()
-            js_live_objects = gc_stats.live_objects
-            js_reclaimed_objects = gc_stats.reclaimed_objects
-        }
-        if allow_storage {
-            if vm.web.storage.is_empty() {
-                let _ = origin_storage.remove(origin)
-            } else {
-                origin_storage.insert(origin.clone(), vm.web.storage.clone())
-            }
-        }
-        canvas_cmds = convert_canvas_cmds(vm.web.canvas_cmds, palette)
-        js_instructions = vm.vm.instructions
-        js_logs = vm.vm.console_logs.clone()
-        live_vm = .Some(move vm)
     }
-
+    let allow_storage = has_inline_handlers && policy.check(origin, .LocalStorage, load_ms) == .Allow
+    let vm = init_page_vm(url, origin, tz_name, tz_offset_minutes, user_agent, allow_storage, origin_storage)
+    sync_origin_storage(mut origin_storage, origin, vm, allow_storage)
+    let canvas_cmds = convert_canvas_cmds(vm.web.canvas_cmds, palette)
+    let js_instructions = vm.vm.instructions
+    let js_logs = vm.vm.console_logs.clone()
     ScriptPhaseResult {
         dom: move dom
-        vm: move live_vm
+        vm: .Some(move vm)
         canvas_cmds: move canvas_cmds
         meta_refresh: move meta_refresh
         js_instructions
-        js_live_objects
-        js_reclaimed_objects
         js_logs: move js_logs
-        js_errors: move js_errors
     }
 }
 
