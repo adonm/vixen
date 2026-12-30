@@ -10,7 +10,6 @@ priv fn spec_max(a: Specificity, b: Specificity) -> Specificity {
     if a.tag >= b.tag { a } else { b }
 }
 
-@overflow(wrap)
 priv fn find_matching_delim_or_eof_bytes(
     b: [u8],
     open_pos: u64,
@@ -18,84 +17,8 @@ priv fn find_matching_delim_or_eof_bytes(
     open_ch: u8,
     close_ch: u8,
 ) -> Option<u64> {
-    if open_pos >= end || b[open_pos] != open_ch { return .None }
-    let depth: u64 = 1
-    let quote: u8 = 0
-    let i = open_pos + 1
-    if end - i >= 32 {
-        let v_op = std.simd.u8x32.splat(open_ch)
-        let v_cl = std.simd.u8x32.splat(close_ch)
-        let v_dq = std.simd.u8x32.splat('"')
-        let v_sq = std.simd.u8x32.splat('\'')
-        let v_bs = std.simd.u8x32.splat('\\')
-        while i + 32 <= end && depth > 0 {
-            if quote != 0 {
-                let hit = find_either2_simd(b, i, end, quote, '\\')
-                if hit >= end { return .Some(end) }
-                if b[hit] == '\\' && hit + 1 < end {
-                    i = hit + 2
-                } else {
-                    quote = 0
-                    i = hit + 1
-                }
-                continue
-            }
-            let v = std.simd.u8x32.load_slice(b, i)
-            let m = ((v == v_op) | (v == v_cl) | (v == v_dq) | (v == v_sq) | (v == v_bs)).bitmask()
-            if m == 0 {
-                i += 32
-                continue
-            }
-            let pos = i + m.trailing_zeros().to_u64()
-            let ch = b[pos]
-            if ch == '"' || ch == '\'' {
-                quote = ch
-                i = pos + 1
-            } else if ch == '\\' && pos + 1 < end {
-                i = pos + 2
-            } else if ch == open_ch {
-                depth += 1
-                i = pos + 1
-            } else if ch == close_ch {
-                depth -= 1
-                if depth == 0 { return .Some(pos) }
-                i = pos + 1
-            } else {
-                i = pos + 1
-            }
-        }
-    }
-    while i < end && depth > 0 {
-        let ch = b[i]
-        if quote != 0 {
-            if ch == '\\' && i + 1 < end {
-                i += 2
-                continue
-            }
-            if ch == quote { quote = 0 }
-            i += 1
-            continue
-        }
-        if ch == '"' || ch == '\'' {
-            quote = ch
-        } else if ch == '\\' && i + 1 < end {
-            i += 2
-            continue
-        } else if ch == open_ch {
-            depth += 1
-        } else if ch == close_ch {
-            depth -= 1
-            if depth == 0 { return .Some(i) }
-        }
-        i += 1
-    }
     // CSS Syntax Level 3: EOF closes open blocks/strings.
-    .Some(end)
-}
-
-priv fn find_matching_delim_or_eof(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
-    let b: [u8] = s
-    find_matching_delim_or_eof_bytes(b, open_pos, b.len(), open_ch, close_ch)
+    find_matching_delim_scan(b, open_pos, end, open_ch, close_ch, true)
 }
 
 priv fn max_selector_list_spec(list: Vec<ComplexSelector>) -> Specificity {
@@ -282,6 +205,79 @@ priv fn trim_css(raw: str) -> str {
     v.to_owned()
 }
 
+priv fn parse_attr_op(s: str, mut i: u64, n: u64) -> Option<AttrOp> {
+    if s.byte(i) == '=' {
+        i += 1
+        return .Some(.Exact)
+    }
+    if i + 1 >= n || s.byte(i + 1) != '=' { return .None }
+    let prefix = s.byte(i)
+    i += 2
+    match prefix {
+        '~' => .Some(.Word)
+        '^' => .Some(.Prefix)
+        '$' => .Some(.Suffix)
+        '*' => .Some(.Substring)
+        '|' => .Some(.DashPrefix)
+        _ => .None
+    }
+}
+
+priv fn parse_attr_quoted_value(s: str, mut i: u64, n: u64, quote: u8) -> str {
+    // Decode quoted string, auto-closing cleanly at EOF per CSS Syntax Level 3.
+    let out = std.bytes.Bytes.new()
+    i += 1
+    while i < n {
+        let b = s.byte(i)
+        if b == quote {
+            i += 1
+            break
+        }
+        if b != '\\' || i + 1 >= n {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let next = s.byte(i + 1)
+        if next == '\r' && i + 2 < n && s.byte(i + 2) == '\n' {
+            i += 3
+        } else if next == '\n' || next == '\r' || next == 0x0c {
+            i += 2
+        } else if decode_css_escape_into(s, i, mut out) is .Some(ni) {
+            i = ni
+        } else {
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_attr_ident_value(s: str, mut i: u64, n: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let v_start = i
+    while i < n && !is_ws(s.byte(i)) {
+        if s.byte(i) == '\\' {
+            let .Some(ni) = decode_css_escape_into(s, i, mut out) else { return .None }
+            i = ni
+            continue
+        }
+        if !is_ident_char(s.byte(i)) { return .None }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    if i == v_start { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn parse_attr_case_flag(s: str, i: u64, n: u64) -> Option<bool> {
+    if i >= n { return .Some(false) }
+    let fv: view str = s[i..n]
+    let flag = web_html.ascii_lower(fv.to_owned().trim())
+    if flag == "i" { return .Some(true) }
+    if flag == "s" || flag.is_empty() { return .Some(false) }
+    .None
+}
+
 priv fn parse_attr_selector(inner_raw: str) -> Option<AttrSelector> {
     let s = inner_raw
     let n = s.len()
@@ -306,85 +302,20 @@ priv fn parse_attr_selector(inner_raw: str) -> Option<AttrSelector> {
         return .Some(AttrSelector { name, op: .Exists, value: "", case_insensitive: false, any_ns })
     }
 
-    let op: AttrOp = if s.byte(i) == '=' {
-        i += 1
-        .Exact
-    } else if i + 1 < n && s.byte(i + 1) == '=' {
-        let prefix = s.byte(i)
-        i += 2
-        if prefix == '~' { .Word }
-        else if prefix == '^' { .Prefix }
-        else if prefix == '$' { .Suffix }
-        else if prefix == '*' { .Substring }
-        else if prefix == '|' { .DashPrefix }
-        else { return .None }
-    } else {
-        return .None
-    }
-
+    let .Some(op) = parse_attr_op(s, mut i, n) else { return .None }
     while i < n && is_ws(s.byte(i)) { i += 1 }
     if i >= n { return .None }
 
-    let value = ""
     let ch = s.byte(i)
-    if ch == '"' || ch == '\'' {
-        // Decode quoted string, auto-closing cleanly at EOF per CSS Syntax Level 3.
-        let out = std.bytes.Bytes.new()
-        i += 1
-        while i < n {
-            let b = s.byte(i)
-            if b == ch {
-                i += 1
-                break
-            }
-            if b == '\\' && i + 1 < n {
-                let next = s.byte(i + 1)
-                if next == '\r' && i + 2 < n && s.byte(i + 2) == '\n' {
-                    i += 3
-                } else if next == '\n' || next == '\r' || next == 0x0c {
-                    i += 2
-                } else if decode_css_escape_into(s, i, mut out) is .Some(ni) {
-                    i = ni
-                } else {
-                    i += 1
-                }
-            } else {
-                out.push_byte(b)
-                i += 1
-            }
-        }
-        value = out.to_str() ?? ""
+    let value = if ch == '"' || ch == '\'' {
+        parse_attr_quoted_value(s, mut i, n, ch)
     } else {
-        let out = std.bytes.Bytes.new()
-        let v_start = i
-        while i < n && !is_ws(s.byte(i)) {
-            if s.byte(i) == '\\' {
-                let .Some(ni) = decode_css_escape_into(s, i, mut out) else { return .None }
-                i = ni
-                continue
-            }
-            if !is_ident_char(s.byte(i)) { return .None }
-            out.push_byte(s.byte(i))
-            i += 1
-        }
-        if i == v_start { return .None }
-        value = out.to_str() ?? ""
+        let .Some(v) = parse_attr_ident_value(s, mut i, n) else { return .None }
+        v
     }
 
     while i < n && is_ws(s.byte(i)) { i += 1 }
-    let case_insensitive = false
-    if i < n {
-        let fv: view str = s[i..n]
-        let flag = web_html.ascii_lower(fv.to_owned().trim())
-        if flag == "i" {
-            case_insensitive = true
-        } else if flag == "s" {
-            case_insensitive = false
-        } else if !flag.is_empty() {
-            return .None
-        }
-    }
-
+    let .Some(case_insensitive) = parse_attr_case_flag(s, i, n) else { return .None }
     .Some(AttrSelector { name, op, value, case_insensitive, any_ns })
 }
 
@@ -429,31 +360,46 @@ priv struct NthPrefixParsed {
     next_i: u64
 }
 
+priv fn match_nth_keyword(raw: str, i: u64, n: u64, kw: str) -> bool {
+    let klen = kw.len()
+    if i + klen > n { return false }
+    let kv: view str = raw[i..(i + klen)]
+    web_html.eq_ignore_ascii_case(kv.to_owned(), kw)
+        && (i + klen == n || !is_ident_char(raw.byte(i + klen)))
+}
+
+priv fn parse_nth_b_offset(raw: str, start: u64, n: u64, a: i64) -> Option<NthPrefixParsed> {
+    let i = start
+    while i < n && is_ws(raw.byte(i)) { i += 1 }
+    if i >= n || (raw.byte(i) != '+' && raw.byte(i) != '-') {
+        return .Some(NthPrefixParsed { formula: NthFormula { a, b: 0 }, next_i: start })
+    }
+    let attached_minus = i == start && raw.byte(i) == '-'
+    let sign_b: i64 = if raw.byte(i) == '-' { -1 } else { 1 }
+    i += 1
+    if attached_minus && i < n && is_ws(raw.byte(i)) { return .None }
+    while i < n && is_ws(raw.byte(i)) { i += 1 }
+    let b_start = i
+    while i < n && is_ascii_digit(raw.byte(i)) { i += 1 }
+    if i == b_start || (i < n && is_ident_char(raw.byte(i))) { return .None }
+    let bv: view str = raw[b_start..i]
+    let .Some(bmag) = (try std.num.parse_i64(bv.to_owned())).ok() else { return .None }
+    .Some(NthPrefixParsed { formula: NthFormula { a, b: sign_b * bmag }, next_i: i })
+}
+
 priv fn parse_nth_prefix(raw: str) -> Option<NthPrefixParsed> {
     let n = raw.len()
     let i: u64 = 0
     while i < n && is_ws(raw.byte(i)) { i += 1 }
     if i >= n { return .None }
 
-    // Keyword `odd` or `even`
-    if i + 3 <= n {
-        let k3: view str = raw[i..(i + 3)]
-        if web_html.eq_ignore_ascii_case(k3.to_owned(), "odd")
-            && (i + 3 == n || !is_ident_char(raw.byte(i + 3)))
-        {
-            return .Some(NthPrefixParsed { formula: NthFormula { a: 2, b: 1 }, next_i: i + 3 })
-        }
+    if match_nth_keyword(raw, i, n, "odd") {
+        return .Some(NthPrefixParsed { formula: NthFormula { a: 2, b: 1 }, next_i: i + 3 })
     }
-    if i + 4 <= n {
-        let k4: view str = raw[i..(i + 4)]
-        if web_html.eq_ignore_ascii_case(k4.to_owned(), "even")
-            && (i + 4 == n || !is_ident_char(raw.byte(i + 4)))
-        {
-            return .Some(NthPrefixParsed { formula: NthFormula { a: 2, b: 0 }, next_i: i + 4 })
-        }
+    if match_nth_keyword(raw, i, n, "even") {
+        return .Some(NthPrefixParsed { formula: NthFormula { a: 2, b: 0 }, next_i: i + 4 })
     }
 
-    // Optional leading sign for A or B
     let sign_a: i64 = 1
     let had_sign = false
     if raw.byte(i) == '+' {
@@ -470,7 +416,6 @@ priv fn parse_nth_prefix(raw: str) -> Option<NthPrefixParsed> {
     while i < n && is_ascii_digit(raw.byte(i)) { i += 1 }
     let has_digits = i > dig_start
 
-    // Case 1: followed by `n` or `N`
     if i < n && ascii_lower_byte(raw.byte(i)) == 'n' {
         let a: i64 = if has_digits {
             let dv: view str = raw[dig_start..i]
@@ -481,34 +426,11 @@ priv fn parse_nth_prefix(raw: str) -> Option<NthPrefixParsed> {
         }
         i += 1
         // Reject attached identifier suffixes like `2nof` (dimension token, not `2n` + `of`).
-        if i < n && raw.byte(i) != '-' && is_ident_char(raw.byte(i)) {
-            return .None
-        }
-
-        // Check for `-B` attached directly to `n` (e.g. `2n-1`) or `+B` / ` + B` / ` - B`
-        let save_i = i
-        while i < n && is_ws(raw.byte(i)) { i += 1 }
-        if i < n && (raw.byte(i) == '+' || raw.byte(i) == '-') {
-            let attached_minus = i == save_i && raw.byte(i) == '-'
-            let sign_b: i64 = if raw.byte(i) == '-' { -1 } else { 1 }
-            i += 1
-            if attached_minus && i < n && is_ws(raw.byte(i)) { return .None }
-            while i < n && is_ws(raw.byte(i)) { i += 1 }
-            let b_start = i
-            while i < n && is_ascii_digit(raw.byte(i)) { i += 1 }
-            if i == b_start { return .None }
-            if i < n && is_ident_char(raw.byte(i)) { return .None }
-            let bv: view str = raw[b_start..i]
-            let .Some(bmag) = (try std.num.parse_i64(bv.to_owned())).ok() else { return .None }
-            let b = sign_b * bmag
-            return .Some(NthPrefixParsed { formula: NthFormula { a, b }, next_i: i })
-        }
-        return .Some(NthPrefixParsed { formula: NthFormula { a, b: 0 }, next_i: save_i })
+        if i < n && raw.byte(i) != '-' && is_ident_char(raw.byte(i)) { return .None }
+        return parse_nth_b_offset(raw, i, n, a)
     }
 
-    // Case 2: pure integer B (no `n`)
-    if !has_digits { return .None }
-    if i < n && is_ident_char(raw.byte(i)) { return .None }
+    if !has_digits || (i < n && is_ident_char(raw.byte(i))) { return .None }
     let dv: view str = raw[dig_start..i]
     let .Some(mag) = (try std.num.parse_i64(dv.to_owned())).ok() else { return .None }
     let b = if had_sign { sign_a * mag } else { mag }
@@ -577,6 +499,289 @@ priv struct CompoundParsed {
     next_i: u64
 }
 
+priv fn parse_compound_head(
+    s: str,
+    b: [u8],
+    mut i: u64,
+    end: u64,
+    mut tag: Option<str>,
+    mut has_universal: bool,
+    mut pseudos: Vec<PseudoClass>,
+    mut matched_any: bool,
+) -> bool {
+    if i >= end { return true }
+    let first = b[i]
+    if first == '&' {
+        i += 1
+        pseudos.push(.TopLevelNesting)
+        matched_any = true
+        return true
+    }
+    if first == '*' {
+        if i + 1 < end && b[i + 1] == '|' {
+            i += 2
+            if i >= end { return false }
+            if b[i] == '*' {
+                i += 1
+                has_universal = true
+                matched_any = true
+                return true
+            }
+            if !is_ident_char(b[i]) && b[i] != '\\' { return false }
+            let .Some(parsed_tag) = parse_css_ident_range(s, b, i, end) else { return false }
+            tag = .Some(move parsed_tag.value)
+            i = parsed_tag.next_i
+            matched_any = true
+            return true
+        }
+        i += 1
+        has_universal = true
+        matched_any = true
+        return true
+    }
+    if first == '|' {
+        // Explicit empty namespace: matches no HTML elements.
+        i += 1
+        if i >= end { return false }
+        if b[i] == '*' {
+            i += 1
+        } else if is_ident_char(b[i]) || b[i] == '\\' {
+            let .Some(parsed_tag) = parse_css_ident_range(s, b, i, end) else { return false }
+            i = parsed_tag.next_i
+        } else {
+            return false
+        }
+        pseudos.push(.Never)
+        matched_any = true
+        return true
+    }
+    if is_ident_char(first) || first == '\\' {
+        let .Some(parsed_tag) = parse_css_ident_range(s, b, i, end) else { return false }
+        if parsed_tag.next_i < end && b[parsed_tag.next_i] == '|' {
+            // Undeclared namespace prefix (`ns|tag`) is invalid.
+            return false
+        }
+        tag = .Some(move parsed_tag.value)
+        i = parsed_tag.next_i
+        matched_any = true
+    }
+    true
+}
+
+priv fn parse_compound_hash_or_class(s: str, b: [u8], mut i: u64, end: u64) -> Option<str> {
+    if i + 1 < end && (b[i + 1] >= '0' && b[i + 1] <= '9') { return .None }
+    if i + 2 < end && b[i + 1] == '-' && (b[i + 2] >= '0' && b[i + 2] <= '9') { return .None }
+    let .Some(parsed) = parse_css_ident_range(s, b, i + 1, end) else { return .None }
+    i = parsed.next_i
+    .Some(move parsed.value)
+}
+
+priv fn parse_pseudo_element_name(pname: str) -> Option<PseudoElement> {
+    match pname {
+        "before" => .Some(.Before)
+        "after" => .Some(.After)
+        "first-line" => .Some(.FirstLine)
+        _ => .None
+    }
+}
+
+priv fn parse_simple_pseudo_class(pname: str) -> Option<PseudoClass> {
+    match pname {
+        "root" => .Some(.Root)
+        "scope" => .Some(.Scope)
+        "first-child" => .Some(.FirstChild)
+        "last-child" => .Some(.LastChild)
+        "only-child" => .Some(.OnlyChild)
+        "first-of-type" => .Some(.FirstOfType)
+        "last-of-type" => .Some(.LastOfType)
+        "only-of-type" => .Some(.OnlyOfType)
+        "empty" => .Some(.Empty)
+        "checked" => .Some(.Checked)
+        "disabled" => .Some(.Disabled)
+        "enabled" => .Some(.Enabled)
+        "link" => .Some(.Link)
+        "any-link" => .Some(.AnyLink)
+        "visited" => .Some(.Visited)
+        "open" => .Some(.Open)
+        "required" => .Some(.Required)
+        "optional" => .Some(.Optional)
+        "valid" => .Some(.Valid)
+        "invalid" => .Some(.Invalid)
+        "heading" => .Some(.Heading(.None))
+        "host" => .Some(.Host)
+        "defined" => .Some(.Defined)
+        "popover-open" => .Some(.PopoverOpen)
+        "focus" => .Some(.Focus)
+        "focus-within" => .Some(.FocusWithin)
+        "hover" | "active" | "focus-visible" | "target" | "indeterminate" | "fullscreen" | "modal" | "autofill" => .Some(.Never)
+        _ => .None
+    }
+}
+
+priv fn parse_pseudo_lang_arg(arg: str) -> Option<PseudoClass> {
+    let parts = split_top_level(arg, ',')
+    let langs: Vec<str> = []
+    for it in parts {
+        let cleaned = web_html.ascii_lower(unquote_css_string(it).trim())
+        if !cleaned.is_empty() { langs.push(move cleaned) }
+    }
+    if langs.is_empty() { return .None }
+    .Some(.Lang(move langs))
+}
+
+priv fn parse_pseudo_heading_arg(arg: str) -> Option<PseudoClass> {
+    let items = split_top_level(arg, ',')
+    let levels: Vec<i64> = []
+    for it in items {
+        let .Some(lv) = parse_signed_i64(it.trim()) else { return .None }
+        if lv < 0 { return .None }
+        levels.push(lv)
+    }
+    if levels.is_empty() { return .None }
+    .Some(.Heading(.Some(move levels)))
+}
+
+priv fn parse_pseudo_forgiving_list(arg: str, depth: u32, in_has: bool) -> Vec<ComplexSelector> {
+    let inner: Vec<ComplexSelector> = []
+    if arg.trim().is_empty() { return inner }
+    for it in split_top_level(arg, ',') {
+        if parse_complex_selector_ex(it, depth + 1, in_has) is .Some(cs) {
+            if cs.pseudo_element == .None { inner.push(move cs) }
+        }
+    }
+    inner
+}
+
+priv fn parse_pseudo_not_arg(arg: str, depth: u32, in_has: bool) -> Option<PseudoClass> {
+    if arg.trim().is_empty() { return .None }
+    let inner: Vec<ComplexSelector> = []
+    for it in split_top_level(arg, ',') {
+        let .Some(cs) = parse_complex_selector_ex(it, depth + 1, in_has) else { return .None }
+        if cs.pseudo_element != .None { return .None }
+        inner.push(move cs)
+    }
+    if inner.is_empty() { return .None }
+    .Some(.Not(move inner))
+}
+
+priv fn parse_pseudo_host_arg(pname: str, arg: str, depth: u32, in_has: bool) -> Option<PseudoClass> {
+    if arg.trim().is_empty() || find_first_top_level(arg, ',').is_some() { return .None }
+    let .Some(cs) = parse_complex_selector_ex(arg, depth + 1, in_has) else { return .None }
+    let is_single_compound = match cs.fast_single {
+        .Complex => cs.parts.len() == 1
+        _ => true
+    }
+    if cs.pseudo_element != .None || !is_single_compound { return .None }
+    if pname == "host" { .Some(.HostFn(move cs)) } else { .Some(.HostContext(move cs)) }
+}
+
+priv fn parse_pseudo_has_arg(arg: str, depth: u32, in_has: bool) -> Option<PseudoClass> {
+    if in_has || arg.trim().is_empty() { return .None }
+    let rels: Vec<RelativeSelector> = []
+    for it in split_top_level(arg, ',') {
+        let .Some(rel) = parse_relative_selector(it, depth) else { return .None }
+        rels.push(move rel)
+    }
+    if rels.is_empty() { return .None }
+    .Some(.Has(move rels))
+}
+
+priv fn parse_pseudo_state_arg(arg: str) -> Option<PseudoClass> {
+    let st = arg.trim()
+    if st.is_empty() { return .None }
+    // CSS CustomStateSet `:state(<ident>)`: must be a single CSS ident (no whitespace/combinators)
+    for si in 0..st.len() {
+        let ch = st.byte(si)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' || ch == '(' || ch == ')' {
+            return .None
+        }
+    }
+    .Some(.State(st))
+}
+
+priv fn parse_functional_pseudo(pname: str, arg: str, depth: u32, in_has: bool) -> Option<PseudoClass> {
+    match pname {
+        "nth-child" => match parse_nth_child_selector(arg, depth, in_has) {
+            .Some(nc) => .Some(.NthChild(move nc))
+            .None => .None
+        }
+        "nth-last-child" => match parse_nth_child_selector(arg, depth, in_has) {
+            .Some(nc) => .Some(.NthLastChild(move nc))
+            .None => .None
+        }
+        "nth-of-type" => match parse_nth_formula(arg) {
+            .Some(f) => .Some(.NthOfType(f))
+            .None => .None
+        }
+        "nth-last-of-type" => match parse_nth_formula(arg) {
+            .Some(f) => .Some(.NthLastOfType(f))
+            .None => .None
+        }
+        "dir" => match web_html.ascii_lower(arg.trim()) {
+            "ltr" => .Some(.Dir(true))
+            "rtl" => .Some(.Dir(false))
+            _ => .None
+        }
+        "lang" => parse_pseudo_lang_arg(arg)
+        "heading" => parse_pseudo_heading_arg(arg)
+        "not" => parse_pseudo_not_arg(arg, depth, in_has)
+        "is" => .Some(.Is(parse_pseudo_forgiving_list(arg, depth, in_has)))
+        "where" => .Some(.Where(parse_pseudo_forgiving_list(arg, depth, in_has)))
+        "host" | "host-context" => parse_pseudo_host_arg(pname, arg, depth, in_has)
+        "has" => parse_pseudo_has_arg(arg, depth, in_has)
+        "state" => parse_pseudo_state_arg(arg)
+        _ => .None
+    }
+}
+
+priv fn parse_compound_pseudo(
+    s: str,
+    b: [u8],
+    mut i: u64,
+    end: u64,
+    depth: u32,
+    in_has: bool,
+    mut pseudos: Vec<PseudoClass>,
+    mut pseudo_element: PseudoElement,
+    mut matched_any: bool,
+) -> Option<bool> {
+    let is_double = i + 1 < end && b[i + 1] == ':'
+    i += if is_double { 2 } else { 1 }
+    let ps = i
+    while i < end && (is_ascii_alpha(b[i]) || b[i] == '-') { i += 1 }
+    if i == ps { return .None }
+    let pname = ascii_lower_span(s, b, ps, i)
+
+    if is_double {
+        if depth > 0 || pseudo_element != .None || (i < end && b[i] == '(') { return .None }
+        let .Some(pe) = parse_pseudo_element_name(pname) else { return .None }
+        pseudo_element = pe
+        matched_any = true
+        return .Some(true)
+    }
+
+    if i < end && b[i] == '(' {
+        let .Some(close_pos) = find_matching_delim_or_eof_bytes(b, i, end, '(', ')') else { return .None }
+        let arg_v: view str = s[(i + 1)..close_pos]
+        i = if close_pos < end { close_pos + 1 } else { end }
+        let .Some(pc) = parse_functional_pseudo(pname, arg_v.to_owned(), depth, in_has) else { return .None }
+        pseudos.push(move pc)
+        matched_any = true
+        return .Some(false)
+    }
+
+    if parse_pseudo_element_name(pname) is .Some(pe) {
+        if depth > 0 || pseudo_element != .None { return .None }
+        pseudo_element = pe
+        matched_any = true
+        return .Some(true)
+    }
+    let .Some(pc) = parse_simple_pseudo_class(pname) else { return .None }
+    pseudos.push(move pc)
+    matched_any = true
+    .Some(false)
+}
+
 priv fn parse_compound_selector_range(
     s: str,
     b: [u8],
@@ -596,55 +801,8 @@ priv fn parse_compound_selector_range(
     let pseudo_element: PseudoElement = .None
     let matched_any = false
 
-    // Type / universal selector with optional CSS namespace prefix (`*|*`, `*|div`, `|*`, `|div`) or top-level `&`.
-    if i < end && b[i] == '&' {
-        i += 1
-        pseudos.push(.TopLevelNesting)
-        matched_any = true
-    } else if i < end && b[i] == '*' {
-        if i + 1 < end && b[i + 1] == '|' {
-            i += 2
-            if i >= end { return .None }
-            if b[i] == '*' {
-                i += 1
-                has_universal = true
-                matched_any = true
-            } else if is_ident_char(b[i]) || b[i] == '\\' {
-                let .Some(parsed_tag) = parse_css_ident_range(s, b, i, end) else { return .None }
-                tag = .Some(move parsed_tag.value)
-                i = parsed_tag.next_i
-                matched_any = true
-            } else {
-                return .None
-            }
-        } else {
-            i += 1
-            has_universal = true
-            matched_any = true
-        }
-    } else if i < end && b[i] == '|' {
-        // Explicit empty namespace: matches no HTML elements.
-        i += 1
-        if i >= end { return .None }
-        if b[i] == '*' {
-            i += 1
-        } else if is_ident_char(b[i]) || b[i] == '\\' {
-            let .Some(parsed_tag) = parse_css_ident_range(s, b, i, end) else { return .None }
-            i = parsed_tag.next_i
-        } else {
-            return .None
-        }
-        pseudos.push(.Never)
-        matched_any = true
-    } else if i < end && (is_ident_char(b[i]) || b[i] == '\\') {
-        let .Some(parsed_tag) = parse_css_ident_range(s, b, i, end) else { return .None }
-        if parsed_tag.next_i < end && b[parsed_tag.next_i] == '|' {
-            // Undeclared namespace prefix (`ns|tag`) is invalid.
-            return .None
-        }
-        tag = .Some(move parsed_tag.value)
-        i = parsed_tag.next_i
-        matched_any = true
+    if !parse_compound_head(s, b, mut i, end, mut tag, mut has_universal, mut pseudos, mut matched_any) {
+        return .None
     }
 
     while i < end {
@@ -655,263 +813,25 @@ priv fn parse_compound_selector_range(
             pseudos.push(.TopLevelNesting)
             matched_any = true
         } else if ch == '#' {
-            if i + 1 < end && (b[i + 1] >= '0' && b[i + 1] <= '9') { return .None }
-            if i + 2 < end && b[i + 1] == '-' && (b[i + 2] >= '0' && b[i + 2] <= '9') { return .None }
-            let .Some(parsed_id) = parse_css_ident_range(s, b, i + 1, end) else { return .None }
-            ids.push(move parsed_id.value)
-            i = parsed_id.next_i
+            let .Some(val) = parse_compound_hash_or_class(s, b, mut i, end) else { return .None }
+            ids.push(move val)
             matched_any = true
         } else if ch == '.' {
-            if i + 1 < end && (b[i + 1] >= '0' && b[i + 1] <= '9') { return .None }
-            if i + 2 < end && b[i + 1] == '-' && (b[i + 2] >= '0' && b[i + 2] <= '9') { return .None }
-            let .Some(parsed_cls) = parse_css_ident_range(s, b, i + 1, end) else { return .None }
-            classes.push(move parsed_cls.value)
-            i = parsed_cls.next_i
+            let .Some(val) = parse_compound_hash_or_class(s, b, mut i, end) else { return .None }
+            classes.push(move val)
             matched_any = true
         } else if ch == '[' {
-            let .Some(close_pos) = find_matching_delim_or_eof_bytes(b, i, end, '[', ']') else {
-                return .None
-            }
+            let .Some(close_pos) = find_matching_delim_or_eof_bytes(b, i, end, '[', ']') else { return .None }
             let av: view str = s[(i + 1)..close_pos]
             let .Some(attr_sel) = parse_attr_selector(av.to_owned()) else { return .None }
             attrs.push(move attr_sel)
             i = if close_pos < end { close_pos + 1 } else { end }
             matched_any = true
         } else if ch == ':' {
-            let is_double = i + 1 < end && b[i + 1] == ':'
-            i += if is_double { 2 } else { 1 }
-            let ps = i
-            while i < end && (is_ascii_alpha(b[i]) || b[i] == '-') { i += 1 }
-            if i == ps { return .None }
-            let pname = ascii_lower_span(s, b, ps, i)
-
-            if is_double {
-                if depth > 0 || pseudo_element != .None { return .None }
-                if i < end && b[i] == '(' { return .None }
-                if pname == "before" {
-                    pseudo_element = .Before
-                } else if pname == "after" {
-                    pseudo_element = .After
-                } else if pname == "first-line" {
-                    pseudo_element = .FirstLine
-                } else {
-                    return .None
-                }
-                matched_any = true
-                break
-            }
-
-            if i < end && b[i] == '(' {
-                let .Some(close_pos) = find_matching_delim_or_eof_bytes(b, i, end, '(', ')') else {
-                    return .None
-                }
-                let arg_v: view str = s[(i + 1)..close_pos]
-                let arg = arg_v.to_owned()
-                i = if close_pos < end { close_pos + 1 } else { end }
-                if pname == "nth-child" {
-                    let .Some(nc) = parse_nth_child_selector(arg, depth, in_has) else { return .None }
-                    pseudos.push(.NthChild(move nc))
-                } else if pname == "nth-last-child" {
-                    let .Some(nc) = parse_nth_child_selector(arg, depth, in_has) else { return .None }
-                    pseudos.push(.NthLastChild(move nc))
-                } else if pname == "nth-of-type" {
-                    let .Some(f) = parse_nth_formula(arg) else { return .None }
-                    pseudos.push(.NthOfType(f))
-                } else if pname == "nth-last-of-type" {
-                    let .Some(f) = parse_nth_formula(arg) else { return .None }
-                    pseudos.push(.NthLastOfType(f))
-                } else if pname == "dir" {
-                    let d = web_html.ascii_lower(arg.trim())
-                    if d == "ltr" {
-                        pseudos.push(.Dir(true))
-                    } else if d == "rtl" {
-                        pseudos.push(.Dir(false))
-                    } else {
-                        return .None
-                    }
-                } else if pname == "lang" {
-                    let parts = split_top_level(arg, ',')
-                    let langs: Vec<str> = []
-                    for it in parts {
-                        let cleaned = web_html.ascii_lower(unquote_css_string(it).trim())
-                        if !cleaned.is_empty() {
-                            langs.push(move cleaned)
-                        }
-                    }
-                    if langs.is_empty() { return .None }
-                    pseudos.push(.Lang(move langs))
-                } else if pname == "heading" {
-                    let items = split_top_level(arg, ',')
-                    let levels: Vec<i64> = []
-                    for it in items {
-                        let trimmed_it = it.trim()
-                        let .Some(lv) = parse_signed_i64(trimmed_it) else { return .None }
-                        if lv < 0 { return .None }
-                        levels.push(lv)
-                    }
-                    if levels.is_empty() { return .None }
-                    pseudos.push(.Heading(.Some(move levels)))
-                } else if pname == "not" {
-                    if arg.trim().is_empty() { return .None }
-                    let items = split_top_level(arg, ',')
-                    let inner: Vec<ComplexSelector> = []
-                    for it in items {
-                        let .Some(cs) = parse_complex_selector_ex(it, depth + 1, in_has) else {
-                            return .None
-                        }
-                        if cs.pseudo_element != .None { return .None }
-                        inner.push(move cs)
-                    }
-                    if inner.is_empty() { return .None }
-                    pseudos.push(.Not(move inner))
-                } else if pname == "is" {
-                    let inner: Vec<ComplexSelector> = []
-                    if !arg.trim().is_empty() {
-                        let items = split_top_level(arg, ',')
-                        for it in items {
-                            if parse_complex_selector_ex(it, depth + 1, in_has) is .Some(cs) {
-                                if cs.pseudo_element == .None {
-                                    inner.push(move cs)
-                                }
-                            }
-                        }
-                    }
-                    pseudos.push(.Is(move inner))
-                } else if pname == "where" {
-                    let inner: Vec<ComplexSelector> = []
-                    if !arg.trim().is_empty() {
-                        let items = split_top_level(arg, ',')
-                        for it in items {
-                            if parse_complex_selector_ex(it, depth + 1, in_has) is .Some(cs) {
-                                if cs.pseudo_element == .None {
-                                    inner.push(move cs)
-                                }
-                            }
-                        }
-                    }
-                    pseudos.push(.Where(move inner))
-                } else if pname == "host" || pname == "host-context" {
-                    if arg.trim().is_empty() { return .None }
-                    if find_first_top_level(arg, ',').is_some() { return .None }
-                    let .Some(cs) = parse_complex_selector_ex(arg, depth + 1, in_has) else {
-                        return .None
-                    }
-                    let is_single_compound = match cs.fast_single {
-                        .Complex => cs.parts.len() == 1
-                        _ => true
-                    }
-                    if cs.pseudo_element != .None || !is_single_compound { return .None }
-                    if pname == "host" {
-                        pseudos.push(.HostFn(move cs))
-                    } else {
-                        pseudos.push(.HostContext(move cs))
-                    }
-                } else if pname == "has" {
-                    if in_has || arg.trim().is_empty() { return .None }
-                    let items = split_top_level(arg, ',')
-                    let rels: Vec<RelativeSelector> = []
-                    for it in items {
-                        let .Some(rel) = parse_relative_selector(it, depth) else { return .None }
-                        rels.push(move rel)
-                    }
-                    if rels.is_empty() { return .None }
-                    pseudos.push(.Has(move rels))
-                } else if pname == "state" {
-                    let st = arg.trim()
-                    if st.is_empty() { return .None }
-                    // CSS CustomStateSet `:state(<ident>)`: must be a single CSS ident (no whitespace/combinators)
-                    let valid_ident = for si in 0..st.len() {
-                        let ch = st.byte(si)
-                        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' || ch == '(' || ch == ')' {
-                            break false
-                        }
-                    } else {
-                        true
-                    }
-                    if !valid_ident { return .None }
-                    pseudos.push(.State(st))
-                } else {
-                    return .None
-                }
-            } else {
-                if pname == "before" {
-                    if depth > 0 || pseudo_element != .None { return .None }
-                    pseudo_element = .Before
-                    matched_any = true
-                    break
-                } else if pname == "after" {
-                    if depth > 0 || pseudo_element != .None { return .None }
-                    pseudo_element = .After
-                    matched_any = true
-                    break
-                } else if pname == "first-line" {
-                    if depth > 0 || pseudo_element != .None { return .None }
-                    pseudo_element = .FirstLine
-                    matched_any = true
-                    break
-                } else if pname == "root" {
-                    pseudos.push(.Root)
-                } else if pname == "scope" {
-                    pseudos.push(.Scope)
-                } else if pname == "first-child" {
-                    pseudos.push(.FirstChild)
-                } else if pname == "last-child" {
-                    pseudos.push(.LastChild)
-                } else if pname == "only-child" {
-                    pseudos.push(.OnlyChild)
-                } else if pname == "first-of-type" {
-                    pseudos.push(.FirstOfType)
-                } else if pname == "last-of-type" {
-                    pseudos.push(.LastOfType)
-                } else if pname == "only-of-type" {
-                    pseudos.push(.OnlyOfType)
-                } else if pname == "empty" {
-                    pseudos.push(.Empty)
-                } else if pname == "checked" {
-                    pseudos.push(.Checked)
-                } else if pname == "disabled" {
-                    pseudos.push(.Disabled)
-                } else if pname == "enabled" {
-                    pseudos.push(.Enabled)
-                } else if pname == "link" {
-                    pseudos.push(.Link)
-                } else if pname == "any-link" {
-                    pseudos.push(.AnyLink)
-                } else if pname == "visited" {
-                    pseudos.push(.Visited)
-                } else if pname == "open" {
-                    pseudos.push(.Open)
-                } else if pname == "required" {
-                    pseudos.push(.Required)
-                } else if pname == "optional" {
-                    pseudos.push(.Optional)
-                } else if pname == "valid" {
-                    pseudos.push(.Valid)
-                } else if pname == "invalid" {
-                    pseudos.push(.Invalid)
-                } else if pname == "heading" {
-                    pseudos.push(.Heading(.None))
-                } else if pname == "host" {
-                    pseudos.push(.Host)
-                } else if pname == "defined" {
-                    pseudos.push(.Defined)
-                } else if pname == "popover-open" {
-                    pseudos.push(.PopoverOpen)
-                } else if pname == "focus" {
-                    pseudos.push(.Focus)
-                } else if pname == "focus-within" {
-                    pseudos.push(.FocusWithin)
-                } else if pname == "hover" || pname == "active"
-                    || pname == "focus-visible"
-                    || pname == "target" || pname == "indeterminate" || pname == "fullscreen"
-                    || pname == "modal" || pname == "autofill"
-                {
-                    pseudos.push(.Never)
-                } else {
-                    return .None
-                }
-            }
-            matched_any = true
+            let .Some(done) = parse_compound_pseudo(
+                s, b, mut i, end, depth, in_has, mut pseudos, mut pseudo_element, mut matched_any
+            ) else { return .None }
+            if done { break }
         } else {
             return .None
         }
@@ -923,6 +843,64 @@ priv fn parse_compound_selector_range(
         pseudo_element
         next_i: i
     })
+}
+
+priv fn try_parse_fast_single_selector(s: str, b: [u8], lo: u64, hi: u64) -> Option<ComplexSelector> {
+    // Ultra-fast path for single `.class`, `#id`, or `tag` selector (zero heap allocations!).
+    let first = b[lo]
+    if (first == '.' || first == '#') && lo + 1 < hi {
+        if scan_ident_simd(b, lo + 1, hi) != hi { return .None }
+        let nv: view str = s[(lo + 1)..hi]
+        if first == '.' {
+            return .Some(ComplexSelector {
+                parts: []
+                fast_single: .SingleClass(nv.to_owned())
+                pseudo_element: .None
+                spec_id: 0
+                spec_class: 1
+                spec_tag: 0
+            })
+        }
+        return .Some(ComplexSelector {
+            parts: []
+            fast_single: .SingleId(nv.to_owned())
+            pseudo_element: .None
+            spec_id: 1
+            spec_class: 0
+            spec_tag: 0
+        })
+    }
+    if is_ident_char(first) && scan_ident_simd(b, lo + 1, hi) == hi {
+        let tv: view str = s[lo..hi]
+        return .Some(ComplexSelector {
+            parts: []
+            fast_single: .SingleTag(tv.to_owned())
+            pseudo_element: .None
+            spec_id: 0
+            spec_class: 0
+            spec_tag: 1
+        })
+    }
+    .None
+}
+
+priv fn parse_combinator_after_ws(b: [u8], mut i: u64, hi: u64, saw_ws: bool) -> Option<Combinator> {
+    let ch = b[i]
+    if ch == '>' || ch == '+' || ch == '~' {
+        let comb: Combinator = if ch == '>' {
+            .Child
+        } else if ch == '+' {
+            .AdjacentSibling
+        } else {
+            .GeneralSibling
+        }
+        i += 1
+        while i < hi && is_ws(b[i]) { i += 1 }
+        if i >= hi { return .None }
+        return .Some(comb)
+    }
+    if saw_ws { return .Some(.Descendant) }
+    .None
 }
 
 priv fn parse_complex_selector_range(
@@ -938,44 +916,7 @@ priv fn parse_complex_selector_range(
     let lo = sp.0
     let hi = sp.1
     if lo >= hi { return .None }
-
-    // Ultra-fast path for single `.class`, `#id`, or `tag` selector (zero heap allocations!).
-    let first = b[lo]
-    if (first == '.' || first == '#') && lo + 1 < hi {
-        if scan_ident_simd(b, lo + 1, hi) == hi {
-            let nv: view str = s[(lo + 1)..hi]
-            if first == '.' {
-                return .Some(ComplexSelector {
-                    parts: []
-                    fast_single: .SingleClass(nv.to_owned())
-                    pseudo_element: .None
-                    spec_id: 0
-                    spec_class: 1
-                    spec_tag: 0
-                })
-            }
-            return .Some(ComplexSelector {
-                parts: []
-                fast_single: .SingleId(nv.to_owned())
-                pseudo_element: .None
-                spec_id: 1
-                spec_class: 0
-                spec_tag: 0
-            })
-        }
-    } else if is_ident_char(first) {
-        if scan_ident_simd(b, lo + 1, hi) == hi {
-            let tv: view str = s[lo..hi]
-            return .Some(ComplexSelector {
-                parts: []
-                fast_single: .SingleTag(tv.to_owned())
-                pseudo_element: .None
-                spec_id: 0
-                spec_class: 0
-                spec_tag: 1
-            })
-        }
-    }
+    if try_parse_fast_single_selector(s, b, lo, hi) is .Some(fast) { return .Some(move fast) }
 
     let parts: Vec<SelectorPart> = Vec.with_capacity(2)
     let pending: Option<Combinator> = .None
@@ -1001,24 +942,8 @@ priv fn parse_complex_selector_range(
             i += 1
         }
         if i >= hi { break }
-
-        let ch = b[i]
-        if ch == '>' || ch == '+' || ch == '~' {
-            pending = if ch == '>' {
-                .Some(.Child)
-            } else if ch == '+' {
-                .Some(.AdjacentSibling)
-            } else {
-                .Some(.GeneralSibling)
-            }
-            i += 1
-            while i < hi && is_ws(b[i]) { i += 1 }
-            if i >= hi { return .None }
-        } else if saw_ws {
-            pending = .Some(.Descendant)
-        } else {
-            return .None
-        }
+        let .Some(next_comb) = parse_combinator_after_ws(b, mut i, hi, saw_ws) else { return .None }
+        pending = .Some(next_comb)
     }
 
     if parts.is_empty() { return .None }
@@ -1321,6 +1246,20 @@ priv fn is_ltr_scalar(c: u32) -> bool {
         || (c >= 0x0900 && c <= 0x1FFF)
 }
 
+priv fn is_dir_auto_isolated_element(el: web_html.ElementData) -> bool {
+    if web_html.eq_ignore_ascii_case(el.tag, "bdi")
+        || web_html.eq_ignore_ascii_case(el.tag, "script")
+        || web_html.eq_ignore_ascii_case(el.tag, "style")
+        || web_html.eq_ignore_ascii_case(el.tag, "textarea")
+    {
+        return true
+    }
+    let .Some(d) = el.attr("dir") else { return false }
+    web_html.eq_ignore_ascii_case(d, "ltr")
+        || web_html.eq_ignore_ascii_case(d, "rtl")
+        || web_html.eq_ignore_ascii_case(d, "auto")
+}
+
 /// First-strong directional scan for HTML `dir="auto"` / `<bdi>` elements.
 priv fn auto_text_dir_is_ltr(dom: web_html.Arena, root: web_html.NodeId) -> bool {
     let stack: Vec<web_html.NodeId> = [root]
@@ -1330,21 +1269,7 @@ priv fn auto_text_dir_is_ltr(dom: web_html.Arena, root: web_html.NodeId) -> bool
         stack.truncate(last)
         if nid != root {
             if dom.nodes[nid.index()].kind is .Element(el) {
-                if web_html.eq_ignore_ascii_case(el.tag, "bdi")
-                    || web_html.eq_ignore_ascii_case(el.tag, "script")
-                    || web_html.eq_ignore_ascii_case(el.tag, "style")
-                    || web_html.eq_ignore_ascii_case(el.tag, "textarea")
-                {
-                    continue
-                }
-                if el.attr("dir") is .Some(d) {
-                    if web_html.eq_ignore_ascii_case(d, "ltr")
-                        || web_html.eq_ignore_ascii_case(d, "rtl")
-                        || web_html.eq_ignore_ascii_case(d, "auto")
-                    {
-                        continue
-                    }
-                }
+                if is_dir_auto_isolated_element(el) { continue }
             }
         }
         if dom.nodes[nid.index()].kind is .Text(txt) {
@@ -1573,52 +1498,63 @@ priv fn re_parse_atom(mut p: ReParser) -> Option<u64> {
     .Some(re_push(mut p, .Lit(c)))
 }
 
+priv fn re_skip_lazy_qmark(mut p: ReParser) {
+    if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
+}
+
+priv fn re_parse_brace_quantifier(mut p: ReParser, atom: u64) -> Option<Option<u64>> {
+    let save = p.pos
+    p.pos += 1
+    let .Some(lo) = re_parse_uint(mut p) else {
+        p.pos = save
+        return .Some(.None)
+    }
+    if p.pos < p.pat.len() && p.pat[p.pos] == 0x7D {
+        p.pos += 1
+        re_skip_lazy_qmark(mut p)
+        return .Some(.Some(re_push(mut p, .Repeat(atom, lo, .Some(lo)))))
+    }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != 0x2C {
+        p.pos = save
+        return .Some(.None)
+    }
+    p.pos += 1
+    if p.pos < p.pat.len() && p.pat[p.pos] == 0x7D {
+        p.pos += 1
+        re_skip_lazy_qmark(mut p)
+        return .Some(.Some(re_push(mut p, .Repeat(atom, lo, .None))))
+    }
+    if re_parse_uint(mut p) is .Some(hi) {
+        if p.pos < p.pat.len() && p.pat[p.pos] == 0x7D {
+            if hi < lo { return .None }
+            p.pos += 1
+            re_skip_lazy_qmark(mut p)
+            return .Some(.Some(re_push(mut p, .Repeat(atom, lo, .Some(hi)))))
+        }
+    }
+    p.pos = save
+    .Some(.None)
+}
+
 priv fn re_parse_quantified(mut p: ReParser) -> Option<u64> {
     let .Some(atom) = re_parse_atom(mut p) else { return .None }
     if p.pos >= p.pat.len() { return .Some(atom) }
     let c = p.pat[p.pos]
-    if c == 0x2A {
+    if c == 0x2A || c == 0x2B || c == 0x3F {
         p.pos += 1
-        if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
-        return .Some(re_push(mut p, .Repeat(atom, 0, .None)))
-    }
-    if c == 0x2B {
-        p.pos += 1
-        if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
-        return .Some(re_push(mut p, .Repeat(atom, 1, .None)))
-    }
-    if c == 0x3F {
-        p.pos += 1
-        if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
-        return .Some(re_push(mut p, .Repeat(atom, 0, .Some(1))))
+        re_skip_lazy_qmark(mut p)
+        let node: ReNode = if c == 0x2A {
+            .Repeat(atom, 0, .None)
+        } else if c == 0x2B {
+            .Repeat(atom, 1, .None)
+        } else {
+            .Repeat(atom, 0, .Some(1))
+        }
+        return .Some(re_push(mut p, move node))
     }
     if c == 0x7B {
-        let save = p.pos
-        p.pos += 1
-        if re_parse_uint(mut p) is .Some(lo) {
-            if p.pos < p.pat.len() && p.pat[p.pos] == 0x7D {
-                p.pos += 1
-                if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
-                return .Some(re_push(mut p, .Repeat(atom, lo, .Some(lo))))
-            }
-            if p.pos < p.pat.len() && p.pat[p.pos] == 0x2C {
-                p.pos += 1
-                if p.pos < p.pat.len() && p.pat[p.pos] == 0x7D {
-                    p.pos += 1
-                    if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
-                    return .Some(re_push(mut p, .Repeat(atom, lo, .None)))
-                }
-                if re_parse_uint(mut p) is .Some(hi) {
-                    if p.pos < p.pat.len() && p.pat[p.pos] == 0x7D {
-                        if hi < lo { return .None }
-                        p.pos += 1
-                        if p.pos < p.pat.len() && p.pat[p.pos] == 0x3F { p.pos += 1 }
-                        return .Some(re_push(mut p, .Repeat(atom, lo, .Some(hi))))
-                    }
-                }
-            }
-        }
-        p.pos = save
+        let .Some(brace_res) = re_parse_brace_quantifier(mut p, atom) else { return .None }
+        if brace_res is .Some(nid) { return .Some(nid) }
     }
     .Some(atom)
 }
@@ -1674,24 +1610,71 @@ priv fn re_push_unique(mut dst: Vec<u64>, pos: u64) -> bool {
     true
 }
 
+priv fn re_eval_anchor(positions: Vec<u64>, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for pos in positions {
+        if pos == target { let _ = re_push_unique(mut out, pos) }
+    }
+    out
+}
+
+priv fn re_eval_class(negated: bool, items: Vec<ReClassItem>, text: Vec<u32>, positions: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for pos in positions {
+        if pos < text.len() && re_class_matches(items, text[pos]) != negated {
+            let _ = re_push_unique(mut out, pos + 1)
+        }
+    }
+    out
+}
+
+priv fn re_eval_alt(nodes: Vec<ReNode>, branches: Vec<u64>, text: Vec<u32>, positions: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for br in branches {
+        let res = re_eval(nodes, br, text, positions)
+        for pos in res {
+            let _ = re_push_unique(mut out, pos)
+        }
+    }
+    out
+}
+
+priv fn re_eval_repeat(
+    nodes: Vec<ReNode>,
+    inner: u64,
+    lo: u64,
+    hi_opt: Option<u64>,
+    text: Vec<u32>,
+    positions: Vec<u64>,
+) -> Vec<u64> {
+    let cur = positions.clone()
+    for _ in 0..lo {
+        cur = re_eval(nodes, inner, text, cur)
+        if cur.is_empty() { return [] }
+    }
+    let out = cur.clone()
+    let limit = match hi_opt {
+        .Some(hi) => std.num.min(if hi > lo { hi - lo } else { 0 }, text.len() + 1)
+        .None => text.len() + 1
+    }
+    for _ in 0..limit {
+        let next_set = re_eval(nodes, inner, text, cur)
+        let added = false
+        for pos in next_set {
+            if re_push_unique(mut out, pos) { added = true }
+        }
+        if !added || next_set.is_empty() { break }
+        cur = move next_set
+    }
+    out
+}
+
 priv fn re_eval(nodes: Vec<ReNode>, nid: u64, text: Vec<u32>, positions: Vec<u64>) -> Vec<u64> {
     if positions.is_empty() { return [] }
     match nodes[nid] {
         .Empty => positions.clone()
-        .StartAnchor => {
-            let out: Vec<u64> = []
-            for pos in positions {
-                if pos == 0 { let _ = re_push_unique(mut out, pos) }
-            }
-            out
-        }
-        .EndAnchor => {
-            let out: Vec<u64> = []
-            for pos in positions {
-                if pos == text.len() { let _ = re_push_unique(mut out, pos) }
-            }
-            out
-        }
+        .StartAnchor => re_eval_anchor(positions, 0)
+        .EndAnchor => re_eval_anchor(positions, text.len())
         .Any => {
             let out: Vec<u64> = []
             for pos in positions {
@@ -1710,17 +1693,7 @@ priv fn re_eval(nodes: Vec<ReNode>, nid: u64, text: Vec<u32>, positions: Vec<u64
             }
             out
         }
-        .Class(negated, items) => {
-            let out: Vec<u64> = []
-            for pos in positions {
-                if pos < text.len() {
-                    if re_class_matches(items, text[pos]) != negated {
-                        let _ = re_push_unique(mut out, pos + 1)
-                    }
-                }
-            }
-            out
-        }
+        .Class(negated, items) => re_eval_class(negated, items, text, positions)
         .Seq(kids) => {
             let cur = positions.clone()
             for k in kids {
@@ -1729,52 +1702,8 @@ priv fn re_eval(nodes: Vec<ReNode>, nid: u64, text: Vec<u32>, positions: Vec<u64
             }
             cur
         }
-        .Alt(branches) => {
-            let out: Vec<u64> = []
-            for br in branches {
-                let res = re_eval(nodes, br, text, positions)
-                for pos in res {
-                    let _ = re_push_unique(mut out, pos)
-                }
-            }
-            out
-        }
-        .Repeat(inner, lo, hi_opt) => {
-            let cur = positions.clone()
-            for _ in 0..lo {
-                cur = re_eval(nodes, inner, text, cur)
-                if cur.is_empty() { return [] }
-            }
-            let out = cur.clone()
-            match hi_opt {
-                .Some(hi) => {
-                    let extra = if hi > lo { hi - lo } else { 0 }
-                    let cap = std.num.min(extra, text.len() + 1)
-                    for _ in 0..cap {
-                        let next_set = re_eval(nodes, inner, text, cur)
-                        let added = false
-                        for pos in next_set {
-                            if re_push_unique(mut out, pos) { added = true }
-                        }
-                        if !added || next_set.is_empty() { break }
-                        cur = move next_set
-                    }
-                }
-                .None => {
-                    let limit = text.len() + 1
-                    for _ in 0..limit {
-                        let next_set = re_eval(nodes, inner, text, cur)
-                        let added = false
-                        for pos in next_set {
-                            if re_push_unique(mut out, pos) { added = true }
-                        }
-                        if !added || next_set.is_empty() { break }
-                        cur = move next_set
-                    }
-                }
-            }
-            out
-        }
+        .Alt(branches) => re_eval_alt(nodes, branches, text, positions)
+        .Repeat(inner, lo, hi_opt) => re_eval_repeat(nodes, inner, lo, hi_opt, text, positions)
     }
 }
 
@@ -1858,11 +1787,73 @@ priv fn is_forbidden_url_host_byte(b: u8) -> bool {
         || b == ']' || b == '^' || b == '|'
 }
 
+priv fn is_valid_url_port(s: str, port_start: u64, auth_end: u64) -> bool {
+    if port_start >= auth_end { return true }
+    let pv: view str = s[port_start..auth_end]
+    let .Some(pnum) = (try std.num.parse_u64(pv.to_owned())).ok() else { return false }
+    pnum <= 65535
+}
+
+priv fn is_valid_ipv6_host_port(s: str, host_start: u64, auth_end: u64) -> bool {
+    let close_br: Option<u64> = .None
+    for i in (host_start + 1)..auth_end {
+        if s.byte(i) == ']' {
+            close_br = .Some(i)
+            break
+        }
+    }
+    let .Some(bi) = close_br else { return false }
+    if bi <= host_start + 1 { return false }
+    let after_br = bi + 1
+    if after_br >= auth_end { return true }
+    if s.byte(after_br) != ':' { return false }
+    is_valid_url_port(s, after_br + 1, auth_end)
+}
+
+priv fn is_valid_special_url_authority(s: str, start: u64, n: u64) -> bool {
+    if start + 2 > n { return false }
+    let s0 = s.byte(start)
+    let s1 = s.byte(start + 1)
+    if (s0 != '/' && s0 != '\\') || (s1 != '/' && s1 != '\\') { return false }
+    let pos = start + 2
+    let auth_end = n
+    for i in pos..n {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= pos { return false }
+    let host_start = pos
+    for i in pos..auth_end {
+        if s.byte(i) == '@' { host_start = i + 1 }
+    }
+    if host_start >= auth_end { return false }
+    if s.byte(host_start) == '[' {
+        return is_valid_ipv6_host_port(s, host_start, auth_end)
+    }
+    let host_end = auth_end
+    for i in host_start..auth_end {
+        if s.byte(i) == ':' {
+            host_end = i
+            break
+        }
+    }
+    if host_end <= host_start { return false }
+    for i in host_start..host_end {
+        if is_forbidden_url_host_byte(s.byte(i)) { return false }
+    }
+    if host_end < auth_end {
+        return is_valid_url_port(s, host_end + 1, auth_end)
+    }
+    true
+}
+
 priv fn is_valid_html_url(raw: str) -> bool {
     let s = raw.trim()
     let n = s.len()
-    if n < 2 { return false }
-    if !is_ascii_alpha(s.byte(0)) { return false }
+    if n < 2 || !is_ascii_alpha(s.byte(0)) { return false }
     let colon: Option<u64> = .None
     for i in 1..n {
         let b = s.byte(i)
@@ -1881,69 +1872,7 @@ priv fn is_valid_html_url(raw: str) -> bool {
         || scheme == "ws" || scheme == "wss" || scheme == "ftp"
     let pos = ci + 1
     if is_special {
-        if pos + 2 > n { return false }
-        let s0 = s.byte(pos)
-        let s1 = s.byte(pos + 1)
-        if (s0 != '/' && s0 != '\\') || (s1 != '/' && s1 != '\\') { return false }
-        pos += 2
-        let auth_end = n
-        for i in pos..n {
-            let b = s.byte(i)
-            if b == '/' || b == '\\' || b == '?' || b == '#' {
-                auth_end = i
-                break
-            }
-        }
-        if auth_end <= pos { return false }
-        let host_start = pos
-        for i in pos..auth_end {
-            if s.byte(i) == '@' { host_start = i + 1 }
-        }
-        if host_start >= auth_end { return false }
-        if s.byte(host_start) == '[' {
-            let close_br: Option<u64> = .None
-            for i in (host_start + 1)..auth_end {
-                if s.byte(i) == ']' {
-                    close_br = .Some(i)
-                    break
-                }
-            }
-            let .Some(bi) = close_br else { return false }
-            if bi <= host_start + 1 { return false }
-            let after_br = bi + 1
-            if after_br < auth_end {
-                if s.byte(after_br) != ':' { return false }
-                let port_start = after_br + 1
-                if port_start < auth_end {
-                    let pv: view str = s[port_start..auth_end]
-                    let port = (try std.num.parse_u64(pv.to_owned())).ok()
-                    let .Some(pnum) = port else { return false }
-                    if pnum > 65535 { return false }
-                }
-            }
-            return true
-        }
-        let host_end = auth_end
-        for i in host_start..auth_end {
-            if s.byte(i) == ':' {
-                host_end = i
-                break
-            }
-        }
-        if host_end <= host_start { return false }
-        for i in host_start..host_end {
-            if is_forbidden_url_host_byte(s.byte(i)) { return false }
-        }
-        if host_end < auth_end {
-            let port_start = host_end + 1
-            if port_start < auth_end {
-                let pv: view str = s[port_start..auth_end]
-                let port = (try std.num.parse_u64(pv.to_owned())).ok()
-                let .Some(pnum) = port else { return false }
-                if pnum > 65535 { return false }
-            }
-        }
-        return true
+        return is_valid_special_url_authority(s, pos, n)
     }
     for i in pos..n {
         let b = s.byte(i)
@@ -2078,139 +2007,145 @@ priv fn input_type_supports_pattern(ty: str) -> bool {
     ty == "text" || ty == "search" || ty == "url" || ty == "tel" || ty == "email" || ty == "password"
 }
 
+priv fn is_value_length_valid(el: web_html.ElementData, val: str) -> bool {
+    let slen = str_scalar_len(val)
+    if el.attr("minlength") is .Some(minl_s) {
+        if (try std.num.parse_u64(minl_s.trim())).ok() is .Some(minl) {
+            if slen < minl { return false }
+        }
+    }
+    if el.attr("maxlength") is .Some(maxl_s) {
+        if (try std.num.parse_u64(maxl_s.trim())).ok() is .Some(maxl) {
+            if slen > maxl { return false }
+        }
+    }
+    true
+}
+
+priv fn is_numeric_step_valid(el: web_html.ElementData, num: f64, base: f64) -> bool {
+    let .Some(st_raw) = el.attr("step") else { return true }
+    let st_trim = st_raw.trim()
+    if web_html.eq_ignore_ascii_case(st_trim, "any") { return true }
+    let .Some(step) = parse_f64_css(st_trim) else { return true }
+    if step <= 0.0 { return true }
+    let rem = f64_mod_pos(num - base, step)
+    let eps = f64_max(0.000000001, step * 0.000001)
+    !(rem > eps && (step - rem) > eps)
+}
+
+priv fn is_numeric_input_valid(el: web_html.ElementData, val: str) -> bool {
+    let .Some(num) = parse_f64_css(val) else { return false }
+    let min_opt: Option<f64> = match el.attr("min") {
+        .Some(ms) => parse_f64_css(ms)
+        .None => .None
+    }
+    if min_opt is .Some(mn) {
+        if num < mn { return false }
+    }
+    if el.attr("max") is .Some(mxs) {
+        if parse_f64_css(mxs) is .Some(mx) {
+            if num > mx { return false }
+        }
+    }
+    is_numeric_step_valid(el, num, min_opt ?? 0.0)
+}
+
+priv fn is_required_input_satisfied(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    el: web_html.ElementData,
+    ty: str,
+    val: str,
+) -> bool {
+    if el.attr("required").is_none() { return true }
+    if ty == "checkbox" { return el.attr("checked").is_some() }
+    if ty == "radio" {
+        if el.attr("checked").is_some() { return true }
+        return radio_group_has_checked(dom, id, el.attr("name") ?? "")
+    }
+    if ty == "range" || ty == "color" || ty == "image" { return true }
+    !val.is_empty()
+}
+
+priv fn is_input_control_valid(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    el: web_html.ElementData,
+) -> Option<bool> {
+    if is_disabled_element(dom, id) || el.attr("readonly").is_some() || has_datalist_ancestor(dom, id) {
+        return .None
+    }
+    let ty = web_html.ascii_lower(el.attr("type") ?? "text")
+    if ty == "hidden" || ty == "button" || ty == "reset" || ty == "submit" { return .None }
+    let val = el.attr("value") ?? ""
+    if !is_required_input_satisfied(dom, id, el, ty, val) { return .Some(false) }
+    if val.is_empty() { return .Some(true) }
+
+    if ty == "number" || ty == "range" {
+        if !is_numeric_input_valid(el, val) { return .Some(false) }
+    } else if ty == "email" {
+        if !is_valid_html_email(val, el.attr("multiple").is_some()) { return .Some(false) }
+    } else if ty == "url" {
+        if !is_valid_html_url(val) { return .Some(false) }
+    }
+
+    if input_type_supports_pattern(ty) {
+        if !is_value_length_valid(el, val) { return .Some(false) }
+        if el.attr("pattern") is .Some(pat) {
+            if html_pattern_matches(pat, val) == .Some(false) { return .Some(false) }
+        }
+    }
+    .Some(true)
+}
+
+priv fn is_textarea_control_valid(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    el: web_html.ElementData,
+) -> Option<bool> {
+    if is_disabled_element(dom, id) || el.attr("readonly").is_some() || has_datalist_ancestor(dom, id) {
+        return .None
+    }
+    let val = match el.attr("value") {
+        .Some(v) => v
+        .None => collect_descendant_text(dom, id)
+    }
+    if el.attr("required").is_some() && val.is_empty() { return .Some(false) }
+    if !val.is_empty() && !is_value_length_valid(el, val) { return .Some(false) }
+    .Some(true)
+}
+
+priv fn is_form_container_valid(dom: web_html.Arena, id: web_html.NodeId) -> Option<bool> {
+    let stack: Vec<web_html.NodeId> = dom.children_ids(id)
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cid = stack[last]
+        stack.truncate(last)
+        if is_form_control_valid(dom, cid) == .Some(false) { return .Some(false) }
+        for k in dom.children_ids(cid) {
+            stack.push(k)
+        }
+    }
+    .Some(true)
+}
+
 priv fn is_form_control_valid(dom: web_html.Arena, id: web_html.NodeId) -> Option<bool> {
     let .Element(el) = dom.nodes[id.index()].kind else { return .None }
     if web_html.eq_ignore_ascii_case(el.tag, "input") {
-        if is_disabled_element(dom, id) || el.attr("readonly").is_some() || has_datalist_ancestor(dom, id) {
-            return .None
-        }
-        let ty = web_html.ascii_lower(el.attr("type") ?? "text")
-        if ty == "hidden" || ty == "button" || ty == "reset" || ty == "submit" { return .None }
-        let val = el.attr("value") ?? ""
-
-        if el.attr("required").is_some() {
-            if ty == "checkbox" {
-                if el.attr("checked").is_none() { return .Some(false) }
-            } else if ty == "radio" {
-                if el.attr("checked").is_none() {
-                    let rname = el.attr("name") ?? ""
-                    if !radio_group_has_checked(dom, id, rname) { return .Some(false) }
-                }
-            } else if ty != "range" && ty != "color" && ty != "image" {
-                if val.is_empty() { return .Some(false) }
-            }
-        }
-
-        if !val.is_empty() {
-            if ty == "number" || ty == "range" {
-                let .Some(num) = parse_f64_css(val) else { return .Some(false) }
-                let min_opt: Option<f64> = match el.attr("min") {
-                    .Some(ms) => parse_f64_css(ms)
-                    .None => .None
-                }
-                if min_opt is .Some(mn) {
-                    if num < mn { return .Some(false) }
-                }
-                if el.attr("max") is .Some(mxs) {
-                    if parse_f64_css(mxs) is .Some(mx) {
-                        if num > mx { return .Some(false) }
-                    }
-                }
-                if el.attr("step") is .Some(st_raw) {
-                    let st_trim = st_raw.trim()
-                    if !web_html.eq_ignore_ascii_case(st_trim, "any") {
-                        if parse_f64_css(st_trim) is .Some(step) {
-                            if step > 0.0 {
-                                let base = min_opt ?? 0.0
-                                let rem = f64_mod_pos(num - base, step)
-                                let eps = f64_max(0.000000001, step * 0.000001)
-                                if rem > eps && (step - rem) > eps {
-                                    return .Some(false)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if ty == "email" {
-                if !is_valid_html_email(val, el.attr("multiple").is_some()) {
-                    return .Some(false)
-                }
-            } else if ty == "url" {
-                if !is_valid_html_url(val) {
-                    return .Some(false)
-                }
-            }
-
-            if input_type_supports_pattern(ty) {
-                let slen = str_scalar_len(val)
-                if el.attr("minlength") is .Some(minl_s) {
-                    if (try std.num.parse_u64(minl_s.trim())).ok() is .Some(minl) {
-                        if slen < minl { return .Some(false) }
-                    }
-                }
-                if el.attr("maxlength") is .Some(maxl_s) {
-                    if (try std.num.parse_u64(maxl_s.trim())).ok() is .Some(maxl) {
-                        if slen > maxl { return .Some(false) }
-                    }
-                }
-                if el.attr("pattern") is .Some(pat) {
-                    if html_pattern_matches(pat, val) == .Some(false) {
-                        return .Some(false)
-                    }
-                }
-            }
-        }
-        return .Some(true)
+        return is_input_control_valid(dom, id, el)
     }
     if web_html.eq_ignore_ascii_case(el.tag, "textarea") {
-        if is_disabled_element(dom, id) || el.attr("readonly").is_some() || has_datalist_ancestor(dom, id) {
-            return .None
-        }
-        let val = match el.attr("value") {
-            .Some(v) => v
-            .None => collect_descendant_text(dom, id)
-        }
-        if el.attr("required").is_some() && val.is_empty() {
-            return .Some(false)
-        }
-        if !val.is_empty() {
-            let slen = str_scalar_len(val)
-            if el.attr("minlength") is .Some(minl_s) {
-                if (try std.num.parse_u64(minl_s.trim())).ok() is .Some(minl) {
-                    if slen < minl { return .Some(false) }
-                }
-            }
-            if el.attr("maxlength") is .Some(maxl_s) {
-                if (try std.num.parse_u64(maxl_s.trim())).ok() is .Some(maxl) {
-                    if slen > maxl { return .Some(false) }
-                }
-            }
-        }
-        return .Some(true)
+        return is_textarea_control_valid(dom, id, el)
     }
     if web_html.eq_ignore_ascii_case(el.tag, "select") {
         if is_disabled_element(dom, id) || has_datalist_ancestor(dom, id) { return .None }
-        if el.attr("required").is_some() {
-            return .Some(select_has_nonempty_value(dom, id, el))
-        }
+        if el.attr("required").is_some() { return .Some(select_has_nonempty_value(dom, id, el)) }
         return .Some(true)
     }
     if web_html.eq_ignore_ascii_case(el.tag, "form")
         || web_html.eq_ignore_ascii_case(el.tag, "fieldset")
     {
-        let stack: Vec<web_html.NodeId> = dom.children_ids(id)
-        while !stack.is_empty() {
-            let last = stack.len() - 1
-            let cid = stack[last]
-            stack.truncate(last)
-            if is_form_control_valid(dom, cid) == .Some(false) {
-                return .Some(false)
-            }
-            for k in dom.children_ids(cid) {
-                stack.push(k)
-            }
-        }
-        return .Some(true)
+        return is_form_container_valid(dom, id)
     }
     .None
 }
@@ -2227,32 +2162,30 @@ priv fn lang_tag_matches_any(actual: str, langs: Vec<str>) -> bool {
     false
 }
 
+priv fn extract_meta_pragma_lang(el: web_html.ElementData) -> Option<str> {
+    if !web_html.eq_ignore_ascii_case(el.tag, "meta") { return .None }
+    let .Some(he) = el.attr("http-equiv") else { return .None }
+    if !web_html.eq_ignore_ascii_case(he.trim(), "content-language") { return .None }
+    let .Some(raw_content) = el.attr("content") else { return .None }
+    let c = raw_content.trim()
+    if c.is_empty() || c.contains(",") { return .None }
+    let lw = web_html.ascii_lower(c)
+    // Take first whitespace-free pragma language tag per HTML spec.
+    let end: u64 = 0
+    while end < lw.len() {
+        let b = lw.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+        end += 1
+    }
+    if end == 0 { return .None }
+    let v: view str = lw[0..end]
+    .Some(v.to_owned())
+}
+
 priv fn document_pragma_content_language(dom: web_html.Arena) -> Option<str> {
     for i in 0..dom.nodes.len() {
         if dom.nodes[i].kind is .Element(el) {
-            if web_html.eq_ignore_ascii_case(el.tag, "meta") {
-                if el.attr("http-equiv") is .Some(he) {
-                    if web_html.eq_ignore_ascii_case(he.trim(), "content-language") {
-                        if el.attr("content") is .Some(raw_content) {
-                            let c = raw_content.trim()
-                            if !c.is_empty() && !c.contains(",") {
-                                let lw = web_html.ascii_lower(c)
-                                // Take first whitespace-free pragma language tag per HTML spec.
-                                let end: u64 = 0
-                                while end < lw.len() {
-                                    let b = lw.byte(end)
-                                    if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
-                                    end += 1
-                                }
-                                if end > 0 {
-                                    let v: view str = lw[0..end]
-                                    return .Some(v.to_owned())
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            if extract_meta_pragma_lang(el) is .Some(lang) { return .Some(move lang) }
         }
     }
     .None
@@ -2627,6 +2560,169 @@ priv fn match_relative_selector_from(
     }
 }
 
+priv fn any_selector_matches_ctx(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    inner: Vec<ComplexSelector>,
+    ctx: MatchCtx,
+) -> bool {
+    for cs in inner {
+        if selector_matches_ctx(dom, id, cs, ctx) { return true }
+    }
+    false
+}
+
+priv fn any_relative_selector_matches_ctx(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    rels: Vec<RelativeSelector>,
+    ctx: MatchCtx,
+) -> bool {
+    for rel in rels {
+        if match_relative_selector_from(dom, id, rel, ctx) { return true }
+    }
+    false
+}
+
+priv fn pseudo_matches_featureless_host(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    p: PseudoClass,
+    ctx: MatchCtx,
+) -> bool {
+    match p {
+        .Host => ctx.shadow_host == .Some(id)
+        .HostFn(inner) => ctx.shadow_host == .Some(id) && selector_matches_ctx(dom, id, inner, MatchCtx {})
+        .HostContext(inner) => ctx.shadow_host == .Some(id) && host_context_matches(dom, id, inner)
+        .Not(inner) => {
+            let not_ctx = MatchCtx {
+                scope_id: ctx.scope_id
+                shadow_root: ctx.shadow_root
+                shadow_host: ctx.shadow_host
+                featureless_host: true
+                in_featureless_not: true
+            }
+            !any_selector_matches_ctx(dom, id, inner, not_ctx)
+        }
+        .Is(inner) | .Where(inner) => any_selector_matches_ctx(dom, id, inner, ctx)
+        .Has(rels) => any_relative_selector_matches_ctx(dom, id, rels, ctx)
+        _ => false
+    }
+}
+
+priv fn is_shadow_inclusive_ancestor(
+    dom: web_html.Arena,
+    start: web_html.NodeId,
+    target: web_html.NodeId,
+) -> bool {
+    let cur: Option<web_html.NodeId> = .Some(start)
+    let g: u32 = 0
+    while cur is .Some(cn) && g < 128 {
+        g += 1
+        if cn == target { return true }
+        if cn.index() >= dom.nodes.len() { return false }
+        cur = if dom.nodes[cn.index()].parent is .Some(par) {
+            .Some(par)
+        } else {
+            dom.nodes[cn.index()].shadow_host
+        }
+    }
+    false
+}
+
+priv fn pseudo_matches_focus(dom: web_html.Arena, id: web_html.NodeId) -> bool {
+    let .Some(fn_id) = dom.focused_node else { return false }
+    if fn_id == id { return true }
+    if id.index() < dom.nodes.len() && dom.nodes[id.index()].shadow_root is .Some(sr) {
+        // Shadow host matches :focus if focused element is inside its shadow tree (shadow-inclusively)
+        return is_shadow_inclusive_ancestor(dom, fn_id, sr)
+    }
+    false
+}
+
+priv fn pseudo_matches_nth_child(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    nc: NthChildSelector,
+    from_end: bool,
+    ctx: MatchCtx,
+) -> bool {
+    match nc.of_list {
+        .None => {
+            let idx = if from_end {
+                if ctx.cached_sib_node == .Some(id) && ctx.cached_from_end > 0 {
+                    ctx.cached_from_end
+                } else {
+                    element_index_from_end(dom, id)
+                }
+            } else {
+                if ctx.cached_sib_node == .Some(id) && ctx.cached_from_start > 0 {
+                    ctx.cached_from_start
+                } else {
+                    element_index_from_start(dom, id)
+                }
+            }
+            nth_matches(nc.formula, idx)
+        }
+        .Some(list) => {
+            let opt = if from_end {
+                element_filtered_index_from_end(dom, id, list, ctx)
+            } else {
+                element_filtered_index_from_start(dom, id, list, ctx)
+            }
+            match opt {
+                .Some(idx) => nth_matches(nc.formula, idx)
+                .None => false
+            }
+        }
+    }
+}
+
+priv fn pseudo_matches_heading(dom: web_html.Arena, id: web_html.NodeId, levels_opt: Option<Vec<i64>>) -> bool {
+    let .Some(lv) = heading_level(dom, id) else { return false }
+    let .Some(levels) = levels_opt else { return true }
+    for wanted in levels {
+        if wanted == lv { return true }
+    }
+    false
+}
+
+priv fn pseudo_matches_sibling_pos(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    from_start: bool,
+    from_end: bool,
+    ctx: MatchCtx,
+) -> bool {
+    let ok_start = !from_start || if ctx.cached_sib_node == .Some(id) && ctx.cached_from_start > 0 {
+        ctx.cached_from_start == 1
+    } else {
+        prev_element_sibling(dom, id).is_none()
+    }
+    let ok_end = !from_end || if ctx.cached_sib_node == .Some(id) && ctx.cached_from_end > 0 {
+        ctx.cached_from_end == 1
+    } else {
+        next_element_sibling(dom, id).is_none()
+    }
+    ok_start && ok_end
+}
+
+priv fn pseudo_matches_of_type_pos(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    check_prev: bool,
+    check_next: bool,
+) -> bool {
+    let .Element(el) = dom.nodes[id.index()].kind else { return false }
+    (!check_prev || prev_element_sibling_of_type(dom, id, el).is_none())
+        && (!check_next || next_element_sibling_of_type(dom, id, el).is_none())
+}
+
+priv fn pseudo_matches_required_state(dom: web_html.Arena, id: web_html.NodeId, want_required: bool) -> bool {
+    let .Element(el) = dom.nodes[id.index()].kind else { return false }
+    is_requireable_tag(el.tag) && (el.attr("required").is_some() == want_required)
+}
+
 priv fn pseudo_matches_ctx(
     dom: web_html.Arena,
     id: web_html.NodeId,
@@ -2634,43 +2730,7 @@ priv fn pseudo_matches_ctx(
     ctx: MatchCtx,
 ) -> bool {
     if ctx.featureless_host {
-        return match p {
-            .Host => ctx.shadow_host == .Some(id)
-            .HostFn(inner) => {
-                ctx.shadow_host == .Some(id) && selector_matches_ctx(dom, id, inner, MatchCtx {})
-            }
-            .HostContext(inner) => {
-                ctx.shadow_host == .Some(id) && host_context_matches(dom, id, inner)
-            }
-            .Not(inner) => {
-                let not_ctx = MatchCtx {
-                    scope_id: ctx.scope_id
-                    shadow_root: ctx.shadow_root
-                    shadow_host: ctx.shadow_host
-                    featureless_host: true
-                    in_featureless_not: true
-                }
-                for cs in inner {
-                    if selector_matches_ctx(dom, id, cs, not_ctx) { return false }
-                }
-                true
-            }
-            .Is(inner) | .Where(inner) => {
-                for cs in inner {
-                    if selector_matches_ctx(dom, id, cs, ctx) { return true }
-                }
-                false
-            }
-            .Has(rels) => {
-                for rel in rels {
-                    if match_relative_selector_from(dom, id, rel, ctx) {
-                        return true
-                    }
-                }
-                false
-            }
-            _ => false
-        }
+        return pseudo_matches_featureless_host(dom, id, p, ctx)
     }
     match p {
         .Root => is_root_element(dom, id)
@@ -2678,63 +2738,15 @@ priv fn pseudo_matches_ctx(
             .Some(sid) => id == sid
             .None => is_root_element(dom, id)
         }
-        .FirstChild => if ctx.cached_sib_node == .Some(id) && ctx.cached_from_start > 0 {
-            ctx.cached_from_start == 1
-        } else {
-            prev_element_sibling(dom, id).is_none()
-        }
-        .LastChild => if ctx.cached_sib_node == .Some(id) && ctx.cached_from_end > 0 {
-            ctx.cached_from_end == 1
-        } else {
-            next_element_sibling(dom, id).is_none()
-        }
-        .OnlyChild => if ctx.cached_sib_node == .Some(id) && ctx.cached_from_start > 0 {
-            ctx.cached_from_start == 1 && ctx.cached_from_end == 1
-        } else {
-            prev_element_sibling(dom, id).is_none() && next_element_sibling(dom, id).is_none()
-        }
-        .FirstOfType => {
-            let .Element(el) = dom.nodes[id.index()].kind else { return false }
-            prev_element_sibling_of_type(dom, id, el).is_none()
-        }
-        .LastOfType => {
-            let .Element(el) = dom.nodes[id.index()].kind else { return false }
-            next_element_sibling_of_type(dom, id, el).is_none()
-        }
-        .OnlyOfType => {
-            let .Element(el) = dom.nodes[id.index()].kind else { return false }
-            prev_element_sibling_of_type(dom, id, el).is_none()
-                && next_element_sibling_of_type(dom, id, el).is_none()
-        }
+        .FirstChild => pseudo_matches_sibling_pos(dom, id, true, false, ctx)
+        .LastChild => pseudo_matches_sibling_pos(dom, id, false, true, ctx)
+        .OnlyChild => pseudo_matches_sibling_pos(dom, id, true, true, ctx)
+        .FirstOfType => pseudo_matches_of_type_pos(dom, id, true, false)
+        .LastOfType => pseudo_matches_of_type_pos(dom, id, false, true)
+        .OnlyOfType => pseudo_matches_of_type_pos(dom, id, true, true)
         .Empty => is_empty_element(dom, id)
-        .NthChild(nc) => match nc.of_list {
-            .None => {
-                let idx = if ctx.cached_sib_node == .Some(id) && ctx.cached_from_start > 0 {
-                    ctx.cached_from_start
-                } else {
-                    element_index_from_start(dom, id)
-                }
-                nth_matches(nc.formula, idx)
-            }
-            .Some(list) => match element_filtered_index_from_start(dom, id, list, ctx) {
-                .Some(idx) => nth_matches(nc.formula, idx)
-                .None => false
-            }
-        }
-        .NthLastChild(nc) => match nc.of_list {
-            .None => {
-                let idx = if ctx.cached_sib_node == .Some(id) && ctx.cached_from_end > 0 {
-                    ctx.cached_from_end
-                } else {
-                    element_index_from_end(dom, id)
-                }
-                nth_matches(nc.formula, idx)
-            }
-            .Some(list) => match element_filtered_index_from_end(dom, id, list, ctx) {
-                .Some(idx) => nth_matches(nc.formula, idx)
-                .None => false
-            }
-        }
+        .NthChild(nc) => pseudo_matches_nth_child(dom, id, nc, false, ctx)
+        .NthLastChild(nc) => pseudo_matches_nth_child(dom, id, nc, true, ctx)
         .NthOfType(f) => {
             let .Element(el) = dom.nodes[id.index()].kind else { return false }
             nth_matches(f, element_of_type_index_from_start(dom, id, el))
@@ -2750,99 +2762,21 @@ priv fn pseudo_matches_ctx(
         .AnyLink => is_any_link_element(dom, id)
         .Visited => is_visited_link_element(dom, id)
         .Open => is_open_element(dom, id)
-        .Required => {
-            let .Element(el) = dom.nodes[id.index()].kind else { return false }
-            is_requireable_tag(el.tag) && el.attr("required").is_some()
-        }
-        .Optional => {
-            let .Element(el) = dom.nodes[id.index()].kind else { return false }
-            is_requireable_tag(el.tag) && el.attr("required").is_none()
-        }
+        .Required => pseudo_matches_required_state(dom, id, true)
+        .Optional => pseudo_matches_required_state(dom, id, false)
         .Valid => is_form_control_valid(dom, id) == .Some(true)
         .Invalid => is_form_control_valid(dom, id) == .Some(false)
-        .Heading(levels_opt) => match heading_level(dom, id) {
-            .None => false
-            .Some(lv) => match levels_opt {
-                .None => true
-                .Some(levels) => {
-                    for wanted in levels {
-                        if wanted == lv { return true }
-                    }
-                    false
-                }
-            }
-        }
+        .Heading(levels_opt) => pseudo_matches_heading(dom, id, levels_opt)
         .Dir(want_ltr) => element_dir_is_ltr(dom, id) == want_ltr
         .Lang(langs) => element_lang_matches(dom, id, langs)
-        .Not(inner) => {
-            for cs in inner {
-                if selector_matches_ctx(dom, id, cs, ctx) { return false }
-            }
-            true
-        }
-        .Is(inner) | .Where(inner) => {
-            for cs in inner {
-                if selector_matches_ctx(dom, id, cs, ctx) { return true }
-            }
-            false
-        }
-        .Has(rels) => {
-            for rel in rels {
-                if match_relative_selector_from(dom, id, rel, ctx) {
-                    return true
-                }
-            }
-            false
-        }
+        .Not(inner) => !any_selector_matches_ctx(dom, id, inner, ctx)
+        .Is(inner) | .Where(inner) => any_selector_matches_ctx(dom, id, inner, ctx)
+        .Has(rels) => any_relative_selector_matches_ctx(dom, id, rels, ctx)
         .Defined => is_defined_element_css(dom, id)
-        .Focus => {
-            match dom.focused_node {
-                .None => false
-                .Some(fn_id) => {
-                    if fn_id == id {
-                        true
-                    } else if id.index() < dom.nodes.len() && dom.nodes[id.index()].shadow_root is .Some(sr) {
-                        // Shadow host matches :focus if focused element is inside its shadow tree (shadow-inclusively)
-                        let cur: Option<web_html.NodeId> = .Some(fn_id)
-                        let g: u32 = 0
-                        let found = false
-                        while cur is .Some(cn) && g < 128 {
-                            g += 1
-                            if cn == sr { found = true; break }
-                            if cn.index() >= dom.nodes.len() { break }
-                            cur = if dom.nodes[cn.index()].parent is .Some(par) {
-                                .Some(par)
-                            } else {
-                                dom.nodes[cn.index()].shadow_host
-                            }
-                        }
-                        found
-                    } else {
-                        false
-                    }
-                }
-            }
-        }
-        .FocusWithin => {
-            match dom.focused_node {
-                .None => false
-                .Some(fn_id) => {
-                    let cur: Option<web_html.NodeId> = .Some(fn_id)
-                    let g: u32 = 0
-                    let found = false
-                    while cur is .Some(cn) && g < 128 {
-                        g += 1
-                        if cn == id { found = true; break }
-                        if cn.index() >= dom.nodes.len() { break }
-                        cur = if dom.nodes[cn.index()].parent is .Some(par) {
-                            .Some(par)
-                        } else {
-                            dom.nodes[cn.index()].shadow_host
-                        }
-                    }
-                    found
-                }
-            }
+        .Focus => pseudo_matches_focus(dom, id)
+        .FocusWithin => match dom.focused_node {
+            .None => false
+            .Some(fn_id) => is_shadow_inclusive_ancestor(dom, fn_id, id)
         }
         .State(st) => {
             if id.index() >= dom.nodes.len() { return false }
@@ -3124,6 +3058,60 @@ pub fn matches_selector(
     .Ok(false)
 }
 
+priv fn seed_root_ancestor_bloom(
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    has_shadow_host: bool,
+    any_attr_bloom: bool,
+) -> AncestorBloomMask {
+    if has_shadow_host { return AncestorBloomMask.all_ones() }
+    let init_bloom = AncestorBloomMask.empty()
+    let acur: Option<web_html.NodeId> = .Some(root)
+    let guard: u32 = 0
+    while acur is .Some(aid) && guard < 256 {
+        guard += 1
+        if dom.nodes[aid.index()].kind is .Element(ael) {
+            init_bloom = init_bloom.union(compute_element_bloom_full(ael, any_attr_bloom))
+        }
+        acur = dom.nodes[aid.index()].parent
+    }
+    init_bloom
+}
+
+priv fn push_children_rev_with_bloom(
+    dom: web_html.Arena,
+    parent: web_html.NodeId,
+    bloom: AncestorBloomMask,
+    any_bloom: bool,
+    mut stack: Vec<web_html.NodeId>,
+    mut bloom_stack: Vec<AncestorBloomMask>,
+) {
+    let cur = dom.nodes[parent.index()].last_child
+    while cur is .Some(kid) {
+        stack.push(kid)
+        if any_bloom { bloom_stack.push(bloom) }
+        cur = dom.nodes[kid.index()].prev_sibling
+    }
+}
+
+priv fn selector_list_matches_element(
+    dom: web_html.Arena,
+    cid: web_html.NodeId,
+    list: Vec<ComplexSelector>,
+    anc_masks: Vec<AncestorBloomMask>,
+    any_bloom: bool,
+    cur_bloom: AncestorBloomMask,
+    ctx: MatchCtx,
+) -> bool {
+    for si in 0..list.len() {
+        let cs = list[si]
+        if cs.pseudo_element != .None { continue }
+        if any_bloom && anc_masks[si].w0 != 0u64 && cur_bloom.rejects(anc_masks[si]) { continue }
+        if selector_matches_ctx(dom, cid, cs, ctx) { return true }
+    }
+    false
+}
+
 /// Return all descendant elements of `root` in pre-order DFS matching a CSS selector list.
 /// Returns `.Err(...)` on invalid selector syntax so callers can raise `SyntaxError`.
 pub fn query_selector_all(
@@ -3158,29 +3146,14 @@ pub fn query_selector_all(
         anc_masks.push(bm.0)
     }
     // Seed initial ancestor Bloom signature with `root` and its ancestors when querying a subtree!
-    let init_bloom = AncestorBloomMask.empty()
-    if any_bloom {
-        let acur: Option<web_html.NodeId> = .Some(root)
-        let guard: u32 = 0
-        while acur is .Some(aid) && guard < 256 {
-            guard += 1
-            if dom.nodes[aid.index()].kind is .Element(ael) {
-                init_bloom = init_bloom.union(compute_element_bloom_full(ael, any_attr_bloom))
-            }
-            acur = dom.nodes[aid.index()].parent
-        }
-        if sh_opt.is_some() {
-            init_bloom = AncestorBloomMask.all_ones()
-        }
+    let init_bloom = if any_bloom {
+        seed_root_ancestor_bloom(dom, root, sh_opt.is_some(), any_attr_bloom)
+    } else {
+        AncestorBloomMask.empty()
     }
     let stack: Vec<web_html.NodeId> = []
     let bloom_stack: Vec<AncestorBloomMask> = []
-    let rcur = dom.nodes[root.index()].last_child
-    while rcur is .Some(rid) {
-        stack.push(rid)
-        if any_bloom { bloom_stack.push(init_bloom) }
-        rcur = dom.nodes[rid.index()].prev_sibling
-    }
+    push_children_rev_with_bloom(dom, root, init_bloom, any_bloom, mut stack, mut bloom_stack)
     while !stack.is_empty() {
         let last = stack.len() - 1
         let cid = stack[last]
@@ -3194,29 +3167,14 @@ pub fn query_selector_all(
         }
         let next_bloom = cur_bloom
         if dom.nodes[cid.index()].kind is .Element(el) {
-            let matched = for si in 0..list.len() {
-                let cs = list[si]
-                if cs.pseudo_element != .None { continue }
-                if any_bloom && anc_masks[si].w0 != 0u64 && cur_bloom.rejects(anc_masks[si]) {
-                    continue
-                }
-                if selector_matches_ctx(dom, cid, cs, ctx) {
-                    break true
-                }
-            } else {
-                false
+            if selector_list_matches_element(dom, cid, list, anc_masks, any_bloom, cur_bloom, ctx) {
+                out.push(cid)
             }
-            if matched { out.push(cid) }
             if any_bloom && dom.nodes[cid.index()].last_child.is_some() {
                 next_bloom = cur_bloom.union(compute_element_bloom_full(el, any_attr_bloom))
             }
         }
-        let kcur = dom.nodes[cid.index()].last_child
-        while kcur is .Some(kid) {
-            stack.push(kid)
-            if any_bloom { bloom_stack.push(next_bloom) }
-            kcur = dom.nodes[kid.index()].prev_sibling
-        }
+        push_children_rev_with_bloom(dom, cid, next_bloom, any_bloom, mut stack, mut bloom_stack)
     }
     .Ok(move out)
 }
