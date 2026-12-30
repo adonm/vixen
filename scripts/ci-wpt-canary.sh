@@ -18,8 +18,8 @@ if [[ ! -f "$SRC/.git/HEAD" ]]; then
   git -C "$SRC" fetch --depth=1 --filter=blob:none origin "$WPT_COMMIT"
   git -C "$SRC" sparse-checkout init --cone
   git -C "$SRC" sparse-checkout set \
-    common resources fonts images css/support \
-    WebCryptoAPI/modern-algos/digest \
+    common resources fonts images css/support html/resources streams/resources \
+    WebCryptoAPI/util WebCryptoAPI/digest WebCryptoAPI/modern-algos/digest \
     css/css-animations css/css-animations/responsive \
     css/css-cascade css/css-conditional/container-queries \
     css/css-flexbox/parsing css/css-grid/parsing \
