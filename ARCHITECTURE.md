@@ -72,4 +72,4 @@ Every stage consumes borrowed slices or mutates one owned arena and produces an 
 | `pkg/conformance` | `vixen.conformance` | 433-case 6-suite built-in scoreboard (`--conformance`, `vixen://conformance`) |
 | `pkg/net-ipc` | `vixen.net_ipc` | Shared `vixen-net` ↔ `vixen` HTTP/bridge request/response wire codec and body decompression helpers |
 | `tools/dev`, `wpt-runner`, `js-bench`, `blood-headless` | tool namespaces | Canonical pure-Blood workspace CLI, WPT harness, JS/DOM benchmarks, and headless CDP/BiDi/MCP server |
-| `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.25` toolchain; `scripts/dev.sh` is a thin wrapper delegating workspace operations to `tools/dev` (`.tmp/vixen-dev`), with swarm worktrees under `../.vixen-wt` |
+| `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.26` toolchain; `scripts/dev.sh` is a thin wrapper delegating workspace operations to `tools/dev` (`.tmp/vixen-dev`), with swarm worktrees under `../.vixen-wt` |

@@ -1,7 +1,7 @@
-// Prebuilt Blood 0.0.25 toolchain recipe for Thorn.
+// Prebuilt Blood 0.0.26 toolchain recipe for Thorn.
 // Uses `requires: []` so Thorn preserves the upstream ELF binary untouched
-// (patching ELF sections invalidates Blood 0.0.25's K2 std-store manifest check).
-const version = "0.0.25"
+// (patching ELF sections invalidates Blood 0.0.26's K2 std-store manifest check).
+const version = "0.0.26"
 const archMap = {
   "linux-amd64": "linux-x86_64",
   "linux-arm64": "linux-arm64",
