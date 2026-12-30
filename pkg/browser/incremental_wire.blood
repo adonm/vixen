@@ -898,26 +898,25 @@ priv fn State.apply_splice_impact_and_relayout(
     )
 }
 
-/// Apply a `css.DeclBlock` to `parsed_sheets[sheet_idx].rules[rule_idx]` via
-/// `RuleIndex.apply_decl_block_in_place`, followed by incremental `restyle_after_splice`
-/// and `IncrementalLayoutState.relayout_dirty_subtrees`.
-pub fn State.apply_stylesheet_decl_block(
+priv enum SheetSpliceOp {
+    ApplyDeclBlock { rule_idx: u64, block: css.DeclBlock }
+    MutateProperty { rule_idx: u64, prop: str, value: str }
+    InsertRule { at_pos: u64, rule: css.Rule }
+    DeleteRule { at_pos: u64 }
+    ReplaceRule { at_pos: u64, rule: css.Rule }
+    SetDisabled { disabled: bool }
+}
+
+priv fn State.run_stylesheet_splice(
     mut s: State,
     sheet_idx: u64,
-    rule_idx: u64,
-    block: css.DeclBlock,
+    move op: SheetSpliceOp,
 ) -> RenderStats {
     let idx = s.active_tab
     if idx >= s.tabs.len() { return RenderStats {} }
-    if !state_tab_incremental_cache_ready(s, idx) {
+    if !state_tab_incremental_cache_ready(s, idx) || sheet_idx >= s.tabs[idx].parsed_sheets.len() {
         return noop_render_stats(s, idx)
     }
-    if sheet_idx >= s.tabs[idx].parsed_sheets.len()
-        || rule_idx >= s.tabs[idx].parsed_sheets[sheet_idx].rules.len()
-    {
-        return noop_render_stats(s, idx)
-    }
-
     let styles = std.mem.replace(mut s.tabs[idx].styles, css.Tree { styles: [] })
     let parsed_sheets = std.mem.replace(mut s.tabs[idx].parsed_sheets, [])
     let .Some(index) = std.mem.replace(mut s.tabs[idx].rule_index, .None) else {
@@ -926,14 +925,49 @@ pub fn State.apply_stylesheet_decl_block(
         return noop_render_stats(s, idx)
     }
     let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
-
-    let impact = index.apply_decl_block_in_place(
-        mut parsed_sheets,
-        s.tabs[idx].dom,
-        sheet_idx,
-        rule_idx,
-        block,
-    )
+    let accepted = true
+    let impact = match move op {
+        .ApplyDeclBlock { rule_idx, block } => {
+            index.apply_decl_block_in_place(mut parsed_sheets, s.tabs[idx].dom, sheet_idx, rule_idx, block)
+        }
+        .MutateProperty { rule_idx, prop, value } => {
+            let (val_part, prio_part) = split_css_value_priority(value)
+            if val_part.is_empty() {
+                let (_, imp) = index.remove_rule_property_in_place(
+                    mut parsed_sheets, s.tabs[idx].dom, sheet_idx, rule_idx, prop,
+                )
+                imp
+            } else {
+                let (ok, imp) = index.set_rule_property_in_place(
+                    mut parsed_sheets, s.tabs[idx].dom, sheet_idx, rule_idx, prop, val_part, prio_part,
+                )
+                accepted = ok
+                imp
+            }
+        }
+        .InsertRule { at_pos, rule } => {
+            let pos = std.num.min(at_pos, parsed_sheets[sheet_idx].rules.len())
+            index.insert_rule_in_place(mut parsed_sheets, s.tabs[idx].dom, sheet_idx, pos, move rule)
+        }
+        .DeleteRule { at_pos } => {
+            index.delete_rule_in_place(mut parsed_sheets, s.tabs[idx].dom, sheet_idx, at_pos)
+        }
+        .ReplaceRule { at_pos, rule } => {
+            index.replace_rule_in_place(mut parsed_sheets, s.tabs[idx].dom, sheet_idx, at_pos, move rule)
+        }
+        .SetDisabled { disabled } => {
+            index.set_sheet_disabled(mut parsed_sheets, s.tabs[idx].dom, sheet_idx, disabled)
+        }
+    }
+    if !accepted {
+        s.tabs[idx].styles = move styles
+        s.tabs[idx].parsed_sheets = move parsed_sheets
+        s.tabs[idx].rule_index = .Some(move index)
+        s.tabs[idx].layout_state = move layout_state
+        let stats = noop_render_stats(s, idx)
+        s.tabs[idx].last_render_stats = stats
+        return stats
+    }
     let eff_mode = effective_paint_mode(
         s.headless_no_paint,
         s.paint_mode,
@@ -952,6 +986,25 @@ pub fn State.apply_stylesheet_decl_block(
     )
 }
 
+/// Apply a `css.DeclBlock` to `parsed_sheets[sheet_idx].rules[rule_idx]` via
+/// `RuleIndex.apply_decl_block_in_place`, followed by incremental `restyle_after_splice`
+/// and `IncrementalLayoutState.relayout_dirty_subtrees`.
+pub fn State.apply_stylesheet_decl_block(
+    mut s: State,
+    sheet_idx: u64,
+    rule_idx: u64,
+    block: css.DeclBlock,
+) -> RenderStats {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return RenderStats {} }
+    if sheet_idx >= s.tabs[idx].parsed_sheets.len()
+        || rule_idx >= s.tabs[idx].parsed_sheets[sheet_idx].rules.len()
+    {
+        return noop_render_stats(s, idx)
+    }
+    s.run_stylesheet_splice(sheet_idx, .ApplyDeclBlock { rule_idx, block: block.clone() })
+}
+
 /// Mutate a CSS property on `parsed_sheets[sheet_idx].rules[rule_idx]` using
 /// `RuleIndex.set_rule_property_in_place` (or `remove_rule_property_in_place` when `value` is empty),
 /// followed by incremental `restyle_after_splice` and `IncrementalLayoutState.relayout_dirty_subtrees`.
@@ -964,72 +1017,12 @@ pub fn State.apply_stylesheet_rule_mutation_in_sheet(
 ) -> RenderStats {
     let idx = s.active_tab
     if idx >= s.tabs.len() { return RenderStats {} }
-    if !state_tab_incremental_cache_ready(s, idx) {
-        return noop_render_stats(s, idx)
-    }
     if sheet_idx >= s.tabs[idx].parsed_sheets.len()
         || rule_idx >= s.tabs[idx].parsed_sheets[sheet_idx].rules.len()
     {
         return noop_render_stats(s, idx)
     }
-
-    let styles = std.mem.replace(mut s.tabs[idx].styles, css.Tree { styles: [] })
-    let parsed_sheets = std.mem.replace(mut s.tabs[idx].parsed_sheets, [])
-    let .Some(index) = std.mem.replace(mut s.tabs[idx].rule_index, .None) else {
-        s.tabs[idx].styles = move styles
-        s.tabs[idx].parsed_sheets = move parsed_sheets
-        return noop_render_stats(s, idx)
-    }
-    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
-
-    let (val_part, prio_part) = split_css_value_priority(value)
-    let impact = if val_part.is_empty() {
-        let (_, imp) = index.remove_rule_property_in_place(
-            mut parsed_sheets,
-            s.tabs[idx].dom,
-            sheet_idx,
-            rule_idx,
-            prop,
-        )
-        imp
-    } else {
-        let (accepted, imp) = index.set_rule_property_in_place(
-            mut parsed_sheets,
-            s.tabs[idx].dom,
-            sheet_idx,
-            rule_idx,
-            prop,
-            val_part,
-            prio_part,
-        )
-        if !accepted {
-            s.tabs[idx].styles = move styles
-            s.tabs[idx].parsed_sheets = move parsed_sheets
-            s.tabs[idx].rule_index = .Some(move index)
-            s.tabs[idx].layout_state = move layout_state
-            let stats = noop_render_stats(s, idx)
-            s.tabs[idx].last_render_stats = stats
-            return stats
-        }
-        imp
-    }
-
-    let eff_mode = effective_paint_mode(
-        s.headless_no_paint,
-        s.paint_mode,
-        s.tabs[idx].headless_no_paint,
-        s.tabs[idx].paint_mode,
-    )
-    let sync_doc = eff_mode != .HeadlessNoPaint
-    s.apply_splice_impact_and_relayout(
-        idx,
-        move styles,
-        move parsed_sheets,
-        move index,
-        move layout_state,
-        impact,
-        sync_doc,
-    )
+    s.run_stylesheet_splice(sheet_idx, .MutateProperty { rule_idx, prop: prop.clone(), value: value.clone() })
 }
 
 /// Mutate a CSS property on stylesheet rule `rule_idx` (flat index across the active tab's
@@ -1048,6 +1041,72 @@ pub fn State.apply_stylesheet_rule_mutation(
         return stats
     }
     s.apply_stylesheet_rule_mutation_in_sheet(sheet_idx, local_rule_idx, prop, value)
+}
+
+/// Insert a CSS rule into `parsed_sheets[sheet_idx]` at `at_pos` via
+/// `RuleIndex.insert_rule_in_place`, followed by incremental `restyle_after_splice`
+/// and `IncrementalLayoutState.relayout_dirty_subtrees`.
+pub fn State.insert_stylesheet_rule(
+    mut s: State,
+    sheet_idx: u64,
+    at_pos: u64,
+    rule_css: str,
+) -> RenderStats {
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let .Some(parsed_rule) = css.parse_rule_with_context(rule_css, media) else {
+        let idx = s.active_tab
+        return if idx < s.tabs.len() { noop_render_stats(s, idx) } else { RenderStats {} }
+    }
+    s.run_stylesheet_splice(sheet_idx, .InsertRule { at_pos, rule: move parsed_rule })
+}
+
+/// Delete `parsed_sheets[sheet_idx].rules[at_pos]` via `RuleIndex.delete_rule_in_place`,
+/// followed by incremental `restyle_after_splice` and `relayout_dirty_subtrees`.
+pub fn State.delete_stylesheet_rule(
+    mut s: State,
+    sheet_idx: u64,
+    at_pos: u64,
+) -> RenderStats {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return RenderStats {} }
+    if sheet_idx >= s.tabs[idx].parsed_sheets.len()
+        || at_pos >= s.tabs[idx].parsed_sheets[sheet_idx].rules.len()
+    {
+        return noop_render_stats(s, idx)
+    }
+    s.run_stylesheet_splice(sheet_idx, .DeleteRule { at_pos })
+}
+
+/// Replace `parsed_sheets[sheet_idx].rules[at_pos]` via `RuleIndex.replace_rule_in_place`,
+/// followed by incremental `restyle_after_splice` and `relayout_dirty_subtrees`.
+pub fn State.replace_stylesheet_rule(
+    mut s: State,
+    sheet_idx: u64,
+    at_pos: u64,
+    rule_css: str,
+) -> RenderStats {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return RenderStats {} }
+    if sheet_idx >= s.tabs[idx].parsed_sheets.len()
+        || at_pos >= s.tabs[idx].parsed_sheets[sheet_idx].rules.len()
+    {
+        return noop_render_stats(s, idx)
+    }
+    let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
+    let .Some(parsed_rule) = css.parse_rule_with_context(rule_css, media) else {
+        return noop_render_stats(s, idx)
+    }
+    s.run_stylesheet_splice(sheet_idx, .ReplaceRule { at_pos, rule: move parsed_rule })
+}
+
+/// Toggle `disabled` on `parsed_sheets[sheet_idx]` via `RuleIndex.set_sheet_disabled`,
+/// followed by incremental `restyle_after_splice` and `relayout_dirty_subtrees`.
+pub fn State.set_stylesheet_disabled(
+    mut s: State,
+    sheet_idx: u64,
+    disabled: bool,
+) -> RenderStats {
+    s.run_stylesheet_splice(sheet_idx, .SetDisabled { disabled })
 }
 
 // ============================================================================
