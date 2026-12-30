@@ -350,19 +350,20 @@ pub fn State.rasterize_active_tab_incremental(
 
 /// Create a new headless browser state starting on `about:blank`.
 pub fn State.new(viewport_width: f32, dark_mode: bool) -> State {
-    State.new_with_page(
+    State.new_static_page_mode(
         viewport_width,
         dark_mode,
         blank_url(),
         BLANK_PAGE_HTML.clone(),
         DEFAULT_USER_AGENT,
+        .Full,
     )
 }
 
 /// Create a zero-paint headless browser state (`paint.Mode.HeadlessNoPaint`) starting on `about:blank`.
 /// Skips `DisplayList` recording completely while preserving full DOM, CSSOM, JS, and `FragmentTree` geometry/hit-testing.
 pub fn State.new_headless(viewport_width: f32, dark_mode: bool) -> State {
-    State.new_with_page_mode(
+    State.new_static_page_mode(
         viewport_width,
         dark_mode,
         blank_url(),
@@ -370,6 +371,72 @@ pub fn State.new_headless(viewport_width: f32, dark_mode: bool) -> State {
         DEFAULT_USER_AGENT,
         .HeadlessNoPaint,
     )
+}
+
+/// Create a browser state starting on a script-free static HTML page without dragging in
+/// `Fetch.Offline` monomorphization of the streaming script runner.
+pub fn State.new_static_page(
+    viewport_width: f32,
+    dark_mode: bool,
+    initial_url: web_cap.Url,
+    move initial_html: str,
+    user_agent: str,
+) -> State {
+    State.new_static_page_mode(
+        viewport_width,
+        dark_mode,
+        initial_url,
+        move initial_html,
+        user_agent,
+        .Full,
+    )
+}
+
+/// Create a browser state on a script-free static HTML page with an explicit `paint.Mode`.
+pub fn State.new_static_page_mode(
+    viewport_width: f32,
+    dark_mode: bool,
+    initial_url: web_cap.Url,
+    move initial_html: str,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> State {
+    let policy = web_cap.PermissionPolicy.reading_default()
+    let settings = web_storage.Settings.default()
+    settings.dark_mode = dark_mode
+    settings.default_scripting = policy.default_scripting
+    let origin_storage: Map<str, Map<str, str>> = Map.new()
+    let eff_ua = if user_agent.trim().is_empty() {
+        DEFAULT_USER_AGENT
+    } else {
+        user_agent.clone()
+    }
+    let built = build_static_page_pipeline(
+        initial_url,
+        initial_html,
+        viewport_width,
+        dark_mode,
+        layout.FontMetricsSpec {},
+        mut policy,
+        mut origin_storage,
+        0,
+        "UTC",
+        0,
+        eff_ua,
+        paint_mode,
+    )
+    let tab = tab_from_built(TabId { raw: 1 }, initial_url, move initial_html, move built, paint_mode, 1.0)
+    State {
+        tabs: [move tab]
+        viewport_width
+        dark_mode
+        user_agent: move eff_ua
+        policy
+        origin_storage
+        settings
+        headless_no_paint: paint_mode == .HeadlessNoPaint
+        paint_mode
+    }
 }
 
 /// Create a new browser state starting directly on a host-supplied page and User-Agent.
@@ -495,11 +562,7 @@ pub fn State.set_timezone(mut s: State, name: str, offset_minutes: i32) {
     }
 }
 
-pub fn State.apply_settings_with(
-    mut s: State,
-    next: web_storage.Settings,
-    resolve_internal: (web_cap.Url) -> Option<str>,
-) {
+priv fn State.apply_settings_fields(mut s: State, next: web_storage.Settings) -> bool {
     let scripting_changed = s.policy.default_scripting != next.default_scripting
     let clamped_zoom = if std.f32.is_nan(next.default_zoom) {
         1.0
@@ -514,7 +577,15 @@ pub fn State.apply_settings_with(
     if s.active_tab < s.tabs.len() {
         s.tabs[s.active_tab].zoom = clamped_zoom
     }
-    if scripting_changed {
+    scripting_changed
+}
+
+pub fn State.apply_settings_with(
+    mut s: State,
+    next: web_storage.Settings,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    if s.apply_settings_fields(next) {
         s.reparse_active_with(resolve_internal)
     } else {
         s.relayout_active_with(resolve_internal)
@@ -523,6 +594,20 @@ pub fn State.apply_settings_with(
 
 pub fn State.apply_settings(mut s: State, next: web_storage.Settings) {
     s.apply_settings_with(next, { _ => .None })
+}
+
+/// Apply settings using the live `BrowserJsFetch` pipeline on script-toggle reparse and
+/// static relayout otherwise (avoids dragging `Fetch.Offline` into live host apps).
+pub fn State.apply_settings_with_live(
+    mut s: State,
+    next: web_storage.Settings,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    if s.apply_settings_fields(next) {
+        s.reparse_active_with_live(resolve_internal)
+    } else {
+        s.relayout_active_static_with(resolve_internal)
+    }
 }
 
 /// Open a new tab directly with the given URL and HTML document.
@@ -556,9 +641,38 @@ pub fn State.new_tab_with_page(
     id
 }
 
+/// Open a new tab starting on a script-free static HTML page without dragging in `Fetch.Offline`.
+pub fn State.new_tab_static(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+) -> TabId {
+    let id = TabId { raw: s.next_tab_id }
+    s.next_tab_id += 1
+    let eff_mode = effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    let built = build_static_page_pipeline(
+        url,
+        html,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        0,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    let tab = tab_from_built(id, url, move html, move built, eff_mode, s.settings.default_zoom)
+    s.tabs.push(move tab)
+    s.active_tab = s.tabs.len() - 1
+    id
+}
+
 /// Open a new tab starting on `about:blank`.
 pub fn State.new_tab(mut s: State) -> TabId {
-    s.new_tab_with_page(blank_url(), BLANK_PAGE_HTML.clone())
+    s.new_tab_static(blank_url(), BLANK_PAGE_HTML.clone())
 }
 
 pub fn State.close_tab(mut s: State, index: u64) {
@@ -594,7 +708,18 @@ pub fn State.toggle_theme_with(
 }
 
 pub fn State.toggle_theme(mut s: State) {
-    s.toggle_theme_with({ _ => .None })
+    s.toggle_theme_static_with({ _ => .None })
+}
+
+/// Toggle dark/light theme and re-layout using script-free static internal page refresh
+/// (avoids dragging `Fetch.Offline` into live host apps).
+pub fn State.toggle_theme_static_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    s.dark_mode = !s.dark_mode
+    s.settings.dark_mode = s.dark_mode
+    s.relayout_active_static_with(resolve_internal)
 }
 
 pub fn State.toggle_scripting_with(
@@ -604,6 +729,16 @@ pub fn State.toggle_scripting_with(
     s.policy.default_scripting = !s.policy.default_scripting
     s.settings.default_scripting = s.policy.default_scripting
     s.reparse_active_with(resolve_internal)
+}
+
+/// Toggle default scripting and reparse the active tab under the live `BrowserJsFetch` layer.
+pub fn State.toggle_scripting_with_live(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    s.policy.default_scripting = !s.policy.default_scripting
+    s.settings.default_scripting = s.policy.default_scripting
+    s.reparse_active_with_live(resolve_internal)
 }
 
 pub fn State.toggle_scripting(mut s: State) {
@@ -1841,43 +1976,12 @@ pub fn State.restyle_and_relayout_dirty(mut s: State, dirty_nodes: Vec<web_html.
     s.restyle_and_relayout_dirty_core(s.active_tab, dirty_nodes, true, false)
 }
 
-/// Reparse the active tab, refreshing its HTML via `resolve_internal` when the hook returns `.Some(html)`.
-pub fn State.reparse_active_with(
+priv fn State.apply_reparsed_at(
     mut s: State,
-    resolve_internal: (web_cap.Url) -> Option<str>,
+    idx: u64,
+    move html: str,
+    move built: PipelineResult,
 ) {
-    let idx = s.active_tab
-    if idx >= s.tabs.len() { return }
-    let url = s.tabs[idx].url.clone()
-    let html = match resolve_internal(url) {
-        .Some(fresh) => move fresh
-        .None => s.tabs[idx].raw_html.clone()
-    }
-    let sheets = s.tabs[idx].external_sheets.clone()
-    let scripts = s.tabs[idx].external_scripts.clone()
-    let load_ms = s.tabs[idx].metrics.load_ms
-    let eff_mode = effective_paint_mode(
-        s.headless_no_paint,
-        s.paint_mode,
-        s.tabs[idx].headless_no_paint,
-        s.tabs[idx].paint_mode,
-    )
-    let built = run_pipeline_with_resources_tz_mode(
-        url,
-        html,
-        sheets,
-        scripts,
-        s.viewport_width,
-        s.dark_mode,
-        s.font_metrics,
-        mut s.policy,
-        mut s.origin_storage,
-        load_ms,
-        s.tz_name,
-        s.tz_offset_minutes,
-        s.user_agent,
-        eff_mode,
-    )
     s.tabs[idx].raw_html = move html
     s.tabs[idx].dom = move built.dom
     s.tabs[idx].vm = move built.vm
@@ -1906,6 +2010,94 @@ pub fn State.reparse_active_with(
     s.tabs[idx].tick_snapshot_valid = false
     s.tabs[idx].tick_snapshot_epoch = 0
     s.tabs[idx].patched_para_blocks.clear()
+}
+
+priv struct ReparsePrep {
+    idx: u64
+    url: web_cap.Url
+    html: str
+    sheets: Vec<str>
+    scripts: Map<str, str>
+    load_ms: u64
+    eff_mode: paint.Mode
+}
+
+priv fn State.prepare_reparse_active(
+    s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) -> Option<ReparsePrep> {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return .None }
+    let url = s.tabs[idx].url.clone()
+    let html = match resolve_internal(url) {
+        .Some(fresh) => move fresh
+        .None => s.tabs[idx].raw_html.clone()
+    }
+    let eff_mode = effective_paint_mode(
+        s.headless_no_paint,
+        s.paint_mode,
+        s.tabs[idx].headless_no_paint,
+        s.tabs[idx].paint_mode,
+    )
+    .Some(ReparsePrep {
+        idx
+        url
+        html
+        sheets: s.tabs[idx].external_sheets.clone()
+        scripts: s.tabs[idx].external_scripts.clone()
+        load_ms: s.tabs[idx].metrics.load_ms
+        eff_mode
+    })
+}
+
+/// Reparse the active tab, refreshing its HTML via `resolve_internal` when the hook returns `.Some(html)`.
+pub fn State.reparse_active_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    let .Some(prep) = s.prepare_reparse_active(resolve_internal) else { return }
+    let built = run_pipeline_with_resources_tz_mode(
+        prep.url,
+        prep.html,
+        prep.sheets,
+        prep.scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        prep.load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        prep.eff_mode,
+    )
+    s.apply_reparsed_at(prep.idx, move prep.html, move built)
+}
+
+/// Reparse the active tab under the live `BrowserJsFetch` layer.
+pub fn State.reparse_active_with_live(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let .Some(prep) = s.prepare_reparse_active(resolve_internal) else { return }
+    let built = run_pipeline_live_tz_mode(
+        prep.url,
+        prep.html,
+        prep.sheets,
+        prep.scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        prep.load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        prep.eff_mode,
+    )
+    s.apply_reparsed_at(prep.idx, move prep.html, move built)
 }
 
 pub fn State.reparse_active(mut s: State) {
@@ -1940,8 +2132,28 @@ pub fn State.relayout_active_with(
     }
 }
 
+/// Script-free active-tab re-layout for live host apps whose `resolve_internal` produces static
+/// internal pages (`vixen://settings`, `vixen://processes`), avoiding `Fetch.Offline`.
+pub fn State.relayout_active_static_with(
+    mut s: State,
+    resolve_internal: (web_cap.Url) -> Option<str>,
+) {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return }
+    let url = s.tabs[idx].url.clone()
+    if resolve_internal(url) is .Some(fresh) {
+        s.commit_static_page_at(idx, url, move fresh, false)
+        return
+    }
+    if s.tabs[idx].dom.nodes.is_empty() {
+        s.commit_static_page_at(idx, url, s.tabs[idx].raw_html.clone(), false)
+    } else {
+        s.rerender_tab_from_live_dom(idx)
+    }
+}
+
 pub fn State.relayout_active(mut s: State) {
-    s.relayout_active_with({ _ => .None })
+    s.relayout_active_static_with({ _ => .None })
 }
 
 pub fn State.set_viewport_width(mut s: State, width: f32) -> bool {
@@ -2747,10 +2959,45 @@ pub fn State.commit_fetched_page_for_tab_live_parallel(
     true
 }
 
+priv fn State.commit_static_page_at(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+    move html: str,
+    push_history: bool,
+) {
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    let built = build_static_page_pipeline(
+        url,
+        html,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        0,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.apply_built_page_at(idx, url, move html, [], Map.new(), move built, push_history)
+}
+
 pub fn State.commit_error(mut s: State, url: web_cap.Url, err: str) {
     let html = error_page_html(url, err)
-    s.commit_page(url, move html, true, 0)
-    s.tabs[s.active_tab].error = .Some(err.clone())
+    let idx = s.active_tab
+    s.commit_static_page_at(idx, url, move html, true)
+    s.tabs[idx].error = .Some(err.clone())
 }
 
 pub fn State.commit_error_for_tab(
@@ -2761,7 +3008,7 @@ pub fn State.commit_error_for_tab(
 ) -> bool {
     let .Some(idx) = s.find_tab_index(tab_id) else { return false }
     let html = error_page_html(url, err)
-    s.commit_page_at(idx, url, move html, [], Map.new(), true, 0)
+    s.commit_static_page_at(idx, url, move html, true)
     s.tabs[idx].error = .Some(err.clone())
     true
 }
@@ -3451,14 +3698,11 @@ priv fn run_streaming_scripts_phase(
     let dom = web_html.Arena.new()
     let allow_storage = policy.check(origin, .LocalStorage, load_ms) == .Allow
     let vm = init_page_vm(url, origin, tz_name, tz_offset_minutes, user_agent, allow_storage, origin_storage)
-    let parse_errs = if external_scripts.is_empty() {
-        vm.parse_document_with_fetch(markup, mut dom)
-    } else {
-        let preloaded = build_preloaded_script_map(url, markup, external_scripts)
-        provide { PreloadedScriptFetch(preloaded) } {
-            vm.parse_document_with_fetch(markup, mut dom)
-        }
+    if !external_scripts.is_empty() {
+        vm.set_preloaded_scripts(build_preloaded_script_map(url, markup, external_scripts))
     }
+    let parse_errs = vm.parse_document_with_fetch(markup, mut dom)
+    vm.clear_preloaded_scripts()
     let js_errors: Vec<str> = []
     for pe in parse_errs {
         js_errors.push(pe.clone())
@@ -3515,7 +3759,34 @@ priv fn run_pipeline_scripts_phase(
         )
     }
 
-    // Pure no-script / no-DSD fast path: batch SIMD HTML parse without ParseSession overhead.
+    run_no_script_phase(
+        url,
+        origin,
+        markup,
+        palette,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        tz_name,
+        tz_offset_minutes,
+        user_agent,
+    )
+}
+
+/// Pure no-script / no-DSD phase: batch SIMD HTML parse + lazy `WebRuntime` initialization
+/// without touching `web_runtime.Fetch`.
+priv fn run_no_script_phase(
+    url: web_cap.Url,
+    origin: str,
+    markup: str,
+    palette: css.Palette,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+) -> ScriptPhaseResult {
     let dom = web_html.parse_html(markup)
     let base_url = effective_base_url(url, dom)
     let meta_refresh = parse_meta_refresh(dom, base_url)
@@ -3689,6 +3960,31 @@ priv fn run_pipeline_core(
         tz_offset_minutes,
         user_agent,
     )
+    finish_pipeline_from_scripts(
+        url,
+        move sp,
+        external_sheets,
+        external_scripts.len(),
+        viewport_width,
+        dark_mode,
+        font_metrics,
+        load_ms,
+        paint_mode,
+    )
+}
+
+/// Complete CSS restyle + layout + paint from an already-completed `ScriptPhaseResult` (zero `Fetch` dependency).
+priv fn finish_pipeline_from_scripts(
+    url: web_cap.Url,
+    move sp: ScriptPhaseResult,
+    external_sheets: Vec<str>,
+    external_scripts_len: u64,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    load_ms: u64,
+    paint_mode: paint.Mode,
+) -> PipelineResult {
     let dom = move sp.dom
     let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
     let media = css.MediaContext { viewport_width, dark_mode }
@@ -3728,7 +4024,7 @@ priv fn run_pipeline_core(
         has_container_queries,
         final_base,
         external_sheets.len(),
-        external_scripts.len(),
+        external_scripts_len,
         viewport_width,
         dark_mode,
         font_metrics,
@@ -3739,6 +4035,47 @@ priv fn run_pipeline_core(
         sp.js_reclaimed_objects,
         move sp.js_logs,
         move sp.js_errors,
+        load_ms,
+        paint_mode,
+    )
+}
+
+/// Script-free page pipeline for guaranteed static initial pages (`about:blank`, `vixen://welcome`).
+priv fn build_static_page_pipeline(
+    url: web_cap.Url,
+    markup: str,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult {
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let sp = run_no_script_phase(
+        url,
+        url.origin(),
+        markup,
+        palette,
+        mut policy,
+        mut origin_storage,
+        load_ms,
+        tz_name,
+        tz_offset_minutes,
+        user_agent,
+    )
+    finish_pipeline_from_scripts(
+        url,
+        move sp,
+        [],
+        0,
+        viewport_width,
+        dark_mode,
+        font_metrics,
         load_ms,
         paint_mode,
     )

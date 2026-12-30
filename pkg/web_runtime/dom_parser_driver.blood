@@ -622,6 +622,12 @@ priv fn dom_parser_fetch_script_src(
         base_u
     }
     let resolved = s13_resolve_url_against(trimmed, eff_base) ?? trimmed.clone()
+    if web.preloaded_scripts.lookup(resolved) is .Some(preloaded_body) {
+        return .Some(move preloaded_body)
+    }
+    if web.preloaded_scripts.lookup(trimmed) is .Some(preloaded_body) {
+        return .Some(move preloaded_body)
+    }
     if (try Fetch.fetch(resolved, "GET", "")).ok() is .Some(rep) && rep.status >= 200 && rep.status < 400 {
         return .Some(rep.body)
     }
@@ -650,6 +656,13 @@ priv fn dom_parser_fetch_script_src(
         }
     }
     .None
+}
+
+priv fn dom_parser_script_source_name(el: web_html.ElementData) -> str {
+    match el.attr("src") {
+        .Some(raw_src) if !raw_src.trim().is_empty() => raw_src.trim().clone()
+        _ => "<inline-script>"
+    }
 }
 
 priv fn dom_parser_run_script(
@@ -736,7 +749,8 @@ priv fn dom_parser_run_script(
         0.0
     }
 
-    let comp_res = try web_js.compile_source(code, mut vm.ast, mut vm.chunks, mut vm.heap)
+    let script_name = dom_parser_script_source_name(el)
+    let comp_res = try web_js.compile_source_named(code, script_name, mut vm.ast, mut vm.chunks, mut vm.heap)
     match move comp_res {
         .Ok(cid) => {
             let run_res = try dom_run_chunk(mut vm, mut web, mut dom, cid, exec_env, exec_env)
@@ -748,7 +762,7 @@ priv fn dom_parser_run_script(
             match move run_res {
                 .Ok(_) => {}
                 .Err(.JsThrow(thrown)) => {
-                    js_errors.push(thrown.to_display(vm.heap))
+                    js_errors.push(format_thrown_with_stack(vm, thrown))
                     report_uncaught_event_error(mut vm, mut web, thrown, mut dom, true)
                 }
                 .Err(.VmError(e)) => fail web_js.ExecError.VmError(e)
@@ -968,7 +982,8 @@ priv fn dom_parse_iframe_srcdoc_if_needed(
     if vm.heap.get_own_prop(ep, "\0srcdoc_parsed_via_session") is .Some(.Bool(true)) {
         return
     }
-    let .Some((doc_oid, _win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, iframe_nid) else { return }
+    let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut web, mut dom, iframe_nid) else { return }
+    ensure_iframe_streams_installed(mut vm, mut web, win_oid, mut dom, has_dom)
     let .Some(doc_nid) = is_js_document_obj(vm, web, doc_oid) else { return }
     vm.heap.set_prop(ep, "\0srcdoc_parsed_via_session", .Bool(true))
     let old_kids = dom.children_ids(doc_nid)
@@ -986,21 +1001,29 @@ pub fn WebRuntime.parse_document_with_fetch(
     markup: str,
     mut dom: web_html.Arena,
 ) -> Vec<str> needs { Fetch } {
-    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
-    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
+    defer {
+        rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx))
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
     let js_errors: Vec<str> = []
-    provide { WebHostLayer(slot, true) } {
-        let doc_oid = rt.web.document_obj
-        let res = try dom_parse_document_into(
-            mut rt.vm, mut rt.web, mut dom,
-            doc_oid, web_html.ROOT_NODE,
-            markup, true, true, true,
-            mut js_errors,
-        )
-        if res is .Err(e) {
-            match move e {
-                .JsThrow(v) => js_errors.push(v.to_display(rt.vm.heap))
-                .VmError(err) => js_errors.push(err.message())
+    provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
+        provide { WebWasmHostLayer(slot, true) } {
+            provide { web_js.WasmHostBridge } {
+                let doc_oid = rt.web.document_obj
+                let res = try dom_parse_document_into(
+                    mut rt.vm, mut rt.web, mut dom,
+                    doc_oid, web_html.ROOT_NODE,
+                    markup, true, true, true,
+                    mut js_errors,
+                )
+                if res is .Err(e) {
+                    match move e {
+                        .JsThrow(v) => js_errors.push(format_thrown_with_stack(rt.vm, v))
+                        .VmError(err) => js_errors.push(err.message())
+                    }
+                }
             }
         }
     }
@@ -1032,12 +1055,20 @@ pub fn WebRuntime.drain_event_loop_with_fetch(
     mut rt: WebRuntime,
     mut dom: web_html.Arena,
 ) -> Vec<str> needs { Fetch } {
-    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
-    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
+    defer {
+        rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx))
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
     let errors: Vec<str> = []
-    provide { WebHostLayer(slot, true) } {
-        if (try drain_event_loop(mut rt.vm, mut rt.web, mut dom, true)) is .Err(e) {
-            errors.push(e.message())
+    provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
+        provide { WebWasmHostLayer(slot, true) } {
+            provide { web_js.WasmHostBridge } {
+                if (try drain_event_loop(mut rt.vm, mut rt.web, mut dom, true)) is .Err(e) {
+                    errors.push(e.message())
+                }
+            }
         }
     }
     errors

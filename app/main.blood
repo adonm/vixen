@@ -258,9 +258,11 @@ pub fn sync_active_tab_local(mut s: AppModel, reset_forms: bool) {
     s.omnibox_text = s.browser.tabs[s.browser.active_tab].url.to_string()
 }
 
-/// Evaluate `s.repl_input` inside the active tab's live JS VM & DOM, incrementally restyling
-/// and re-laying out on DOM mutations, and appending result/errors to DevTools console output.
-pub fn eval_active_tab_repl(mut s: AppModel) -> bool {
+/// Evaluate `s.repl_input` inside the active tab's live JS VM & DOM (using live `BrowserJsFetch`),
+/// incrementally restyling and re-laying out on DOM mutations, and appending result/errors to DevTools console output.
+pub fn eval_active_tab_repl(
+    mut s: AppModel,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
     let expr = s.repl_input.trim()
     if expr.is_empty() {
         return false
@@ -274,16 +276,22 @@ pub fn eval_active_tab_repl(mut s: AppModel) -> bool {
         return false
     }
     s.browser.ensure_dom_snapshot()
+    let base_url = s.browser.tabs[idx].url.clone()
+    let policy_snapshot = s.browser.policy.clone()
     let vm = match std.mem.replace(mut s.browser.tabs[idx].vm, .None) {
         .Some(v) => move v
         .None => web_runtime.WebRuntime.new()
     }
     let dom = std.mem.replace(mut s.browser.tabs[idx].dom, web_html.Arena.new())
     vm.vm.console_logs.push("> $expr")
-    let eval_res: Result<web_js.Value, web_js.Error> = try {
-        let v = vm.eval(expr, mut dom)?
-        let _ = (try vm.drain_microtasks(mut dom, true)).ok()
-        v
+    let eval_res: Result<web_js.Value, web_js.Error> = provide {
+        browser.BrowserJsFetch(base_url, policy_snapshot),
+    } {
+        try {
+            let v = vm.eval_with_fetch(expr, mut dom)?
+            let _ = (try vm.drain_microtasks_with_fetch(mut dom, true)).ok()
+            v
+        }
     }
     match move eval_res {
         .Ok(val) => {
@@ -402,10 +410,7 @@ priv fn handle_chrome_msg(
             s.repl_input = move expr
             .None
         }
-        .ReplEval => {
-            let _ = eval_active_tab_repl(mut s)
-            .None
-        }
+        .ReplEval => .Some(.ReplEval)
         .ToggleRenderMode => {
             s.render_compositor = !s.render_compositor
             s.browser.settings.render_compositor = s.render_compositor
@@ -420,18 +425,7 @@ priv fn handle_chrome_msg(
             }
             .None
         }
-        .ToggleScripting => {
-            vixen_toggle_scripting(mut s.browser)
-            if !sync_assets {
-                sync_active_tab_local(mut s, false)
-            }
-            s.status_notice = if s.browser.policy.default_scripting {
-                "Scripting allowed"
-            } else {
-                "Scripting blocked (reading mode)"
-            }
-            .None
-        }
+        .ToggleScripting => .Some(.ToggleScripting)
         .ToggleTheme => {
             vixen_toggle_theme(mut s.browser)
             if !sync_assets {
@@ -471,22 +465,11 @@ priv fn handle_chrome_msg(
             s.pending_window_action = .ToggleFullscreen
             .None
         }
-        .DomClick(dom_id) => {
-            if sync_assets {
-                return .Some(.DomClick(dom_id))
-            }
-            if s.browser.dispatch_dom_event_incremental(dom_id, "click", "", "") {
-                sync_active_tab_local(mut s, false)
-            }
-            .None
-        }
+        .DomClick(dom_id) => .Some(.DomClick(dom_id))
         .DomInput { dom_id, key, value } => {
-            if sync_assets {
+            s.form_inputs.insert(key.clone(), value.clone())
+            if dom_id > 0u32 {
                 return .Some(.DomInput { dom_id, key: move key, value: move value })
-            }
-            s.form_inputs.insert(move key, value.clone())
-            if dom_id > 0u32 && s.browser.dispatch_dom_event_incremental(dom_id, "input", "", value) {
-                sync_active_tab_local(mut s, false)
             }
             .None
         }
@@ -732,6 +715,18 @@ pub fn handle_msg_live(
                 s.deferred_msgs.push(.Reload)
             }
         }
+        .ToggleScripting => {
+            s.deferred_msgs.push(.ToggleScripting)
+        }
+        .ReplEval => {
+            s.deferred_msgs.push(.ReplEval)
+        }
+        .DomClick(dom_id) => {
+            s.deferred_msgs.push(.DomClick(dom_id))
+        }
+        .DomInput { dom_id, key, value } => {
+            s.deferred_msgs.push(.DomInput { dom_id, key: move key, value: move value })
+        }
         _ => {}
     }
 }
@@ -794,7 +789,7 @@ pub fn handle_msg(
         _ => false
     }
     let needs_sync_keep = match msg {
-        .ToggleScripting | .ToggleTheme => true
+        .ToggleTheme => true
         _ => false
     }
     let .Some(nav_msg) = handle_chrome_msg(mut s, move msg, mut cmds, true) else {
@@ -841,6 +836,18 @@ pub fn handle_msg(
         .Reload => {
             let cur = s.browser.tabs[s.browser.active_tab].url.to_string()
             navigate_model(mut s, cur, false)
+        }
+        .ToggleScripting => {
+            vixen_toggle_scripting(mut s.browser)
+            s.status_notice = if s.browser.policy.default_scripting {
+                "Scripting allowed"
+            } else {
+                "Scripting blocked (reading mode)"
+            }
+            sync_active_tab_ui(mut s, false)
+        }
+        .ReplEval => {
+            let _ = eval_active_tab_repl(mut s)
         }
         .DomClick(dom_id) => {
             if s.browser.dispatch_dom_event_incremental_live(dom_id, "click", "", "") {
@@ -1485,8 +1492,13 @@ priv fn usage_text() -> str {
     """
 }
 
-priv fn run_conformance_cli(format: str) -> u8 needs { std.sys.Stdio } {
-    let report = vixen.conformance.run_all()
+priv fn run_conformance_cli(
+    format: str,
+) -> u8 needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let conf_policy = web_cap.PermissionPolicy.reading_default()
+    let report = provide { browser.BrowserJsFetch(conformance_base_url(), conf_policy) } {
+        vixen.conformance.run_all_with_fetch()
+    }
     if format == "json" {
         write_stdout("${report.to_json()}\n")
         return 0u8
@@ -1723,9 +1735,12 @@ priv fn build_script_free_local_doc(
         .Network => return .NeedsRuntime
         .Failed(rc) => return .Failed(rc)
     }
+    if url.scheme == "vixen" && (url.host == "conformance" || url.host == "view-source") {
+        return .NeedsRuntime
+    }
     provide { web_cap.Net.Offline } {
         let policy = web_cap.PermissionPolicy.reading_default()
-        let resp = match try vixen_fetch_url(url, mut policy) {
+        let resp = match try vixen_fetch_url_static(url, mut policy) {
             .Ok(r) => r
             .Err(e) => {
                 std.sys.Stdio.eprintln("vixen: ${e.message()}")
@@ -1893,24 +1908,53 @@ priv fn format_extracted_tab(mode: str, tab: browser.TabState) -> str {
     automation.audit_page(tab.dom, tab.styles, tab, 900.0, 640.0, snap.ref_to_node).to_json()
 }
 
-/// Offline fast path for `--extract` on local files and `vixen://` URLs (zero network processes).
+/// Offline fast path for `--extract` on script-free local files and `vixen://` URLs
+/// (zero network processes and avoids monomorphizing the JS/DOM runtime under `Net.Offline`).
 pub fn run_extract_local_no_net(
     mode: str,
     target: str,
 ) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    match probe_local_url(target) {
-        .Local(_) => {}
+    let url = match probe_local_url(target) {
+        .Local(u) => u
         .Network => return .None
         .Failed(rc) => return .Some(rc)
     }
+    if url.scheme == "vixen" && (url.host == "conformance" || url.host == "view-source") {
+        return .None
+    }
     provide { web_cap.Net.Offline } {
-        let b = new_vixen_browser(900.0, true)
-        let nav_res = try vixen_navigate(mut b, target, true)
-        if nav_res is .Err(e) {
-            std.sys.Stdio.eprintln("vixen: ${e.message()}")
-            return .Some(1u8)
+        let policy = web_cap.PermissionPolicy.reading_default()
+        let resp = match try vixen_fetch_url_static(url, mut policy) {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vixen: ${e.message()}")
+                return .Some(1u8)
+            }
         }
-        let out = format_extracted_tab(mode, b.tabs[b.active_tab])
+        let dom = web_html.parse_html(resp.body)
+        if dom_has_script_element(dom) {
+            return .None
+        }
+        let external_sheets = fetch_local_stylesheets(resp.final_url, dom, mut policy)
+        let palette = css.Palette.dark()
+        let media = css.MediaContext { viewport_width: 900.0, dark_mode: true }
+        let styles = css.resolve_styles_with_context(dom, external_sheets, palette, media)
+        let doc = layout.build_display_doc_with_metrics(
+            dom,
+            styles,
+            resp.final_url.to_std_url(),
+            900.0,
+            layout.FontMetricsSpec {},
+        )
+        let b = browser.State.new_headless(900.0, true)
+        b.tabs[0].url = resp.final_url.clone()
+        b.tabs[0].title = doc.title.clone()
+        b.tabs[0].raw_html = move resp.body
+        b.tabs[0].external_sheets = external_sheets
+        b.tabs[0].dom = move dom
+        b.tabs[0].styles = move styles
+        b.tabs[0].doc = move doc
+        let out = format_extracted_tab(mode, b.tabs[0])
         if out.ends_with("\n") {
             write_stdout(out)
         } else {
@@ -2009,11 +2053,16 @@ priv fn seed_active_tab_csprng(mut s: AppModel) needs { std.sys.Random } {
     }
 }
 
-priv fn run_js_cli(source: str) -> u8 needs { std.sys.Stdio, std.sys.Random } {
+priv fn run_js_cli(
+    source: str,
+) -> u8 needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let rt = web_runtime.WebRuntime.new()
     seed_web_runtime_csprng(mut rt)
     rt.set_user_agent("Vixen/0.14 (Blood)")
-    let res = try rt.eval_standalone(source)
+    let js_policy = web_cap.PermissionPolicy.reading_default()
+    let res = provide { browser.BrowserJsFetch(conformance_base_url(), js_policy) } {
+        try rt.eval_standalone_with_fetch(source)
+    }
     match move res {
         .Ok(val) => {
             for log in rt.vm.console_logs {
@@ -2072,7 +2121,7 @@ pub fn parse_js_file_args(args: Vec<str>) -> Result<Vec<str>, str> {
 pub fn run_js_files_cli(
     paths: Vec<str>,
     seed: Option<Vec<u8>>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if paths.is_empty() {
         std.sys.Stdio.eprintln("vixen: --js-file requires <file...>")
         return 2u8
@@ -2097,7 +2146,10 @@ pub fn run_js_files_cli(
                 return 1u8
             }
         }
-        let eval_res = try rt.eval_standalone(src)
+        let js_policy = web_cap.PermissionPolicy.reading_default()
+        let eval_res = provide { browser.BrowserJsFetch(conformance_base_url(), js_policy) } {
+            try rt.eval_standalone_named_with_fetch(src, path)
+        }
         match move eval_res {
             .Ok(val) => {
                 last_val = val
@@ -2644,12 +2696,14 @@ priv fn build_script_free_screenshot_model(
 ) -> Option<AppModel> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let url = (try vixen_resolve_omnibox(target)).ok() ?? return .None
     if is_network_url(url) { return .None }
-    if url.scheme == "vixen" && (url.host == "processes" || url.host == "settings") {
+    if url.scheme == "vixen"
+        && (url.host == "processes" || url.host == "settings" || url.host == "conformance" || url.host == "view-source")
+    {
         return .None
     }
     provide { web_cap.Net.Offline, web_cap.AssetNet.Offline } {
         let policy = web_cap.PermissionPolicy.reading_default()
-        let resp = (try vixen_fetch_url(url, mut policy)).ok() ?? return .None
+        let resp = (try vixen_fetch_url_static(url, mut policy)).ok() ?? return .None
         let dom = web_html.parse_html(resp.body)
         if dom_has_script_element(dom) {
             return .None
@@ -3320,6 +3374,10 @@ priv fn run_native_ui_window(
 }
 
 priv enum LiveNetAction {
+    Conformance { fmt: str }
+    Js { source: str }
+    JsFiles { paths: Vec<str> }
+    Isolated { format: str, target: str }
     Paint { target: str, light_mode: bool }
     Dump { fmt: str, target: str }
     Extract { mode: str, target: str }
@@ -3797,43 +3855,38 @@ pub fn main() -> u8 {
                 return 0u8
             }
             if cmd == "--conformance" {
-                let fmt = if args.len() >= 2 { args[1] } else { "text" }
-                return run_conformance_cli(fmt)
-            }
+                let fmt = if args.len() >= 2 { args[1].clone() } else { "text" }
+                .Conformance { fmt }
+            } else
             if cmd == "--processes" {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
                 return run_processes_cli(fmt)
-            }
-            if cmd == "--isolated" {
+            } else if cmd == "--isolated" {
                 if args.len() == 2 {
-                    return run_isolated_cli("text", args[1])
+                    .Isolated { format: "text", target: args[1].clone() }
+                } else if args.len() >= 3 {
+                    .Isolated { format: args[1].clone(), target: args[2].clone() }
+                } else {
+                    std.sys.Stdio.eprintln("vixen: --isolated requires [text|json|paint] <target>")
+                    return 2u8
                 }
-                if args.len() >= 3 {
-                    return run_isolated_cli(args[1], args[2])
-                }
-                std.sys.Stdio.eprintln("vixen: --isolated requires [text|json|paint] <target>")
-                return 2u8
-            }
-            if cmd == "--webidl" {
+            } else if cmd == "--webidl" {
                 return run_webidl_cli()
-            }
-            if cmd == "--js" {
+            } else if cmd == "--js" {
                 if args.len() < 2 {
                     std.sys.Stdio.eprintln("vixen: --js requires a JavaScript expression")
                     return 2u8
                 }
-                return run_js_cli(args[1])
-            }
-            if cmd == "--js-file" || cmd == "--js-prelude" {
-                return match parse_js_file_args(args) {
-                    .Ok(paths) => run_js_files_cli(paths, (try std.sys.Random.bytes(32)).ok())
+                .Js { source: args[1].clone() }
+            } else if cmd == "--js-file" || cmd == "--js-prelude" {
+                match parse_js_file_args(args) {
+                    .Ok(paths) => .JsFiles { paths }
                     .Err(msg) => {
                         std.sys.Stdio.eprintln(msg)
-                        2u8
+                        return 2u8
                     }
                 }
-            }
-            if dispatch_automation_cli(args) is .Some(outcome) {
+            } else if dispatch_automation_cli(args) is .Some(outcome) {
                 match move outcome {
                     .Done(rc) => return rc
                     .RunLive(act) => act
@@ -3875,6 +3928,32 @@ pub fn main() -> u8 {
             .Window { initial: .None }
         }
 
+        // Offline CLI modes share the exact same LiveNet/BrowserJsFetch layer binding
+        // without spawning any vixen-net worker processes (zero duplicate Fetch.Offline instantiation).
+        let is_offline_js = match action {
+            .Conformance { .. } | .Js { .. } | .JsFiles { .. } | .Isolated { .. } => true
+            _ => false
+        }
+        if is_offline_js {
+            let closed_ch = std.sync.Channel.unbounded<IpcNetMsg>()
+            closed_ch.close()
+            let rc = provide {
+                IpcHttpClient(closed_ch),
+                LiveNet,
+                LiveAssetNet,
+            } {
+                match action {
+                    .Conformance { fmt } => run_conformance_cli(fmt)
+                    .Js { source } => run_js_cli(source)
+                    .JsFiles { paths } => run_js_files_cli(paths, (try std.sys.Random.bytes(32)).ok())
+                    .Isolated { format, target } => run_isolated_cli(format, target)
+                    _ => 0u8
+                }
+            }
+            std.sync.Channel.close_drain(move closed_ch, drop_ipc_net_msg)
+            return rc
+        }
+
         let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
         let net_ch = std.sync.Channel.unbounded<IpcNetMsg>()
         provide { std.tasks.PoolTasks } {
@@ -3897,6 +3976,7 @@ pub fn main() -> u8 {
                     LiveAssetNet,
                 } {
                     match move action {
+                        .Conformance { .. } | .Js { .. } | .JsFiles { .. } | .Isolated { .. } => 0u8
                         .Paint { target, light_mode } => run_paint_cli(target, light_mode)
                         .Dump { fmt, target } => run_dump(fmt, target)
                         .Extract { mode, target } => run_extract_cli(mode, target)
