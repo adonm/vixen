@@ -11,6 +11,80 @@ priv fn s16_cmap_lookup(cmap: Map<str, str>, prop: str) -> Option<str> {
     .None
 }
 
+priv fn css_cached_font_size_px_opt(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    use_cache: bool,
+) -> Option<f64> {
+    if css_cached_style_lookup(vm, web, dom, nid, pseudo_opt, "font-size", use_cache) is .Some(cached_fs) {
+        if css.css_parse_number_and_unit(cached_fs) is .Some((nv, "px")) {
+            return .Some(nv)
+        }
+    }
+    .None
+}
+
+priv fn css_el_has_fs_anim_state(
+    vm: web_js.Vm, web: WebState,
+    nid: web_html.NodeId,
+    cmap: Map<str, str>,
+) -> bool {
+    if vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true)) { return true }
+    if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some() { return true }
+    if vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some() { return true }
+    (cmap.lookup("animation").is_some() || cmap.lookup("animation-name").is_some())
+        && web.css_rules_cache_fp.contains("@keyframes")
+}
+
+priv fn css_fast_literal_px_font_size(
+    vm: web_js.Vm, web: WebState,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    cmap: Map<str, str>,
+    depth: u32,
+) -> Option<f64> {
+    if depth < 8 && pseudo_opt.is_none() && css_el_has_fs_anim_state(vm, web, nid, cmap) {
+        return .None
+    }
+    if s16_cmap_lookup(cmap, "font-size") is .Some(raw_fs) {
+        if css.css_parse_number_and_unit(raw_fs.trim()) is .Some((nv, "px")) && nv >= 0.0 {
+            return .Some(nv)
+        }
+    }
+    .None
+}
+
+priv fn css_font_size_container_axes(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    raw_fs_lw: str,
+    needs_fs_vars: bool,
+    fs_vw: f64,
+    fs_vh: f64,
+    fs_vert: bool,
+) -> (f64, f64, f64, f64) {
+    if !raw_fs_lw.contains("cq") && !needs_fs_vars {
+        return (fs_vw, fs_vh, if fs_vert { fs_vh } else { fs_vw }, if fs_vert { fs_vw } else { fs_vh })
+    }
+    let fs_inc_self = match pseudo_opt {
+        .Some(p) => {
+            let pn = css_normalize_pseudo(p)
+            if pn == "::backdrop" && nid.index() < dom.nodes.len() {
+                if dom.nodes[nid.index()].kind is .Element(el) && el.tag == "dialog" {
+                    el.attr("open").is_some()
+                } else { true }
+            } else { true }
+        }
+        .None => false
+    }
+    css_compute_container_axes_ex(vm, web, dom, nid, rules, fs_vert, fs_inc_self)
+}
+
 priv fn css_compute_font_size_px(
     vm: web_js.Vm, web: WebState,
     dom: web_html.Arena,
@@ -18,18 +92,25 @@ priv fn css_compute_font_size_px(
     pseudo_opt: Option<str>,
     rules: Vec<CssRawRule>,
     depth: u32,
+    use_cache: bool = false,
 ) -> f64 {
     if depth > 64 { return 16.0 }
+    if css_cached_font_size_px_opt(vm, web, dom, nid, pseudo_opt, use_cache) is .Some(cached_nv) {
+        return cached_nv
+    }
+    let cmap = css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
+    if css_fast_literal_px_font_size(vm, web, nid, pseudo_opt, cmap, depth) is .Some(lit_px) {
+        return lit_px
+    }
     let parent_fs = if pseudo_opt.is_some() {
-        css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1)
+        css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1, use_cache)
     } else {
         match dom.nodes[nid.index()].parent {
-            .Some(p) if dom.nodes[p.index()].kind is .Element(_) => css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1)
+            .Some(p) if dom.nodes[p.index()].kind is .Element(_) => css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1, use_cache)
             _ => 16.0
         }
     }
-    let cmap = css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
-    if depth < 8 && pseudo_opt.is_none() {
+    if depth < 8 && pseudo_opt.is_none() && css_el_has_fs_anim_state(vm, web, nid, cmap) {
         let tr_fctx = CssMathCtx { font_size: parent_fs, root_font_size: 16.0, ..CssMathCtx {} }
         if css_eval_active_transition(vm, web, nid, "font-size", .None, tr_fctx) is .Some((tr_v, _)) {
             if css_eval_math_sum(tr_v, tr_fctx, 0) is .Some(tmv) && tmv.unit == .Px {
@@ -87,7 +168,9 @@ priv fn css_compute_font_size_px(
             }
         }
         // Check active Web Animations for font-size
-        if vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some() {
+        if vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
+            || vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true))
+        {
             let base_fs_s = cmap.lookup("font-size") ?? "${css_format_f64(parent_fs)}px"
             if css_eval_wa_anims_for_prop(vm, web, nid, "font-size", .None, css_wa_base_vals_uniform(base_fs_s), tr_fctx) is .Some(wv) {
                 if css_eval_math_sum(wv, tr_fctx, 0) is .Some(wmv) && wmv.unit == .Px {
@@ -113,29 +196,20 @@ priv fn css_compute_font_size_px(
     let vars: Map<str, str> = if needs_fs_vars {
         let comp_root_id = dom_get_root_node(vm, web, dom, nid, true)
         let keyframes = css_collect_keyframes_for_root(dom, comp_root_id)
-        css_resolve_custom_props(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes)
+        css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache).values
     } else {
         Map.new()
     }
-    let (fs_si, fs_sc) = css_element_sibling_pos(dom, nid)
+    let (fs_si, fs_sc) = if raw_fs_lw.contains("sibling-") || needs_fs_vars { css_element_sibling_pos(dom, nid) } else { (1u64, 1u64) }
     let (fs_vw, fs_vh) = css_effective_viewport(vm, web, dom, nid)
     let fs_wm = std.text.ascii_lower_str((cmap.lookup("writing-mode") ?? "horizontal-tb").trim())
     let fs_vert = fs_wm == "vertical-rl" || fs_wm == "vertical-lr" || fs_wm == "sideways-rl" || fs_wm == "sideways-lr"
-    let fs_inc_self = match pseudo_opt {
-        .Some(p) => {
-            let pn = css_normalize_pseudo(p)
-            if pn == "::backdrop" && nid.index() < dom.nodes.len() {
-                if dom.nodes[nid.index()].kind is .Element(el) && el.tag == "dialog" {
-                    el.attr("open").is_some()
-                } else { true }
-            } else { true }
-        }
-        .None => false
-    }
-    let (fs_cqw, fs_cqh, fs_cqi, fs_cqb) = css_compute_container_axes_ex(vm, web, dom, nid, rules, fs_vert, fs_inc_self)
-    let fs_root = if depth == 0 && std.text.ascii_lower_str(raw_fs).contains("r") {
+    let (fs_cqw, fs_cqh, fs_cqi, fs_cqb) = css_font_size_container_axes(
+        vm, web, dom, nid, pseudo_opt, rules, raw_fs_lw, needs_fs_vars, fs_vw, fs_vh, fs_vert,
+    )
+    let fs_root = if depth == 0 && raw_fs_lw.contains("r") {
         match dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") {
-            .Some(hn) if hn != nid => css_compute_font_size_px(vm, web, dom, hn, .None, rules, depth + 1)
+            .Some(hn) if hn != nid => css_compute_font_size_px(vm, web, dom, hn, .None, rules, depth + 1, use_cache && web.cascaded_map_cache_root == web_html.ROOT_NODE.raw)
             _ => 16.0
         }
     } else { 16.0 }
@@ -380,6 +454,18 @@ priv fn css_compute_container_axes_ex(
     css_compute_container_axes_depth(vm, web, dom, nid, rules, self_is_vert, include_self, 0)
 }
 
+priv fn css_filter_non_cq_rules_opt(rules: Vec<CssRawRule>) -> Option<Vec<CssRawRule>> {
+    let any_cq = for r in rules {
+        if r.container_cond.is_some() { break true }
+    } else { false }
+    if !any_cq { return .None }
+    let br: Vec<CssRawRule> = []
+    for r in rules {
+        if r.container_cond.is_none() { br.push(r.clone()) }
+    }
+    .Some(br)
+}
+
 priv fn css_compute_container_axes_depth(
     vm: web_js.Vm, web: WebState,
     dom: web_html.Arena,
@@ -399,9 +485,10 @@ priv fn css_compute_container_axes_depth(
     }
     let got_w = false
     let got_h = false
-    let base_rules: Vec<CssRawRule> = []
-    for r in rules {
-        if r.container_cond.is_none() { base_rules.push(r.clone()) }
+    let filtered_cq_opt = css_filter_non_cq_rules_opt(rules)
+    let base_rules = match filtered_cq_opt {
+        .Some(br) => br
+        .None => rules
     }
     let nid_root = css_dom_root_of(dom, nid)
     let root_cache: Map<u32, Vec<CssRawRule>> = Map.new()
@@ -1303,8 +1390,9 @@ priv fn css_compute_line_height_px(
     rules: Vec<CssRawRule>,
     fs_px: f64,
     depth: u32,
+    use_cache: bool = false,
 ) -> f64 {
-    let cmap = css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
+    let cmap = css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
     let default_mult = if s16_cmap_lookup(cmap, "font-family") is .Some(ff) && dom_has_loaded_font_family(vm, web, ff) {
         1.5
     } else {
@@ -1314,32 +1402,32 @@ priv fn css_compute_line_height_px(
     let raw_opt = s16_cmap_lookup(cmap, "line-height")
     let .Some(raw_lh) = raw_opt else {
         if pseudo_opt.is_some() {
-            return css_compute_line_height_px(vm, web, dom, nid, .None, rules, fs_px, depth + 1)
+            return css_compute_line_height_px(vm, web, dom, nid, .None, rules, fs_px, depth + 1, use_cache)
         }
         if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-            let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1)
-            let pm = css_collect_element_cascaded_map(dom, p, .None, rules)
+            let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1, use_cache)
+            let pm = css_lookup_or_collect_cmap(vm, web, dom, p, .None, rules, use_cache)
             if pm.lookup("line-height") is .Some(plh) {
                 if css.css_parse_number_and_unit(plh.trim()) is .Some((nv, nu)) && nu.is_empty() {
                     return nv * fs_px
                 }
             }
             if default_mult != 1.2 { return fs_px * default_mult }
-            return css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, depth + 1)
+            return css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, depth + 1, use_cache)
         }
         return fs_px * default_mult
     }
     let reg_props = css_collect_registered_props(vm, web, dom)
     let comp_root_id = dom_get_root_node(vm, web, dom, nid, true)
     let keyframes = css_collect_keyframes_for_root(dom, comp_root_id)
-    let vars = css_resolve_custom_props(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes)
+    let vars = css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache).values
     let subst = css_subst_vars(raw_lh, vars, 0, []) ?? raw_lh
     let lw = std.text.ascii_lower_str(subst.trim())
     if lw == "normal" || lw == "initial" { return fs_px * default_mult }
     if lw == "inherit" || lw == "unset" {
         if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-            let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1)
-            return css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, depth + 1)
+            let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1, use_cache)
+            return css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, depth + 1, use_cache)
         }
         return fs_px * 1.2
     }
@@ -2022,6 +2110,385 @@ priv fn css_initial_value_for(dom: web_html.Arena, nid: web_html.NodeId, pseudo_
     css.initial_value(dom, nid, prop)
 }
 
+priv fn css_resolve_parent_vars_for_el(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    reg_props: Map<str, CssRegPropDef>,
+    keyframes: Map<str, Vec<CssKeyframeStop>>,
+    use_cache: bool,
+) -> Map<str, str> {
+    if pseudo_opt.is_some() {
+        return css_resolve_custom_props_full(vm, web, dom, nid, .None, rules, reg_props, keyframes, true, use_cache).values
+    }
+    if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+        return css_resolve_custom_props_full(vm, web, dom, p, .None, rules, reg_props, keyframes, true, use_cache).values
+    }
+    let rv: Map<str, str> = Map.new()
+    for rname in reg_props.keys_view() {
+        if reg_props.lookup(rname) is .Some(rp) {
+            if rp.initial_value is .Some(iv) {
+                rv.insert(rname.clone(), iv.clone())
+            }
+        }
+    }
+    rv
+}
+
+priv fn css_build_anim_math_ctx(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    cmap: Map<str, str>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    fp_ok: bool,
+    comp_root_id: web_html.NodeId,
+    evw_a: f64,
+    evh_a: f64,
+    use_cache: bool,
+) -> CssMathCtx {
+    let (si_a, sc_a) = if !fp_ok || web.css_rules_cache_fp.contains("sibling-") {
+        css_element_sibling_pos(dom, nid)
+    } else {
+        (1u64, 1u64)
+    }
+    let raw_prop_v_a = s16_cmap_lookup(cmap, prop) ?? ""
+    let skip_fs_a = prop == "font-size"
+        || (s14_prop_skips_font_size(prop) && !raw_prop_v_a.contains("em") && !raw_prop_v_a.contains("ex") && !raw_prop_v_a.contains("ch") && !raw_prop_v_a.contains("lh"))
+    let own_fs_a = if !skip_fs_a {
+        css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, depth + 1, use_cache)
+    } else { 16.0 }
+    let root_fs_a = if !skip_fs_a && (!fp_ok || s14_rules_or_val_uses_root_font_unit(web.css_rules_cache_fp, raw_prop_v_a)) {
+        match dom_find_first_tag_in(dom, comp_root_id, "html") {
+            .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, rules, depth + 1, use_cache && comp_root_id.raw == web.cascaded_map_cache_root)
+            .None => 16.0
+        }
+    } else { 16.0 }
+    let wm_a = std.text.ascii_lower_str((cmap.lookup("writing-mode") ?? "horizontal-tb").trim())
+    let is_vert_a = wm_a == "vertical-rl" || wm_a == "vertical-lr" || wm_a == "sideways-rl" || wm_a == "sideways-lr"
+    let (acqw, acqh, acqi, acqb): (f64, f64, f64, f64) = if !fp_ok || web.css_rules_cache_fp.contains("container") || web.css_rules_cache_fp.contains("cq") || raw_prop_v_a.contains("cq") {
+        css_compute_container_axes_ex(vm, web, dom, nid, rules, is_vert_a, pseudo_opt.is_some())
+    } else { (0.0, 0.0, 0.0, 0.0) }
+    let anim_cur_col = if prop != "color"
+        && (css.css_is_color_prop(prop) || prop == "flood-color" || prop == "lighting-color" || prop == "stop-color" || prop == "text-shadow" || prop == "box-shadow")
+        && depth < 8
+    {
+        compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
+    } else { "rgb(0, 0, 0)" }
+    CssMathCtx {
+        font_size: own_fs_a
+        root_font_size: root_fs_a
+        vw: evw_a
+        vh: evh_a
+        cqw: acqw
+        cqh: acqh
+        cqi: acqi
+        cqb: acqb
+        is_vertical_wm: is_vert_a
+        sibling_index: si_a
+        sibling_count: sc_a
+        current_color: anim_cur_col
+    }
+}
+
+priv fn css_apply_active_transition_to_cmap(
+    vm: web_js.Vm, web: WebState,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    is_ua_imp: bool,
+    anim_ctx: CssMathCtx,
+    mut cmap: Map<str, str>,
+) {
+    if is_ua_imp || s13_is_not_animatable_prop(prop) { return }
+    if css_eval_active_transition(vm, web, nid, prop, .None, anim_ctx, pseudo_opt) is .Some((tr_v, _)) {
+        let eff_tr_v = if css.css_is_color_prop(prop) && prop != "color" && s20_has_sym_cc_transition(vm, web, nid, prop, pseudo_opt) {
+            let tlw_cc = std.text.ascii_lower_str(tr_v.trim())
+            if tlw_cc == "currentcolor" {
+                anim_ctx.current_color.clone()
+            } else if tlw_cc.starts_with("color-mix(in srgb,") && tlw_cc.contains("currentcolor") {
+                s20_eval_nested_currentcolor_mix(tr_v.trim(), anim_ctx.current_color, anim_ctx, 0) ?? tr_v
+            } else {
+                tr_v
+            }
+        } else {
+            tr_v
+        }
+        cmap.insert(prop.clone(), eff_tr_v)
+    }
+}
+
+priv fn css_apply_active_wa_to_cmap(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    is_imp_prop: bool,
+    anim_ctx: CssMathCtx,
+    use_cache: bool,
+    mut cmap: Map<str, str>,
+) {
+    if is_imp_prop || s13_is_not_animatable_prop(prop) { return }
+    let wa_has_anims = vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
+    let anim_exposed = vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true))
+    if !wa_has_anims && !anim_exposed { return }
+    let wa_init = if pseudo_opt.is_some() && prop == "display" { "inline" } else { css.initial_value(dom, nid, prop) }
+    let wa_ua = if wa_has_anims {
+        css_ua_revert_value(vm, web, dom, nid, pseudo_opt, prop, rules, depth + 1)
+    } else {
+        wa_init.clone()
+    }
+    let wa_base = match cmap.lookup(prop) {
+        .Some(bv) => {
+            let blw = std.text.ascii_lower_str(bv.trim())
+            if blw == "revert" { wa_ua.clone() }
+            else if blw == "initial" { wa_init.clone() }
+            else { bv }
+        }
+        .None => wa_ua.clone()
+    }
+    let wa_inh = if wa_has_anims && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) && depth < 12 {
+        compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
+    } else {
+        wa_init.clone()
+    }
+    let wa_vals = CssWaBaseVals { base_val: wa_base, init_val: wa_init, inh_val: wa_inh, ua_val: wa_ua }
+    if css_eval_wa_anims_for_prop(vm, web, nid, prop, .None, wa_vals, anim_ctx) is .Some(wa_v) {
+        cmap.insert(prop.clone(), wa_v)
+    }
+}
+
+priv fn css_prop_may_have_inline_shorthand(prop: str) -> bool {
+    if prop.starts_with("margin-") || prop.starts_with("padding-") || prop.starts_with("border-")
+        || prop.starts_with("background-") || prop.starts_with("animation-")
+        || prop.starts_with("transition-") || prop.starts_with("flex-") || prop.starts_with("grid-")
+    {
+        return true
+    }
+    prop == "width" || prop == "height" || prop == "min-width" || prop == "min-height"
+        || prop == "max-width" || prop == "max-height"
+        || prop == "top" || prop == "right" || prop == "bottom" || prop == "left"
+        || prop == "overflow-x" || prop == "overflow-y"
+        || prop == "row-gap" || prop == "column-gap"
+}
+
+priv fn css_lookup_shorthand_from_cmap(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    cmap: Map<str, str>,
+    rules: Vec<CssRawRule>,
+    reg_props: Map<str, CssRegPropDef>,
+    keyframes: Map<str, Vec<CssKeyframeStop>>,
+    need_custom_props: bool,
+    use_cache: bool,
+) -> Option<str> {
+    if !css_prop_may_have_inline_shorthand(prop) { return .None }
+    let vars_ready = false
+    let vars_local: Map<str, str> = Map.new()
+    let decl_list: Vec<StyleDecl> = []
+    for k in cmap.keys_view() {
+        if k.starts_with("\0") || k.starts_with("--") { continue }
+        if cmap.lookup(k) is .Some(v) {
+            let sv = if !v.contains("(") {
+                v
+            } else {
+                if !vars_ready && need_custom_props {
+                    vars_local = css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache).values
+                    vars_ready = true
+                }
+                match css_subst_vars_res(v, vars_local, dom, nid, 0, []) {
+                    .Ok(s1) => match css_subst_if(s1, vars_local, dom, nid, 0) {
+                        .Some(s2) => css_subst_attr(s2, dom, nid, CssMathCtx {}, 0) ?? ""
+                        .None => ""
+                    }
+                    _ => ""
+                }
+            }
+            if !sv.is_empty() {
+                decl_list.push(StyleDecl { name: k.clone(), value: sv })
+            }
+        }
+    }
+    css_longhand_from_inline_decls(decl_list, prop)
+}
+
+priv fn css_resolve_color_prop_val(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    subst: str,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    use_cache: bool,
+) -> str {
+    let subst_trim_c = subst.trim()
+    let subst_lw_c = std.text.ascii_lower_str(subst_trim_c)
+    if (prop == "accent-color" || prop == "outline-color") && subst_lw_c == "auto" {
+        return "auto"
+    }
+    let cur_color = if !subst_lw_c.contains("currentcolor") {
+        ""
+    } else if prop == "color" {
+        if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+            compute_element_css_prop_inner(vm, web, dom, p, .None, "color", rules, depth + 1, .None, use_cache)
+        } else {
+            "rgb(0, 0, 0)"
+        }
+    } else {
+        compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
+    }
+    if subst_lw_c == "currentcolor" {
+        return cur_color
+    }
+    let (cqw_c, cqh_c) = if subst_lw_c.contains("cq") {
+        css_compute_container_size(vm, web, dom, nid, rules)
+    } else {
+        (web.viewport_width, web.viewport_height)
+    }
+    let (sib_ic, sib_cc) = if subst_lw_c.contains("sibling-") {
+        css_element_sibling_pos(dom, nid)
+    } else {
+        (1u64, 1u64)
+    }
+    let c_ctx = CssMathCtx {
+        vw: web.viewport_width
+        vh: web.viewport_height
+        cqw: cqw_c
+        cqh: cqh_c
+        sibling_index: sib_ic
+        sibling_count: sib_cc
+        ..CssMathCtx {}
+    }
+    css_parse_and_validate_color_inner(subst_trim_c, true, cur_color, 0, c_ctx) ?? css.initial_value(dom, nid, prop)
+}
+
+priv fn css_resolve_length_line_height(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+    fs_px: f64,
+    need_lh_u: bool,
+    use_cache: bool,
+) -> f64 {
+    if !need_lh_u { return fs_px * 1.2 }
+    if prop != "line-height" {
+        return css_compute_line_height_px(vm, web, dom, nid, pseudo_opt, rules, fs_px, 0, use_cache)
+    }
+    if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+        let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, 0, use_cache)
+        return css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, 0, use_cache)
+    }
+    fs_px * 1.2
+}
+
+priv fn css_resolve_eff_font_size_for_prop(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+    fs_px: f64,
+    need_fs_u: bool,
+    use_cache: bool,
+) -> f64 {
+    if !need_fs_u { return fs_px }
+    let is_fsp = prop == "font-weight" || prop == "font-style" || prop == "font-stretch"
+        || prop == "font-width" || prop == "font-feature-settings" || prop == "font-variation-settings"
+        || prop == "font-size-adjust" || prop == "font-palette" || prop == "font-variant-alternates"
+    if !is_fsp { return fs_px }
+    if pseudo_opt.is_some() {
+        return css_compute_font_size_px(vm, web, dom, nid, .None, rules, 0, use_cache)
+    }
+    if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+        return css_compute_font_size_px(vm, web, dom, p, .None, rules, 0, use_cache)
+    }
+    16.0
+}
+
+priv fn css_build_length_math_ctx(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    lw: str,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    use_cache: bool,
+) -> (f64, CssMathCtx) {
+    let need_rlh_u = lw.contains("rlh")
+    let need_lh_u = lw.contains("lh")
+    let need_root_fs_u = need_rlh_u || lw.contains("rem") || lw.contains("rch") || lw.contains("rex") || lw.contains("rcap") || lw.contains("ric")
+    let need_fs_u = prop == "line-height" || need_lh_u || lw.contains("em") || lw.contains("ex") || lw.contains("ch") || lw.contains("cap") || lw.contains("ic")
+    let fs_px = if need_fs_u {
+        css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0, use_cache)
+    } else { 16.0 }
+    let root_nid_opt: Option<web_html.NodeId> = if need_root_fs_u || need_rlh_u { dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") } else { .None }
+    let root_uc = use_cache && web.cascaded_map_cache_root == web_html.ROOT_NODE.raw
+    let root_fs = if need_root_fs_u {
+        match root_nid_opt {
+            .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, rules, 0, root_uc)
+            .None => 16.0
+        }
+    } else { 16.0 }
+    let lh_px = css_resolve_length_line_height(vm, web, dom, nid, pseudo_opt, prop, rules, fs_px, need_lh_u, use_cache)
+    let root_lh = if need_rlh_u {
+        match root_nid_opt {
+            .Some(hn) => css_compute_line_height_px(vm, web, dom, hn, .None, rules, root_fs, 0, root_uc)
+            .None => root_fs * 1.2
+        }
+    } else { root_fs * 1.2 }
+    let (eff_vw, eff_vh) = css_effective_viewport(vm, web, dom, nid)
+    let need_cq_u = lw.contains("cq")
+    let need_wm_u = prop != "writing-mode" && (need_cq_u || lw.contains("vi") || lw.contains("vb"))
+    let is_vert_wm = if need_wm_u {
+        let wm_v = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache)
+        wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
+    } else { false }
+    let (cqw_v, cqh_v, cqi_v, cqb_v) = if need_cq_u {
+        css_compute_container_axes_ex(vm, web, dom, nid, rules, is_vert_wm, pseudo_opt.is_some())
+    } else {
+        (eff_vw, eff_vh, if is_vert_wm { eff_vh } else { eff_vw }, if is_vert_wm { eff_vw } else { eff_vh })
+    }
+    let (sib_idx, sib_cnt) = if lw.contains("sibling-") { css_element_sibling_pos(dom, nid) } else { (1u64, 1u64) }
+    let eff_fs_px = css_resolve_eff_font_size_for_prop(vm, web, dom, nid, pseudo_opt, prop, rules, fs_px, need_fs_u, use_cache)
+    let ctx = CssMathCtx {
+        font_size: eff_fs_px
+        root_font_size: root_fs
+        line_height: lh_px
+        root_line_height: root_lh
+        vw: eff_vw
+        vh: eff_vh
+        cqw: cqw_v
+        cqh: cqh_v
+        cqi: cqi_v
+        cqb: cqb_v
+        sibling_index: sib_idx
+        sibling_count: sib_cnt
+        is_vertical_wm: is_vert_wm
+        pct_base: .None
+        doc_seed: dom_get_root_node(vm, web, dom, nid, true).raw
+    }
+    (fs_px, ctx)
+}
+
 priv fn compute_element_css_prop_inner(
     vm: web_js.Vm, web: WebState,
     dom: web_html.Arena,
@@ -2035,19 +2502,17 @@ priv fn compute_element_css_prop_inner(
 ) -> str {
     if depth > 64 || nid.index() >= dom.nodes.len() { return "" }
     if !dom_is_document_node(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true)) { return "" }
-    let pseudo_key = pseudo_opt ?? ""
-    if use_cache && depth > 0 && precomputed_cmap.is_none()
-        && web.computed_style_cache_epoch == web.style_epoch
-        && web.computed_style_cache_dom_epoch == web.dom_mutation_epoch
-        && web.computed_style_cache_now_ms == vm.now_ms
-        && web.computed_style_cache_active == web.active_el_nid
-    {
-        if web.computed_style_cache.lookup("${nid.raw}:$pseudo_key:$prop") is .Some(cached_v) {
+    let pseudo_key = match pseudo_opt {
+        .Some(p) => css_normalize_pseudo(p)
+        .None => ""
+    }
+    if use_cache && depth > 0 && precomputed_cmap.is_none() && !prop.starts_with("--") {
+        if css_cached_style_lookup(vm, web, dom, nid, pseudo_opt, prop, true) is .Some(cached_v) {
             return cached_v
         }
     }
     if pseudo_opt == .Some("::first-letter") || pseudo_opt == .Some(":first-letter") || pseudo_opt == .Some("first-letter") {
-        let el_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+        let el_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
         if el_disp == "flex" || el_disp == "inline-flex" || el_disp == "grid" || el_disp == "inline-grid" {
             return css_initial_value_for(dom, nid, pseudo_opt, prop)
         }
@@ -2063,32 +2528,9 @@ priv fn compute_element_css_prop_inner(
     let need_custom_props = !fp_ok || prop.starts_with("--") || !reg_props.is_empty()
         || web.css_rules_cache_fp.contains("--") || s14_ancestors_have_inline_custom_prop(dom, nid)
         || s14_ancestors_have_shadow_root(vm, web, dom, nid)
-    let resolved_vars = if need_custom_props {
-        css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true)
-    } else {
-        CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
-    }
-    let vars = resolved_vars.values
-    let vars_attr_tainted = resolved_vars.attr_tainted
-    let vars_anim_tainted = resolved_vars.anim_tainted
-    let parent_vars: Map<str, str> = if !need_custom_props {
-        Map.new()
-    } else if pseudo_opt.is_some() {
-        css_resolve_custom_props(vm, web, dom, nid, .None, rules, reg_props, keyframes)
-    } else if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-        css_resolve_custom_props(vm, web, dom, p, .None, rules, reg_props, keyframes)
-    } else {
-        let rv: Map<str, str> = Map.new()
-        for rname in reg_props.keys_view() {
-            if reg_props.lookup(rname) is .Some(rp) {
-                if rp.initial_value is .Some(iv) {
-                    rv.insert(rname.clone(), iv.clone())
-                }
-            }
-        }
-        rv
-    }
     if prop.starts_with("--") {
+        let resolved_vars = css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache)
+        let vars = resolved_vars.values
         let rp_opt = reg_props.lookup(prop)
         let fallback_iv: str = match rp_opt {
             .Some(rp) => match rp.initial_value {
@@ -2098,11 +2540,16 @@ priv fn compute_element_css_prop_inner(
             .None => ""
         }
         let .Some(raw_v) = vars.lookup(prop) else { return fallback_iv }
+        let parent_vars: Map<str, str> = if raw_v.contains("(") {
+            css_resolve_parent_vars_for_el(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, use_cache)
+        } else {
+            Map.new()
+        }
         if css_is_var_in_cycle(prop, vars) { return fallback_iv }
-        let if_fs = css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0)
+        let if_fs = css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0, use_cache)
         let root_fs_cp = if !fp_ok || s14_rules_or_val_uses_root_font_unit(web.css_rules_cache_fp, raw_v) {
             match dom_find_first_tag_in(dom, comp_root_id, "html") {
-                .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, rules, 0)
+                .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, rules, 0, use_cache)
                 .None => 16.0
             }
         } else {
@@ -2111,7 +2558,7 @@ priv fn compute_element_css_prop_inner(
         let (if_vw, if_vh) = css_effective_viewport(vm, web, dom, nid)
         let (if_si, if_sc) = css_element_sibling_pos(dom, nid)
         let (if_cqw, if_cqh, if_cqi, if_cqb) = if std.text.ascii_lower_str(raw_v).contains("cq") {
-            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1).trim())
+            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache).trim())
             let is_v = wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
             css_compute_container_axes_ex(vm, web, dom, nid, rules, is_v, pseudo_opt.is_some())
         } else {
@@ -2161,13 +2608,13 @@ priv fn compute_element_css_prop_inner(
                 .None => true
             }
             if do_inh && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
             }
             return fallback_iv
         }
         if rp_opt is .Some(rp) {
             let fs_px = if prop != "font-size" {
-                let fss = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "font-size", rules, depth + 1)
+                let fss = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "font-size", rules, depth + 1, .None, use_cache)
                 if css.css_parse_number_and_unit(fss) is .Some((nv, nu)) && nu == "px" { nv } else { 16.0 }
             } else { 16.0 }
             let (s_idx, s_cnt) = css_element_sibling_pos(dom, nid)
@@ -2180,14 +2627,14 @@ priv fn compute_element_css_prop_inner(
                 sibling_count: s_cnt
             }
             if rp.syntax.contains("<color>") && std.text.ascii_lower_str(v3.trim()) == "accentcolor" {
-                let ac = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "accent-color", rules, depth + 1)
+                let ac = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "accent-color", rules, depth + 1, .None, use_cache)
                 return s14_resolve_system_color_rgb("accentcolor", .Some(ac))
             }
             match css_validate_registered_prop_value(rp.syntax, v3, rctx) {
                 .Some(cv) => return cv
                 .None => {
                     if rp.inherits && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                        return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                        return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
                     }
                     return fallback_iv
                 }
@@ -2197,44 +2644,44 @@ priv fn compute_element_css_prop_inner(
     }
     // Synthesize `flex` and `flex-flow` shorthands in getComputedStyle!
     if prop == "flex" {
-        let fg = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-grow", rules, depth + 1)
-        let fs = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-shrink", rules, depth + 1)
-        let fb = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-basis", rules, depth + 1)
+        let fg = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-grow", rules, depth + 1, .None, use_cache)
+        let fs = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-shrink", rules, depth + 1, .None, use_cache)
+        let fb = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-basis", rules, depth + 1, .None, use_cache)
         return "$fg $fs $fb"
     }
     if prop == "flex-flow" {
-        let fd = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-direction", rules, depth + 1)
-        let fw = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-wrap", rules, depth + 1)
+        let fd = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-direction", rules, depth + 1, .None, use_cache)
+        let fw = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "flex-wrap", rules, depth + 1, .None, use_cache)
         return "$fd $fw"
     }
     if prop == "grid-row" {
-        let a = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-start", rules, depth + 1)
-        let b = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-end", rules, depth + 1)
+        let a = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-start", rules, depth + 1, .None, use_cache)
+        let b = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-end", rules, depth + 1, .None, use_cache)
         return css_serialize_grid_line_pair(a, b)
     }
     if prop == "grid-column" {
-        let a = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-start", rules, depth + 1)
-        let b = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-end", rules, depth + 1)
+        let a = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-start", rules, depth + 1, .None, use_cache)
+        let b = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-end", rules, depth + 1, .None, use_cache)
         return css_serialize_grid_line_pair(a, b)
     }
     if prop == "grid-area" {
-        let r1 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-start", rules, depth + 1)
-        let c1 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-start", rules, depth + 1)
-        let r2 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-end", rules, depth + 1)
-        let c2 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-end", rules, depth + 1)
+        let r1 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-start", rules, depth + 1, .None, use_cache)
+        let c1 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-start", rules, depth + 1, .None, use_cache)
+        let r2 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-row-end", rules, depth + 1, .None, use_cache)
+        let c2 = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-column-end", rules, depth + 1, .None, use_cache)
         return css_serialize_grid_area_4(CssGridArea { r1, c1, r2, c2 })
     }
     if prop == "grid-template" {
-        let gr = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-rows", rules, depth + 1)
-        let gc = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-columns", rules, depth + 1)
-        let ga = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-areas", rules, depth + 1)
+        let gr = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-rows", rules, depth + 1, .None, use_cache)
+        let gc = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-columns", rules, depth + 1, .None, use_cache)
+        let ga = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-areas", rules, depth + 1, .None, use_cache)
         return css_serialize_grid_template(gr, gc, ga)
     }
     if prop == "border-radius" {
-        let r_tl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-left-radius", rules, depth + 1)
-        let r_tr = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-right-radius", rules, depth + 1)
-        let r_br = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-right-radius", rules, depth + 1)
-        let r_bl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-left-radius", rules, depth + 1)
+        let r_tl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-left-radius", rules, depth + 1, .None, use_cache)
+        let r_tr = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-right-radius", rules, depth + 1, .None, use_cache)
+        let r_br = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-right-radius", rules, depth + 1, .None, use_cache)
+        let r_bl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-left-radius", rules, depth + 1, .None, use_cache)
         return css_serialize_border_radius_4(CssFourSides { s0: r_tl, s1: r_tr, s2: r_br, s3: r_bl })
     }
     if prop == "margin" || prop == "padding" || prop == "inset"
@@ -2251,26 +2698,26 @@ priv fn compute_element_css_prop_inner(
         } else {
             ("$prop-top", "$prop-right", "$prop-bottom", "$prop-left")
         }
-        let tv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, t_p, rules, depth + 1)
-        let rv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, r_p, rules, depth + 1)
-        let bv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, b_p, rules, depth + 1)
-        let lv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, l_p, rules, depth + 1)
+        let tv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, t_p, rules, depth + 1, .None, use_cache)
+        let rv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, r_p, rules, depth + 1, .None, use_cache)
+        let bv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, b_p, rules, depth + 1, .None, use_cache)
+        let lv = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, l_p, rules, depth + 1, .None, use_cache)
         if tv == rv && rv == bv && bv == lv { return tv }
         if tv == bv && rv == lv { return "$tv $rv" }
         if rv == lv { return "$tv $rv $bv" }
         return "$tv $rv $bv $lv"
     }
     if prop == "animation-range" {
-        let rs = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-range-start", rules, depth + 1)
-        let re = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-range-end", rules, depth + 1)
+        let rs = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-range-start", rules, depth + 1, .None, use_cache)
+        let re = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-range-end", rules, depth + 1, .None, use_cache)
         return s13_serialize_animation_range_lists(rs, re)
     }
     if prop == "transition" {
-        let tp = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-property", rules, depth + 1)
-        let td = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-duration", rules, depth + 1)
-        let te = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-timing-function", rules, depth + 1)
-        let tl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-delay", rules, depth + 1)
-        let tb = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-behavior", rules, depth + 1)
+        let tp = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-property", rules, depth + 1, .None, use_cache)
+        let td = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-duration", rules, depth + 1, .None, use_cache)
+        let te = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-timing-function", rules, depth + 1, .None, use_cache)
+        let tl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-delay", rules, depth + 1, .None, use_cache)
+        let tb = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "transition-behavior", rules, depth + 1, .None, use_cache)
         let ps = css.css_split_top_level(tp, ',')
         let ds = css.css_split_top_level(td, ',')
         let es = css.css_split_top_level(te, ',')
@@ -2292,14 +2739,14 @@ priv fn compute_element_css_prop_inner(
         return "all"
     }
     if prop == "animation" {
-        let an = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-name", rules, depth + 1)
-        let ad = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-duration", rules, depth + 1)
-        let ae = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-timing-function", rules, depth + 1)
-        let al = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-delay", rules, depth + 1)
-        let ai = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-iteration-count", rules, depth + 1)
-        let ar = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-direction", rules, depth + 1)
-        let af = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-fill-mode", rules, depth + 1)
-        let ap = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-play-state", rules, depth + 1)
+        let an = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-name", rules, depth + 1, .None, use_cache)
+        let ad = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-duration", rules, depth + 1, .None, use_cache)
+        let ae = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-timing-function", rules, depth + 1, .None, use_cache)
+        let al = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-delay", rules, depth + 1, .None, use_cache)
+        let ai = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-iteration-count", rules, depth + 1, .None, use_cache)
+        let ar = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-direction", rules, depth + 1, .None, use_cache)
+        let af = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-fill-mode", rules, depth + 1, .None, use_cache)
+        let ap = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "animation-play-state", rules, depth + 1, .None, use_cache)
         let ns = css.css_split_top_level(an, ',')
         let ds = css.css_split_top_level(ad, ',')
         let es = css.css_split_top_level(ae, ',')
@@ -2328,100 +2775,33 @@ priv fn compute_element_css_prop_inner(
     }
     let cmap = match precomputed_cmap {
         .Some(m) => m
-        .None => {
-            if use_cache
-                && web.cascaded_map_cache_epoch == web.style_epoch
-                && web.cascaded_map_cache_dom_epoch == web.dom_mutation_epoch
-                && web.cascaded_map_cache_root == comp_root_id.raw
-                && web.cascaded_map_cache_active == web.active_el_nid
-            {
-                match web.cascaded_map_cache.lookup("${nid.raw}:$pseudo_key") {
-                    .Some(cm) => cm.clone()
-                    .None => css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
-                }
-            } else {
-                css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
-            }
-        }
+        .None => css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
     }
     // Apply active CSS transitions, @keyframes animations, and Web Animations for standard properties!
     let (evw_a, evh_a) = css_effective_viewport(vm, web, dom, nid)
-    let (si_a, sc_a) = if !fp_ok || web.css_rules_cache_fp.contains("sibling-") {
-        css_element_sibling_pos(dom, nid)
+    let has_any_anim_on_el = css_el_may_have_active_anim(vm, nid, pseudo_opt, pseudo_key, cmap, keyframes)
+    let anim_ctx = if has_any_anim_on_el {
+        css_build_anim_math_ctx(vm, web, dom, nid, pseudo_opt, prop, cmap, rules, depth, fp_ok, comp_root_id, evw_a, evh_a, use_cache)
     } else {
-        (1u64, 1u64)
+        CssMathCtx {}
     }
-    let raw_prop_v_a = s16_cmap_lookup(cmap, prop) ?? ""
-    let skip_fs_a = prop == "font-size" || (s14_prop_skips_font_size(prop) && !raw_prop_v_a.contains("em") && !raw_prop_v_a.contains("ex") && !raw_prop_v_a.contains("ch") && !raw_prop_v_a.contains("lh"))
-    let own_fs_a = if !skip_fs_a {
-        css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, depth + 1)
-    } else {
-        16.0
-    }
-    let root_fs_a = if !skip_fs_a && (!fp_ok || s14_rules_or_val_uses_root_font_unit(web.css_rules_cache_fp, raw_prop_v_a)) {
-        match dom_find_first_tag_in(dom, comp_root_id, "html") {
-            .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, rules, depth + 1)
-            .None => 16.0
-        }
-    } else {
-        16.0
-    }
-    let wm_a = std.text.ascii_lower_str((cmap.lookup("writing-mode") ?? "horizontal-tb").trim())
-    let is_vert_a = wm_a == "vertical-rl" || wm_a == "vertical-lr" || wm_a == "sideways-rl" || wm_a == "sideways-lr"
-    let (acqw, acqh, acqi, acqb): (f64, f64, f64, f64) = if !fp_ok || web.css_rules_cache_fp.contains("container") || web.css_rules_cache_fp.contains("cq") || raw_prop_v_a.contains("cq") {
-        css_compute_container_axes_ex(vm, web, dom, nid, rules, is_vert_a, pseudo_opt.is_some())
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
-    }
-    let anim_cur_col = if prop != "color" && (css.css_is_color_prop(prop) || prop == "flood-color" || prop == "lighting-color" || prop == "stop-color" || prop == "text-shadow" || prop == "box-shadow") && depth < 8 {
-        compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
-    } else {
-        "rgb(0, 0, 0)"
-    }
-    let anim_ctx = CssMathCtx {
-        font_size: own_fs_a
-        root_font_size: root_fs_a
-        vw: evw_a
-        vh: evh_a
-        cqw: acqw
-        cqh: acqh
-        cqi: acqi
-        cqb: acqb
-        is_vertical_wm: is_vert_a
-        sibling_index: si_a
-        sibling_count: sc_a
-        current_color: anim_cur_col
-    }
-    let is_ua_imp = s14_is_ua_important_prop(dom, nid, prop)
-    let is_author_imp = cmap.lookup("\0imp:$prop").is_some()
-    let is_imp_prop = is_ua_imp || is_author_imp
-    // 1. Active CSS transition on this standard property (Transitions outrank author !important, but NOT UA !important!)
-    if !is_ua_imp && !s13_is_not_animatable_prop(prop) {
-        if css_eval_active_transition(vm, web, nid, prop, .None, anim_ctx, pseudo_opt) is .Some((tr_v, _)) {
-            let eff_tr_v = if css.css_is_color_prop(prop) && prop != "color" && s20_has_sym_cc_transition(vm, web, nid, prop, pseudo_opt) {
-                let tlw_cc = std.text.ascii_lower_str(tr_v.trim())
-                if tlw_cc == "currentcolor" {
-                    anim_ctx.current_color.clone()
-                } else if tlw_cc.starts_with("color-mix(in srgb,") && tlw_cc.contains("currentcolor") {
-                    s20_eval_nested_currentcolor_mix(tr_v.trim(), anim_ctx.current_color, anim_ctx, 0) ?? tr_v
-                } else {
-                    tr_v
-                }
-            } else {
-                tr_v
-            }
-            cmap.insert(prop.clone(), eff_tr_v)
-        }
+    let is_ua_imp = if has_any_anim_on_el { s14_is_ua_important_prop(dom, nid, prop) } else { false }
+    let is_imp_prop = is_ua_imp || (has_any_anim_on_el && cmap.lookup("\0imp:$prop").is_some())
+    let anim_vars_loaded = false
+    let anim_resolved_vars = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    if has_any_anim_on_el {
+        css_apply_active_transition_to_cmap(vm, web, nid, pseudo_opt, prop, is_ua_imp, anim_ctx, mut cmap)
     }
     // 2. Active CSS @keyframes animations (multi-layer, real easing & interpolation!)
-    let anim_done = match vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") {
-        .Some(.Bool(true)) => true
-        _ => false
-    }
-    let css_anims = if is_imp_prop || s13_is_not_animatable_prop(prop) {
+    let css_anims = if !has_any_anim_on_el || is_imp_prop || s13_is_not_animatable_prop(prop) {
         []
     } else {
-        css_parse_all_css_animations(vm, web, nid, cmap, vars, dom, anim_done)
+        if need_custom_props {
+            anim_resolved_vars = css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache)
+            anim_vars_loaded = true
+        }
+        let anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
+        css_parse_all_css_animations(vm, web, nid, cmap, anim_resolved_vars.values, dom, anim_done)
     }
     for anim in css_anims {
         if !anim.active { continue }
@@ -2503,10 +2883,10 @@ priv fn compute_element_css_prop_inner(
             let v0_raw = css_tag_random_keys(s_val[lo_i], prop, nid.raw, false)
             let v1_raw = css_tag_random_keys(s_val[hi_i], prop, nid.raw, false)
             let v0 = if css_contains_var(v0_raw) {
-                match css_subst_vars_res(v0_raw, vars, dom, nid, 0, []) { .Ok(sv) => sv, _ => v0_raw }
+                match css_subst_vars_res(v0_raw, anim_resolved_vars.values, dom, nid, 0, []) { .Ok(sv) => sv, _ => v0_raw }
             } else { v0_raw }
             let v1 = if css_contains_var(v1_raw) {
-                match css_subst_vars_res(v1_raw, vars, dom, nid, 0, []) { .Ok(sv) => sv, _ => v1_raw }
+                match css_subst_vars_res(v1_raw, anim_resolved_vars.values, dom, nid, 0, []) { .Ok(sv) => sv, _ => v1_raw }
             } else { v1_raw }
             if prop == "column-width" {
                 if css_eval_math_sum(v0, anim_ctx, 0) is .Some(m0) && m0.unit == .Px && m0.val < 0.0 { v0 = "0px" }
@@ -2517,7 +2897,7 @@ priv fn compute_element_css_prop_inner(
                 v0 = css.initial_value(dom, nid, prop)
             } else if v0_lw == "inherit" || (v0_lw == "unset" && css.is_inherited_css_property(prop)) {
                 v0 = if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                    compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                    compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
                 } else { css.initial_value(dom, nid, prop) }
             } else if v0_lw == "revert" {
                 v0 = css_ua_revert_value(vm, web, dom, nid, pseudo_opt, prop, rules, depth + 1)
@@ -2529,7 +2909,7 @@ priv fn compute_element_css_prop_inner(
                 v1 = css.initial_value(dom, nid, prop)
             } else if v1_lw == "inherit" || (v1_lw == "unset" && css.is_inherited_css_property(prop)) {
                 v1 = if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                    compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                    compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
                 } else { css.initial_value(dom, nid, prop) }
             } else if v1_lw == "revert" {
                 v1 = css_ua_revert_value(vm, web, dom, nid, pseudo_opt, prop, rules, depth + 1)
@@ -2583,39 +2963,15 @@ priv fn compute_element_css_prop_inner(
         }
     }
     // 3. Active Web Animations (`el.animate(...)`) on this standard property
-    let wa_init = if pseudo_opt.is_some() && prop == "display" { "inline" } else { css.initial_value(dom, nid, prop) }
-    let wa_has_anims = vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
-    let wa_ua = if wa_has_anims {
-        css_ua_revert_value(vm, web, dom, nid, pseudo_opt, prop, rules, depth + 1)
-    } else {
-        wa_init.clone()
-    }
-    let wa_base = match cmap.lookup(prop) {
-        .Some(bv) => {
-            let blw = std.text.ascii_lower_str(bv.trim())
-            if blw == "revert" { wa_ua.clone() }
-            else if blw == "initial" { wa_init.clone() }
-            else { bv }
-        }
-        .None => wa_ua.clone()
-    }
-    let wa_inh = if wa_has_anims
-        && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) && depth < 12
-    {
-        compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
-    } else {
-        wa_init.clone()
-    }
-    let wa_vals = CssWaBaseVals { base_val: wa_base, init_val: wa_init, inh_val: wa_inh, ua_val: wa_ua }
-    if !is_imp_prop && !s13_is_not_animatable_prop(prop) {
-        if css_eval_wa_anims_for_prop(vm, web, nid, prop, .None, wa_vals, anim_ctx) is .Some(wa_v) {
-            cmap.insert(prop.clone(), wa_v)
+    if has_any_anim_on_el {
+        css_apply_active_wa_to_cmap(vm, web, dom, nid, pseudo_opt, prop, rules, depth, is_imp_prop, anim_ctx, use_cache, mut cmap)
+        if prop == "overlay" {
+            if css_eval_active_transition(vm, web, nid, "overlay", .None, anim_ctx) is .Some((tr_v, _)) {
+                return tr_v
+            }
         }
     }
     if prop == "overlay" {
-        if css_eval_active_transition(vm, web, nid, "overlay", .None, anim_ctx) is .Some((tr_v, _)) {
-            return tr_v
-        }
         return if dom.open_popovers.contains(nid.raw) || dom.modal_dialogs.contains(nid.raw) { "auto" } else { "none" }
     }
     let raw_opt: Option<str> = s16_cmap_lookup(cmap, prop)
@@ -2649,8 +3005,8 @@ priv fn compute_element_css_prop_inner(
                 || cmap.lookup("${side_prefix}inline-end$side_suffix").is_some()
         )
         if has_any_log {
-            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1).trim())
-            let dir_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1).trim())
+            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache).trim())
+            let dir_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1, .None, use_cache).trim())
             let is_rtl = dir_v == "rtl"
             let log_side = if wm_v == "vertical-lr" || wm_v == "sideways-lr" {
                 if side_kind == "top" { if is_rtl { "inline-end" } else { "inline-start" } }
@@ -2677,23 +3033,7 @@ priv fn compute_element_css_prop_inner(
         }
     }
     if raw_opt.is_none() {
-        // Check shorthand expansion from cascaded map (substituting var()/if()/attr() first!)
-        let decl_list: Vec<StyleDecl> = []
-        for k in cmap.keys_view() {
-            if cmap.lookup(k) is .Some(v) {
-                let sv = match css_subst_vars_res(v, vars, dom, nid, 0, []) {
-                    .Ok(s1) => match css_subst_if(s1, vars, dom, nid, 0) {
-                        .Some(s2) => css_subst_attr(s2, dom, nid, CssMathCtx {}, 0) ?? ""
-                        .None => ""
-                    }
-                    _ => ""
-                }
-                if !sv.is_empty() {
-                    decl_list.push(StyleDecl { name: k.clone(), value: sv })
-                }
-            }
-        }
-        raw_opt = css_longhand_from_inline_decls(decl_list, prop)
+        raw_opt = css_lookup_shorthand_from_cmap(vm, web, dom, nid, pseudo_opt, prop, cmap, rules, reg_props, keyframes, need_custom_props, use_cache)
     }
     let raw_val = match raw_opt {
         .Some(v) => v
@@ -2702,7 +3042,7 @@ priv fn compute_element_css_prop_inner(
                 let is_bdi = nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) && std.text.ascii_lower_str(el.tag) == "bdi"
                 if !is_bdi && dom.get_element_attr(nid, "dir").is_none() && dom_assigned_slot_for(vm, web, dom, nid).is_none() {
                     if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                        return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                        return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
                     }
                 }
                 return dom_compute_directionality(vm, web, dom, nid, true)
@@ -2718,7 +3058,7 @@ priv fn compute_element_css_prop_inner(
                         let pcur_s = dom.nodes[nid.index()].parent
                         while pcur_s is .Some(pa) {
                             if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(_) {
-                                let pmap = css_collect_element_cascaded_map(dom, pa, .None, rules)
+                                let pmap = css_lookup_or_collect_cmap(vm, web, dom, pa, .None, rules, use_cache)
                                 if pmap.lookup("stroke").is_some() { has_anc_stroke = true; break }
                             }
                             pcur_s = if pa.index() < dom.nodes.len() { dom.nodes[pa.index()].parent } else { .None }
@@ -2741,7 +3081,7 @@ priv fn compute_element_css_prop_inner(
                             let pcur = dom.nodes[nid.index()].parent
                             while pcur is .Some(pa) {
                                 if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(_) {
-                                    let pmap = css_collect_element_cascaded_map(dom, pa, .None, rules)
+                                    let pmap = css_lookup_or_collect_cmap(vm, web, dom, pa, .None, rules, use_cache)
                                     if pmap.lookup(prop).is_some() { has_anc_p = true; break }
                                 }
                                 pcur = if pa.index() < dom.nodes.len() { dom.nodes[pa.index()].parent } else { .None }
@@ -2752,7 +3092,7 @@ priv fn compute_element_css_prop_inner(
                         }
                     }
                     if pseudo_opt.is_some() {
-                        return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+                        return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
                     }
                     // Iterative ancestor walk to avoid deep recursion on deeply nested DOM trees (e.g. 90-deep @scope)
                     let cur_inh = dom.nodes[nid.index()].parent
@@ -2761,7 +3101,7 @@ priv fn compute_element_css_prop_inner(
                         inh_g += 1
                         if pa.index() >= dom.nodes.len() { break }
                         if dom.nodes[pa.index()].kind is .Element(pel) {
-                            let pmap = css_collect_element_cascaded_map(dom, pa, .None, rules)
+                            let pmap = css_lookup_or_collect_cmap(vm, web, dom, pa, .None, rules, use_cache)
                             let has_hit = pmap.lookup(prop).is_some() || pmap.lookup("all").is_some()
                                 || (prop.starts_with("font-") && pmap.lookup("font").is_some())
                                 || (prop == "line-height" && pmap.lookup("font").is_some())
@@ -2774,7 +3114,7 @@ priv fn compute_element_css_prop_inner(
                                 || (prop == "text-align" && css.initial_value(dom, pa, "text-align") != "start")
                                 || (prop == "white-space" && css.initial_value(dom, pa, "white-space") != "normal")
                             if has_hit {
-                                return compute_element_css_prop_inner(vm, web, dom, pa, .None, prop, rules, depth + 1)
+                                return compute_element_css_prop_inner(vm, web, dom, pa, .None, prop, rules, depth + 1, .None, use_cache)
                             }
                             cur_inh = dom.nodes[pa.index()].parent
                             continue
@@ -2791,7 +3131,7 @@ priv fn compute_element_css_prop_inner(
                     return if s16_preserves_min_size_auto(vm, web, dom, nid, rules, depth + 1) { "auto" } else { "0px" }
                 }
                 if prop == "width" && pseudo_opt.is_none() && comp_root_id.raw != web_html.ROOT_NODE.raw && depth < 8 {
-                    let sub_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+                    let sub_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
                     if (sub_disp == "block" || sub_disp == "flow-root" || sub_disp == "flex" || sub_disp == "grid" || sub_disp == "list-item")
                         && !s16_element_has_no_box(vm, web, dom, nid, rules, depth + 1)
                     {
@@ -2800,15 +3140,15 @@ priv fn compute_element_css_prop_inner(
                 }
                 if (prop == "width" || prop == "height") && pseudo_opt.is_none() && dom.is_connected(nid) && depth < 8 {
                     let is_h = prop == "height"
-                    let self_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+                    let self_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
                     if !is_h && (self_disp == "block" || self_disp == "flow-root") {
                         // Used width for row flex items (`flex-grow` + `::before` counter content) and their block descendants
                         if dom.nodes[nid.index()].parent is .Some(fx_p) && fx_p.index() < dom.nodes.len() && dom.nodes[fx_p.index()].kind is .Element(_) {
-                            let fx_pd = compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "display", rules, depth + 1)
+                            let fx_pd = compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "display", rules, depth + 1, .None, use_cache)
                             if fx_pd == "flex" || fx_pd == "inline-flex" {
-                                let fx_dir = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "flex-direction", rules, depth + 1).trim())
+                                let fx_dir = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "flex-direction", rules, depth + 1, .None, use_cache).trim())
                                 if fx_dir == "row" || fx_dir == "row-reverse" || fx_dir.is_empty() {
-                                    let fx_pw_s = compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "width", rules, depth + 1)
+                                    let fx_pw_s = compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "width", rules, depth + 1, .None, use_cache)
                                     if css.css_parse_number_and_unit(fx_pw_s) is .Some((fx_pw, "px")) && fx_pw > 0.0 {
                                         let has_any_before_cnt = false
                                         let fixed_sum = 0.0
@@ -2817,17 +3157,17 @@ priv fn compute_element_css_prop_inner(
                                         let my_base = 0.0
                                         for fch in dom.children_ids(fx_p) {
                                             if fch.index() >= dom.nodes.len() || !(dom.nodes[fch.index()].kind is .Element(_)) { continue }
-                                            let fcd = compute_element_css_prop_inner(vm, web, dom, fch, .None, "display", rules, depth + 1)
+                                            let fcd = compute_element_css_prop_inner(vm, web, dom, fch, .None, "display", rules, depth + 1, .None, use_cache)
                                             if fcd == "none" { continue }
-                                            let fg_s = compute_element_css_prop_inner(vm, web, dom, fch, .None, "flex-grow", rules, depth + 1)
+                                            let fg_s = compute_element_css_prop_inner(vm, web, dom, fch, .None, "flex-grow", rules, depth + 1, .None, use_cache)
                                             let fg = (try std.num.parse_f64(fg_s.trim())).ok() ?? 0.0
                                             let fb_w = 0.0
-                                            let fcm_b = css_collect_element_cascaded_map(dom, fch, .Some("::before"), rules)
+                                            let fcm_b = css_lookup_or_collect_cmap(vm, web, dom, fch, .Some("::before"), rules, use_cache)
                                             if fcm_b.lookup("content") is .Some(bcnt) && std.text.ascii_lower_str(bcnt).contains("counter(") {
                                                 has_any_before_cnt = true
-                                                let bfs_s = compute_element_css_prop_inner(vm, web, dom, fch, .None, "font-size", rules, depth + 1)
+                                                let bfs_s = compute_element_css_prop_inner(vm, web, dom, fch, .None, "font-size", rules, depth + 1, .None, use_cache)
                                                 let bfs = if css.css_parse_number_and_unit(bfs_s) is .Some((fv, "px")) && fv > 0.0 { fv } else { 16.0 }
-                                                let bff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, fch, .None, "font-family", rules, depth + 1))
+                                                let bff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, fch, .None, "font-family", rules, depth + 1, .None, use_cache))
                                                 fb_w = if bff.contains("ahem") { bfs } else { bfs * 0.5 }
                                             }
                                             if fch == nid { my_grow = fg; my_base = fb_w }
@@ -2848,9 +3188,9 @@ priv fn compute_element_css_prop_inner(
                                 while anc_fx is .Some(afn) && fx_g < 4 {
                                     fx_g += 1
                                     if afn.index() < dom.nodes.len() && dom.nodes[afn.index()].kind is .Element(_) {
-                                        let afd = compute_element_css_prop_inner(vm, web, dom, afn, .None, "display", rules, depth + 1)
+                                        let afd = compute_element_css_prop_inner(vm, web, dom, afn, .None, "display", rules, depth + 1, .None, use_cache)
                                         if afd == "flex" || afd == "inline-flex" {
-                                            let pw_fx = compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "width", rules, depth + 1)
+                                            let pw_fx = compute_element_css_prop_inner(vm, web, dom, fx_p, .None, "width", rules, depth + 1, .None, use_cache)
                                             if css.css_parse_number_and_unit(pw_fx) is .Some((pv, "px")) && pv >= 0.0 {
                                                 return "${css_format_f64(pv)}px"
                                             }
@@ -2862,7 +3202,7 @@ priv fn compute_element_css_prop_inner(
                             }
                         }
                         if dom.nodes[nid.index()].parent is .Some(mc_p) && mc_p.index() < dom.nodes.len() && dom.nodes[mc_p.index()].kind is .Element(_) {
-                            let mc_map = css_collect_element_cascaded_map(dom, mc_p, .None, rules)
+                            let mc_map = css_lookup_or_collect_cmap(vm, web, dom, mc_p, .None, rules, use_cache)
                             let raw_cols = (mc_map.lookup("columns") ?? "").trim()
                             let raw_cc = (mc_map.lookup("column-count") ?? "").trim()
                             let col_cnt: i64 = if !raw_cc.is_empty() && raw_cc != "auto" {
@@ -2878,13 +3218,13 @@ priv fn compute_element_css_prop_inner(
                                 c_found
                             } else { 0i64 }
                             if col_cnt >= 2i64 {
-                                let pw_s = compute_element_css_prop_inner(vm, web, dom, mc_p, .None, "width", rules, depth + 1)
+                                let pw_s = compute_element_css_prop_inner(vm, web, dom, mc_p, .None, "width", rules, depth + 1, .None, use_cache)
                                 if css.css_parse_number_and_unit(pw_s) is .Some((pw_px, "px")) && pw_px > 0.0 {
-                                    let cspan = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "column-span", rules, depth + 1).trim())
+                                    let cspan = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "column-span", rules, depth + 1, .None, use_cache).trim())
                                     if cspan == "all" {
                                         return "${css_format_f64(pw_px)}px"
                                     }
-                                    let cg_s = compute_element_css_prop_inner(vm, web, dom, mc_p, .None, "column-gap", rules, depth + 1)
+                                    let cg_s = compute_element_css_prop_inner(vm, web, dom, mc_p, .None, "column-gap", rules, depth + 1, .None, use_cache)
                                     let cg_px = if css.css_parse_number_and_unit(cg_s) is .Some((gv, "px")) && gv >= 0.0 { gv } else { 16.0 }
                                     let col_w = std.f64.max(0.0, (pw_px - (col_cnt - 1i64).to_f64() * cg_px) / col_cnt.to_f64())
                                     return "${css_format_f64(col_w)}px"
@@ -2894,7 +3234,7 @@ priv fn compute_element_css_prop_inner(
                     }
                     let par_is_ib = match dom.nodes[nid.index()].parent {
                         .Some(p) if dom.nodes[p.index()].kind is .Element(_) => {
-                            compute_element_css_prop_inner(vm, web, dom, p, .None, "display", rules, depth + 1) == "inline-block"
+                            compute_element_css_prop_inner(vm, web, dom, p, .None, "display", rules, depth + 1, .None, use_cache) == "inline-block"
                         }
                         _ => false
                     }
@@ -2905,7 +3245,7 @@ priv fn compute_element_css_prop_inner(
                     if self_disp == "inline-block" || par_is_ib || has_cs_lim {
                         let intr = css_element_intrinsic_size_px(vm, web, dom, nid, is_h, rules, depth + 1)
                         if !is_h && self_disp == "inline-block" && intr == 0.0 {
-                            let ff_cur = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, depth + 1).trim())
+                            let ff_cur = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, depth + 1, .None, use_cache).trim())
                             if !ff_cur.is_empty() {
                                 let is_ahem_ff = ff_cur.contains("ahem")
                                 if !is_ahem_ff {
@@ -2946,7 +3286,7 @@ priv fn compute_element_css_prop_inner(
                                 if is_ahem_ff {
                                     let txt = dom.text_content(nid).trim()
                                     if !txt.is_empty() {
-                                        let fs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, depth + 1)
+                                        let fs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, depth + 1, .None, use_cache)
                                         let fs_px = if css.css_parse_number_and_unit(fs_s) is .Some((fv, "px")) { fv } else { 16.0 }
                                         intr = txt.len().to_f64() * fs_px
                                     }
@@ -2954,14 +3294,14 @@ priv fn compute_element_css_prop_inner(
                             }
                         }
                         if intr > 0.0 || has_cs_lim {
-                            let is_bb = compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-sizing", rules, depth + 1) == "border-box"
+                            let is_bb = compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-sizing", rules, depth + 1, .None, use_cache) == "border-box"
                             let bex = if is_bb { css_element_box_extras_px(vm, web, dom, nid, is_h, rules, depth + 1) } else { 0.0 }
                             let used = intr + bex
-                            let max_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, max_p, rules, depth + 1)
+                            let max_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, max_p, rules, depth + 1, .None, use_cache)
                             if css.css_parse_number_and_unit(max_s) is .Some((mxv, mxu)) && mxu == "px" {
                                 if mxv < used { used = mxv }
                             }
-                            let min_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, min_p, rules, depth + 1)
+                            let min_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, min_p, rules, depth + 1, .None, use_cache)
                             if css.css_parse_number_and_unit(min_s) is .Some((mnv, mnu)) && mnu == "px" {
                                 if mnv > used { used = mnv }
                             }
@@ -2978,13 +3318,13 @@ priv fn compute_element_css_prop_inner(
                 if (prop == "margin-top" || prop == "margin-bottom") && pseudo_opt.is_none()
                     && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el_h) && el_h.tag == "h1"
                 {
-                    let fs = css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1)
+                    let fs = css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1, use_cache)
                     return "${css_format_f64(fs * 0.67)}px"
                 }
                 if (prop == "top" || prop == "right" || prop == "bottom" || prop == "left")
                     && pseudo_opt.is_none() && depth < 8
                 {
-                    let rel_pos_u = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1)
+                    let rel_pos_u = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1, .None, use_cache)
                     if rel_pos_u == "relative" {
                         let opp_u = if prop == "left" { "right" }
                             else if prop == "right" { "left" }
@@ -2994,7 +3334,7 @@ priv fn compute_element_css_prop_inner(
                         if opp_u_raw == "auto" {
                             return "0px"
                         }
-                        let opp_u_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_u, rules, depth + 1)
+                        let opp_u_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_u, rules, depth + 1, .None, use_cache)
                         if css.css_parse_number_and_unit(opp_u_v) is .Some((ov, "px")) {
                             let neg = if ov == 0.0 { 0.0 } else { -ov }
                             return "${css_format_f64(neg)}px"
@@ -3011,7 +3351,7 @@ priv fn compute_element_css_prop_inner(
                                 cbg += 1
                                 if anc.index() >= dom.nodes.len() { break }
                                 if dom.nodes[anc.index()].kind is .Element(_) {
-                                    let ap = compute_element_css_prop_inner(vm, web, dom, anc, .None, "position", rules, depth + 1)
+                                    let ap = compute_element_css_prop_inner(vm, web, dom, anc, .None, "position", rules, depth + 1, .None, use_cache)
                                     if ap != "static" {
                                         cb_found = .Some(anc)
                                         break
@@ -3020,7 +3360,7 @@ priv fn compute_element_css_prop_inner(
                                 cb_walk = dom.nodes[anc.index()].parent
                             }
                             if cb_found is .Some(cb_nid) {
-                                let cb_disp = compute_element_css_prop_inner(vm, web, dom, cb_nid, .None, "display", rules, depth + 1)
+                                let cb_disp = compute_element_css_prop_inner(vm, web, dom, cb_nid, .None, "display", rules, depth + 1, .None, use_cache)
                                 if cb_disp == "inline" {
                                     let cb_m = dom_compute_element_metrics(vm, web, dom, cb_nid)
                                     let el_m = dom_compute_element_metrics(vm, web, dom, nid)
@@ -3049,8 +3389,8 @@ priv fn compute_element_css_prop_inner(
                                                 .None => false
                                             }
                                             if has_next_inline {
-                                                let cb_fs = css_compute_font_size_px(vm, web, dom, cb_nid, .None, rules, depth + 1)
-                                                let cb_ff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, cb_nid, .None, "font-family", rules, depth + 1))
+                                                let cb_fs = css_compute_font_size_px(vm, web, dom, cb_nid, .None, rules, depth + 1, use_cache)
+                                                let cb_ff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, cb_nid, .None, "font-family", rules, depth + 1, .None, use_cache))
                                                 let is_ahem_cb = cb_ff.contains("ahem")
                                                 if !is_ahem_cb {
                                                     let cur_f: Option<web_html.NodeId> = .Some(cb_nid)
@@ -3058,7 +3398,7 @@ priv fn compute_element_css_prop_inner(
                                                     while cur_f is .Some(fnid) && fg < 32 {
                                                         fg += 1
                                                         if fnid.index() < dom.nodes.len() && dom.nodes[fnid.index()].kind is .Element(_) {
-                                                            let fm = css_collect_element_cascaded_map(dom, fnid, .None, rules)
+                                                            let fm = css_lookup_or_collect_cmap(vm, web, dom, fnid, .None, rules, use_cache)
                                                             if fm.lookup("font-family") is .Some(ffv) {
                                                                 if std.text.ascii_lower_str(ffv).contains("ahem") { is_ahem_cb = true }
                                                                 break
@@ -3097,7 +3437,7 @@ priv fn compute_element_css_prop_inner(
                                     let opp_a = if prop == "left" { "right" } else if prop == "right" { "left" } else if prop == "top" { "bottom" } else { "top" }
                                     let opp_raw_a = std.text.ascii_lower_str((cmap.lookup(opp_a) ?? "auto").trim())
                                     if opp_raw_a != "auto" {
-                                        let opp_v_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_a, rules, depth + 1)
+                                        let opp_v_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_a, rules, depth + 1, .None, use_cache)
                                         if css.css_parse_number_and_unit(opp_v_s) is .Some((ov, "px")) {
                                             let sz = if prop == "left" || prop == "right" { el_m.offset_width.to_f64() } else { el_m.offset_height.to_f64() }
                                             let cb_sz = if prop == "left" || prop == "right" { cb_w } else { cb_h }
@@ -3124,9 +3464,9 @@ priv fn compute_element_css_prop_inner(
                     if cmap.lookup("content") is .Some(bcnt) && std.text.ascii_lower_str(bcnt).contains("counter(") {
                         let bdisp = std.text.ascii_lower_str((cmap.lookup("display") ?? "inline").trim())
                         if bdisp == "inline-block" || bdisp == "block" {
-                            let bfs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, depth + 1)
+                            let bfs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, depth + 1, .None, use_cache)
                             let bfs = if css.css_parse_number_and_unit(bfs_s) is .Some((fv, "px")) && fv > 0.0 { fv } else { 16.0 }
-                            let bff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, depth + 1))
+                            let bff = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, depth + 1, .None, use_cache))
                             let bw = if bff.contains("ahem") { bfs } else { bfs * 0.5 }
                             return "${css_format_f64(bw)}px"
                         }
@@ -3136,7 +3476,7 @@ priv fn compute_element_css_prop_inner(
                 if prop == "display" && init_v == "inline" && pseudo_opt is .Some(ps_blk) {
                     let np = css_normalize_pseudo(ps_blk)
                     if np != "::first-line" && np != "::first-letter" {
-                        let host_d = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+                        let host_d = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
                         if host_d == "flex" || host_d == "inline-flex" || host_d == "grid" || host_d == "inline-grid" {
                             init_v = "block"
                         }
@@ -3147,7 +3487,7 @@ priv fn compute_element_css_prop_inner(
                     && dom.nodes[nid.index()].kind is .Element(sel_el)
                     && std.text.ascii_lower_str(sel_el.tag) == "select"
                 {
-                    let app_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "appearance", rules, depth + 1).trim())
+                    let app_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "appearance", rules, depth + 1, .None, use_cache).trim())
                     if app_v == "base-select" {
                         let pos = std.text.ascii_lower_str((cmap.lookup("position") ?? "").trim())
                         let flt = std.text.ascii_lower_str((cmap.lookup("float") ?? "").trim())
@@ -3158,14 +3498,36 @@ priv fn compute_element_css_prop_inner(
                     }
                 }
                 if prop == "display" {
-                    return css_blockify_display_if_needed(vm, web, dom, nid, pseudo_opt, cmap, rules, depth, init_v)
+                    return css_blockify_display_if_needed(vm, web, dom, nid, pseudo_opt, cmap, rules, depth, init_v, use_cache)
                 }
                 if init_v == "currentcolor" && prop != "color" {
-                    return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
+                    return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
                 }
                 return init_v
             }
         }
+    }
+    let raw_needs_fn_eval = raw_val.starts_with("\0sh:") || raw_val.contains("(")
+    let resolved_vars = if raw_needs_fn_eval && need_custom_props {
+        if anim_vars_loaded {
+            anim_resolved_vars
+        } else {
+            css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache)
+        }
+    } else {
+        CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    }
+    let vars = resolved_vars.values
+    let vars_attr_tainted = resolved_vars.attr_tainted
+    let vars_anim_tainted = resolved_vars.anim_tainted
+    let parent_vars: Map<str, str> = if raw_needs_fn_eval && need_custom_props
+        && (!fp_ok || prop == "background-image" || !custom_funcs.is_empty()
+            || web.css_rules_cache_fp.contains("inherit(")
+            || raw_val.contains("if(") || raw_val.contains("IF(") || raw_val.contains("inherit("))
+    {
+        css_resolve_parent_vars_for_el(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, use_cache)
+    } else {
+        Map.new()
     }
     // Unwrap pending-substitution shorthand marker `\0sh:<shorthand>:<raw_sh_val>`
     let sh_bg_tainted = false
@@ -3212,10 +3574,10 @@ priv fn compute_element_css_prop_inner(
         let .Some(sh_sub) = sh_sub_opt else {
             if css.is_inherited_css_property(prop) {
                 if pseudo_opt.is_some() {
-                    return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+                    return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
                 }
                 if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                    return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                    return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
                 }
             }
             return css.initial_value(dom, nid, prop)
@@ -3232,111 +3594,120 @@ priv fn compute_element_css_prop_inner(
     } else {
         raw_val
     }
-    // Substitute inherit(), if() [BEFORE var()!], var(), if() [again if var produced if()], random-item(), attr(), post-attr var(), ident()
-    let eff_raw_lw = std.text.ascii_lower_str(eff_raw_val)
-    let subst_if_ctx = if eff_raw_lw.contains("if(") || eff_raw_lw.contains("ident(") {
-        let is_fsp = prop == "font-weight" || prop == "font-style" || prop == "font-stretch"
-            || prop == "font-width" || prop == "font-feature-settings" || prop == "font-variation-settings"
-            || prop == "font-size-adjust" || prop == "font-palette" || prop == "font-variant-alternates"
-        let s_fs = if prop == "font-size" {
-            16.0
-        } else if is_fsp {
-            if pseudo_opt.is_some() {
-                css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1)
-            } else if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1)
-            } else { 16.0 }
-        } else {
-            css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, depth + 1)
-        }
-        let (s_vw, s_vh) = css_effective_viewport(vm, web, dom, nid)
-        let (s_si, s_sc) = css_element_sibling_pos(dom, nid)
-        let (s_cqw, s_cqh, s_cqi, s_cqb) = if eff_raw_lw.contains("cq") {
-            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1).trim())
-            let is_v = wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
-            css_compute_container_axes_ex(vm, web, dom, nid, rules, is_v, pseudo_opt.is_some())
-        } else {
-            (s_vw, s_vh, s_vw, s_vh)
-        }
-        CssMathCtx { font_size: s_fs, root_font_size: 16.0, vw: s_vw, vh: s_vh, cqw: s_cqw, cqh: s_cqh, cqi: s_cqi, cqb: s_cqb, sibling_index: s_si, sibling_count: s_sc }
+    // Fast-path plain non-function declarations (zero sibling walk, zero var/if/attr/ident substitution!)
+    let eff_has_paren = eff_raw_val.contains("(")
+    let attr_tainted = false
+    let subst_opt: Option<str> = if !eff_has_paren {
+        .Some(eff_raw_val.clone())
     } else {
-        let (s_si, s_sc) = css_element_sibling_pos(dom, nid)
-        CssMathCtx { sibling_index: s_si, sibling_count: s_sc }
-    }
-    let attr_tainted = if prop == "background-image" {
-        sh_bg_tainted
-            || css_is_bg_url_tainted_expr(eff_raw_val, vars, parent_vars, reg_props, subst_if_ctx, dom, nid, 0)
-            || css_expr_uses_tainted_var(eff_raw_val, vars_attr_tainted, vars, 0)
-    } else {
-        css_is_attr_tainted(eff_raw_val, vars, 0)
-            || css_is_attr_tainted(eff_raw_val, parent_vars, 0)
-            || css_expr_uses_tainted_var(eff_raw_val, vars_attr_tainted, vars, 0)
-    }
-    // CSS Variables 1 §animation-tainted: animation-tainted custom properties are invalid when substituted into animation-*!
-    let eff_vars_for_prop: Map<str, str> = if prop == "animation" || prop.starts_with("animation-") {
-        let filtered_v: Map<str, str> = Map.new()
-        for vk in vars.keys_view() {
-            if vars_anim_tainted.lookup(vk) != .Some(true) {
-                if vars.lookup(vk) is .Some(vv) {
-                    filtered_v.insert(vk.clone(), vv)
+        // Substitute inherit(), if() [BEFORE var()!], var(), if() [again if var produced if()], random-item(), attr(), post-attr var(), ident()
+        let eff_raw_lw = std.text.ascii_lower_str(eff_raw_val)
+        let subst_if_ctx = if eff_raw_lw.contains("if(") || eff_raw_lw.contains("ident(") {
+            let is_fsp = prop == "font-weight" || prop == "font-style" || prop == "font-stretch"
+                || prop == "font-width" || prop == "font-feature-settings" || prop == "font-variation-settings"
+                || prop == "font-size-adjust" || prop == "font-palette" || prop == "font-variant-alternates"
+            let s_fs = if prop == "font-size" {
+                16.0
+            } else if is_fsp {
+                if pseudo_opt.is_some() {
+                    css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1, use_cache)
+                } else if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+                    css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1, use_cache)
+                } else { 16.0 }
+            } else {
+                css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, depth + 1, use_cache)
+            }
+            let (s_vw, s_vh) = css_effective_viewport(vm, web, dom, nid)
+            let (s_si, s_sc) = css_element_sibling_pos(dom, nid)
+            let (s_cqw, s_cqh, s_cqi, s_cqb) = if eff_raw_lw.contains("cq") {
+                let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache).trim())
+                let is_v = wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
+                css_compute_container_axes_ex(vm, web, dom, nid, rules, is_v, pseudo_opt.is_some())
+            } else {
+                (s_vw, s_vh, s_vw, s_vh)
+            }
+            CssMathCtx { font_size: s_fs, root_font_size: 16.0, vw: s_vw, vh: s_vh, cqw: s_cqw, cqh: s_cqh, cqi: s_cqi, cqb: s_cqb, sibling_index: s_si, sibling_count: s_sc }
+        } else if eff_raw_lw.contains("sibling-") {
+            let (s_si, s_sc) = css_element_sibling_pos(dom, nid)
+            CssMathCtx { sibling_index: s_si, sibling_count: s_sc }
+        } else {
+            CssMathCtx {}
+        }
+        attr_tainted = if prop == "background-image" {
+            sh_bg_tainted
+                || css_is_bg_url_tainted_expr(eff_raw_val, vars, parent_vars, reg_props, subst_if_ctx, dom, nid, 0)
+                || css_expr_uses_tainted_var(eff_raw_val, vars_attr_tainted, vars, 0)
+        } else {
+            css_is_attr_tainted(eff_raw_val, vars, 0)
+                || css_is_attr_tainted(eff_raw_val, parent_vars, 0)
+                || css_expr_uses_tainted_var(eff_raw_val, vars_attr_tainted, vars, 0)
+        }
+        // CSS Variables 1 §animation-tainted: animation-tainted custom properties are invalid when substituted into animation-*!
+        let eff_vars_for_prop: Map<str, str> = if prop == "animation" || prop.starts_with("animation-") {
+            let filtered_v: Map<str, str> = Map.new()
+            for vk in vars.keys_view() {
+                if vars_anim_tainted.lookup(vk) != .Some(true) {
+                    if vars.lookup(vk) is .Some(vv) {
+                        filtered_v.insert(vk.clone(), vv)
+                    }
                 }
             }
+            filtered_v
+        } else {
+            vars.clone()
         }
-        filtered_v
-    } else {
-        vars.clone()
-    }
-    let par_nid_std = match dom.nodes[nid.index()].parent {
-        .Some(p) if dom.nodes[p.index()].kind is .Element(_) => p
-        _ => nid
-    }
-    let subst_opt: Option<str> = match css_subst_custom_functions(eff_raw_val, custom_funcs, eff_vars_for_prop, subst_if_ctx, dom, nid, prop, 0) {
-        .Some(s_fn) => match css_subst_inherit_with_reg(s_fn, parent_vars, reg_props, dom, par_nid_std, 0) {
-        .Some(s0) => match css_subst_if_full(s0, eff_vars_for_prop, parent_vars, reg_props, subst_if_ctx, dom, nid, prop, 0) {
-            .Some(s0a) => match css_subst_random_item_ctx(s0a, prop, nid.raw, true, 0) {
-                .Some(s0b) => match css_subst_vars_res(s0b, eff_vars_for_prop, dom, nid, 0, []) {
-                    .Ok(s1) => match css_subst_if_full(s1, eff_vars_for_prop, parent_vars, reg_props, subst_if_ctx, dom, nid, prop, 0) {
-                        .Some(s2) => match css_subst_random_item_ctx(s2, prop, nid.raw, false, 0) {
-                            .Some(s2b) => match css_subst_attr_with_vars(s2b, dom, nid, subst_if_ctx, 0, prop, eff_vars_for_prop) {
-                                .Some(s3) => {
-                                    let s4_opt: Option<str> = if css_contains_var(s3) {
-                                        match css_subst_vars_res(s3, eff_vars_for_prop, dom, nid, 0, []) {
-                                            .Ok(s4) => .Some(s4)
-                                            _ => .None
-                                        }
-                                    } else { .Some(s3) }
-                                    match s4_opt {
-                                        .Some(s4) => match css_subst_ident_fn_ctx(s4, subst_if_ctx, prop, nid.raw) {
-                                            .Some(s5) => .Some(css_tag_random_keys(s5, prop, nid.raw, false))
+        let par_nid_std = match dom.nodes[nid.index()].parent {
+            .Some(p) if dom.nodes[p.index()].kind is .Element(_) => p
+            _ => nid
+        }
+        match css_subst_custom_functions(eff_raw_val, custom_funcs, eff_vars_for_prop, subst_if_ctx, dom, nid, prop, 0) {
+            .Some(s_fn) => match css_subst_inherit_with_reg(s_fn, parent_vars, reg_props, dom, par_nid_std, 0) {
+            .Some(s0) => match css_subst_if_full(s0, eff_vars_for_prop, parent_vars, reg_props, subst_if_ctx, dom, nid, prop, 0) {
+                .Some(s0a) => match css_subst_random_item_ctx(s0a, prop, nid.raw, true, 0) {
+                    .Some(s0b) => match css_subst_vars_res(s0b, eff_vars_for_prop, dom, nid, 0, []) {
+                        .Ok(s1) => match css_subst_if_full(s1, eff_vars_for_prop, parent_vars, reg_props, subst_if_ctx, dom, nid, prop, 0) {
+                            .Some(s2) => match css_subst_random_item_ctx(s2, prop, nid.raw, false, 0) {
+                                .Some(s2b) => match css_subst_attr_with_vars(s2b, dom, nid, subst_if_ctx, 0, prop, eff_vars_for_prop) {
+                                    .Some(s3) => {
+                                        let s4_opt: Option<str> = if css_contains_var(s3) {
+                                            match css_subst_vars_res(s3, eff_vars_for_prop, dom, nid, 0, []) {
+                                                .Ok(s4) => .Some(s4)
+                                                _ => .None
+                                            }
+                                        } else { .Some(s3) }
+                                        match s4_opt {
+                                            .Some(s4) => match css_subst_ident_fn_ctx(s4, subst_if_ctx, prop, nid.raw) {
+                                                .Some(s5) => .Some(css_tag_random_keys(s5, prop, nid.raw, false))
+                                                .None => .None
+                                            }
                                             .None => .None
                                         }
-                                        .None => .None
                                     }
+                                    .None => .None
                                 }
                                 .None => .None
                             }
                             .None => .None
                         }
-                        .None => .None
+                        _ => .None
                     }
-                    _ => .None
+                    .None => .None
                 }
                 .None => .None
             }
             .None => .None
+            }
+            .None => .None
         }
-        .None => .None
-        }
-        .None => .None
     }
     let .Some(subst) = subst_opt else {
         // Invalid at computed-value time -> behaves as `unset`
         if css.is_inherited_css_property(prop) {
             if pseudo_opt.is_some() {
-                return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
             }
             if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
             }
         }
         return css.initial_value(dom, nid, prop)
@@ -3355,10 +3726,10 @@ priv fn compute_element_css_prop_inner(
                 if css_is_revert_rule_layer_cycle(dom, nid, pseudo_opt, prop, rules, win_layer, win_rule) {
                     if css.is_inherited_css_property(prop) {
                         if pseudo_opt.is_some() {
-                            return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+                            return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
                         }
                         if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                            return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                            return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
                         }
                     }
                     return css.initial_value(dom, nid, prop)
@@ -3371,10 +3742,10 @@ priv fn compute_element_css_prop_inner(
         }
         if css.is_inherited_css_property(prop) {
             if pseudo_opt.is_some() {
-                return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
             }
             if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
             }
         }
         return css.initial_value(dom, nid, prop)
@@ -3382,10 +3753,10 @@ priv fn compute_element_css_prop_inner(
     if lw == "initial" {
         let init_v = css.initial_value(dom, nid, prop)
         if init_v == "currentcolor" && prop != "color" {
-            return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
+            return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
         }
         if prop == "width" && init_v == "auto" && pseudo_opt.is_none() && comp_root_id.raw != web_html.ROOT_NODE.raw && depth < 8 {
-            let sub_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+            let sub_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
             if (sub_disp == "block" || sub_disp == "flow-root" || sub_disp == "flex" || sub_disp == "grid" || sub_disp == "list-item")
                 && !s16_element_has_no_box(vm, web, dom, nid, rules, depth + 1)
             {
@@ -3400,12 +3771,12 @@ priv fn compute_element_css_prop_inner(
         if (prop == "top" || prop == "right" || prop == "bottom" || prop == "left")
             && init_v == "auto" && pseudo_opt.is_none() && depth < 8
         {
-            let rel_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1)
+            let rel_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1, .None, use_cache)
             if rel_pos == "relative" {
                 let opp_in = if prop == "left" { "right" } else if prop == "right" { "left" } else if prop == "top" { "bottom" } else { "top" }
                 let opp_in_raw = std.text.ascii_lower_str((cmap.lookup(opp_in) ?? "auto").trim())
                 if opp_in_raw == "auto" { return "0px" }
-                let opp_in_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1)
+                let opp_in_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1, .None, use_cache)
                 if css.css_parse_number_and_unit(opp_in_v) is .Some((ov, "px")) {
                     let neg = if ov == 0.0 { 0.0 } else { -ov }
                     return "${css_format_f64(neg)}px"
@@ -3424,7 +3795,7 @@ priv fn compute_element_css_prop_inner(
     }
     if lw == "inherit" || (lw == "unset" && css.is_inherited_css_property(prop)) {
         if pseudo_opt.is_some() {
-            return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+            return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
         }
         if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
             if css.css_is_color_prop(prop) && prop != "color" && s20_has_sym_cc_transition(vm, web, p, prop, .None) {
@@ -3432,7 +3803,7 @@ priv fn compute_element_css_prop_inner(
                 if css_eval_active_transition(vm, web, p, prop, .None, p_tr_ctx, .None) is .Some((ptr_v, _)) {
                     let plw = std.text.ascii_lower_str(ptr_v.trim())
                     if plw == "currentcolor" || plw.contains("currentcolor") {
-                        let my_col = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
+                        let my_col = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
                         if plw == "currentcolor" { return my_col }
                         if s20_eval_nested_currentcolor_mix(ptr_v.trim(), my_col, p_tr_ctx, 0) is .Some(res_c) {
                             return res_c
@@ -3440,24 +3811,24 @@ priv fn compute_element_css_prop_inner(
                     }
                 }
             }
-            return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+            return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
         }
         return css.initial_value(dom, nid, prop)
     }
     if lw == "unset" {
         let init_u = css.initial_value(dom, nid, prop)
         if init_u == "currentcolor" && prop != "color" {
-            return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
+            return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
         }
         if (prop == "top" || prop == "right" || prop == "bottom" || prop == "left")
             && init_u == "auto" && pseudo_opt.is_none() && depth < 8
         {
-            let rel_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1)
+            let rel_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1, .None, use_cache)
             if rel_pos == "relative" {
                 let opp_in = if prop == "left" { "right" } else if prop == "right" { "left" } else if prop == "top" { "bottom" } else { "top" }
                 let opp_in_raw = std.text.ascii_lower_str((cmap.lookup(opp_in) ?? "auto").trim())
                 if opp_in_raw == "auto" { return "0px" }
-                let opp_in_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1)
+                let opp_in_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1, .None, use_cache)
                 if css.css_parse_number_and_unit(opp_in_v) is .Some((ov, "px")) {
                     let neg = if ov == 0.0 { 0.0 } else { -ov }
                     return "${css_format_f64(neg)}px"
@@ -3475,9 +3846,9 @@ priv fn compute_element_css_prop_inner(
     let .Some(canon) = css_validate_and_canonicalize(prop, subst) else {
         if prop == "width" && std.text.ascii_lower_str(subst).contains("random(") {
             if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                let ps = compute_element_css_prop_inner(vm, web, dom, p, .None, "width", rules, depth + 1)
+                let ps = compute_element_css_prop_inner(vm, web, dom, p, .None, "width", rules, depth + 1, .None, use_cache)
                 if css.css_parse_number_and_unit(ps) is .Some((nv, nu)) && nu == "px" {
-                    let d_self = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "display", rules, depth + 1)
+                    let d_self = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "display", rules, depth + 1, .None, use_cache)
                     if d_self == "block" || d_self == "flex" || d_self == "grid" || d_self == "list-item" {
                         return "${css_format_f64(nv)}px"
                     }
@@ -3486,10 +3857,10 @@ priv fn compute_element_css_prop_inner(
         }
         if css.is_inherited_css_property(prop) {
             if pseudo_opt.is_some() {
-                return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1, .None, use_cache)
             }
             if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+                return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1, .None, use_cache)
             }
         }
         return css.initial_value(dom, nid, prop)
@@ -3500,8 +3871,8 @@ priv fn compute_element_css_prop_inner(
         }
     }
     if prop == "height" && canon == "auto" && pseudo_opt.is_none() && dom.is_connected(nid) && depth < 8 {
-        let self_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
-        let self_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1)
+        let self_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
+        let self_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1, .None, use_cache)
         if (self_disp == "table" || self_disp == "inline-table") && (self_pos == "absolute" || self_pos == "fixed") {
             let intr = css_element_intrinsic_size_px(vm, web, dom, nid, true, rules, depth + 1)
             return "${css_format_f64(intr)}px"
@@ -3510,109 +3881,30 @@ priv fn compute_element_css_prop_inner(
 
     // Color computed value resolution (pass un-quantized `subst` so relative colors keep origin space!)
     if css.css_is_color_prop(prop) {
-        if (prop == "accent-color" || prop == "outline-color") && std.text.ascii_lower_str(subst.trim()) == "auto" {
-            return "auto"
-        }
-        let cur_color = if prop == "color" {
-            if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                compute_element_css_prop_inner(vm, web, dom, p, .None, "color", rules, depth + 1)
-            } else {
-                "rgb(0, 0, 0)"
-            }
-        } else {
-            compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
-        }
-        if std.text.ascii_lower_str(subst.trim()) == "currentcolor" {
-            return cur_color
-        }
-        let (cqw_c, cqh_c) = css_compute_container_size(vm, web, dom, nid, rules)
-        let (sib_ic, sib_cc) = css_element_sibling_pos(dom, nid)
-        let c_ctx = CssMathCtx {
-            vw: web.viewport_width
-            vh: web.viewport_height
-            cqw: cqw_c
-            cqh: cqh_c
-            sibling_index: sib_ic
-            sibling_count: sib_cc
-            ..CssMathCtx {}
-        }
-        return css_parse_and_validate_color_inner(subst.trim(), true, cur_color, 0, c_ctx) ?? css.initial_value(dom, nid, prop)
+        return css_resolve_color_prop_val(vm, web, dom, nid, pseudo_opt, prop, subst, rules, depth, use_cache)
     }
 
     // Display blockification for abspos / fixed / floated / flex-item / grid-item elements
     if prop == "display" {
         if raw_opt.is_none() && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(sel_el) && std.text.ascii_lower_str(sel_el.tag) == "select" {
-            let app_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "appearance", rules, depth + 1).trim())
+            let app_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "appearance", rules, depth + 1, .None, use_cache).trim())
             if app_v == "base-select" {
                 canon = "inline-flex"
             }
         }
-        return css_blockify_display_if_needed(vm, web, dom, nid, pseudo_opt, cmap, rules, depth, canon)
+        return css_blockify_display_if_needed(vm, web, dom, nid, pseudo_opt, cmap, rules, depth, canon, use_cache)
     }
 
     // Font-size computed value in px
     if prop == "font-size" {
-        let fs = css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0)
+        let fs = css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0, use_cache)
         return "${css_format_f64(fs)}px"
     }
 
     // Length & calc() computed value resolution to px
-    let fs_px = css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0)
-    let root_nid_opt = dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html")
-    let root_fs = match root_nid_opt {
-        .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, rules, 0)
-        .None => 16.0
-    }
-    let lh_px = if prop == "line-height" {
-        if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-            let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, 0)
-            css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, 0)
-        } else { fs_px * 1.2 }
-    } else {
-        css_compute_line_height_px(vm, web, dom, nid, pseudo_opt, rules, fs_px, 0)
-    }
-    let root_lh = match root_nid_opt {
-        .Some(hn) => css_compute_line_height_px(vm, web, dom, hn, .None, rules, root_fs, 0)
-        .None => root_fs * 1.2
-    }
-    let (eff_vw, eff_vh) = css_effective_viewport(vm, web, dom, nid)
-    let is_vert_wm = if prop != "writing-mode" {
-        let wm_v = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1)
-        wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
-    } else { false }
-    let (cqw_v, cqh_v, cqi_v, cqb_v) = css_compute_container_axes_ex(vm, web, dom, nid, rules, is_vert_wm, pseudo_opt.is_some())
-    let (sib_idx, sib_cnt) = css_element_sibling_pos(dom, nid)
-    let is_font_sel_prop = prop == "font-weight" || prop == "font-style" || prop == "font-stretch"
-        || prop == "font-width" || prop == "font-feature-settings" || prop == "font-variation-settings"
-        || prop == "font-size-adjust" || prop == "font-palette" || prop == "font-variant-alternates"
-    let eff_fs_px = if is_font_sel_prop {
-        if pseudo_opt.is_some() {
-            css_compute_font_size_px(vm, web, dom, nid, .None, rules, 0)
-        } else if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-            css_compute_font_size_px(vm, web, dom, p, .None, rules, 0)
-        } else {
-            16.0
-        }
-    } else {
-        fs_px
-    }
-    let ctx = CssMathCtx {
-        font_size: eff_fs_px
-        root_font_size: root_fs
-        line_height: lh_px
-        root_line_height: root_lh
-        vw: eff_vw
-        vh: eff_vh
-        cqw: cqw_v
-        cqh: cqh_v
-        cqi: cqi_v
-        cqb: cqb_v
-        sibling_index: sib_idx
-        sibling_count: sib_cnt
-        is_vertical_wm: is_vert_wm
-        pct_base: .None
-        doc_seed: dom_get_root_node(vm, web, dom, nid, true).raw
-    }
+    let (fs_px, ctx) = css_build_length_math_ctx(vm, web, dom, nid, pseudo_opt, prop, lw, rules, depth, use_cache)
+    let eff_vw = ctx.vw
+    let eff_vh = ctx.vh
     if css.css_split_func_call(canon) is .Some((rfn, rinner)) && rfn == "random" && rinner.contains("%")
         && prop != "scale" && prop != "opacity" && prop != "font-size" && prop != "border-image-slice"
     {
@@ -3671,7 +3963,7 @@ priv fn compute_element_css_prop_inner(
         }
     }
     if prop == "box-shadow" || prop == "text-shadow" {
-        let cur_color = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1)
+        let cur_color = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1, .None, use_cache)
         let subst_sys = s16_replace_system_colors_in_shadow(subst.trim())
         return css_validate_box_shadow_with_color(subst_sys, true, cur_color, ctx, prop == "text-shadow") ?? canon
     }
@@ -3728,7 +4020,7 @@ priv fn compute_element_css_prop_inner(
         return s16_resolve_bg_image_prop(vm, web, dom, nid, canon, ctx)
     }
     if prop == "grid-template-columns" || prop == "grid-template-rows" {
-        let disp = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "display", rules, depth + 1)
+        let disp = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "display", rules, depth + 1, .None, use_cache)
         let is_grid = (disp == "grid" || disp == "inline-grid" || disp == "grid-lanes" || disp == "inline-grid-lanes" || disp == "inline grid-lanes") && dom.is_connected(nid)
         if !is_grid {
             let toks = css.css_split_ws_top_level(canon)
@@ -3782,13 +4074,13 @@ priv fn compute_element_css_prop_inner(
         let min_size_prop = if is_col { "min-width" } else { "min-height" }
         let max_size_prop = if is_col { "max-width" } else { "max-height" }
         let gap_prop = if is_col { "column-gap" } else { "row-gap" }
-        let cont_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, size_prop, rules, depth + 1)
+        let cont_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, size_prop, rules, depth + 1, .None, use_cache)
         let cont_px: Option<f64> = if css.css_parse_number_and_unit(cont_s) is .Some((nv, nu)) && nu == "px" { .Some(nv) } else { .None }
-        let cont_min_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, min_size_prop, rules, depth + 1)
+        let cont_min_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, min_size_prop, rules, depth + 1, .None, use_cache)
         let cont_min_px: Option<f64> = if css.css_parse_number_and_unit(cont_min_s) is .Some((nv, nu)) && nu == "px" { .Some(nv) } else { .None }
-        let cont_max_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, max_size_prop, rules, depth + 1)
+        let cont_max_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, max_size_prop, rules, depth + 1, .None, use_cache)
         let cont_max_px: Option<f64> = if css.css_parse_number_and_unit(cont_max_s) is .Some((nv, nu)) && nu == "px" { .Some(nv) } else { .None }
-        let gap_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, gap_prop, rules, depth + 1)
+        let gap_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, gap_prop, rules, depth + 1, .None, use_cache)
         let gap_px: f64 = if css.css_parse_number_and_unit(gap_s) is .Some((nv, nu)) && nu == "px" && nv > 0.0 { nv } else { 0.0 }
         let child_elems: Vec<web_html.NodeId> = []
         let leading_implicit_sz: Option<f64> = .None
@@ -3803,7 +4095,7 @@ priv fn compute_element_css_prop_inner(
         // Parse `grid-template-areas` to resolve area line names (e.g. `1 / a`, `a / b`).
         let area_starts: Map<str, u64> = Map.new()
         let area_ends: Map<str, u64> = Map.new()
-        let raw_areas = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-areas", rules, depth + 1)
+        let raw_areas = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "grid-template-areas", rules, depth + 1, .None, use_cache)
         if !raw_areas.is_empty() && raw_areas != "none" {
             let row_i: u64 = 0
             let ai: u64 = 0
@@ -3842,8 +4134,8 @@ priv fn compute_element_css_prop_inner(
             if cid.index() < dom.nodes.len() && dom.nodes[cid.index()].kind is .Element(_) {
                 let is_first_child = child_elems.is_empty()
                 child_elems.push(cid)
-                let cs_start = compute_element_css_prop_inner(vm, web, dom, cid, .None, start_prop, rules, depth + 1)
-                let cs_end = compute_element_css_prop_inner(vm, web, dom, cid, .None, end_prop, rules, depth + 1)
+                let cs_start = compute_element_css_prop_inner(vm, web, dom, cid, .None, start_prop, rules, depth + 1, .None, use_cache)
+                let cs_end = compute_element_css_prop_inner(vm, web, dom, cid, .None, end_prop, rules, depth + 1, .None, use_cache)
                 if is_first_child {
                     let s_tr = cs_start.trim()
                     let e_tr = cs_end.trim()
@@ -3855,8 +4147,8 @@ priv fn compute_element_css_prop_inner(
                         if (try std.num.parse_i64(sp_s)).ok() is .Some(sp_n) && sp_n >= 1 { child0_span = sp_n.to_u64() }
                     }
                 }
-                let isz_s = compute_element_css_prop_inner(vm, web, dom, cid, .None, size_prop, rules, depth + 1)
-                let ims_s = compute_element_css_prop_inner(vm, web, dom, cid, .None, min_size_prop, rules, depth + 1)
+                let isz_s = compute_element_css_prop_inner(vm, web, dom, cid, .None, size_prop, rules, depth + 1, .None, use_cache)
+                let ims_s = compute_element_css_prop_inner(vm, web, dom, cid, .None, min_size_prop, rules, depth + 1, .None, use_cache)
                 let exp_px: Option<f64> = if css.css_parse_number_and_unit(isz_s) is .Some((nv, nu)) && nu == "px" { .Some(nv) } else { .None }
                 let min_px_c: Option<f64> = if css.css_parse_number_and_unit(ims_s) is .Some((nv, nu)) && nu == "px" { .Some(nv) } else { .None }
                 let item_min_sz = match (exp_px, min_px_c) {
@@ -3936,8 +4228,8 @@ priv fn compute_element_css_prop_inner(
         let child0_is_auto_min = false
         let child0_sz = if !track_item_szs.is_empty() { track_item_szs[0] } else { 0.0 }
         if !child_elems.is_empty() {
-            let cs0 = compute_element_css_prop_inner(vm, web, dom, child_elems[0], .None, size_prop, rules, depth + 1)
-            let ms0 = compute_element_css_prop_inner(vm, web, dom, child_elems[0], .None, min_size_prop, rules, depth + 1)
+            let cs0 = compute_element_css_prop_inner(vm, web, dom, child_elems[0], .None, size_prop, rules, depth + 1, .None, use_cache)
+            let ms0 = compute_element_css_prop_inner(vm, web, dom, child_elems[0], .None, min_size_prop, rules, depth + 1, .None, use_cache)
             child0_has_min = css.css_parse_number_and_unit(ms0) is .Some((mnv, mnu)) && mnu == "px" && mnv > 0.0
             child0_is_auto_min = !(css.css_parse_number_and_unit(cs0) is .Some((_, "px"))) && ms0 == "auto"
         }
@@ -4057,8 +4349,8 @@ priv fn compute_element_css_prop_inner(
             let fy_out = if fx_has_edge && !fy_has_edge && fy != "top" && fy != "bottom" && fy != "center" { "top $fy" } else { fy }
             eff = "$fx_out $fy_out"
         }
-        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1)
-        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1)
+        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache)
+        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1, .None, use_cache)
         let mapped = css_map_logical_position_keywords(eff, wm_p, dir_p)
         let pos_res = css_validate_position_2d_list(mapped, ctx, true) ?? mapped
         return css_resolve_position_calc_lengths(pos_res, ctx)
@@ -4066,28 +4358,28 @@ priv fn compute_element_css_prop_inner(
     if prop == "background-position-x" {
         let clw = std.text.ascii_lower_str(canon.trim())
         if clw == "x-start" || clw == "x-end" { return clw }
-        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1)
-        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1)
+        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache)
+        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1, .None, use_cache)
         let mapped = css_map_logical_position_keywords(canon, wm_p, dir_p)
         return css_validate_position_1d(mapped, true, ctx, true) ?? canon
     }
     if prop == "background-position-y" {
         let clw = std.text.ascii_lower_str(canon.trim())
         if clw == "y-start" || clw == "y-end" { return clw }
-        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1)
-        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1)
+        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache)
+        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1, .None, use_cache)
         let mapped = css_map_logical_position_keywords(canon, wm_p, dir_p)
         return css_validate_position_1d(mapped, false, ctx, true) ?? canon
     }
     if prop == "object-position" {
-        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1)
-        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1)
+        let wm_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1, .None, use_cache)
+        let dir_p = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "direction", rules, depth + 1, .None, use_cache)
         let mapped = css_map_logical_position_keywords(canon, wm_p, dir_p)
         return css_validate_position_2d_single(mapped, ctx, true) ?? canon
     }
     if prop == "perspective-origin" || prop == "transform-origin" {
-        let bw_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "width", rules, depth + 1)
-        let bh_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "height", rules, depth + 1)
+        let bw_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "width", rules, depth + 1, .None, use_cache)
+        let bh_s = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "height", rules, depth + 1, .None, use_cache)
         let box_w = if css.css_parse_number_and_unit(bw_s) is .Some((nv, nu)) && nu == "px" { nv } else { 0.0 }
         let box_h = if css.css_parse_number_and_unit(bh_s) is .Some((nv, nu)) && nu == "px" { nv } else { 0.0 }
         let raw_toks = css.css_split_ws_top_level(canon)
@@ -4204,11 +4496,11 @@ priv fn compute_element_css_prop_inner(
             let is_h = prop == "height" || prop == "min-height" || prop == "max-height" || prop == "block-size"
             let parent_sz_prop = if is_h { "height" } else { "width" }
             let parent_pb: Option<f64> = if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                let pm = css_collect_element_cascaded_map(dom, p, .None, rules)
+                let pm = css_lookup_or_collect_cmap(vm, web, dom, p, .None, rules, use_cache)
                 let p_raw = pm.lookup(parent_sz_prop) ?? ""
                 let p_lw = std.text.ascii_lower_str(p_raw.trim())
                 if !p_lw.is_empty() && p_lw != "auto" && !p_lw.starts_with("calc-size(") {
-                    let ps = compute_element_css_prop_inner(vm, web, dom, p, .None, parent_sz_prop, rules, depth + 1)
+                    let ps = compute_element_css_prop_inner(vm, web, dom, p, .None, parent_sz_prop, rules, depth + 1, .None, use_cache)
                     if css.css_parse_number_and_unit(ps) is .Some((nv, nu)) && nu == "px" { .Some(nv) } else { .None }
                 } else {
                     .None
@@ -4219,7 +4511,7 @@ priv fn compute_element_css_prop_inner(
             }
         }
         if prop == "width" && std.text.ascii_lower_str(canon) == "min-content" && pseudo_opt.is_none() && dom.is_connected(nid) && depth < 8 {
-            let ff_cur = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, depth + 1).trim())
+            let ff_cur = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-family", rules, depth + 1, .None, use_cache).trim())
             if !ff_cur.is_empty() {
                 let lp_ff: Vec<str> = []
                 let na_ff: u32 = 1u32
@@ -4275,7 +4567,7 @@ priv fn compute_element_css_prop_inner(
                     }
                 }
                 if best_found {
-                    let fs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, depth + 1)
+                    let fs_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "font-size", rules, depth + 1, .None, use_cache)
                     let fs_px = if css.css_parse_number_and_unit(fs_s) is .Some((fv, "px")) { fv } else { 16.0 }
                     let txt = dom.text_content(nid)
                     let max_word: u64 = 0
@@ -4299,10 +4591,10 @@ priv fn compute_element_css_prop_inner(
         }
         if (prop == "width" || prop == "height") && std.text.ascii_lower_str(canon) == "auto" && pseudo_opt.is_none() && dom.is_connected(nid) && depth < 8 {
             let is_h = prop == "height"
-            let self_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+            let self_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
             let par_is_ib = match dom.nodes[nid.index()].parent {
                 .Some(p) if dom.nodes[p.index()].kind is .Element(_) => {
-                    compute_element_css_prop_inner(vm, web, dom, p, .None, "display", rules, depth + 1) == "inline-block"
+                    compute_element_css_prop_inner(vm, web, dom, p, .None, "display", rules, depth + 1, .None, use_cache) == "inline-block"
                 }
                 _ => false
             }
@@ -4313,14 +4605,14 @@ priv fn compute_element_css_prop_inner(
             if self_disp == "inline-block" || par_is_ib || has_cs_lim {
                 let intr = css_element_intrinsic_size_px(vm, web, dom, nid, is_h, rules, depth + 1)
                 if intr > 0.0 || has_cs_lim {
-                    let is_bb = compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-sizing", rules, depth + 1) == "border-box"
+                    let is_bb = compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-sizing", rules, depth + 1, .None, use_cache) == "border-box"
                     let bex = if is_bb { css_element_box_extras_px(vm, web, dom, nid, is_h, rules, depth + 1) } else { 0.0 }
                     let used = intr + bex
-                    let max_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, max_p, rules, depth + 1)
+                    let max_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, max_p, rules, depth + 1, .None, use_cache)
                     if css.css_parse_number_and_unit(max_s) is .Some((mxv, mxu)) && mxu == "px" && mxv < used {
                         used = mxv
                     }
-                    let min_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, min_p, rules, depth + 1)
+                    let min_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, min_p, rules, depth + 1, .None, use_cache)
                     if css.css_parse_number_and_unit(min_s) is .Some((mnv, mnu)) && mnu == "px" && mnv > used {
                         used = mnv
                     }
@@ -4345,14 +4637,14 @@ priv fn compute_element_css_prop_inner(
         if (prop == "margin-top" || prop == "margin-bottom")
             && std.text.ascii_lower_str(canon.trim()) == "auto" && pseudo_opt.is_none() && depth < 8
         {
-            let self_disp_mc = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+            let self_disp_mc = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
             if self_disp_mc == "table-caption" && dom.nodes[nid.index()].parent is .Some(pt_cap) && dom.nodes[pt_cap.index()].kind is .Element(_) {
-                let p_wm = compute_element_css_prop_inner(vm, web, dom, pt_cap, .None, "writing-mode", rules, depth + 1)
+                let p_wm = compute_element_css_prop_inner(vm, web, dom, pt_cap, .None, "writing-mode", rules, depth + 1, .None, use_cache)
                 if p_wm == "vertical-lr" || p_wm == "vertical-rl" || p_wm == "sideways-lr" || p_wm == "sideways-rl" {
                     let opp_mc = if prop == "margin-top" { "margin-bottom" } else { "margin-top" }
                     let opp_raw_mc = std.text.ascii_lower_str((cmap.lookup(opp_mc) ?? "0px").trim())
-                    let ph_s = compute_element_css_prop_inner(vm, web, dom, pt_cap, .None, "height", rules, depth + 1)
-                    let sh_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "height", rules, depth + 1)
+                    let ph_s = compute_element_css_prop_inner(vm, web, dom, pt_cap, .None, "height", rules, depth + 1, .None, use_cache)
+                    let sh_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, "height", rules, depth + 1, .None, use_cache)
                     if css.css_parse_number_and_unit(ph_s) is .Some((phv, "px")) && css.css_parse_number_and_unit(sh_s) is .Some((shv, "px")) {
                         let free_c = std.f64.max(0.0, phv - shv)
                         if opp_raw_mc == "auto" {
@@ -4367,7 +4659,7 @@ priv fn compute_element_css_prop_inner(
         if (prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left")
             && std.text.ascii_lower_str(canon.trim()) == "auto" && pseudo_opt.is_none() && depth < 8
         {
-            let self_pos_m = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1)
+            let self_pos_m = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1, .None, use_cache)
             if self_pos_m == "absolute" || self_pos_m == "fixed" {
                 let is_vert_m = prop == "margin-top" || prop == "margin-bottom"
                 let s_prop = if is_vert_m { "top" } else { "left" }
@@ -4377,9 +4669,9 @@ priv fn compute_element_css_prop_inner(
                     else if prop == "margin-left" { "margin-right" }
                     else { "margin-left" }
                 let sz_prop = if is_vert_m { "height" } else { "width" }
-                let s_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, s_prop, rules, depth + 1)
-                let e_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, e_prop, rules, depth + 1)
-                let sz_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, sz_prop, rules, depth + 1)
+                let s_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, s_prop, rules, depth + 1, .None, use_cache)
+                let e_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, e_prop, rules, depth + 1, .None, use_cache)
+                let sz_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, sz_prop, rules, depth + 1, .None, use_cache)
                 let opp_raw = std.text.ascii_lower_str((cmap.lookup(opp_m) ?? "0px").trim())
                 if s_val != "auto" && e_val != "auto" && sz_val != "auto"
                     && css.css_parse_number_and_unit(s_val) is .Some((sv, "px"))
@@ -4395,13 +4687,13 @@ priv fn compute_element_css_prop_inner(
                         while cur_cb is .Some(anc_cb) && cg < 64 {
                             cg += 1
                             if anc_cb.index() < dom.nodes.len() && dom.nodes[anc_cb.index()].kind is .Element(_) {
-                                let ap = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, "position", rules, depth + 1)
+                                let ap = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, "position", rules, depth + 1, .None, use_cache)
                                 if ap != "static" {
-                                    let asz = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, sz_prop, rules, depth + 1)
+                                    let asz = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, sz_prop, rules, depth + 1, .None, use_cache)
                                     if css.css_parse_number_and_unit(asz) is .Some((av, "px")) { cb_sz = av }
-                                    let awm = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, "writing-mode", rules, depth + 1)
+                                    let awm = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, "writing-mode", rules, depth + 1, .None, use_cache)
                                     cb_is_vert_wm = awm == "vertical-lr" || awm == "vertical-rl" || awm == "sideways-lr" || awm == "sideways-rl"
-                                    cb_is_rtl_m = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, "direction", rules, depth + 1) == "rtl"
+                                    cb_is_rtl_m = compute_element_css_prop_inner(vm, web, dom, anc_cb, .None, "direction", rules, depth + 1, .None, use_cache) == "rtl"
                                     break
                                 }
                             }
@@ -4428,12 +4720,12 @@ priv fn compute_element_css_prop_inner(
                 && (self_pos_m == "static" || self_pos_m == "relative")
                 && dom.nodes[nid.index()].parent is .Some(par_m) && dom.nodes[par_m.index()].kind is .Element(_)
             {
-                let self_disp_m = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+                let self_disp_m = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
                 if self_disp_m == "block" || self_disp_m == "list-item" || self_disp_m == "flow-root" {
                     let opp_m = if prop == "margin-left" { "margin-right" } else { "margin-left" }
                     let opp_raw = std.text.ascii_lower_str((cmap.lookup(opp_m) ?? "0px").trim())
-                    let sz_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, "width", rules, depth + 1)
-                    let par_sz_val = compute_element_css_prop_inner(vm, web, dom, par_m, .None, "width", rules, depth + 1)
+                    let sz_val = compute_element_css_prop_inner(vm, web, dom, nid, .None, "width", rules, depth + 1, .None, use_cache)
+                    let par_sz_val = compute_element_css_prop_inner(vm, web, dom, par_m, .None, "width", rules, depth + 1, .None, use_cache)
                     if css.css_parse_number_and_unit(sz_val) is .Some((szv, "px"))
                         && css.css_parse_number_and_unit(par_sz_val) is .Some((pv, "px"))
                     {
@@ -4441,7 +4733,7 @@ priv fn compute_element_css_prop_inner(
                         if opp_raw == "auto" {
                             return "${css_format_f64(free_m * 0.5)}px"
                         }
-                        if css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_m, rules, depth + 1)) is .Some((ov, "px")) {
+                        if css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_m, rules, depth + 1, .None, use_cache)) is .Some((ov, "px")) {
                             return "${css_format_f64(std.f64.max(0.0, free_m - ov))}px"
                         }
                     }
@@ -4452,7 +4744,7 @@ priv fn compute_element_css_prop_inner(
         if (prop == "top" || prop == "right" || prop == "bottom" || prop == "left")
             && std.text.ascii_lower_str(canon.trim()) == "auto" && pseudo_opt.is_none() && depth < 8
         {
-            let rel_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1)
+            let rel_pos = compute_element_css_prop_inner(vm, web, dom, nid, .None, "position", rules, depth + 1, .None, use_cache)
             if rel_pos == "relative" {
                 let opp_in = if prop == "left" { "right" }
                     else if prop == "right" { "left" }
@@ -4462,7 +4754,7 @@ priv fn compute_element_css_prop_inner(
                 if opp_in_raw == "auto" {
                     return "0px"
                 }
-                let opp_in_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1)
+                let opp_in_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1, .None, use_cache)
                 if css.css_parse_number_and_unit(opp_in_v) is .Some((ov, "px")) {
                     let neg = if ov == 0.0 { 0.0 } else { -ov }
                     return "${css_format_f64(neg)}px"
@@ -4477,7 +4769,7 @@ priv fn compute_element_css_prop_inner(
         let needs_cb_pct = canon.contains("%") || canon.contains("hypot(") || canon.contains("random(")
         let is_inset_prop = prop == "top" || prop == "right" || prop == "bottom" || prop == "left"
         let self_pos_str = if needs_cb_pct && is_inset_prop {
-            compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "position", rules, depth + 1)
+            compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "position", rules, depth + 1, .None, use_cache)
         } else { "static" }
         let is_positioned_el = self_pos_str != "static"
         let may_use_pct = needs_cb_pct && (prop == "width" || prop == "height"
@@ -4485,14 +4777,14 @@ priv fn compute_element_css_prop_inner(
             || (is_inset_prop && is_positioned_el))
         let has_no_box = may_use_pct && pseudo_opt.is_none() && s16_element_has_no_box(vm, web, dom, nid, rules, depth + 1)
         let is_nr_inline_sz = may_use_pct && pseudo_opt.is_none() && (prop == "width" || prop == "height") && !has_no_box
-            && s16_is_non_replaced_inline(dom, nid, compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1))
+            && s16_is_non_replaced_inline(dom, nid, compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache))
         let used_pct_prop = may_use_pct && !has_no_box && !is_nr_inline_sz
         let eval_ctx = ctx.clone()
         let parent_indef_calc_size = false
         let cb_opt: Option<web_html.NodeId> = if !used_pct_prop {
             .None
         } else if pseudo_opt.is_some() {
-            let own_d = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1)
+            let own_d = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, depth + 1, .None, use_cache)
             if own_d == "contents" {
                 match dom.nodes[nid.index()].parent {
                     .Some(p) if dom.nodes[p.index()].kind is .Element(_) => .Some(p)
@@ -4511,7 +4803,7 @@ priv fn compute_element_css_prop_inner(
                 cbg += 1
                 if cand.index() >= dom.nodes.len() { break }
                 if dom.nodes[cand.index()].kind is .Element(_) {
-                    let cd = compute_element_css_prop_inner(vm, web, dom, cand, .None, "display", rules, depth + 1)
+                    let cd = compute_element_css_prop_inner(vm, web, dom, cand, .None, "display", rules, depth + 1, .None, use_cache)
                     if cd == "contents" || (cd == "inline" && (is_inset_prop || prop == "width" || prop == "height")) {
                         cur_cb = dom.nodes[cand.index()].parent
                         continue
@@ -4537,9 +4829,9 @@ priv fn compute_element_css_prop_inner(
             while cur_sc is .Some(sc) && sg < 64 {
                 sg += 1
                 if sc.index() < dom.nodes.len() && dom.nodes[sc.index()].kind is .Element(_) {
-                    let ov_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, sc, .None, ov_axis, rules, depth + 1).trim())
+                    let ov_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, sc, .None, ov_axis, rules, depth + 1, .None, use_cache).trim())
                     if ov_v == "hidden" || ov_v == "scroll" || ov_v == "auto" || ov_v == "overlay" {
-                        let sc_sz = compute_element_css_prop_inner(vm, web, dom, sc, .None, p_dim, rules, depth + 1)
+                        let sc_sz = compute_element_css_prop_inner(vm, web, dom, sc, .None, p_dim, rules, depth + 1, .None, use_cache)
                         if css.css_parse_number_and_unit(sc_sz) is .Some((nv, "px")) {
                             eval_ctx.pct_base = .Some(nv)
                         }
@@ -4555,7 +4847,7 @@ priv fn compute_element_css_prop_inner(
             let p_dim = if prop == "height" || prop == "top" || prop == "bottom" {
                 "height"
             } else if prop.starts_with("margin-") || prop.starts_with("padding-") {
-                let p_wm_mp = compute_element_css_prop_inner(vm, web, dom, p, .None, "writing-mode", rules, depth + 1)
+                let p_wm_mp = compute_element_css_prop_inner(vm, web, dom, p, .None, "writing-mode", rules, depth + 1, .None, use_cache)
                 if p_wm_mp == "vertical-lr" || p_wm_mp == "vertical-rl" || p_wm_mp == "sideways-lr" || p_wm_mp == "sideways-rl" {
                     "height"
                 } else {
@@ -4564,12 +4856,12 @@ priv fn compute_element_css_prop_inner(
             } else {
                 "width"
             }
-            let pm = css_collect_element_cascaded_map(dom, p, .None, rules)
+            let pm = css_lookup_or_collect_cmap(vm, web, dom, p, .None, rules, use_cache)
             let p_raw = std.text.ascii_lower_str((pm.lookup(p_dim) ?? "").trim())
             if p_raw.starts_with("calc-size(") && (p_raw.contains("min-content") || p_raw.contains("max-content") || p_raw.contains("fit-content") || p_raw.contains("auto")) {
                 parent_indef_calc_size = true
             } else if !p_raw.is_empty() && p_raw != "auto" {
-                let ps = compute_element_css_prop_inner(vm, web, dom, p, .None, p_dim, rules, depth + 1)
+                let ps = compute_element_css_prop_inner(vm, web, dom, p, .None, p_dim, rules, depth + 1, .None, use_cache)
                 if css.css_parse_number_and_unit(ps) is .Some((nv, nu)) {
                     if nu == "px" {
                         eval_ctx.pct_base = .Some(nv)
@@ -4621,11 +4913,11 @@ priv fn compute_element_css_prop_inner(
                         || (cmap.lookup(max_p) ?? "").contains("calc-size(")
                     if has_cs_lim {
                         let clamped = snapped
-                        let max_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, max_p, rules, depth + 1)
+                        let max_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, max_p, rules, depth + 1, .None, use_cache)
                         if css.css_parse_number_and_unit(max_s) is .Some((mxv, mxu)) && mxu == "px" && mxv < clamped {
                             clamped = mxv
                         }
-                        let min_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, min_p, rules, depth + 1)
+                        let min_s = compute_element_css_prop_inner(vm, web, dom, nid, .None, min_p, rules, depth + 1, .None, use_cache)
                         if css.css_parse_number_and_unit(min_s) is .Some((mnv, mnu)) && mnu == "px" && mnv > clamped {
                             clamped = mnv
                         }
@@ -4662,7 +4954,7 @@ priv fn compute_element_css_prop_inner(
         }
         // Unresolvable random() (e.g. anchor-size() in static context) -> IACVT -> initial 'auto' -> used block width!
         if prop == "width" && canon.starts_with("random(") && eval_ctx.pct_base is .Some(pb) {
-            let d_self = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "display", rules, depth + 1)
+            let d_self = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "display", rules, depth + 1, .None, use_cache)
             if d_self == "block" || d_self == "flex" || d_self == "grid" || d_self == "list-item" {
                 return "${css_format_f64(pb)}px"
             }
@@ -4680,10 +4972,10 @@ priv fn compute_element_css_prop_inner(
         return css_compute_border_radius_val(canon, ctx)
     }
     if prop == "border-radius" {
-        let r_tl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-left-radius", rules, depth + 1)
-        let r_tr = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-right-radius", rules, depth + 1)
-        let r_br = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-right-radius", rules, depth + 1)
-        let r_bl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-left-radius", rules, depth + 1)
+        let r_tl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-left-radius", rules, depth + 1, .None, use_cache)
+        let r_tr = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-top-right-radius", rules, depth + 1, .None, use_cache)
+        let r_br = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-right-radius", rules, depth + 1, .None, use_cache)
+        let r_bl = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "border-bottom-left-radius", rules, depth + 1, .None, use_cache)
         return css_serialize_border_radius_4(CssFourSides { s0: r_tl, s1: r_tr, s2: r_br, s3: r_bl })
     }
     if prop == "tab-size" {
@@ -5085,6 +5377,7 @@ priv fn css_blockify_display_if_needed(
     rules: Vec<CssRawRule>,
     depth: u32,
     disp: str,
+    use_cache: bool = false,
 ) -> str {
     let can_blockify = disp == "inline" || disp == "inline-block" || disp == "inline-table"
         || disp == "inline-flex" || disp == "inline-grid" || disp == "inline-grid-lanes"
@@ -5102,7 +5395,7 @@ priv fn css_blockify_display_if_needed(
         let hops: u64 = 0
         while cur_p is .Some(pn) && hops < 8 {
             if pn.index() >= dom.nodes.len() || !(dom.nodes[pn.index()].kind is .Element(_)) { break }
-            let pd = compute_element_css_prop_inner(vm, web, dom, pn, .None, "display", rules, depth + 1)
+            let pd = compute_element_css_prop_inner(vm, web, dom, pn, .None, "display", rules, depth + 1, .None, use_cache)
             if pd == "contents" {
                 cur_p = dom.nodes[pn.index()].parent
                 hops += 1
@@ -5199,6 +5492,81 @@ priv fn css_matches_host_selector(dom: web_html.Arena, host_nid: web_html.NodeId
     false
 }
 
+priv fn css_el_may_have_active_anim(
+    vm: web_js.Vm,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    pseudo_key: str,
+    cmap: Map<str, str>,
+    keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> bool {
+    if vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true)) {
+        return true
+    }
+    if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
+    {
+        return true
+    }
+    if pseudo_opt is .Some(p_tr_a) {
+        if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$pseudo_key").is_some()
+            || vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$p_tr_a").is_some()
+        {
+            return true
+        }
+    }
+    !keyframes.is_empty()
+        && (s16_cmap_lookup(cmap, "animation").is_some() || s16_cmap_lookup(cmap, "animation-name").is_some())
+}
+
+priv fn css_ensure_computed_style_cache(
+    vm: web_js.Vm,
+    mut web: WebState,
+    root_raw: u32,
+    eff_vw: f64,
+    eff_vh: f64,
+) {
+    if web.computed_style_cache_epoch != web.style_epoch
+        || web.computed_style_cache_dom_epoch != web.dom_mutation_epoch
+        || web.computed_style_cache_root != root_raw
+        || web.computed_style_cache_now_ms != vm.now_ms
+        || web.computed_style_cache_vw != eff_vw
+        || web.computed_style_cache_vh != eff_vh
+        || web.computed_style_cache_active != web.active_el_nid
+    {
+        web.computed_style_cache.clear()
+        web.computed_style_cache_epoch = web.style_epoch
+        web.computed_style_cache_dom_epoch = web.dom_mutation_epoch
+        web.computed_style_cache_root = root_raw
+        web.computed_style_cache_now_ms = vm.now_ms
+        web.computed_style_cache_vw = eff_vw
+        web.computed_style_cache_vh = eff_vh
+        web.computed_style_cache_active = web.active_el_nid
+    }
+}
+
+priv fn css_el_has_live_anim_or_exposed(
+    vm: web_js.Vm,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    pseudo_key: str,
+) -> bool {
+    if vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true)) {
+        return true
+    }
+    if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0css_anim_state_${nid.raw}").is_some()
+    {
+        return true
+    }
+    if pseudo_opt is .Some(p_la) {
+        return vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$pseudo_key").is_some()
+            || vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$p_la").is_some()
+    }
+    false
+}
+
 priv fn compute_element_css_prop_cached(
     mut vm: web_js.Vm, mut web: WebState,
     dom: web_html.Arena,
@@ -5212,68 +5580,35 @@ priv fn compute_element_css_prop_cached(
     let prop = dom_style_alias_key(css.css_prop_name(prop_raw))
     let tree_root = dom_get_root_node(vm, web, dom, nid, false)
     let (eff_vw, eff_vh) = css_effective_viewport(vm, web, dom, tree_root)
-    let pseudo_key = pseudo_opt ?? ""
-    if web.computed_style_cache_epoch != web.style_epoch
-        || web.computed_style_cache_dom_epoch != web.dom_mutation_epoch
-        || web.computed_style_cache_root != tree_root.raw
-        || web.computed_style_cache_now_ms != vm.now_ms
-        || web.computed_style_cache_vw != eff_vw
-        || web.computed_style_cache_vh != eff_vh
-        || web.computed_style_cache_active != web.active_el_nid
-    {
-        web.computed_style_cache.clear()
-        web.computed_style_cache_epoch = web.style_epoch
-        web.computed_style_cache_dom_epoch = web.dom_mutation_epoch
-        web.computed_style_cache_root = tree_root.raw
-        web.computed_style_cache_now_ms = vm.now_ms
-        web.computed_style_cache_vw = eff_vw
-        web.computed_style_cache_vh = eff_vh
-        web.computed_style_cache_active = web.active_el_nid
+    let pseudo_key = match pseudo_opt {
+        .Some(p) => css_normalize_pseudo(p)
+        .None => ""
     }
+    let bypass_cache = vm.heap.get_own_prop(vm.global_obj, "\0s16_suppress_transitions") == .Some(.Bool(true))
+        || vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true))
+    css_ensure_computed_style_cache(vm, mut web, tree_root.raw, eff_vw, eff_vh)
     let cs_key = "${nid.raw}:$pseudo_key:$prop"
-    if web.computed_style_cache.lookup(cs_key) is .Some(cached_val) {
-        return cached_val
+    if !bypass_cache {
+        if web.computed_style_cache.lookup(cs_key) is .Some(cached_val) {
+            return cached_val
+        }
     }
-    let is_shadow = dom_is_shadow_root_in(vm, web, dom, tree_root)
-    let has_shadow_assoc = is_shadow
+    let has_shadow_assoc = dom_is_shadow_root_in(vm, web, dom, tree_root)
         || dom_shadow_root_of_host(vm, web, dom, nid).is_some()
         || (nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(par_n) && dom_shadow_root_of_host(vm, web, dom, par_n).is_some())
-    let has_live_anim = vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
-        || vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
-        || vm.heap.get_own_prop(vm.global_obj, "\0css_anim_state_${nid.raw}").is_some()
-        || (pseudo_opt.is_some() && vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$pseudo_key").is_some())
-    if !has_shadow_assoc
-        && web.css_rules_cache_valid
-        && web.css_rules_cache_epoch == web.dom_mutation_epoch
-        && web.css_rules_cache_root == tree_root.raw
-        && web.css_rules_cache_vw == eff_vw
-        && web.css_rules_cache_vh == eff_vh
-    {
-        if web.cascaded_map_cache_epoch != web.style_epoch
-            || web.cascaded_map_cache_dom_epoch != web.dom_mutation_epoch
-            || web.cascaded_map_cache_root != tree_root.raw
-            || web.cascaded_map_cache_vw != eff_vw
-            || web.cascaded_map_cache_vh != eff_vh
-            || web.cascaded_map_cache_active != web.active_el_nid
-        {
-            web.cascaded_map_cache.clear()
-            web.cascaded_map_cache_epoch = web.style_epoch
-            web.cascaded_map_cache_dom_epoch = web.dom_mutation_epoch
-            web.cascaded_map_cache_root = tree_root.raw
-            web.cascaded_map_cache_vw = eff_vw
-            web.cascaded_map_cache_vh = eff_vh
-            web.cascaded_map_cache_active = web.active_el_nid
-        }
-        let cmap = css_collect_element_cascaded_map_memo(mut web, dom, nid, pseudo_opt, web.css_rules_cache)
+    let has_live_anim = css_el_has_live_anim_or_exposed(vm, nid, pseudo_opt, pseudo_key)
+    if !has_shadow_assoc && css_rules_cache_matches_root_wh(web, tree_root.raw, eff_vw, eff_vh) {
+        let cmap = css_get_or_insert_cascaded_map(vm, mut web, dom, nid, pseudo_opt, web.css_rules_cache, tree_root.raw, eff_vw, eff_vh)
+        css_prewarm_ancestor_cmaps(vm, mut web, dom, nid, web.css_rules_cache, tree_root.raw, eff_vw, eff_vh)
         let has_css_anim = cmap.lookup("animation").is_some() || cmap.lookup("animation-name").is_some()
         let resolved = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, prop, web.css_rules_cache, 0, .Some(cmap), true)
-        if !has_live_anim && !has_css_anim {
+        if !bypass_cache && !has_live_anim && !has_css_anim && !resolved.contains("random(") {
             web.computed_style_cache.insert(cs_key, resolved.clone())
         }
         return resolved
     }
     let resolved = compute_element_css_prop(vm, web, dom, nid, pseudo_opt, prop_raw)
-    if !has_live_anim {
+    if !has_live_anim && !bypass_cache && !resolved.contains("random(") {
         web.computed_style_cache.insert(cs_key, resolved.clone())
     }
     resolved
@@ -5296,14 +5631,8 @@ priv fn compute_element_css_prop(
         || dom_shadow_root_of_host(vm, web, dom, nid).is_some()
         || (nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(par_n) && dom_shadow_root_of_host(vm, web, dom, par_n).is_some())
     let (eff_vw_c, eff_vh_c) = css_effective_viewport(vm, web, dom, tree_root)
-    if !has_shadow_assoc
-        && web.css_rules_cache_valid
-        && web.css_rules_cache_epoch == web.dom_mutation_epoch
-        && web.css_rules_cache_root == tree_root.raw
-        && web.css_rules_cache_vw == eff_vw_c
-        && web.css_rules_cache_vh == eff_vh_c
-    {
-        return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, prop, web.css_rules_cache, 0)
+    if !has_shadow_assoc && css_rules_cache_matches_root_wh(web, tree_root.raw, eff_vw_c, eff_vh_c) {
+        return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, prop, web.css_rules_cache, 0, .None, true)
     }
     let rules = collect_document_css_rules_for_root(vm, web, dom, tree_root)
     if is_shadow {
