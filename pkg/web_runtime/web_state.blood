@@ -271,7 +271,9 @@ pub struct WebState {
     pub message_channel_proto: web_js.ObjId = web_js.ObjId { raw: 0u32 }
     pub message_port_proto: web_js.ObjId = web_js.ObjId { raw: 0u32 }
     pub css_stylesheet_proto: web_js.ObjId = web_js.ObjId { raw: 0u32 }
-    pub shadow_realm_proto: web_js.ObjId = web_js.ObjId { raw: 0u32 }
+    pub array_iter_proto: Option<web_js.ObjId> = .None
+    pub orig_array_iter_fn: Option<web_js.FnId> = .None
+    pub orig_array_iter_next_fn: Option<web_js.FnId> = .None
 }
 
 /// Zero-allocation placeholder `WebState` used when parking `WebState` in `WebHostSlot`.
@@ -339,7 +341,6 @@ pub fn collect_web_gc_roots(web: WebState, mut roots: Vec<web_js.Value>) {
     roots.push(.Object(web.message_channel_proto))
     roots.push(.Object(web.message_port_proto))
     roots.push(.Object(web.css_stylesheet_proto))
-    roots.push(.Object(web.shadow_realm_proto))
 
     web.doc_adopted_sheets.for_each { _, aid => roots.push(.Array(aid)) }
     web.shadow_adopted_sheets.for_each { _, aid => roots.push(.Array(aid)) }
@@ -408,23 +409,91 @@ pub fn collect_web_gc_roots(web: WebState, mut roots: Vec<web_js.Value>) {
         if io.alive {
             roots.push(io.callback)
             roots.push(.Object(io.observer_obj))
+            roots.push(io.root_val)
             for q in io.queued_entries { roots.push(.Object(q)) }
         }
+    }
+    if web.array_iter_proto is .Some(aip) {
+        roots.push(.Object(aip))
+    }
+    if web.orig_array_iter_fn is .Some(fid) {
+        roots.push(.Function(fid))
+    }
+    if web.orig_array_iter_next_fn is .Some(fid) {
+        roots.push(.Function(fid))
     }
     web.canvas_contexts.for_each { _, ctx_oid => roots.push(.Object(ctx_oid)) }
 }
 
-/// Browser Web Runtime pairing a Pure ES `web_js.Vm` with `WebState`.
+/// Browser Web Runtime pairing a Pure ES `web_js.Vm`, `WebState`, and live `wasm_js.WasmRuntime`.
 pub struct WebRuntime {
     pub vm: web_js.Vm
     pub web: WebState
+    pub wasm_rt: Option<wasm_js.WasmRuntime> = .None
 }
 
 /// Create a new `WebRuntime` with Pure ES2025 intrinsics + full browser Web/DOM/CSSOM APIs.
 pub fn WebRuntime.new() -> WebRuntime {
     let vm = web_js.Vm.new()
     let web = init_web_runtime(mut vm)
-    WebRuntime { vm, web }
+    WebRuntime { vm, web, wasm_rt: .None }
+}
+
+priv fn snapshot_error_to_str(e: web_js.SnapshotError) -> str {
+    match e {
+        .InvalidMagic => "invalid BJSS snapshot magic"
+        .UnsupportedVersion { found, supported } => "unsupported BJSS snapshot version $found (supported $supported)"
+        .ChecksumMismatch { expected, actual } => "BJSS snapshot checksum mismatch (expected $expected, actual $actual)"
+        .Truncated { offset, needed, total } => "truncated BJSS snapshot at $offset (needed $needed, total $total)"
+        .InvalidData(msg) => "invalid BJSS snapshot data: $msg"
+        .UnsupportedSection(sec) => "unsupported BJSS snapshot section $sec"
+        .NonQuiescentVm(msg) => "cannot snapshot non-quiescent VM: $msg"
+    }
+}
+
+/// Build a checksummed `BJSS` v1 startup snapshot capturing a pristine Pure ES `web_js.Vm`.
+pub fn build_es_startup_snapshot() -> Vec<u8> {
+    match try web_js.build_startup_snapshot() {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+/// Fast-boot a `WebRuntime` from a Pure ES startup snapshot produced by `build_es_startup_snapshot()`,
+/// skipping `web_js.Vm.new()` and installing browser Web/DOM/CSSOM bindings onto the restored VM.
+pub fn WebRuntime.from_es_snapshot(bytes: [u8]) -> Result<WebRuntime, str> {
+    let vm = match try web_js.Vm.from_startup_snapshot(bytes) {
+        .Ok(v) => v
+        .Err(e) => return .Err(snapshot_error_to_str(e))
+    }
+    let web = init_web_runtime(mut vm)
+    .Ok(WebRuntime { vm, web, wasm_rt: .None })
+}
+
+/// Build a Tier-2 checksummed `BJSS` v1 startup snapshot capturing BOTH `web_js.Vm.new()`
+/// and `init_web_runtime()` (with a hidden proto-handle manifest stored on `vm.global_obj`).
+pub fn build_web_startup_snapshot() -> Result<Vec<u8>, str> {
+    let vm = web_js.Vm.new()
+    let web = init_web_runtime(mut vm)
+    store_web_proto_manifest(mut vm, web)
+    match try vm.to_snapshot() {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(e) => .Err(snapshot_error_to_str(e))
+    }
+}
+
+/// Fast-boot a `WebRuntime` from a Tier-2 snapshot produced by `build_web_startup_snapshot()`,
+/// skipping BOTH `web_js.Vm.new()` and `init_web_runtime()`.
+pub fn WebRuntime.from_web_snapshot(bytes: [u8]) -> Result<WebRuntime, str> {
+    let vm = match try web_js.Vm.from_snapshot(bytes) {
+        .Ok(v) => v
+        .Err(e) => return .Err(snapshot_error_to_str(e))
+    }
+    let web = match restore_web_state_from_manifest(mut vm) {
+        .Ok(w) => w
+        .Err(msg) => return .Err(msg)
+    }
+    .Ok(WebRuntime { vm, web, wasm_rt: .None })
 }
 
 /// Evaluate standalone JS (with Web APIs available, no DOM attached) in a fresh `WebRuntime`.
@@ -554,6 +623,13 @@ pub fn WebRuntime.display(rt: WebRuntime, val: web_js.Value) -> str {
 pub fn WebRuntime.collect_garbage(mut rt: WebRuntime) -> web_js.GcStats {
     let roots: Vec<web_js.Value> = []
     collect_web_gc_roots(rt.web, mut roots)
+    if std.mem.replace(mut rt.wasm_rt, .None) is .Some(wrt) {
+        let wasm_mtx = std.sync.Mutex.new(move wrt)
+        defer { rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx)) }
+        provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
+            web_js.WasmBridge.wasm_collect_gc_roots(mut roots)
+        }
+    }
     rt.vm.collect_garbage_with_extra(roots, [])
 }
 
