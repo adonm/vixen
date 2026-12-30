@@ -71,6 +71,30 @@ pub struct BindingCallEvent {
     pub execution_context_id: u64 = 1u64
 }
 
+/// Active W3C WebDriver BiDi event subscription registered via `session.subscribe`.
+@derive(Eq, Show)
+priv struct BidiSubscription {
+    id: str
+    events: Vec<str> = []
+    contexts: Vec<str> = []
+}
+
+/// Registered W3C WebDriver BiDi network intercept rule (`network.addIntercept`).
+@derive(Eq, Show)
+priv struct BidiInterceptRule {
+    id: str
+    phases: Vec<str> = []
+    url_patterns: Vec<str> = []
+    contexts: Vec<str> = []
+}
+
+/// Queued `script.message` payload pushed via a BiDi `ChannelValue` callback.
+@derive(Eq, Show)
+priv struct BidiChannelMessage {
+    channel: str
+    data_json: str
+}
+
 /// Box model geometry for a DOM element from `FragmentTree` (`content`, `padding`, `border`, `margin`).
 @derive(Eq, Show)
 pub struct BoxModel {
@@ -114,6 +138,8 @@ pub struct PageSession {
     pub scroll_y: f32 = 0.0
     pub console_logs: Vec<str> = []
     pub nav_history: Vec<str> = []
+    pub nav_history_index: u64 = 0u64
+    priv nav_history_html: Vec<Option<str>> = []
     priv navigation_generation: u64 = 0
     priv cdp_lifecycle_events_enabled: bool = false
     priv cdp_network_enabled: bool = false
@@ -130,6 +156,15 @@ pub struct PageSession {
     priv next_request_id: u64 = 1u64
     priv pending_network_events: Vec<NetworkEventEntry> = []
     priv pending_binding_calls: Vec<BindingCallEvent> = []
+    priv pending_bidi_messages: Vec<BidiChannelMessage> = []
+    priv bidi_console_cursor: u64 = 0u64
+    priv bidi_error_cursor: u64 = 0u64
+    priv bidi_pointer_x: f32 = 0.0
+    priv bidi_pointer_y: f32 = 0.0
+    priv bidi_pointer_down: bool = false
+    priv bidi_pressed_keys: Vec<str> = []
+    priv has_bidi_channels: bool = false
+    priv bidi_cache_behavior: str = "default"
     pub ref_map: Map<str, web_html.NodeId> = Map.new()
     pub focused_node: Option<web_html.NodeId> = .None
     pub next_ref_id: u64 = 1
@@ -157,6 +192,17 @@ pub struct SessionPool {
     pub identity: BrowserIdentity = BrowserIdentity {}
     pub mcp_session: Option<mcp.Session> = .None
     pub cookies: Vec<CookieItem> = []
+    priv bidi_subscriptions: Vec<BidiSubscription> = []
+    priv next_bidi_subscription_id: u64 = 1u64
+    priv next_bidi_nav_id: u64 = 1u64
+    priv next_bidi_session_id: u64 = 1u64
+    priv next_bidi_timestamp_ms: u64 = 1700000000000u64
+    priv bidi_global_preload_scripts: Vec<InitScriptEntry> = []
+    priv next_bidi_preload_id: u64 = 1u64
+    priv bidi_has_global_channels: bool = false
+    priv bidi_intercepts: Vec<BidiInterceptRule> = []
+    priv next_bidi_intercept_id: u64 = 1u64
+    priv bidi_global_cache_behavior: str = "default"
     priv next_id: u64 = 1
     priv next_context_id: u64 = 1
 }
@@ -336,7 +382,13 @@ pub fn SessionPool.create_page_with_viewport(
     } else {
         browser.BLANK_PAGE_HTML.clone()
     }
-    state.commit_page(parsed_url, move initial_html, true, 0)
+    let raw_initial_html = initial_html.clone()
+    let eff_initial_html = if !pool.bidi_global_preload_scripts.is_empty() {
+        inject_global_preloads_only_html(initial_html, pool.bidi_global_preload_scripts)
+    } else {
+        move initial_html
+    }
+    state.commit_page(parsed_url, move eff_initial_html, true, 0)
     if state.tabs[0].vm is .Some(vm) {
         let vm_val = std.mem.replace(mut state.tabs[0].vm, .None)
         if vm_val is .Some(v) {
@@ -357,6 +409,9 @@ pub fn SessionPool.create_page_with_viewport(
         viewport_height: eff_h
         console_logs: move logs
         nav_history: [parsed_url.href()]
+        nav_history_index: 0u64
+        nav_history_html: [.Some(move raw_initial_html)]
+        original_raw_html: ""
         ref_map: move snap.ref_to_node
         focused_node: .None
         next_ref_id: next_ref
@@ -364,8 +419,12 @@ pub fn SessionPool.create_page_with_viewport(
         last_dom_hash: dom_h
         last_mouse_down: .None
     }
+    let page_idx = pool.pages.len()
     pool.pages.push(move page)
     pool.active_session_id = .Some(sid.clone())
+    if pool.bidi_has_global_channels {
+        drain_bidi_channel_messages(mut pool, page_idx)
+    }
     sid
 }
 
@@ -419,6 +478,9 @@ priv fn reset_page_after_navigation(mut page: PageSession, clear_sig: bool) {
     page.last_snapshot = []
     page.last_console_cursor = 0
     page.last_error_cursor = 0
+    page.bidi_error_cursor = 0
+    page.bidi_pointer_down = false
+    page.bidi_pressed_keys.clear()
     // New document arena may invalidate raw NodeIds; keep next_ref_id strictly monotonic.
     page.ref_registry.dom_to_ref = Map.new()
     page.ref_registry.dom_to_role = Map.new()
@@ -432,6 +494,30 @@ priv fn append_tab_console_logs(mut page: PageSession) {
     for l in page.state.tabs[0].metrics.js_logs {
         page.console_logs.push(l.clone())
     }
+}
+
+priv fn push_nav_history_entry(mut page: PageSession, href: str, html_opt: Option<str>) {
+    let keep = page.nav_history_index + 1u64
+    if keep < page.nav_history.len() {
+        let trimmed_urls: Vec<str> = Vec.with_capacity(keep + 1u64)
+        let trimmed_html: Vec<Option<str>> = Vec.with_capacity(keep + 1u64)
+        for i in 0..keep {
+            trimmed_urls.push(page.nav_history[i].clone())
+            if i < page.nav_history_html.len() {
+                trimmed_html.push(page.nav_history_html[i].clone())
+            } else {
+                trimmed_html.push(.None)
+            }
+        }
+        page.nav_history = move trimmed_urls
+        page.nav_history_html = move trimmed_html
+    }
+    while page.nav_history_html.len() < page.nav_history.len() {
+        page.nav_history_html.push(.None)
+    }
+    page.nav_history.push(href.clone())
+    page.nav_history_html.push(html_opt.clone())
+    page.nav_history_index = page.nav_history.len() - 1u64
 }
 
 /// Load HTML content into a page session (parses HTML, resolves CSS, executes inline JS,
@@ -454,12 +540,13 @@ pub fn SessionPool.load_html(
     let next_href = target_url.href()
     let same_url = prev_url == next_href
     pool.pages[idx].original_raw_html = html_src.clone()
-    let eff_html = inject_document_preamble_html(html_src, pool.pages[idx])
+    let eff_html = inject_document_preamble_html(html_src, pool.pages[idx], pool.bidi_global_preload_scripts)
     pool.pages[idx].state.commit_page(target_url, move eff_html, true, 0)
-    pool.pages[idx].nav_history.push(next_href)
+    push_nav_history_entry(mut pool.pages[idx], next_href, .Some(html_src.clone()))
     append_tab_console_logs(mut pool.pages[idx])
     reset_page_after_navigation(mut pool.pages[idx], !same_url)
     drain_page_binding_calls(mut pool, idx)
+    drain_bidi_channel_messages(mut pool, idx)
     true
 }
 
@@ -468,9 +555,9 @@ pub fn SessionPool.reload_page(mut pool: SessionPool, session_id: str) -> bool {
     let .Some(idx) = pool.find_page_index(session_id) else {
         return false
     }
-    if !pool.pages[idx].original_raw_html.is_empty() && page_needs_preamble(pool.pages[idx]) {
+    if !pool.pages[idx].original_raw_html.is_empty() && page_needs_preamble(pool.pages[idx], pool.bidi_global_preload_scripts) {
         let cur_url = pool.pages[idx].state.tabs[0].url.clone()
-        let eff_html = inject_document_preamble_html(pool.pages[idx].original_raw_html, pool.pages[idx])
+        let eff_html = inject_document_preamble_html(pool.pages[idx].original_raw_html, pool.pages[idx], pool.bidi_global_preload_scripts)
         pool.pages[idx].state.commit_page(cur_url, move eff_html, false, 0)
         append_tab_console_logs(mut pool.pages[idx])
     } else {
@@ -479,6 +566,7 @@ pub fn SessionPool.reload_page(mut pool: SessionPool, session_id: str) -> bool {
     }
     reset_page_after_navigation(mut pool.pages[idx], false)
     drain_page_binding_calls(mut pool, idx)
+    drain_bidi_channel_messages(mut pool, idx)
     true
 }
 
@@ -513,16 +601,17 @@ priv fn SessionPool.commit_fetched_page_live(
     let prev_url = pool.pages[idx].state.tabs[0].url.href()
     let next_href = page.final_url.href()
     pool.pages[idx].original_raw_html = page.html.clone()
-    if page_needs_preamble(pool.pages[idx]) {
-        page.html = inject_document_preamble_html(page.html, pool.pages[idx])
+    if page_needs_preamble(pool.pages[idx], pool.bidi_global_preload_scripts) {
+        page.html = inject_document_preamble_html(page.html, pool.pages[idx], pool.bidi_global_preload_scripts)
     }
     pool.pages[idx].state.commit_fetched_page_live(move page, push_history)
     if push_history {
-        pool.pages[idx].nav_history.push(next_href.clone())
+        push_nav_history_entry(mut pool.pages[idx], next_href, .None)
     }
     append_tab_console_logs(mut pool.pages[idx])
     reset_page_after_navigation(mut pool.pages[idx], prev_url != next_href)
     drain_page_binding_calls(mut pool, idx)
+    drain_bidi_channel_messages(mut pool, idx)
     true
 }
 
@@ -635,12 +724,44 @@ priv fn serialize_js_value(vm: web_runtime.WebRuntime, val: web_js.Value, depth:
     }
 }
 
+priv fn unwrap_settled_promise(vm: web_runtime.WebRuntime, val: web_js.Value) -> Result<web_js.Value, web_js.Error> {
+    let cur = val
+    for _ in 0..8 {
+        if cur is .Promise(pid) {
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.vm.heap.promises.len() && vm.vm.heap.promises[pidx].alive {
+                match vm.vm.heap.promises[pidx].state {
+                    .Fulfilled => { cur = vm.vm.heap.promises[pidx].value }
+                    .Rejected => { return .Err(.Runtime(vm.display(vm.vm.heap.promises[pidx].value))) }
+                    .Pending => { return .Ok(cur) }
+                }
+            } else {
+                return .Ok(cur)
+            }
+        } else {
+            return .Ok(cur)
+        }
+    }
+    .Ok(cur)
+}
+
 priv fn eval_js_inner_with_fetch(
     mut pool: SessionPool,
     idx: u64,
     source: str,
     bindings: Vec<(str, web_html.NodeId)>,
     drain_bindings: bool,
+) -> Option<EvalOutcome> needs { web_runtime.Fetch } {
+    eval_js_inner_with_fetch_ex(mut pool, idx, source, bindings, drain_bindings, false)
+}
+
+priv fn eval_js_inner_with_fetch_ex(
+    mut pool: SessionPool,
+    idx: u64,
+    source: str,
+    bindings: Vec<(str, web_html.NodeId)>,
+    drain_bindings: bool,
+    await_promise: bool,
 ) -> Option<EvalOutcome> needs { web_runtime.Fetch } {
     if pool.pages[idx].dom_hash_dirty {
         pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
@@ -663,7 +784,11 @@ priv fn eval_js_inner_with_fetch(
     let eval_res: Result<web_js.Value, web_js.Error> = try {
         let v = vm.eval_with_fetch(source, mut dom)?
         let _ = (try vm.drain_microtasks_with_fetch(mut dom, true)).ok()
-        v
+        if await_promise {
+            unwrap_settled_promise(vm, v)?
+        } else {
+            v
+        }
     }
     for nm in bind_names {
         vm.unbind_global_node(nm)
@@ -729,6 +854,7 @@ priv fn eval_js_inner_with_fetch(
     }
     if drain_bindings {
         drain_page_binding_calls(mut pool, idx)
+        drain_bidi_channel_messages(mut pool, idx)
     }
     .Some(move outcome)
 }
@@ -744,11 +870,13 @@ priv fn eval_js_inner(
     }
 }
 
-/// Evaluate JavaScript in the context of `session_id` with live `PageNavigator.fetch` support.
-pub fn SessionPool.eval_js_hosted(
+/// Evaluate JavaScript with bound DOM node globals and live `PageNavigator.fetch` support.
+priv fn eval_js_with_bindings_hosted(
     mut pool: SessionPool,
     session_id: str,
     source: str,
+    bindings: Vec<(str, web_html.NodeId)>,
+    await_promise: bool,
 ) -> Option<EvalOutcome> needs { PageNavigator } {
     let .Some(idx) = pool.find_page_index(session_id) else {
         return .None
@@ -756,10 +884,19 @@ pub fn SessionPool.eval_js_hosted(
     let bridge = make_js_fetch_bridge(pool, idx)
     let base_url = pool.pages[idx].state.tabs[0].url.clone()
     let out = provide { PoolJsFetch(base_url, bridge) } {
-        eval_js_inner_with_fetch(mut pool, idx, source, [], true)
+        eval_js_inner_with_fetch_ex(mut pool, idx, source, bindings, true, await_promise)
     }
     merge_js_fetch_bridge(mut pool, idx, move bridge)
     move out
+}
+
+/// Evaluate JavaScript in the context of `session_id` with live `PageNavigator.fetch` support.
+pub fn SessionPool.eval_js_hosted(
+    mut pool: SessionPool,
+    session_id: str,
+    source: str,
+) -> Option<EvalOutcome> needs { PageNavigator } {
+    eval_js_with_bindings_hosted(mut pool, session_id, source, [], false)
 }
 
 /// Evaluate JavaScript in the context of `session_id`, capturing new console logs and
@@ -1985,7 +2122,7 @@ priv fn make_js_fetch_bridge(
         traces: []
         next_req_seq: page.next_request_id
         session_id: page.session_id.clone()
-        record_network: page.cdp_network_enabled
+        record_network: pool.is_network_recording_enabled(idx)
     }
     std.sync.Shared.new_mutex<Option<JsFetchBridgeState>>(.Some(move st))
 }
@@ -2780,8 +2917,9 @@ priv fn dispatch_key_event_with_fetch(
 // Tier-B: Init Scripts, Runtime Bindings & Emulated Media Preamble Injection
 // ---------------------------------------------------------------------------
 
-priv fn page_needs_preamble(page: PageSession) -> bool {
+priv fn page_needs_preamble(page: PageSession, global_preloads: Vec<InitScriptEntry>) -> bool {
     !page.init_scripts.is_empty()
+        || !global_preloads.is_empty()
         || !page.runtime_bindings.is_empty()
         || !page.emulated_media.is_empty()
         || !page.emulated_color_scheme.is_empty()
@@ -2855,8 +2993,37 @@ priv fn append_self_removing_script(mut out: std.bytes.Bytes, js: str) {
     out.push_str("\n</script>")
 }
 
-priv fn inject_document_preamble_html(html: str, page: PageSession) -> str {
-    if !page_needs_preamble(page) {
+priv fn splice_preamble_into_html(html: str, preamble: std.bytes.Bytes) -> str {
+    let insert_at = find_html_head_insert_pos(html)
+    let out = std.bytes.Bytes.with_capacity(html.len() + preamble.len())
+    if insert_at > 0 && insert_at <= html.len() {
+        let head: view str = html[0..insert_at]
+        let tail: view str = html[insert_at..html.len()]
+        out.push_str(head)
+        out.push_bytes(preamble.view_of())
+        out.push_str(tail)
+    } else {
+        out.push_bytes(preamble.view_of())
+        out.push_str(html)
+    }
+    out.to_str() ?? html.clone()
+}
+
+priv fn inject_global_preloads_only_html(html: str, global_preloads: Vec<InitScriptEntry>) -> str {
+    if global_preloads.is_empty() { return html.clone() }
+    let preamble = std.bytes.Bytes.with_capacity(256)
+    for entry in global_preloads {
+        append_self_removing_script(mut preamble, entry.source)
+    }
+    splice_preamble_into_html(html, preamble)
+}
+
+priv fn inject_document_preamble_html(
+    html: str,
+    page: PageSession,
+    global_preloads: Vec<InitScriptEntry>,
+) -> str {
+    if !page_needs_preamble(page, global_preloads) {
         return html.clone()
     }
     let preamble = std.bytes.Bytes.with_capacity(512)
@@ -2873,22 +3040,40 @@ priv fn inject_document_preamble_html(html: str, page: PageSession) -> str {
         }
         append_self_removing_script(mut preamble, bind_js.into_str_lossy())
     }
+    for entry in global_preloads {
+        append_self_removing_script(mut preamble, entry.source)
+    }
     for entry in page.init_scripts {
         append_self_removing_script(mut preamble, entry.source)
     }
-    let insert_at = find_html_head_insert_pos(html)
-    let out = std.bytes.Bytes.with_capacity(html.len() + preamble.len())
-    if insert_at > 0 && insert_at <= html.len() {
-        let head: view str = html[0..insert_at]
-        let tail: view str = html[insert_at..html.len()]
-        out.push_str(head)
-        out.push_bytes(preamble.view_of())
-        out.push_str(tail)
-    } else {
-        out.push_bytes(preamble.view_of())
-        out.push_str(html)
+    splice_preamble_into_html(html, preamble)
+}
+
+priv fn drain_bidi_channel_messages(mut pool: SessionPool, idx: u64) {
+    if !pool.pages[idx].has_bidi_channels && !pool.bidi_has_global_channels { return }
+    if pool.pages[idx].state.tabs[0].vm.is_none() { return }
+    let drain_js = "(()=>{const q=globalThis.__vixen_bidi_channels;if(!q||!q.length)return '';return JSON.stringify(q.splice(0));})()"
+    let out_opt = provide { web_runtime.Fetch.Offline } {
+        eval_js_inner_with_fetch(mut pool, idx, drain_js, [], false)
     }
-    out.to_str() ?? html.clone()
+    let .Some(out) = out_opt else { return }
+    if !out.ok || out.description.is_empty() { return }
+    let .Some(arr) = (try std.json.Value.parse(out.description)).ok() else { return }
+    if arr.kind() != .Array { return }
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if val_opt_str(item, "channel") is .Some(ch) {
+                let data_json = match item.get_view("data") {
+                    .Some(dv) => dv.encode()
+                    .None => "null"
+                }
+                pool.pages[idx].pending_bidi_messages.push(BidiChannelMessage {
+                    channel: move ch
+                    data_json: move data_json
+                })
+            }
+        }
+    }
 }
 
 priv fn drain_page_binding_calls(mut pool: SessionPool, idx: u64) {
@@ -3331,10 +3516,18 @@ pub fn SessionPool.extra_http_headers_pairs(pool: SessionPool, session_id: str) 
     map_to_header_pairs(pool.pages[idx].extra_http_headers)
 }
 
-/// Return `true` when CDP `Network` domain events are enabled for `session_id`.
+priv fn SessionPool.is_network_recording_enabled(pool: SessionPool, idx: u64) -> bool {
+    if pool.pages[idx].cdp_network_enabled {
+        return true
+    }
+    let sid = pool.pages[idx].session_id
+    bidi_is_subscribed_any_network(pool, sid)
+}
+
+/// Return `true` when CDP `Network` or BiDi `network.*` events are enabled for `session_id`.
 pub fn SessionPool.network_events_enabled(pool: SessionPool, session_id: str) -> bool {
     match pool.find_page_index(session_id) {
-        .Some(idx) => pool.pages[idx].cdp_network_enabled
+        .Some(idx) => pool.is_network_recording_enabled(idx)
         .None => false
     }
 }
@@ -3347,14 +3540,14 @@ pub fn SessionPool.next_network_request_id(mut pool: SessionPool, session_id: st
     "$session_id-req-$seq"
 }
 
-/// Record a network request/response entry if the `Network` domain is enabled on `session_id`.
+/// Record a network request/response entry if CDP `Network` or BiDi `network.*` is enabled on `session_id`.
 pub fn SessionPool.record_network_event(
     mut pool: SessionPool,
     session_id: str,
     move entry: NetworkEventEntry,
 ) {
     let .Some(idx) = pool.find_page_index(session_id) else { return }
-    if pool.pages[idx].cdp_network_enabled {
+    if pool.is_network_recording_enabled(idx) {
         pool.pages[idx].pending_network_events.push(move entry)
     }
 }
@@ -3440,6 +3633,8 @@ pub fn SessionPool.get_console_messages(
     if clear {
         pool.pages[idx].console_logs.clear()
         pool.pages[idx].state.tabs[0].metrics.js_errors.clear()
+        pool.pages[idx].bidi_console_cursor = 0u64
+        pool.pages[idx].bidi_error_cursor = 0u64
         if std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None) is .Some(vm) {
             vm.vm.console_logs.clear()
             pool.pages[idx].state.tabs[0].vm = .Some(move vm)

@@ -1,0 +1,539 @@
+namespace automation
+
+priv fn parse_v10_json(raw: str) -> std.json.Value {
+    match (try std.json.Value.parse(raw)).ok() {
+        .Some(v) => move v
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn bidi_events_contain(events: Vec<str>, method: str) -> bool {
+    let needle = "\"method\":\"$method\""
+    for ev in events {
+        if ev.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn png_ihdr_dims(b64: str) -> (u32, u32) {
+    let raw = std.bytes.of_str(b64)
+    let .Some(bytes) = (try std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)).ok() else {
+        return (0u32, 0u32)
+    }
+    if bytes.len() < 24u64 { return (0u32, 0u32) }
+    if bytes[0] != 137u8 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8 {
+        return (0u32, 0u32)
+    }
+    let w = (bytes[16].to_u32() << 24u32) | (bytes[17].to_u32() << 16u32) | (bytes[18].to_u32() << 8u32) | bytes[19].to_u32()
+    let h = (bytes[20].to_u32() << 24u32) | (bytes[21].to_u32() << 16u32) | (bytes[22].to_u32() << 8u32) | bytes[23].to_u32()
+    (w, h)
+}
+
+priv layer V10StubLiveNav: PageNavigator {
+    fn navigate(
+        mut pool: SessionPool,
+        session_id: str,
+        input: str,
+        mut policy: web_cap.PermissionPolicy,
+    ) -> Result<(), web_cap.Error> {
+        let _ = policy
+        if local_navigation(mut pool, session_id, input) is .Some(res) {
+            return res
+        }
+        if input.contains("/fail") {
+            let req_id = pool.next_network_request_id(session_id)
+            pool.record_network_event(session_id, NetworkEventEntry {
+                request_id: move req_id
+                url: input.clone()
+                method: "GET"
+                resource_type: "Document"
+                status: 0u16
+                status_text: ""
+                mime_type: ""
+                failed_error: .Some("net::ERR_CONNECTION_REFUSED")
+            })
+            return .Err(.Network("net::ERR_CONNECTION_REFUSED"))
+        }
+        let html = if input.contains("/page2") {
+            "<!doctype html><html><head><title>PageTwo</title></head><body><h1 id=\"p2\">Second Page</h1><script>console.log('page2-boot');</script></body></html>"
+        } else {
+            "<!doctype html><html><head><title>PageOne</title></head><body><h1 id=\"p1\">First Page</h1><script>console.log('page1-boot');</script></body></html>"
+        }
+        if !pool.load_html(session_id, input, html) {
+            return .Err(.InvalidUrl("not found"))
+        }
+        pool.record_local_document_network_event(session_id, input, html.len())
+        .Ok(())
+    }
+
+    fn reload(mut pool: SessionPool, session_id: str) -> Result<(), web_cap.Error> {
+        let .Some(idx) = pool.find_page_index(session_id) else {
+            return .Err(.InvalidUrl("not found"))
+        }
+        let cur_url = pool.pages[idx].state.tabs[0].url.href()
+        if !pool.reload_page(session_id) {
+            return .Err(.InvalidUrl("not found"))
+        }
+        let html_len = pool.pages[idx].state.tabs[0].raw_html.len()
+        pool.record_local_document_network_event(session_id, cur_url, html_len)
+        .Ok(())
+    }
+
+    fn fetch(
+        url: str,
+        method: str,
+        body: str,
+        headers: Vec<(str, str)>,
+    ) -> Result<NetworkFetchResult, str> {
+        let hdr_v = ""
+        let ck_v = ""
+        for h in headers {
+            if h.0 == "X-Bidi" { hdr_v = h.1.clone() }
+            if h.0 == "Cookie" { ck_v = h.1.clone() }
+        }
+        let resp_body = "{\"ok\":true,\"method\":\"$method\",\"body\":\"$body\",\"hdr\":\"$hdr_v\",\"cookie\":\"$ck_v\"}"
+        .Ok(NetworkFetchResult {
+            final_url: url.clone()
+            status: 200u16
+            status_text: "OK"
+            content_type: "application/json"
+            headers: [("content-type", "application/json")]
+            set_cookies: ["bidi_srv=42; Path=/"]
+            body: move resp_body
+        })
+    }
+}
+
+test "v10 BiDi session, browser user contexts, subscriptions, and lifecycle events" {
+    let pool = SessionPool.new()
+
+    let r_stat = parse_v10_json(handle_bidi_json(mut pool, "{\"id\":1,\"method\":\"session.status\",\"params\":{}}"))
+    assert (val_opt_str(r_stat, "type") ?? "") == "success"
+    assert r_stat.encode().contains("\"ready\":true")
+
+    let (r_new, _) = handle_bidi_json_with_events(mut pool, "{\"id\":2,\"method\":\"session.new\",\"params\":{\"capabilities\":{}}}")
+    assert r_new.contains("\"sessionId\":\"bidi-1\"")
+    assert r_new.contains("\"browserName\":")
+    assert pool.page_ids().len() == 1u64
+
+    // Subscribe to browsingContext and script realm events
+    let r_sub = parse_v10_json(handle_bidi_json(
+        mut pool,
+        "{\"id\":3,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"browsingContext\",\"script.realmCreated\",\"script.realmDestroyed\"]}}",
+    ))
+    assert (val_opt_str(r_sub, "type") ?? "") == "success"
+    let sub_id = match r_sub.get_view("result") {
+        .Some(res) => val_opt_str(res, "subscription") ?? ""
+        .None => ""
+    }
+    assert !sub_id.is_empty()
+
+    // Invalid event name fails with invalid argument
+    let r_bad_ev = handle_bidi_json(mut pool, "{\"id\":4,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"bogus.event\"]}}")
+    assert r_bad_ev.contains("\"error\":\"invalid argument\"")
+
+    // browser.createUserContext + getUserContexts + getClientWindows
+    let r_uc = parse_v10_json(handle_bidi_json(mut pool, "{\"id\":5,\"method\":\"browser.createUserContext\",\"params\":{}}"))
+    let uc_id = match r_uc.get_view("result") {
+        .Some(res) => val_opt_str(res, "userContext") ?? ""
+        .None => ""
+    }
+    assert !uc_id.is_empty()
+    let r_ucs = handle_bidi_json(mut pool, "{\"id\":6,\"method\":\"browser.getUserContexts\",\"params\":{}}")
+    assert r_ucs.contains("\"default\"") && r_ucs.contains(uc_id)
+    let r_wins = handle_bidi_json(mut pool, "{\"id\":7,\"method\":\"browser.getClientWindows\",\"params\":{}}")
+    assert r_wins.contains("\"clientWindows\"")
+
+    // browsingContext.create inside userContext emits contextCreated + realmCreated
+    let (r_create, evs_create) = handle_bidi_json_with_events(
+        mut pool,
+        "{\"id\":8,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\",\"userContext\":\"$uc_id\"}}",
+    )
+    assert r_create.contains("\"type\":\"success\"")
+    assert bidi_events_contain(evs_create, "browsingContext.contextCreated")
+    assert bidi_events_contain(evs_create, "script.realmCreated")
+    let parsed_c = parse_v10_json(r_create)
+    let ctx2 = match parsed_c.get_view("result") {
+        .Some(res) => val_opt_str(res, "context") ?? ""
+        .None => ""
+    }
+
+    let r_tree = handle_bidi_json(mut pool, "{\"id\":9,\"method\":\"browsingContext.getTree\",\"params\":{}}")
+    assert r_tree.contains("\"userContext\":\"$uc_id\"")
+
+    assert handle_bidi_json(mut pool, "{\"id\":10,\"method\":\"browsingContext.activate\",\"params\":{\"context\":\"$ctx2\"}}").contains("\"type\":\"success\"")
+
+    // Removing default user context fails; removing custom uc closes its pages + emits events
+    assert handle_bidi_json(mut pool, "{\"id\":11,\"method\":\"browser.removeUserContext\",\"params\":{\"userContext\":\"default\"}}").contains("\"error\":\"invalid argument\"")
+    assert handle_bidi_json(mut pool, "{\"id\":12,\"method\":\"browser.removeUserContext\",\"params\":{\"userContext\":\"nope\"}}").contains("\"error\":\"no such user context\"")
+    let (r_rm_uc, evs_rm_uc) = handle_bidi_json_with_events(
+        mut pool,
+        "{\"id\":13,\"method\":\"browser.removeUserContext\",\"params\":{\"userContext\":\"$uc_id\"}}",
+    )
+    assert r_rm_uc.contains("\"type\":\"success\"")
+    assert bidi_events_contain(evs_rm_uc, "browsingContext.contextDestroyed")
+    assert bidi_events_contain(evs_rm_uc, "script.realmDestroyed")
+    assert pool.find_page_index(ctx2).is_none()
+
+    // Unsubscribe by subscription id stops future events
+    assert handle_bidi_json(mut pool, "{\"id\":14,\"method\":\"session.unsubscribe\",\"params\":{\"subscriptions\":[\"$sub_id\"]}}").contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":15,\"method\":\"session.unsubscribe\",\"params\":{\"subscriptions\":[\"$sub_id\"]}}").contains("\"error\":\"invalid argument\"")
+    let (_, evs_after) = handle_bidi_json_with_events(mut pool, "{\"id\":16,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}")
+    assert evs_after.is_empty()
+
+    let (r_end, _) = handle_bidi_json_with_events(mut pool, "{\"id\":17,\"method\":\"session.end\",\"params\":{}}")
+    assert r_end.contains("\"type\":\"success\"")
+    assert pool.page_ids().is_empty()
+}
+
+test "v10 BiDi live navigate, reload, traverseHistory, network events, and log.entryAdded" {
+    provide { V10StubLiveNav, PageCapture.Basic } {
+        let pool = SessionPool.new()
+        let ctx = pool.create_page("about:blank")
+
+        let (r_sub, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"browsingContext\",\"network\",\"log\"]}}",
+        )
+        assert r_sub.contains("\"type\":\"success\"")
+
+        // Navigate to /page1
+        let (r_n1, evs_n1) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":2,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/page1\",\"wait\":\"complete\"}}",
+        )
+        assert r_n1.contains("\"type\":\"success\"")
+        assert r_n1.contains("\"navigation\":\"nav-1\"")
+        assert r_n1.contains("http://127.0.0.1:8080/page1")
+        assert bidi_events_contain(evs_n1, "browsingContext.navigationStarted")
+        assert bidi_events_contain(evs_n1, "network.beforeRequestSent")
+        assert bidi_events_contain(evs_n1, "network.responseStarted")
+        assert bidi_events_contain(evs_n1, "network.responseCompleted")
+        assert bidi_events_contain(evs_n1, "log.entryAdded")
+        assert bidi_events_contain(evs_n1, "browsingContext.domContentLoaded")
+        assert bidi_events_contain(evs_n1, "browsingContext.load")
+
+        // Navigate to /page2
+        let (r_n2, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":3,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/page2\"}}",
+        )
+        assert r_n2.contains("\"navigation\":\"nav-2\"")
+
+        // traverseHistory(-1) goes back to /page1
+        let (r_back, evs_back) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":4,\"method\":\"browsingContext.traverseHistory\",\"params\":{\"context\":\"$ctx\",\"delta\":-1}}",
+        )
+        assert r_back.contains("\"type\":\"success\"")
+        assert bidi_events_contain(evs_back, "browsingContext.load")
+        let (r_t1, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":5,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"document.title\",\"target\":{\"context\":\"$ctx\"}}}",
+        )
+        assert r_t1.contains("PageOne")
+
+        // Out-of-bounds delta fails with no such history entry
+        let (r_oob, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":6,\"method\":\"browsingContext.traverseHistory\",\"params\":{\"context\":\"$ctx\",\"delta\":-5}}",
+        )
+        assert r_oob.contains("\"error\":\"no such history entry\"")
+
+        // traverseHistory(+1) goes forward to /page2
+        let (r_fwd, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":7,\"method\":\"browsingContext.traverseHistory\",\"params\":{\"context\":\"$ctx\",\"delta\":1}}",
+        )
+        assert r_fwd.contains("\"type\":\"success\"")
+        let (r_t2, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":8,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"document.title\",\"target\":{\"context\":\"$ctx\"}}}",
+        )
+        assert r_t2.contains("PageTwo")
+
+        // browsingContext.reload reloads /page2 and emits lifecycle + network events
+        let (r_rel, evs_rel) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":9,\"method\":\"browsingContext.reload\",\"params\":{\"context\":\"$ctx\",\"ignoreCache\":true}}",
+        )
+        assert r_rel.contains("\"type\":\"success\"")
+        assert bidi_events_contain(evs_rel, "browsingContext.navigationStarted")
+        assert bidi_events_contain(evs_rel, "network.responseCompleted")
+        assert bidi_events_contain(evs_rel, "browsingContext.load")
+
+        // Failed navigation emits network.fetchError + browsingContext.navigationFailed
+        let (r_fail, evs_fail) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":10,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/fail\"}}",
+        )
+        assert r_fail.contains("\"type\":\"error\"")
+        assert bidi_events_contain(evs_fail, "network.fetchError")
+        assert bidi_events_contain(evs_fail, "browsingContext.navigationFailed")
+    }
+}
+
+test "v10 BiDi script preload/channels, sharedId callFunction, live fetch, locateNodes xpath/startNodes" {
+    provide { V10StubLiveNav, PageCapture.Basic } {
+        let pool = SessionPool.new()
+        let ctx = pool.create_page("about:blank")
+
+        let _ = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"script.message\",\"log.entryAdded\",\"network\"]}}",
+        )
+
+        // Add global preload script with channel argument
+        let (r_pre, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":2,\"method\":\"script.addPreloadScript\",\"params\":{\"functionDeclaration\":\"function(ch){ globalThis.__pre='ok'; ch('preload-fired'); }\",\"arguments\":[{\"type\":\"channel\",\"value\":{\"channel\":\"boot\"}}]}}",
+        )
+        assert r_pre.contains("\"type\":\"success\"")
+        let pre_id = match parse_v10_json(r_pre).get_view("result") {
+            .Some(res) => val_opt_str(res, "script") ?? ""
+            .None => ""
+        }
+        assert !pre_id.is_empty()
+
+        // Navigate triggers preload script + script.message event
+        let html = "<!doctype html><html><body><section id=\"sec\"><h2 class=\"hdr\">Hello BiDi</h2><button id=\"go\" data-k=\"v\">Click Me</button></section><p id=\"out\">init</p></body></html>"
+        let (r_sc, evs_sc) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":3,\"method\":\"browsingContext.setContent\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/app\",\"html\":${std.json.encode(html)}}}",
+        )
+        assert r_sc.contains("\"type\":\"success\"")
+        assert bidi_events_contain(evs_sc, "script.message")
+        let saw_boot = false
+        for ev in evs_sc {
+            if ev.contains("\"channel\":\"boot\"") && ev.contains("preload-fired") {
+                saw_boot = true
+            }
+        }
+        assert saw_boot
+
+        // Locate nodes via XPath + startNodes scoping
+        let (r_sec, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":4,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"locator\":{\"type\":\"css\",\"value\":\"#sec\"}}}",
+        )
+        let sec_sid = match parse_v10_json(r_sec).get_view("result") {
+            .Some(res) => match res.get_view("nodes") {
+                .Some(ns) => match ns.at_view(0) {
+                    .Some(n0) => val_opt_str(n0, "sharedId") ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            .None => ""
+        }
+        assert sec_sid.starts_with("node-")
+
+        let (r_xp, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":5,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"startNodes\":[{\"sharedId\":\"$sec_sid\"}],\"locator\":{\"type\":\"xpath\",\"value\":\"//button[@data-k='v']\"}}}",
+        )
+        assert r_xp.contains("\"localName\":\"button\"")
+        let btn_sid = match parse_v10_json(r_xp).get_view("result") {
+            .Some(res) => match res.get_view("nodes") {
+                .Some(ns) => match ns.at_view(0) {
+                    .Some(n0) => val_opt_str(n0, "sharedId") ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            .None => ""
+        }
+        assert btn_sid.starts_with("node-")
+
+        // script.callFunction with sharedId argument + channel argument + DOM node return + root handle
+        let (r_cf, evs_cf) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":6,\"method\":\"script.callFunction\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"functionDeclaration\":\"function(el, ch){ ch(el.textContent + ':' + globalThis.__pre); return el; }\",\"arguments\":[{\"sharedId\":\"$btn_sid\"},{\"type\":\"channel\",\"value\":{\"channel\":\"reply\"}}],\"resultOwnership\":\"root\"}}",
+        )
+        assert r_cf.contains("\"type\":\"node\"")
+        assert r_cf.contains("\"sharedId\":\"$btn_sid\"")
+        assert r_cf.contains("\"handle\":\"obj-")
+        assert bidi_events_contain(evs_cf, "script.message")
+        let saw_reply = false
+        for ev in evs_cf {
+            if ev.contains("\"channel\":\"reply\"") && ev.contains("Click Me:ok") {
+                saw_reply = true
+            }
+        }
+        assert saw_reply
+
+        // script.evaluate with live fetch() + extra header + console.log emits network.* and log.entryAdded
+        let _ = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":7,\"method\":\"network.setExtraHeaders\",\"params\":{\"contexts\":[\"$ctx\"],\"headers\":[{\"name\":\"X-Bidi\",\"value\":{\"type\":\"string\",\"value\":\"tok-v10\"}}]}}",
+        )
+        let (r_fetch, evs_fetch) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":8,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"fetch('/api/ping').then(r=>r.text()).then(t=>{ console.log('fetched:' + t); return t; })\",\"awaitPromise\":true}}",
+        )
+        assert r_fetch.contains("tok-v10")
+        let (r_rej, _) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":80,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"Promise.reject('async-fail')\",\"awaitPromise\":true}}",
+        )
+        assert r_rej.contains("\"type\":\"exception\"")
+        assert r_rej.contains("async-fail")
+        assert bidi_events_contain(evs_fetch, "network.beforeRequestSent")
+        assert bidi_events_contain(evs_fetch, "network.responseCompleted")
+        assert bidi_events_contain(evs_fetch, "log.entryAdded")
+
+        // Uncaught JS exception emits javascript error log.entryAdded + exceptionDetails
+        let (r_exc, evs_exc) = handle_bidi_json_with_events_hosted(
+            mut pool,
+            "{\"id\":9,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"throw new Error('bidi-boom');\"}}",
+        )
+        assert r_exc.contains("\"type\":\"exception\"")
+        assert r_exc.contains("bidi-boom")
+        assert bidi_events_contain(evs_exc, "log.entryAdded")
+
+        // script.getRealms + removePreloadScript
+        let (r_realms, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":10,\"method\":\"script.getRealms\",\"params\":{\"context\":\"$ctx\"}}")
+        assert r_realms.contains("\"type\":\"window\"")
+        assert r_realms.contains("\"origin\":\"http://127.0.0.1:8080\"")
+
+        let (r_rmp, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":11,\"method\":\"script.removePreloadScript\",\"params\":{\"script\":\"$pre_id\"}}")
+        assert r_rmp.contains("\"type\":\"success\"")
+        let (r_rmp2, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":12,\"method\":\"script.removePreloadScript\",\"params\":{\"script\":\"$pre_id\"}}")
+        assert r_rmp2.contains("\"error\":\"no such script\"")
+    }
+}
+
+test "v10 BiDi input.performActions, storage cookies, network commands, and clipped captureScreenshot" {
+    let pool = SessionPool.new()
+    let ctx = pool.create_page("about:blank")
+    let html = """
+    <!doctype html>
+    <html>
+    <head><style>
+      body { margin: 0; padding: 0; }
+      #hero { width: 120px; height: 50px; background: #2266cc; }
+      #inp { width: 200px; height: 32px; display: block; }
+      #sub { width: 100px; height: 32px; display: block; }
+    </style></head>
+    <body>
+      <div id="hero">Hero</div>
+      <form id="f"><input id="inp" type="text" value=""><button id="sub" type="submit">Go</button></form>
+      <p id="res">idle</p>
+      <script>
+        document.getElementById('f').addEventListener('submit', function(e) {
+          e.preventDefault();
+          document.getElementById('res').textContent = 'submitted:' + document.getElementById('inp').getAttribute('value');
+        });
+      </script>
+    </body>
+    </html>
+    """
+    assert pool.load_html(ctx, "http://127.0.0.1:8080/form", html)
+
+    // Locate #inp and #hero sharedIds
+    let r_inp = parse_v10_json(handle_bidi_json(
+        mut pool,
+        "{\"id\":1,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"locator\":{\"type\":\"css\",\"value\":\"#inp\"}}}",
+    ))
+    let inp_sid = match r_inp.get_view("result") {
+        .Some(res) => match res.get_view("nodes") {
+            .Some(ns) => match ns.at_view(0) { .Some(n0) => val_opt_str(n0, "sharedId") ?? "", .None => "" }
+            .None => ""
+        }
+        .None => ""
+    }
+    let r_hero = parse_v10_json(handle_bidi_json(
+        mut pool,
+        "{\"id\":2,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"locator\":{\"type\":\"css\",\"value\":\"#hero\"}}}",
+    ))
+    let hero_sid = match r_hero.get_view("result") {
+        .Some(res) => match res.get_view("nodes") {
+            .Some(ns) => match ns.at_view(0) { .Some(n0) => val_opt_str(n0, "sharedId") ?? "", .None => "" }
+            .None => ""
+        }
+        .None => ""
+    }
+
+    // Combined pointer click on #inp + keyboard typing + PUA Backspace (\uE003) + PUA Enter (\uE007) + wheel scroll
+    let actions_cmd = "{\"id\":3,\"method\":\"input.performActions\",\"params\":{\"context\":\"$ctx\",\"actions\":[{\"type\":\"pointer\",\"id\":\"mouse\",\"actions\":[{\"type\":\"pointerMove\",\"x\":0,\"y\":0,\"origin\":{\"type\":\"element\",\"element\":{\"sharedId\":\"$inp_sid\"}}},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerUp\",\"button\":0}]},{\"type\":\"key\",\"id\":\"kbd\",\"actions\":[{\"type\":\"pause\",\"duration\":0},{\"type\":\"pause\",\"duration\":0},{\"type\":\"pause\",\"duration\":0},{\"type\":\"keyDown\",\"value\":\"h\"},{\"type\":\"keyUp\",\"value\":\"h\"},{\"type\":\"keyDown\",\"value\":\"i\"},{\"type\":\"keyUp\",\"value\":\"i\"},{\"type\":\"keyDown\",\"value\":\"x\"},{\"type\":\"keyUp\",\"value\":\"x\"},{\"type\":\"keyDown\",\"value\":\"\\uE003\"},{\"type\":\"keyUp\",\"value\":\"\\uE003\"},{\"type\":\"keyDown\",\"value\":\"!\"},{\"type\":\"keyUp\",\"value\":\"!\"},{\"type\":\"keyDown\",\"value\":\"\\uE007\"},{\"type\":\"keyUp\",\"value\":\"\\uE007\"}]},{\"type\":\"wheel\",\"id\":\"whl\",\"actions\":[{\"type\":\"scroll\",\"x\":0,\"y\":0,\"deltaX\":0,\"deltaY\":120}]}]}}"
+    assert handle_bidi_json(mut pool, actions_cmd).contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":4,\"method\":\"input.releaseActions\",\"params\":{\"context\":\"$ctx\"}}").contains("\"type\":\"success\"")
+
+    let r_res = handle_bidi_json(
+        mut pool,
+        "{\"id\":5,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"document.getElementById('res').textContent\"}}",
+    )
+    assert r_res.contains("submitted:hi!")
+    let lm = pool.get_layout_metrics(ctx)
+    assert lm.is_some()
+    if lm is .Some(m) {
+        assert m.scroll_y >= 120.0
+    }
+
+    // storage.setCookie (string + base64), getCookies (filter + partition), deleteCookies
+    assert handle_bidi_json(
+        mut pool,
+        "{\"id\":6,\"method\":\"storage.setCookie\",\"params\":{\"cookie\":{\"name\":\"sid\",\"value\":{\"type\":\"string\",\"value\":\"abc\"},\"domain\":\"127.0.0.1\",\"path\":\"/\",\"httpOnly\":true,\"sameSite\":\"strict\"}}}",
+    ).contains("\"type\":\"success\"")
+    // base64 "hello" == "aGVsbG8="
+    assert handle_bidi_json(
+        mut pool,
+        "{\"id\":7,\"method\":\"storage.setCookie\",\"params\":{\"cookie\":{\"name\":\"b64\",\"value\":{\"type\":\"base64\",\"value\":\"aGVsbG8=\"},\"domain\":\"127.0.0.1\",\"path\":\"/\"}}}",
+    ).contains("\"type\":\"success\"")
+
+    let r_cks = handle_bidi_json(
+        mut pool,
+        "{\"id\":8,\"method\":\"storage.getCookies\",\"params\":{\"partition\":{\"type\":\"context\",\"context\":\"$ctx\"},\"filter\":{\"name\":\"b64\"}}}",
+    )
+    assert r_cks.contains("\"value\":\"hello\"")
+    assert !r_cks.contains("\"name\":\"sid\"")
+
+    assert handle_bidi_json(
+        mut pool,
+        "{\"id\":9,\"method\":\"storage.deleteCookies\",\"params\":{\"filter\":{\"name\":\"sid\"}}}",
+    ).contains("\"type\":\"success\"")
+    let r_cks2 = handle_bidi_json(mut pool, "{\"id\":10,\"method\":\"storage.getCookies\",\"params\":{}}")
+    assert !r_cks2.contains("\"name\":\"sid\"")
+    assert r_cks2.contains("\"name\":\"b64\"")
+
+    // network.setCacheBehavior + addIntercept / removeIntercept + continueRequest error
+    assert handle_bidi_json(mut pool, "{\"id\":11,\"method\":\"network.setCacheBehavior\",\"params\":{\"cacheBehavior\":\"bypass\",\"contexts\":[\"$ctx\"]}}").contains("\"type\":\"success\"")
+    let r_int = parse_v10_json(handle_bidi_json(
+        mut pool,
+        "{\"id\":12,\"method\":\"network.addIntercept\",\"params\":{\"phases\":[\"beforeRequestSent\"],\"contexts\":[\"$ctx\"]}}",
+    ))
+    let int_id = match r_int.get_view("result") {
+        .Some(res) => val_opt_str(res, "intercept") ?? ""
+        .None => ""
+    }
+    assert !int_id.is_empty()
+    assert handle_bidi_json(mut pool, "{\"id\":13,\"method\":\"network.removeIntercept\",\"params\":{\"intercept\":\"$int_id\"}}").contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":14,\"method\":\"network.removeIntercept\",\"params\":{\"intercept\":\"$int_id\"}}").contains("\"error\":\"no such intercept\"")
+    assert handle_bidi_json(mut pool, "{\"id\":15,\"method\":\"network.continueRequest\",\"params\":{\"request\":\"req-999\"}}").contains("\"error\":\"no such request\"")
+
+    // browsingContext.captureScreenshot: viewport, document, box clip (48x32), element clip
+    assert handle_bidi_json(mut pool, "{\"id\":16,\"method\":\"browsingContext.setViewport\",\"params\":{\"context\":\"$ctx\",\"viewport\":{\"width\":320,\"height\":200}}}").contains("\"type\":\"success\"")
+    let r_vp = parse_v10_json(handle_bidi_json(mut pool, "{\"id\":17,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$ctx\"}}"))
+    let vp_b64 = match r_vp.get_view("result") { .Some(res) => val_opt_str(res, "data") ?? "", .None => "" }
+    let (vpw, vph) = png_ihdr_dims(vp_b64)
+    assert vpw == 320u32 && vph == 200u32
+
+    let r_box = parse_v10_json(handle_bidi_json(
+        mut pool,
+        "{\"id\":18,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$ctx\",\"clip\":{\"type\":\"box\",\"x\":4,\"y\":4,\"width\":48,\"height\":32}}}",
+    ))
+    let box_b64 = match r_box.get_view("result") { .Some(res) => val_opt_str(res, "data") ?? "", .None => "" }
+    let (bw, bh) = png_ihdr_dims(box_b64)
+    assert bw == 48u32 && bh == 32u32
+
+    let r_el = parse_v10_json(handle_bidi_json(
+        mut pool,
+        "{\"id\":19,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$ctx\",\"clip\":{\"type\":\"element\",\"element\":{\"sharedId\":\"$hero_sid\"}}}}",
+    ))
+    let el_b64 = match r_el.get_view("result") { .Some(res) => val_opt_str(res, "data") ?? "", .None => "" }
+    let (ew, eh) = png_ihdr_dims(el_b64)
+    assert ew > 0u32 && eh > 0u32
+}

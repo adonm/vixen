@@ -29,86 +29,953 @@ priv fn bidi_ok_raw(id: jsonrpc.Id, result_json: str) -> str {
     w.finish()
 }
 
-/// Dispatch a single W3C WebDriver BiDi JSON-RPC request against `pool`.
-pub fn handle_bidi_json(mut pool: SessionPool, raw_json: str) -> str {
-    let root = match (try std.json.Value.parse(raw_json)).ok() {
-        .Some(v) => move v
-        .None => return bidi_error(jsonrpc.Id.null(), "invalid argument", "Invalid JSON payload")
+priv fn bidi_event(method: str, params_json: str) -> str {
+    let w = std.json.Writer.with_capacity(params_json.len() + method.len() + 64)
+    w.begin_object()
+    w.field_str("type", "event")
+    w.field_str("method", method)
+    let _ = try {
+        w.field_raw("params", params_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("params")
+            w.begin_object()
+            w.end_object()
+        }
     }
-    if !root.is_object() {
-        return bidi_error(jsonrpc.Id.null(), "invalid argument", "Expected JSON object")
-    }
-    let id = parse_rpc_id(root)
-    let .Some(method) = val_opt_str(root, "method") else {
-        return bidi_error(id, "invalid argument", "Missing 'method' field")
-    }
-    let params_opt = root.get_view("params")
+    w.end_object()
+    w.finish()
+}
 
-    match method {
-        "session.status" => bidi_session_status(id)
-        "browsingContext.create" => bidi_context_create(mut pool, id, params_opt)
-        "browsingContext.close" => bidi_context_close(mut pool, id, params_opt)
-        "browsingContext.getTree" => bidi_context_get_tree(pool, id, params_opt)
-        "browsingContext.setViewport" => bidi_context_set_viewport(mut pool, id, params_opt)
-        "browsingContext.navigate" => bidi_context_navigate(mut pool, id, params_opt)
-        "browsingContext.setContent" => bidi_context_set_content(mut pool, id, params_opt)
-        "browsingContext.locateNodes" => bidi_context_locate_nodes(pool, id, params_opt)
-        "script.evaluate" => bidi_script_evaluate(mut pool, id, params_opt)
-        "script.callFunction" => bidi_script_call_function(mut pool, id, params_opt)
-        _ => bidi_error(id, "unknown command", "Unknown BiDi command: $method")
+priv fn next_bidi_timestamp(mut pool: SessionPool) -> u64 {
+    let ts = pool.next_bidi_timestamp_ms
+    pool.next_bidi_timestamp_ms += 1u64
+    ts
+}
+
+priv fn next_bidi_navigation_id(mut pool: SessionPool) -> str {
+    let n = pool.next_bidi_nav_id
+    pool.next_bidi_nav_id += 1u64
+    "nav-$n"
+}
+
+// ---------------------------------------------------------------------------
+// Subscription Validation & Matching
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_bidi_event_name(name: str) -> bool {
+    match name {
+        "browsingContext"
+        | "browsingContext.contextCreated"
+        | "browsingContext.contextDestroyed"
+        | "browsingContext.navigationStarted"
+        | "browsingContext.fragmentNavigated"
+        | "browsingContext.domContentLoaded"
+        | "browsingContext.load"
+        | "browsingContext.navigationAborted"
+        | "browsingContext.navigationFailed"
+        | "browsingContext.userPromptOpened"
+        | "browsingContext.userPromptClosed"
+        | "log"
+        | "log.entryAdded"
+        | "network"
+        | "network.authRequired"
+        | "network.beforeRequestSent"
+        | "network.fetchError"
+        | "network.responseCompleted"
+        | "network.responseStarted"
+        | "script"
+        | "script.message"
+        | "script.realmCreated"
+        | "script.realmDestroyed"
+        | "input"
+        | "browser" => true
+        _ => false
     }
 }
 
-priv fn bidi_session_status(id: jsonrpc.Id) -> str {
+priv fn bidi_event_module(event_name: str) -> str {
+    match (try event_name.find(".")).ok() {
+        .Some(dot) => {
+            let v: view str = event_name[0..dot]
+            v.to_owned()
+        }
+        .None => event_name.clone()
+    }
+}
+
+priv fn bidi_sub_matches(sub: BidiSubscription, event_name: str, ctx: str) -> bool {
+    let mod_name = bidi_event_module(event_name)
+    let event_ok = for ev in sub.events {
+        if ev == event_name || ev == mod_name {
+            break true
+        }
+    } else {
+        false
+    }
+    if !event_ok {
+        return false
+    }
+    if sub.contexts.is_empty() || ctx.is_empty() {
+        return true
+    }
+    for c in sub.contexts {
+        if c == ctx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bidi_is_subscribed(pool: SessionPool, event_name: str, ctx: str) -> bool {
+    for sub in pool.bidi_subscriptions {
+        if bidi_sub_matches(sub, event_name, ctx) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bidi_is_subscribed_any_network(pool: SessionPool, ctx: str) -> bool {
+    bidi_is_subscribed(pool, "network.beforeRequestSent", ctx)
+        || bidi_is_subscribed(pool, "network.responseStarted", ctx)
+        || bidi_is_subscribed(pool, "network.responseCompleted", ctx)
+        || bidi_is_subscribed(pool, "network.fetchError", ctx)
+}
+
+// ---------------------------------------------------------------------------
+// BiDi Event Emitters (`browsingContext.*`, `log.*`, `network.*`, `script.*`)
+// ---------------------------------------------------------------------------
+
+priv fn write_bidi_context_info(mut w: std.json.Writer, page: PageSession) {
+    let tab = page.state.tabs[0]
+    let uc = page.browser_context_id ?? "default"
+    w.begin_object()
+    w.field_str("context", page.session_id)
+    w.field_str("url", tab.url.href())
+    w.field_null("parent")
+    w.field_str("userContext", uc)
+    w.field_null("originalOpener")
+    w.key("children")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn append_bidi_context_lifecycle_event(
+    pool: SessionPool,
+    event_name: str,
+    page: PageSession,
+    mut events: Vec<str>,
+) {
+    if !bidi_is_subscribed(pool, event_name, page.session_id) {
+        return
+    }
+    let w = std.json.Writer.new()
+    write_bidi_context_info(mut w, page)
+    events.push(bidi_event(event_name, w.finish()))
+}
+
+priv fn append_bidi_realm_created_event(
+    pool: SessionPool,
+    ctx: str,
+    origin: str,
+    mut events: Vec<str>,
+) {
+    if !bidi_is_subscribed(pool, "script.realmCreated", ctx) {
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("realm", ctx)
+    w.field_str("origin", origin)
+    w.field_str("type", "window")
+    w.field_str("context", ctx)
+    w.end_object()
+    events.push(bidi_event("script.realmCreated", w.finish()))
+}
+
+priv fn append_bidi_realm_destroyed_event(
+    pool: SessionPool,
+    ctx: str,
+    mut events: Vec<str>,
+) {
+    if !bidi_is_subscribed(pool, "script.realmDestroyed", ctx) {
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("realm", ctx)
+    w.end_object()
+    events.push(bidi_event("script.realmDestroyed", w.finish()))
+}
+
+priv fn append_bidi_nav_info_event(
+    mut pool: SessionPool,
+    event_name: str,
+    ctx: str,
+    nav_id: str,
+    url: str,
+    mut events: Vec<str>,
+) {
+    if !bidi_is_subscribed(pool, event_name, ctx) {
+        return
+    }
+    let ts = next_bidi_timestamp(mut pool)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("context", ctx)
+    if nav_id.is_empty() {
+        w.field_null("navigation")
+    } else {
+        w.field_str("navigation", nav_id)
+    }
+    w.field_u64("timestamp", ts)
+    w.field_str("url", url)
+    w.end_object()
+    events.push(bidi_event(event_name, w.finish()))
+}
+
+priv fn append_bidi_log_events(
+    mut pool: SessionPool,
+    ctx: str,
+    mut events: Vec<str>,
+) {
+    let .Some(idx) = pool.find_page_index(ctx) else { return }
+    let subscribed = bidi_is_subscribed(pool, "log.entryAdded", ctx)
+    let log_start = pool.pages[idx].bidi_console_cursor
+    let log_end = pool.pages[idx].console_logs.len()
+    if log_end > log_start {
+        if subscribed {
+            for i in log_start..log_end {
+                let line = pool.pages[idx].console_logs[i].clone()
+                let ts = next_bidi_timestamp(mut pool)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("type", "console")
+                w.field_str("method", "log")
+                w.field_str("level", "info")
+                w.key("source")
+                w.begin_object()
+                w.field_str("realm", ctx)
+                w.field_str("context", ctx)
+                w.end_object()
+                w.field_str("text", line)
+                w.field_u64("timestamp", ts)
+                w.key("args")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "string")
+                w.field_str("value", line)
+                w.end_object()
+                w.end_array()
+                w.end_object()
+                events.push(bidi_event("log.entryAdded", w.finish()))
+            }
+        }
+        pool.pages[idx].bidi_console_cursor = log_end
+    }
+    let err_start = pool.pages[idx].bidi_error_cursor
+    let err_end = pool.pages[idx].state.tabs[0].metrics.js_errors.len()
+    if err_end > err_start {
+        if subscribed {
+            for i in err_start..err_end {
+                let err_msg = pool.pages[idx].state.tabs[0].metrics.js_errors[i].clone()
+                let ts = next_bidi_timestamp(mut pool)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("type", "javascript")
+                w.field_str("level", "error")
+                w.key("source")
+                w.begin_object()
+                w.field_str("realm", ctx)
+                w.field_str("context", ctx)
+                w.end_object()
+                w.field_str("text", err_msg)
+                w.field_u64("timestamp", ts)
+                w.end_object()
+                events.push(bidi_event("log.entryAdded", w.finish()))
+            }
+        }
+        pool.pages[idx].bidi_error_cursor = err_end
+    }
+}
+
+priv fn append_bidi_script_messages(
+    mut pool: SessionPool,
+    ctx: str,
+    mut events: Vec<str>,
+) {
+    let .Some(idx) = pool.find_page_index(ctx) else { return }
+    let msgs = std.mem.replace(mut pool.pages[idx].pending_bidi_messages, [])
+    if msgs.is_empty() { return }
+    if !bidi_is_subscribed(pool, "script.message", ctx) { return }
+    for m in move msgs {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("channel", m.channel)
+        w.key("data")
+        if (try std.json.Value.parse(m.data_json)).ok() is .Some(parsed) {
+            write_json_as_bidi_remote(mut w, parsed)
+        } else {
+            w.begin_object()
+            w.field_str("type", "string")
+            w.field_str("value", m.data_json)
+            w.end_object()
+        }
+        w.key("source")
+        w.begin_object()
+        w.field_str("realm", ctx)
+        w.field_str("context", ctx)
+        w.end_object()
+        w.end_object()
+        events.push(bidi_event("script.message", w.finish()))
+    }
+}
+
+priv fn write_bidi_headers_array(mut w: std.json.Writer, headers: Vec<(str, str)>) -> u64 {
+    let total: u64 = 0u64
+    w.begin_array()
+    for h in headers {
+        total += h.0.len() + h.1.len() + 4u64
+        w.begin_object()
+        w.field_str("name", h.0)
+        w.key("value")
+        w.begin_object()
+        w.field_str("type", "string")
+        w.field_str("value", h.1)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    total
+}
+
+priv fn write_bidi_request_data(mut w: std.json.Writer, entry: NetworkEventEntry) {
+    w.begin_object()
+    w.field_str("request", entry.request_id)
+    w.field_str("url", entry.url)
+    w.field_str("method", entry.method)
+    w.key("headers")
+    let h_size = write_bidi_headers_array(mut w, entry.request_headers)
+    w.key("cookies")
+    w.begin_array()
+    w.end_array()
+    w.field_u64("headersSize", h_size)
+    w.field_u64("bodySize", 0u64)
+    w.key("timings")
+    w.begin_object()
+    w.field_u64("timeOrigin", 0u64)
+    w.field_u64("requestTime", 0u64)
+    w.field_u64("redirectStart", 0u64)
+    w.field_u64("redirectEnd", 0u64)
+    w.field_u64("fetchStart", 0u64)
+    w.field_u64("dnsStart", 0u64)
+    w.field_u64("dnsEnd", 0u64)
+    w.field_u64("connectStart", 0u64)
+    w.field_u64("connectEnd", 0u64)
+    w.field_u64("tlsStart", 0u64)
+    w.field_u64("requestStart", 0u64)
+    w.field_u64("responseStart", 0u64)
+    w.field_u64("responseEnd", 0u64)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_bidi_response_data(mut w: std.json.Writer, entry: NetworkEventEntry) {
+    w.begin_object()
+    w.field_str("url", entry.url)
+    w.field_str("protocol", "http/1.1")
+    w.field_u64("status", entry.status.to_u64())
+    w.field_str("statusText", entry.status_text)
+    w.field_bool("fromCache", false)
+    w.key("headers")
+    let h_size = write_bidi_headers_array(mut w, entry.response_headers)
+    w.field_str("mimeType", entry.mime_type)
+    w.field_u64("bytesReceived", h_size + entry.encoded_data_length)
+    w.field_u64("headersSize", h_size)
+    w.field_u64("bodySize", entry.encoded_data_length)
+    w.key("content")
+    w.begin_object()
+    w.field_u64("size", entry.encoded_data_length)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_bidi_net_base_fields(
+    mut w: std.json.Writer,
+    ctx: str,
+    nav_id: str,
+    ts: u64,
+    entry: NetworkEventEntry,
+) {
+    w.field_str("context", ctx)
+    w.field_bool("isBlocked", false)
+    if !nav_id.is_empty() {
+        w.field_str("navigation", nav_id)
+    } else {
+        w.field_null("navigation")
+    }
+    w.field_u64("redirectCount", 0u64)
+    w.key("request")
+    write_bidi_request_data(mut w, entry)
+    w.field_u64("timestamp", ts)
+}
+
+priv fn append_bidi_network_events(
+    mut pool: SessionPool,
+    ctx: str,
+    nav_id: str,
+    mut events: Vec<str>,
+) {
+    let entries = pool.take_network_events(ctx)
+    if entries.is_empty() { return }
+    let sub_req = bidi_is_subscribed(pool, "network.beforeRequestSent", ctx)
+    let sub_start = bidi_is_subscribed(pool, "network.responseStarted", ctx)
+    let sub_done = bidi_is_subscribed(pool, "network.responseCompleted", ctx)
+    let sub_err = bidi_is_subscribed(pool, "network.fetchError", ctx)
+    for entry in entries {
+        let entry_nav = if entry.resource_type == "Document" { nav_id } else { "" }
+        if sub_req {
+            let ts = next_bidi_timestamp(mut pool)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            write_bidi_net_base_fields(mut w, ctx, entry_nav, ts, entry)
+            w.key("initiator")
+            w.begin_object()
+            w.field_str("type", if entry.resource_type == "Document" { "other" } else { "script" })
+            w.end_object()
+            w.end_object()
+            events.push(bidi_event("network.beforeRequestSent", w.finish()))
+        }
+        if entry.failed_error is .Some(err_msg) {
+            if sub_err {
+                let ts = next_bidi_timestamp(mut pool)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                write_bidi_net_base_fields(mut w, ctx, entry_nav, ts, entry)
+                w.field_str("errorText", err_msg)
+                w.end_object()
+                events.push(bidi_event("network.fetchError", w.finish()))
+            }
+            continue
+        }
+        if sub_start {
+            let ts = next_bidi_timestamp(mut pool)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            write_bidi_net_base_fields(mut w, ctx, entry_nav, ts, entry)
+            w.key("response")
+            write_bidi_response_data(mut w, entry)
+            w.end_object()
+            events.push(bidi_event("network.responseStarted", w.finish()))
+        }
+        if sub_done {
+            let ts = next_bidi_timestamp(mut pool)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            write_bidi_net_base_fields(mut w, ctx, entry_nav, ts, entry)
+            w.key("response")
+            write_bidi_response_data(mut w, entry)
+            w.end_object()
+            events.push(bidi_event("network.responseCompleted", w.finish()))
+        }
+    }
+}
+
+priv fn append_bidi_activity_events(
+    mut pool: SessionPool,
+    ctx: str,
+    nav_id: str,
+    mut events: Vec<str>,
+) {
+    append_bidi_network_events(mut pool, ctx, nav_id, mut events)
+    append_bidi_log_events(mut pool, ctx, mut events)
+    append_bidi_script_messages(mut pool, ctx, mut events)
+}
+
+// ---------------------------------------------------------------------------
+// Public BiDi Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Hosted W3C WebDriver BiDi dispatcher backed by live `PageNavigator` and `PageCapture`.
+/// Returns `(response_json, emitted_event_jsons)`.
+pub fn handle_bidi_json_with_events_hosted(
+    mut pool: SessionPool,
+    raw_json: str,
+) -> (str, Vec<str>) needs { PageNavigator, PageCapture } {
+    handle_bidi_json_impl(mut pool, raw_json)
+}
+
+/// Dispatch a single W3C WebDriver BiDi request using offline navigation and pure screenshots,
+/// returning `(response_json, emitted_event_jsons)`.
+pub fn handle_bidi_json_with_events(mut pool: SessionPool, raw_json: str) -> (str, Vec<str>) {
+    provide { PageNavigator.Offline, PageCapture.Basic } {
+        handle_bidi_json_impl(mut pool, raw_json)
+    }
+}
+
+/// Dispatch a single W3C WebDriver BiDi JSON-RPC request against `pool`.
+pub fn handle_bidi_json(mut pool: SessionPool, raw_json: str) -> str {
+    handle_bidi_json_with_events(mut pool, raw_json).0
+}
+
+priv fn handle_bidi_json_impl(
+    mut pool: SessionPool,
+    raw_json: str,
+) -> (str, Vec<str>) needs { PageNavigator, PageCapture } {
+    let root = match (try std.json.Value.parse(raw_json)).ok() {
+        .Some(v) => move v
+        .None => return (bidi_error(jsonrpc.Id.null(), "invalid argument", "Invalid JSON payload"), [])
+    }
+    if !root.is_object() {
+        return (bidi_error(jsonrpc.Id.null(), "invalid argument", "Expected JSON object"), [])
+    }
+    let id = parse_rpc_id(root)
+    let .Some(method) = val_opt_str(root, "method") else {
+        return (bidi_error(id, "invalid argument", "Missing 'method' field"), [])
+    }
+    let params_opt = root.get_view("params")
+    dispatch_bidi_core(mut pool, id, method, params_opt)
+}
+
+priv fn dispatch_bidi_core(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    method: str,
+    params_opt: Option<view std.json.Value>,
+) -> (str, Vec<str>) needs { PageNavigator, PageCapture } {
+    match method {
+        "session.status" => (bidi_session_status(pool, id), [])
+        "session.new" => bidi_session_new(mut pool, id)
+        "session.end" => bidi_session_end(mut pool, id)
+        "session.subscribe" => (bidi_session_subscribe(mut pool, id, params_opt), [])
+        "session.unsubscribe" => (bidi_session_unsubscribe(mut pool, id, params_opt), [])
+        "browser.getUserContexts" => (bidi_browser_get_user_contexts(pool, id), [])
+        "browser.createUserContext" => (bidi_browser_create_user_context(mut pool, id), [])
+        "browser.removeUserContext" => bidi_browser_remove_user_context(mut pool, id, params_opt)
+        "browser.getClientWindows" => (bidi_browser_get_client_windows(pool, id), [])
+        "browser.close" => bidi_session_end(mut pool, id)
+        "browsingContext.create" => bidi_context_create(mut pool, id, params_opt)
+        "browsingContext.close" => bidi_context_close(mut pool, id, params_opt)
+        "browsingContext.getTree" => (bidi_context_get_tree(pool, id, params_opt), [])
+        "browsingContext.setViewport" => (bidi_context_set_viewport(mut pool, id, params_opt), [])
+        "browsingContext.navigate" => bidi_context_navigate(mut pool, id, params_opt)
+        "browsingContext.reload" => bidi_context_reload(mut pool, id, params_opt)
+        "browsingContext.traverseHistory" => bidi_context_traverse_history(mut pool, id, params_opt)
+        "browsingContext.captureScreenshot" => (bidi_context_capture_screenshot(mut pool, id, params_opt), [])
+        "browsingContext.setContent" => bidi_context_set_content(mut pool, id, params_opt)
+        "browsingContext.locateNodes" => (bidi_context_locate_nodes(pool, id, params_opt), [])
+        "browsingContext.activate" => (bidi_context_activate(mut pool, id, params_opt), [])
+        "browsingContext.handleUserPrompt" => (bidi_context_handle_user_prompt(pool, id, params_opt), [])
+        _ => dispatch_bidi_modules(mut pool, id, method, params_opt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `session.*` Module
+// ---------------------------------------------------------------------------
+
+priv fn bidi_session_status(pool: SessionPool, id: jsonrpc.Id) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ready", true)
-    w.field_str("message", "blood-web automation ready")
+    w.field_str("message", "${pool.identity.browser_name} automation ready")
     w.end_object()
     bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_session_new(mut pool: SessionPool, id: jsonrpc.Id) -> (str, Vec<str>) {
+    let seq = pool.next_bidi_session_id
+    pool.next_bidi_session_id += 1u64
+    let sid = "bidi-$seq"
+    let events: Vec<str> = []
+    if pool.pages.is_empty() {
+        let ctx = pool.create_page("about:blank")
+        if pool.find_page_index(ctx) is .Some(idx) {
+            append_bidi_context_lifecycle_event(pool, "browsingContext.contextCreated", pool.pages[idx], mut events)
+            let origin = pool.pages[idx].state.tabs[0].url.origin()
+            append_bidi_realm_created_event(pool, ctx, origin, mut events)
+        }
+    }
+    let ident = pool.identity
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sessionId", sid)
+    w.key("capabilities")
+    w.begin_object()
+    w.field_bool("acceptInsecureCerts", false)
+    w.field_str("browserName", ident.browser_name)
+    w.field_str("browserVersion", ident.browser_version)
+    w.field_str("platformName", "linux")
+    w.field_bool("setWindowRect", true)
+    w.field_str("userAgent", ident.user_agent)
+    w.key("proxy")
+    w.begin_object()
+    w.end_object()
+    w.key("unhandledPromptBehavior")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    (bidi_ok_raw(id, w.finish()), move events)
+}
+
+priv fn bidi_session_end(mut pool: SessionPool, id: jsonrpc.Id) -> (str, Vec<str>) {
+    let ids = pool.page_ids()
+    let events: Vec<str> = []
+    for ctx in ids {
+        if pool.find_page_index(ctx) is .Some(idx) {
+            append_bidi_realm_destroyed_event(pool, ctx, mut events)
+            append_bidi_context_lifecycle_event(pool, "browsingContext.contextDestroyed", pool.pages[idx], mut events)
+        }
+        let _ = pool.close_page(ctx)
+    }
+    pool.bidi_subscriptions.clear()
+    pool.bidi_global_preload_scripts.clear()
+    pool.bidi_has_global_channels = false
+    pool.bidi_intercepts.clear()
+    (bidi_ok_raw(id, "{}"), move events)
+}
+
+priv fn parse_bidi_str_array(arr: std.json.Value) -> Option<Vec<str>> {
+    if arr.kind() != .Array { return .None }
+    let out: Vec<str> = Vec.with_capacity(arr.len())
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at_view(i) else { return .None }
+        let .Some(s) = item.as_str() else { return .None }
+        out.push(s.trim())
+    }
+    .Some(move out)
+}
+
+priv fn parse_validated_bidi_contexts(
+    pool: SessionPool,
+    p: std.json.Value,
+) -> Result<Vec<str>, (str, str)> {
+    let .Some(cval) = p.get_view("contexts") else { return .Ok([]) }
+    if cval.is_null() { return .Ok([]) }
+    let .Some(ctxs) = parse_bidi_str_array(cval) else {
+        return .Err(("invalid argument", "'contexts' must be an array of strings"))
+    }
+    for ctx in ctxs {
+        if pool.find_page_index(ctx).is_none() {
+            return .Err(("no such frame", "Browsing context not found: $ctx"))
+        }
+    }
+    .Ok(move ctxs)
+}
+
+priv fn bidi_session_subscribe(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    let .Some(ev_val) = p.get_view("events") else {
+        return bidi_error(id, "invalid argument", "Missing 'events'")
+    }
+    let .Some(ev_names) = parse_bidi_str_array(ev_val) else {
+        return bidi_error(id, "invalid argument", "'events' must be an array of strings")
+    }
+    if ev_names.is_empty() {
+        return bidi_error(id, "invalid argument", "'events' must not be empty")
+    }
+    for ev in ev_names {
+        if !is_valid_bidi_event_name(ev) {
+            return bidi_error(id, "invalid argument", "Unknown event name: $ev")
+        }
+    }
+    let ctxs = match parse_validated_bidi_contexts(pool, p) {
+        .Ok(cs) => move cs
+        .Err(err) => return bidi_error(id, err.0, err.1)
+    }
+    let sub_id = "sub-${pool.next_bidi_subscription_id}"
+    pool.next_bidi_subscription_id += 1u64
+    pool.bidi_subscriptions.push(BidiSubscription {
+        id: sub_id.clone()
+        events: move ev_names
+        contexts: move ctxs
+    })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("subscription", sub_id)
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_unsubscribe_by_ids(mut pool: SessionPool, id: jsonrpc.Id, sub_val: std.json.Value) -> str {
+    let .Some(ids) = parse_bidi_str_array(sub_val) else {
+        return bidi_error(id, "invalid argument", "'subscriptions' must be an array of strings")
+    }
+    if ids.is_empty() {
+        return bidi_error(id, "invalid argument", "'subscriptions' must not be empty")
+    }
+    for want in ids {
+        let found = for s in pool.bidi_subscriptions {
+            if s.id == want { break true }
+        } else {
+            false
+        }
+        if !found {
+            return bidi_error(id, "invalid argument", "Unknown subscription id: $want")
+        }
+    }
+    let kept: Vec<BidiSubscription> = []
+    for s in pool.bidi_subscriptions {
+        let remove = for want in ids {
+            if s.id == want { break true }
+        } else {
+            false
+        }
+        if !remove {
+            kept.push(s.clone())
+        }
+    }
+    pool.bidi_subscriptions = move kept
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_session_unsubscribe(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing params")
+    }
+    if p.get_view("subscriptions") is .Some(sub_val) {
+        return bidi_unsubscribe_by_ids(mut pool, id, sub_val)
+    }
+    let .Some(ev_val) = p.get_view("events") else {
+        return bidi_error(id, "invalid argument", "Missing 'subscriptions' or 'events'")
+    }
+    let .Some(ev_names) = parse_bidi_str_array(ev_val) else {
+        return bidi_error(id, "invalid argument", "'events' must be an array of strings")
+    }
+    for ev in ev_names {
+        if !is_valid_bidi_event_name(ev) {
+            return bidi_error(id, "invalid argument", "Unknown event name: $ev")
+        }
+    }
+    let filter_ctxs: Vec<str> = match p.get_view("contexts") {
+        .Some(cv) if !cv.is_null() => match parse_bidi_str_array(cv) {
+            .Some(cs) => move cs
+            .None => return bidi_error(id, "invalid argument", "'contexts' must be an array of strings")
+        }
+        _ => []
+    }
+    let kept: Vec<BidiSubscription> = []
+    for sub in pool.bidi_subscriptions {
+        let ctx_match = filter_ctxs.is_empty() || sub.contexts == filter_ctxs
+        if !ctx_match {
+            kept.push(sub.clone())
+            continue
+        }
+        let rem_events: Vec<str> = []
+        for se in sub.events {
+            let drop = for ev in ev_names {
+                if se == ev || bidi_event_module(se) == ev { break true }
+            } else {
+                false
+            }
+            if !drop {
+                rem_events.push(se.clone())
+            }
+        }
+        if !rem_events.is_empty() {
+            kept.push(BidiSubscription {
+                id: sub.id.clone()
+                events: move rem_events
+                contexts: sub.contexts.clone()
+            })
+        }
+    }
+    pool.bidi_subscriptions = move kept
+    bidi_ok_raw(id, "{}")
+}
+
+// ---------------------------------------------------------------------------
+// `browser.*` Module
+// ---------------------------------------------------------------------------
+
+priv fn bidi_browser_get_user_contexts(pool: SessionPool, id: jsonrpc.Id) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("userContexts")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("userContext", "default")
+    w.end_object()
+    for cid in pool.browser_contexts {
+        w.begin_object()
+        w.field_str("userContext", cid)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_browser_create_user_context(mut pool: SessionPool, id: jsonrpc.Id) -> str {
+    let cid = pool.create_browser_context()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("userContext", cid)
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_browser_remove_user_context(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> (str, Vec<str>) {
+    let .Some(p) = params_opt else {
+        return (bidi_error(id, "invalid argument", "Missing 'userContext'"), [])
+    }
+    let .Some(uc) = val_opt_str(p, "userContext") else {
+        return (bidi_error(id, "invalid argument", "Missing 'userContext'"), [])
+    }
+    if uc == "default" {
+        return (bidi_error(id, "invalid argument", "Cannot remove default user context"), [])
+    }
+    if !pool.has_browser_context(uc) {
+        return (bidi_error(id, "no such user context", "Unknown user context: $uc"), [])
+    }
+    let events: Vec<str> = []
+    for pg in pool.pages {
+        if pg.browser_context_id == .Some(uc.clone()) {
+            append_bidi_realm_destroyed_event(pool, pg.session_id, mut events)
+            append_bidi_context_lifecycle_event(pool, "browsingContext.contextDestroyed", pg, mut events)
+        }
+    }
+    let _ = pool.dispose_browser_context(uc)
+    (bidi_ok_raw(id, "{}"), move events)
+}
+
+priv fn bidi_browser_get_client_windows(pool: SessionPool, id: jsonrpc.Id) -> str {
+    let vw: u64 = if !pool.pages.is_empty() {
+        std.f32.ceil(pool.pages[0].viewport_width).to_u64()
+    } else {
+        1280u64
+    }
+    let vh: u64 = if !pool.pages.is_empty() {
+        std.f32.ceil(pool.pages[0].viewport_height).to_u64()
+    } else {
+        720u64
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("clientWindows")
+    w.begin_array()
+    w.begin_object()
+    w.field_bool("active", true)
+    w.field_str("clientWindow", "window-1")
+    w.field_u64("height", vh)
+    w.field_str("state", "normal")
+    w.field_u64("width", vw)
+    w.field_i64("x", 0)
+    w.field_i64("y", 0)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// `browsingContext.*` Module
+// ---------------------------------------------------------------------------
+
+priv fn parse_bidi_create_params(
+    pool: SessionPool,
+    params_opt: Option<view std.json.Value>,
+) -> Result<(str, Option<str>), (str, str)> {
+    let .Some(p) = params_opt else { return .Ok(("about:blank", .None)) }
+    if val_opt_str(p, "type") is .Some(kind) {
+        if kind != "tab" && kind != "window" {
+            return .Err(("invalid argument", "Invalid browsingContext type: $kind"))
+        }
+    }
+    if val_opt_str(p, "referenceContext") is .Some(rc) {
+        if pool.find_page_index(rc).is_none() {
+            return .Err(("no such frame", "Reference context not found: $rc"))
+        }
+    }
+    let user_ctx: Option<str> = match val_opt_str(p, "userContext") {
+        .Some(uc) if uc != "default" => {
+            if !pool.has_browser_context(uc) {
+                return .Err(("no such user context", "Unknown user context: $uc"))
+            }
+            .Some(move uc)
+        }
+        _ => .None
+    }
+    let url = match val_opt_str(p, "url") {
+        .Some(u) if !u.trim().is_empty() => u.trim()
+        _ => "about:blank"
+    }
+    .Ok((move url, move user_ctx))
 }
 
 priv fn bidi_context_create(
     mut pool: SessionPool,
     id: jsonrpc.Id,
     params_opt: Option<view std.json.Value>,
-) -> str {
-    let url = "about:blank"
-    if params_opt is .Some(p) {
-        if val_opt_str(p, "type") is .Some(kind) {
-            if kind != "tab" && kind != "window" {
-                return bidi_error(id, "invalid argument", "Invalid browsingContext type: $kind")
-            }
+) -> (str, Vec<str>) needs { PageNavigator } {
+    let (url, user_ctx) = match parse_bidi_create_params(pool, params_opt) {
+        .Ok(parsed) => move parsed
+        .Err(err) => return (bidi_error(id, err.0, err.1), [])
+    }
+    let ctx = pool.create_page("about:blank")
+    if user_ctx is .Some(uc) {
+        if pool.find_page_index(ctx) is .Some(idx) {
+            pool.pages[idx].browser_context_id = .Some(move uc)
         }
-        if val_opt_str(p, "url") is .Some(u) {
-            if !u.trim().is_empty() {
-                url = u
+    }
+    if url != "about:blank" {
+        if local_navigation(mut pool, ctx, url).is_none() {
+            if pool.find_page_index(ctx) is .Some(idx) {
+                let policy = pool.pages[idx].state.policy.clone()
+                let _ = PageNavigator.navigate(mut pool, ctx, url, mut policy)
             }
         }
     }
-    let ctx = pool.create_page(url)
+    let events: Vec<str> = []
+    if pool.find_page_index(ctx) is .Some(idx) {
+        append_bidi_context_lifecycle_event(pool, "browsingContext.contextCreated", pool.pages[idx], mut events)
+        let origin = pool.pages[idx].state.tabs[0].url.origin()
+        append_bidi_realm_created_event(pool, ctx, origin, mut events)
+    }
+    append_bidi_activity_events(mut pool, ctx, "", mut events)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("context", ctx)
     w.end_object()
-    bidi_ok_raw(id, w.finish())
+    (bidi_ok_raw(id, w.finish()), move events)
 }
 
 priv fn bidi_context_close(
     mut pool: SessionPool,
     id: jsonrpc.Id,
     params_opt: Option<view std.json.Value>,
-) -> str {
+) -> (str, Vec<str>) {
     let .Some(p) = params_opt else {
-        return bidi_error(id, "invalid argument", "Missing 'context'")
+        return (bidi_error(id, "invalid argument", "Missing 'context'"), [])
     }
     let .Some(ctx) = val_opt_str(p, "context") else {
-        return bidi_error(id, "invalid argument", "Missing 'context'")
+        return (bidi_error(id, "invalid argument", "Missing 'context'"), [])
     }
-    if !pool.close_page(ctx) {
-        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    let .Some(idx) = pool.find_page_index(ctx) else {
+        return (bidi_error(id, "no such frame", "Browsing context not found: $ctx"), [])
     }
-    bidi_ok_raw(id, "{}")
+    let events: Vec<str> = []
+    append_bidi_realm_destroyed_event(pool, ctx, mut events)
+    append_bidi_context_lifecycle_event(pool, "browsingContext.contextDestroyed", pool.pages[idx], mut events)
+    let _ = pool.close_page(ctx)
+    (bidi_ok_raw(id, "{}"), move events)
 }
 
 priv fn bidi_context_get_tree(
@@ -135,15 +1002,7 @@ priv fn bidi_context_get_tree(
             .None => true
         }
         if include {
-            let tab = p.state.tabs[0]
-            w.begin_object()
-            w.field_str("context", p.session_id)
-            w.field_str("url", tab.url.href())
-            w.field_null("parent")
-            w.key("children")
-            w.begin_array()
-            w.end_array()
-            w.end_object()
+            write_bidi_context_info(mut w, p)
         }
     }
     w.end_array()
@@ -165,23 +1024,37 @@ priv fn bidi_context_set_viewport(
     if pool.find_page_index(ctx).is_none() {
         return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
     }
-    let width_opt: Option<f64> = .None
-    let height_opt: Option<f64> = .None
+    if p.get_view("devicePixelRatio") is .Some(dpr_v) {
+        if !dpr_v.is_null() {
+            let .Some(dpr) = dpr_v.as_f64() else {
+                return bidi_error(id, "invalid argument", "'devicePixelRatio' must be a number or null")
+            }
+            if dpr <= 0.0 {
+                return bidi_error(id, "invalid argument", "'devicePixelRatio' must be positive")
+            }
+        }
+    }
     if p.get_view("viewport") is .Some(vp) {
         if vp.is_null() {
             let _ = pool.set_viewport(ctx, 1280.0, 720.0)
             return bidi_ok_raw(id, "{}")
         }
-        width_opt = val_opt_f64(vp, "width")
-        height_opt = val_opt_f64(vp, "height")
-    } else {
-        width_opt = val_opt_f64(p, "width")
-        height_opt = val_opt_f64(p, "height")
+        let .Some(width) = val_opt_f64(vp, "width") else {
+            return bidi_error(id, "invalid argument", "Missing viewport 'width'")
+        }
+        let .Some(height) = val_opt_f64(vp, "height") else {
+            return bidi_error(id, "invalid argument", "Missing viewport 'height'")
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return bidi_error(id, "invalid argument", "Viewport width and height must be positive")
+        }
+        let _ = pool.set_viewport(ctx, width.to_f32(), height.to_f32())
+        return bidi_ok_raw(id, "{}")
     }
-    let .Some(width) = width_opt else {
-        return bidi_error(id, "invalid argument", "Missing viewport 'width'")
+    let .Some(width) = val_opt_f64(p, "width") else {
+        return bidi_ok_raw(id, "{}")
     }
-    let .Some(height) = height_opt else {
+    let .Some(height) = val_opt_f64(p, "height") else {
         return bidi_error(id, "invalid argument", "Missing viewport 'height'")
     }
     if width <= 0.0 || height <= 0.0 {
@@ -191,57 +1064,642 @@ priv fn bidi_context_set_viewport(
     bidi_ok_raw(id, "{}")
 }
 
+priv fn validate_bidi_wait_param(p: std.json.Value) -> Result<(), str> {
+    if val_opt_str(p, "wait") is .Some(wait_val) {
+        if wait_val != "none" && wait_val != "interactive" && wait_val != "complete" {
+            return .Err("Invalid readiness state 'wait': $wait_val")
+        }
+    }
+    .Ok(())
+}
+
+priv fn finalize_bidi_navigation_events(
+    mut pool: SessionPool,
+    ctx: str,
+    nav_id: str,
+    final_url: str,
+    mut events: Vec<str>,
+) {
+    append_bidi_activity_events(mut pool, ctx, nav_id, mut events)
+    append_bidi_nav_info_event(mut pool, "browsingContext.domContentLoaded", ctx, nav_id, final_url, mut events)
+    append_bidi_nav_info_event(mut pool, "browsingContext.load", ctx, nav_id, final_url, mut events)
+}
+
 priv fn bidi_context_navigate(
     mut pool: SessionPool,
     id: jsonrpc.Id,
     params_opt: Option<view std.json.Value>,
-) -> str {
+) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(p) = params_opt else {
+        return (bidi_error(id, "invalid argument", "Missing params"), [])
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return (bidi_error(id, "invalid argument", "Missing 'context'"), [])
+    }
+    let .Some(url) = val_opt_str(p, "url") else {
+        return (bidi_error(id, "invalid argument", "Missing 'url'"), [])
+    }
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return (bidi_error(id, "invalid argument", "Empty 'url'"), [])
+    }
+    if validate_bidi_wait_param(p) is .Err(msg) {
+        return (bidi_error(id, "invalid argument", msg), [])
+    }
+    let .Some(idx) = pool.find_page_index(ctx) else {
+        return (bidi_error(id, "no such frame", "Browsing context not found: $ctx"), [])
+    }
+    let nav_id = next_bidi_navigation_id(mut pool)
+    let events: Vec<str> = []
+    append_bidi_nav_info_event(mut pool, "browsingContext.navigationStarted", ctx, nav_id, trimmed, mut events)
+
+    let nav_res: Result<(), web_cap.Error> = if local_navigation(mut pool, ctx, trimmed) is .Some(res) {
+        res
+    } else {
+        let policy = pool.pages[idx].state.policy.clone()
+        PageNavigator.navigate(mut pool, ctx, trimmed, mut policy)
+    }
+    if nav_res is .Err(err) {
+        append_bidi_network_events(mut pool, ctx, nav_id, mut events)
+        append_bidi_nav_info_event(mut pool, "browsingContext.navigationFailed", ctx, nav_id, trimmed, mut events)
+        return (bidi_error(id, "unknown error", err.message()), move events)
+    }
+    let final_url = match pool.find_page_index(ctx) {
+        .Some(i2) => pool.pages[i2].state.tabs[0].url.href()
+        .None => trimmed.clone()
+    }
+    finalize_bidi_navigation_events(mut pool, ctx, nav_id, final_url, mut events)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("navigation", nav_id)
+    w.field_str("url", final_url)
+    w.end_object()
+    (bidi_ok_raw(id, w.finish()), move events)
+}
+
+priv fn bidi_context_reload(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(p) = params_opt else {
+        return (bidi_error(id, "invalid argument", "Missing params"), [])
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return (bidi_error(id, "invalid argument", "Missing 'context'"), [])
+    }
+    if validate_bidi_wait_param(p) is .Err(msg) {
+        return (bidi_error(id, "invalid argument", msg), [])
+    }
+    let .Some(idx) = pool.find_page_index(ctx) else {
+        return (bidi_error(id, "no such frame", "Browsing context not found: $ctx"), [])
+    }
+    let cur_url = pool.pages[idx].state.tabs[0].url.href()
+    let nav_id = next_bidi_navigation_id(mut pool)
+    let events: Vec<str> = []
+    append_bidi_nav_info_event(mut pool, "browsingContext.navigationStarted", ctx, nav_id, cur_url, mut events)
+
+    if PageNavigator.reload(mut pool, ctx) is .Err(err) {
+        append_bidi_network_events(mut pool, ctx, nav_id, mut events)
+        append_bidi_nav_info_event(mut pool, "browsingContext.navigationFailed", ctx, nav_id, cur_url, mut events)
+        return (bidi_error(id, "unknown error", err.message()), move events)
+    }
+    if pool.find_page_index(ctx) is .Some(i2) {
+        let u = pool.pages[i2].state.tabs[0].url
+        if u.scheme != "http" && u.scheme != "https" {
+            let html_len = pool.pages[i2].state.tabs[0].raw_html.len()
+            pool.record_local_document_network_event(ctx, u.href(), html_len)
+        }
+    }
+    let final_url = match pool.find_page_index(ctx) {
+        .Some(i2) => pool.pages[i2].state.tabs[0].url.href()
+        .None => cur_url
+    }
+    finalize_bidi_navigation_events(mut pool, ctx, nav_id, final_url, mut events)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("navigation", nav_id)
+    w.field_str("url", final_url)
+    w.end_object()
+    (bidi_ok_raw(id, w.finish()), move events)
+}
+
+priv fn bidi_context_traverse_history(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(p) = params_opt else {
+        return (bidi_error(id, "invalid argument", "Missing params"), [])
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return (bidi_error(id, "invalid argument", "Missing 'context'"), [])
+    }
+    let .Some(delta) = val_opt_i64(p, "delta") else {
+        return (bidi_error(id, "invalid argument", "Missing integer 'delta'"), [])
+    }
+    let .Some(idx) = pool.find_page_index(ctx) else {
+        return (bidi_error(id, "no such frame", "Browsing context not found: $ctx"), [])
+    }
+    let cur_i = pool.pages[idx].nav_history_index.to_i64()
+    let target_i = cur_i + delta
+    if target_i < 0 || target_i.to_u64() >= pool.pages[idx].nav_history.len() {
+        return (bidi_error(id, "no such history entry", "History delta $delta out of bounds"), [])
+    }
+    if delta == 0 {
+        return (bidi_ok_raw(id, "{}"), [])
+    }
+    let target_idx = target_i.to_u64()
+    let target_url = pool.pages[idx].nav_history[target_idx].clone()
+    let saved_html: Option<str> = if target_idx < pool.pages[idx].nav_history_html.len() {
+        pool.pages[idx].nav_history_html[target_idx].clone()
+    } else {
+        .None
+    }
+    let saved_urls = pool.pages[idx].nav_history.clone()
+    let saved_htmls = pool.pages[idx].nav_history_html.clone()
+
+    let nav_id = next_bidi_navigation_id(mut pool)
+    let events: Vec<str> = []
+    append_bidi_nav_info_event(mut pool, "browsingContext.navigationStarted", ctx, nav_id, target_url, mut events)
+
+    let nav_ok = if local_navigation(mut pool, ctx, target_url) is .Some(res) {
+        res.is_ok()
+    } else {
+        let policy = pool.pages[idx].state.policy.clone()
+        match PageNavigator.navigate(mut pool, ctx, target_url, mut policy) {
+            .Ok(_) => true
+            .Err(_) => match saved_html {
+                .Some(raw_h) => pool.load_html(ctx, target_url, raw_h)
+                .None => false
+            }
+        }
+    }
+    if pool.find_page_index(ctx) is .Some(i2) {
+        pool.pages[i2].nav_history = move saved_urls
+        pool.pages[i2].nav_history_html = move saved_htmls
+        if nav_ok {
+            pool.pages[i2].nav_history_index = target_idx
+        }
+    }
+    if !nav_ok {
+        append_bidi_network_events(mut pool, ctx, nav_id, mut events)
+        append_bidi_nav_info_event(mut pool, "browsingContext.navigationFailed", ctx, nav_id, target_url, mut events)
+        return (bidi_error(id, "unknown error", "Failed to traverse history to $target_url"), move events)
+    }
+    let final_url = match pool.find_page_index(ctx) {
+        .Some(i2) => pool.pages[i2].state.tabs[0].url.href()
+        .None => target_url
+    }
+    finalize_bidi_navigation_events(mut pool, ctx, nav_id, final_url, mut events)
+    (bidi_ok_raw(id, "{}"), move events)
+}
+
+priv fn bidi_context_capture_screenshot(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> str needs { PageCapture } {
     let .Some(p) = params_opt else {
         return bidi_error(id, "invalid argument", "Missing params")
     }
     let .Some(ctx) = val_opt_str(p, "context") else {
         return bidi_error(id, "invalid argument", "Missing 'context'")
     }
-    let .Some(url) = val_opt_str(p, "url") else {
-        return bidi_error(id, "invalid argument", "Missing 'url'")
-    }
-    if pool.find_page_index(ctx).is_none() {
+    let .Some(idx) = pool.find_page_index(ctx) else {
         return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
     }
-    let html_src = if url.starts_with("data:text/html,") {
-        let raw_v: view str = url[15..url.len()]
-        web_cap.percent_decode(raw_v.to_owned())
-    } else {
-        browser.BLANK_PAGE_HTML.clone()
+    let origin = val_opt_str(p, "origin") ?? "viewport"
+    if origin != "viewport" && origin != "document" {
+        return bidi_error(id, "invalid argument", "Invalid screenshot origin: $origin")
     }
-    let _ = pool.load_html(ctx, url, html_src)
+    if p.get_view("format") is .Some(fmt_obj) {
+        if val_opt_str(fmt_obj, "type") is .Some(ft) {
+            if ft != "image/png" && ft != "png" {
+                return bidi_error(id, "invalid argument", "Unsupported screenshot format: $ft")
+            }
+        }
+    }
+    let full_page = origin == "document"
+    let vp_w = std.f32.ceil(pool.pages[idx].viewport_width).to_u32()
+    let vp_h = std.f32.ceil(pool.pages[idx].viewport_height).to_u32()
+
+    let png_opt: Option<Vec<u8>> = if p.get_view("clip") is .Some(clip) {
+        if clip.is_null() {
+            PageCapture.capture_png(mut pool, ctx, vp_w, vp_h, full_page)
+        } else {
+            match resolve_bidi_clip_rect(pool, ctx, clip) {
+                .Ok(rect) => {
+                    let need_full = full_page || (rect.1 + rect.3) > vp_h
+                    capture_screenshot_png_clipped(mut pool, ctx, vp_w, vp_h, need_full, rect.0, rect.1, rect.2, rect.3)
+                }
+                .Err(err) => return bidi_error(id, err.0, err.1)
+            }
+        }
+    } else {
+        PageCapture.capture_png(mut pool, ctx, vp_w, vp_h, full_page)
+    }
+    let .Some(png) = png_opt else {
+        return bidi_error(id, "unknown error", "Failed to capture screenshot")
+    }
+    let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("navigation", "nav-1")
-    w.field_str("url", url)
+    w.field_str("data", b64)
     w.end_object()
     bidi_ok_raw(id, w.finish())
+}
+
+priv fn resolve_bidi_clip_rect(
+    pool: SessionPool,
+    ctx: str,
+    clip: std.json.Value,
+) -> Result<(u32, u32, u32, u32), (str, str)> {
+    let .Some(ctype) = val_opt_str(clip, "type") else {
+        return .Err(("invalid argument", "Missing clip 'type'"))
+    }
+    if ctype == "box" {
+        let cx = val_opt_f64(clip, "x") ?? 0.0
+        let cy = val_opt_f64(clip, "y") ?? 0.0
+        let .Some(cw) = val_opt_f64(clip, "width") else {
+            return .Err(("invalid argument", "Missing box clip 'width'"))
+        }
+        let .Some(ch) = val_opt_f64(clip, "height") else {
+            return .Err(("invalid argument", "Missing box clip 'height'"))
+        }
+        if cw <= 0.0 || ch <= 0.0 {
+            return .Err(("invalid argument", "Clip width and height must be positive"))
+        }
+        let x0 = if cx < 0.0 { 0u32 } else { (cx + 0.5).to_u32() }
+        let y0 = if cy < 0.0 { 0u32 } else { (cy + 0.5).to_u32() }
+        let w0 = std.num.max(1u32, (cw + 0.5).to_u32())
+        let h0 = std.num.max(1u32, (ch + 0.5).to_u32())
+        return .Ok((x0, y0, w0, h0))
+    }
+    if ctype == "element" {
+        let .Some(el_obj) = clip.get_view("element") else {
+            return .Err(("invalid argument", "Missing clip 'element'"))
+        }
+        let .Some(sid) = val_opt_str(el_obj, "sharedId") else {
+            return .Err(("invalid argument", "Missing clip 'element.sharedId'"))
+        }
+        let .Some(nid) = resolve_bidi_shared_id(pool, ctx, sid) else {
+            return .Err(("no such element", "Element not found for sharedId: $sid"))
+        }
+        let .Some(bm) = pool.get_box_model(ctx, nid) else {
+            return .Err(("unable to capture screen", "Element has no laid-out box"))
+        }
+        let x0 = if bm.x < 0.0 { 0u32 } else { std.f32.floor(bm.x).to_u32() }
+        let y0 = if bm.y < 0.0 { 0u32 } else { std.f32.floor(bm.y).to_u32() }
+        let w0 = std.num.max(1u32, std.f32.ceil(bm.width).to_u32())
+        let h0 = std.num.max(1u32, std.f32.ceil(bm.height).to_u32())
+        return .Ok((x0, y0, w0, h0))
+    }
+    .Err(("invalid argument", "Unsupported clip type: $ctype"))
 }
 
 priv fn bidi_context_set_content(
     mut pool: SessionPool,
     id: jsonrpc.Id,
     params_opt: Option<view std.json.Value>,
+) -> (str, Vec<str>) {
+    let .Some(p) = params_opt else {
+        return (bidi_error(id, "invalid argument", "Missing params"), [])
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return (bidi_error(id, "invalid argument", "Missing 'context'"), [])
+    }
+    let .Some(html_src) = val_opt_str(p, "html") else {
+        return (bidi_error(id, "invalid argument", "Missing 'html'"), [])
+    }
+    let url = val_opt_str(p, "url") ?? ""
+    if !pool.load_html(ctx, url, html_src) {
+        return (bidi_error(id, "no such frame", "Browsing context not found: $ctx"), [])
+    }
+    let nav_id = next_bidi_navigation_id(mut pool)
+    let final_url = match pool.find_page_index(ctx) {
+        .Some(i2) => pool.pages[i2].state.tabs[0].url.href()
+        .None => url
+    }
+    let events: Vec<str> = []
+    finalize_bidi_navigation_events(mut pool, ctx, nav_id, final_url, mut events)
+    (bidi_ok_raw(id, "{}"), move events)
+}
+
+priv fn bidi_context_activate(
+    mut pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
 ) -> str {
     let .Some(p) = params_opt else {
-        return bidi_error(id, "invalid argument", "Missing params")
+        return bidi_error(id, "invalid argument", "Missing 'context'")
     }
     let .Some(ctx) = val_opt_str(p, "context") else {
         return bidi_error(id, "invalid argument", "Missing 'context'")
     }
-    let .Some(html_src) = val_opt_str(p, "html") else {
-        return bidi_error(id, "invalid argument", "Missing 'html'")
-    }
-    let url = val_opt_str(p, "url") ?? ""
-    if !pool.load_html(ctx, url, html_src) {
+    if pool.find_page_index(ctx).is_none() {
         return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
     }
+    pool.active_session_id = .Some(move ctx)
     bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_context_handle_user_prompt(
+    pool: SessionPool,
+    id: jsonrpc.Id,
+    params_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(p) = params_opt else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    let .Some(ctx) = val_opt_str(p, "context") else {
+        return bidi_error(id, "invalid argument", "Missing 'context'")
+    }
+    if pool.find_page_index(ctx).is_none() {
+        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
+    }
+    bidi_error(id, "no such alert", "No user prompt is currently open")
+}
+
+// ---------------------------------------------------------------------------
+// `browsingContext.locateNodes` (`css`, `innerText`, `accessibility`, `xpath`, `context`)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_bidi_shared_id(
+    pool: SessionPool,
+    ctx: str,
+    shared_id: str,
+) -> Option<web_html.NodeId> {
+    let .Some(idx) = pool.find_page_index(ctx) else { return .None }
+    let trimmed = shared_id.trim()
+    if !trimmed.starts_with("node-") { return .None }
+    let raw_v: view str = trimmed[5..trimmed.len()]
+    let .Some(raw_u64) = (try std.text.parse_u64(raw_v.to_owned())).ok() else { return .None }
+    let nid = web_html.NodeId { raw: raw_u64.to_u32() }
+    if nid.index() < pool.pages[idx].state.tabs[0].dom.nodes.len() {
+        .Some(nid)
+    } else {
+        .None
+    }
+}
+
+priv fn write_bidi_dom_node(
+    mut w: std.json.Writer,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    handle_opt: Option<str>,
+) {
+    let nidx = nid.index()
+    w.begin_object()
+    w.field_str("type", "node")
+    w.field_str("sharedId", "node-${nid.raw}")
+    if handle_opt is .Some(h) {
+        if !h.is_empty() {
+            w.field_str("handle", h)
+        }
+    }
+    w.key("value")
+    w.begin_object()
+    if nidx < dom.nodes.len() {
+        match dom.nodes[nidx].kind {
+            .Element(el) => {
+                w.field_i64("nodeType", 1)
+                w.field_str("localName", el.tag)
+                w.field_u64("childNodeCount", dom.children_ids(nid).len())
+                w.key("attributes")
+                w.begin_object()
+                for a in el.attrs {
+                    w.field_str(a.name, a.value)
+                }
+                w.end_object()
+            }
+            .Text(t) => {
+                w.field_i64("nodeType", 3)
+                w.field_str("nodeValue", t)
+            }
+            .Document => {
+                w.field_i64("nodeType", 9)
+                w.field_u64("childNodeCount", dom.children_ids(nid).len())
+            }
+            .Comment(c) => {
+                w.field_i64("nodeType", 8)
+                w.field_str("nodeValue", c)
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn node_is_within_starts(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    starts: Vec<web_html.NodeId>,
+) -> bool {
+    if starts.is_empty() { return true }
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        let .Some(c) = cur else { return false }
+        for st in starts {
+            if c == st { return true }
+        }
+        let ci = c.index()
+        if ci >= dom.nodes.len() { return false }
+        cur = dom.nodes[ci].parent
+        depth += 1u64
+    }
+    false
+}
+
+priv fn parse_bidi_start_nodes(
+    pool: SessionPool,
+    ctx: str,
+    p: std.json.Value,
+) -> Result<Vec<web_html.NodeId>, (str, str)> {
+    let .Some(sn_val) = p.get_view("startNodes") else { return .Ok([]) }
+    if sn_val.is_null() { return .Ok([]) }
+    if sn_val.kind() != .Array {
+        return .Err(("invalid argument", "'startNodes' must be an array"))
+    }
+    let out: Vec<web_html.NodeId> = []
+    for i in 0..sn_val.len() {
+        let .Some(item) = sn_val.at_view(i) else { continue }
+        let .Some(sid) = val_opt_str(item, "sharedId") else {
+            return .Err(("invalid argument", "startNodes entry missing 'sharedId'"))
+        }
+        let .Some(nid) = resolve_bidi_shared_id(pool, ctx, sid) else {
+            return .Err(("no such node", "Unknown startNode sharedId: $sid"))
+        }
+        out.push(nid)
+    }
+    .Ok(move out)
+}
+
+priv fn strip_xpath_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1u64)
+        if (f == '\'' && l == '\'') || (f == '"' && l == '"') {
+            let inner: view str = t[1..(t.len() - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+priv fn match_xpath_predicate(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    pred: str,
+) -> bool {
+    let p = pred.trim()
+    if p.is_empty() { return true }
+    if p.starts_with("contains(") && p.ends_with(")") {
+        let inner_v: view str = p[9..(p.len() - 1u64)]
+        let inner = inner_v.to_owned()
+        let .Some(comma) = (try inner.find(",")).ok() else { return false }
+        let lhs_v: view str = inner[0..comma]
+        let rhs_v: view str = inner[(comma + 1u64)..inner.len()]
+        let lhs = lhs_v.to_owned().trim()
+        let needle = strip_xpath_quotes(rhs_v.to_owned())
+        if lhs == "text()" || lhs == "." {
+            return visible_text_styled(dom, styles, nid).contains(needle)
+        }
+        if lhs.starts_with("@") {
+            let an_v: view str = lhs[1..lhs.len()]
+            let av = dom.get_element_attr(nid, an_v.to_owned()) ?? ""
+            return av.contains(needle)
+        }
+        return false
+    }
+    if (try p.find("=")).ok() is .Some(eq) {
+        let lhs_v: view str = p[0..eq]
+        let rhs_v: view str = p[(eq + 1u64)..p.len()]
+        let lhs = lhs_v.to_owned().trim()
+        let want = strip_xpath_quotes(rhs_v.to_owned())
+        if lhs == "text()" || lhs == "." {
+            return normalize_ws(visible_text_styled(dom, styles, nid)) == normalize_ws(want)
+        }
+        if lhs.starts_with("@") {
+            let an_v: view str = lhs[1..lhs.len()]
+            return (dom.get_element_attr(nid, an_v.to_owned()) ?? "") == want
+        }
+        return false
+    }
+    if p.starts_with("@") {
+        let an_v: view str = p[1..p.len()]
+        return dom.get_element_attr(nid, an_v.to_owned()).is_some()
+    }
+    false
+}
+
+priv fn locate_nodes_xpath(
+    tab: browser.TabState,
+    raw_expr: str,
+    starts: Vec<web_html.NodeId>,
+) -> Vec<web_html.NodeId> {
+    let expr = raw_expr.trim()
+    let body = if expr.starts_with(".//") {
+        let v: view str = expr[3..expr.len()]
+        v.to_owned()
+    } else if expr.starts_with("//") {
+        let v: view str = expr[2..expr.len()]
+        v.to_owned()
+    } else if expr.starts_with("/") {
+        let v: view str = expr[1..expr.len()]
+        v.to_owned()
+    } else {
+        expr
+    }
+    let (tag_pat, pred) = match (try body.find("[")).ok() {
+        .Some(lb) => {
+            let tv: view str = body[0..lb]
+            let rest_end = if body.ends_with("]") { body.len() - 1u64 } else { body.len() }
+            let pv: view str = body[(lb + 1u64)..rest_end]
+            (web_cap.to_ascii_lower(tv.to_owned().trim()), pv.to_owned().trim())
+        }
+        .None => (web_cap.to_ascii_lower(body.trim()), "")
+    }
+    let out: Vec<web_html.NodeId> = []
+    for ni in 0..tab.dom.nodes.len() {
+        let nid = web_html.NodeId { raw: ni.to_u32() }
+        if !node_is_within_starts(tab.dom, nid, starts) { continue }
+        if tab.dom.nodes[ni].kind is .Element(el) {
+            let tag_ok = tag_pat == "*" || tag_pat.is_empty() || web_cap.to_ascii_lower(el.tag) == tag_pat
+            if tag_ok && match_xpath_predicate(tab.dom, tab.styles, nid, pred) {
+                out.push(nid)
+            }
+        }
+    }
+    out
+}
+
+priv fn locate_nodes_inner_text(
+    tab: browser.TabState,
+    locator: std.json.Value,
+    starts: Vec<web_html.NodeId>,
+) -> Result<Vec<web_html.NodeId>, str> {
+    let .Some(needle) = val_opt_str(locator, "value") else {
+        return .Err("Missing innerText locator 'value'")
+    }
+    let ignore_case = val_opt_bool(locator, "ignoreCase") ?? false
+    let match_type = val_opt_str(locator, "matchType") ?? "partial"
+    let wanted_raw = normalize_ws(needle)
+    let wanted = if ignore_case { web_cap.to_ascii_lower(wanted_raw) } else { wanted_raw }
+    let matches: Vec<web_html.NodeId> = []
+    for ni in 0..tab.dom.nodes.len() {
+        let nid = web_html.NodeId { raw: ni.to_u32() }
+        if !node_is_within_starts(tab.dom, nid, starts) { continue }
+        if is_node_hidden(tab.dom, tab.styles, nid) { continue }
+        if tab.dom.nodes[ni].kind is .Element(_) {
+            let txt_raw = visible_text_styled(tab.dom, tab.styles, nid)
+            let txt = if ignore_case { web_cap.to_ascii_lower(txt_raw) } else { txt_raw }
+            let hit = if match_type == "full" {
+                txt == wanted
+            } else {
+                txt == wanted || (!wanted.is_empty() && txt.contains(wanted))
+            }
+            if hit {
+                matches.push(nid)
+            }
+        }
+    }
+    .Ok(move matches)
+}
+
+priv fn locate_nodes_accessibility(
+    tab: browser.TabState,
+    locator: std.json.Value,
+    starts: Vec<web_html.NodeId>,
+) -> Vec<web_html.NodeId> {
+    let snap = build_a11y_snapshot(tab.dom, tab.styles, tab)
+    let want_role: Option<str> = match locator.get_view("value") {
+        .Some(v) => val_opt_str(v, "role")
+        .None => .None
+    }
+    let want_name: Option<str> = match locator.get_view("value") {
+        .Some(v) => val_opt_str(v, "name")
+        .None => .None
+    }
+    let matches: Vec<web_html.NodeId> = []
+    for an in snap.nodes {
+        if !node_is_within_starts(tab.dom, an.node_id, starts) { continue }
+        let role_ok = match want_role {
+            .Some(r) => an.role == r
+            .None => true
+        }
+        let name_ok = match want_name {
+            .Some(nm) => an.name == nm
+            .None => true
+        }
+        if role_ok && name_ok {
+            matches.push(an.node_id)
+        }
+    }
+    matches
 }
 
 priv fn bidi_context_locate_nodes(
@@ -264,55 +1722,41 @@ priv fn bidi_context_locate_nodes(
     let .Some(loc_type) = val_opt_str(locator, "type") else {
         return bidi_error(id, "invalid argument", "Missing 'locator.type'")
     }
-    let max_count = val_opt_u64(p, "maxNodeCount") ?? 0
-
+    let starts = match parse_bidi_start_nodes(pool, ctx, p) {
+        .Ok(sn) => move sn
+        .Err(err) => return bidi_error(id, err.0, err.1)
+    }
+    let max_count = val_opt_u64(p, "maxNodeCount") ?? 0u64
     let tab = pool.pages[idx].state.tabs[0]
-    let matches: Vec<web_html.NodeId> = []
-    if loc_type == "css" {
-        let .Some(sel) = val_opt_str(locator, "value") else {
-            return bidi_error(id, "invalid argument", "Missing CSS locator 'value'")
-        }
-        matches = pool.query_selector_all(ctx, sel)
-    } else if loc_type == "innerText" {
-        let .Some(needle) = val_opt_str(locator, "value") else {
-            return bidi_error(id, "invalid argument", "Missing innerText locator 'value'")
-        }
-        let wanted = normalize_ws(needle)
-        for ni in 0..tab.dom.nodes.len() {
-            let nid = web_html.NodeId { raw: ni.to_u32() }
-            if is_node_hidden(tab.dom, tab.styles, nid) { continue }
-            if tab.dom.nodes[ni].kind is .Element(_) {
-                let txt = visible_text_styled(tab.dom, tab.styles, nid)
-                if txt == wanted || (!wanted.is_empty() && txt.contains(wanted)) {
-                    matches.push(nid)
+    let matches: Vec<web_html.NodeId> = match loc_type {
+        "css" => {
+            let .Some(sel) = val_opt_str(locator, "value") else {
+                return bidi_error(id, "invalid argument", "Missing CSS locator 'value'")
+            }
+            if starts.is_empty() {
+                pool.query_selector_all(ctx, sel)
+            } else {
+                let acc: Vec<web_html.NodeId> = []
+                for sn in starts {
+                    for hit in pool.query_selector_all_from(ctx, sn, sel) {
+                        acc.push(hit)
+                    }
                 }
+                move acc
             }
         }
-    } else if loc_type == "accessibility" {
-        let snap = build_a11y_snapshot(tab.dom, tab.styles, tab)
-        let want_role: Option<str> = match locator.get_view("value") {
-            .Some(v) => val_opt_str(v, "role")
-            .None => .None
+        "innerText" => match locate_nodes_inner_text(tab, locator, starts) {
+            .Ok(ms) => move ms
+            .Err(msg) => return bidi_error(id, "invalid argument", msg)
         }
-        let want_name: Option<str> = match locator.get_view("value") {
-            .Some(v) => val_opt_str(v, "name")
-            .None => .None
+        "accessibility" => locate_nodes_accessibility(tab, locator, starts)
+        "xpath" => {
+            let .Some(xp) = val_opt_str(locator, "value") else {
+                return bidi_error(id, "invalid argument", "Missing XPath locator 'value'")
+            }
+            locate_nodes_xpath(tab, xp, starts)
         }
-        for an in snap.nodes {
-            let role_ok = match want_role {
-                .Some(r) => an.role == r
-                .None => true
-            }
-            let name_ok = match want_name {
-                .Some(nm) => an.name == nm
-                .None => true
-            }
-            if role_ok && name_ok {
-                matches.push(an.node_id)
-            }
-        }
-    } else {
-        return bidi_error(id, "invalid argument", "Unsupported locator type: $loc_type")
+        _ => return bidi_error(id, "invalid argument", "Unsupported locator type: $loc_type")
     }
 
     let limit = if max_count > 0 && max_count < matches.len() {
@@ -326,334 +1770,11 @@ priv fn bidi_context_locate_nodes(
     w.begin_array()
     for i in 0..limit {
         let nid = matches[i]
-        let nidx = nid.index()
-        if nidx >= tab.dom.nodes.len() { continue }
-        w.begin_object()
-        w.field_str("type", "node")
-        w.field_str("sharedId", "node-${nid.raw}")
-        w.key("value")
-        w.begin_object()
-        match tab.dom.nodes[nidx].kind {
-            .Element(el) => {
-                w.field_i64("nodeType", 1)
-                w.field_str("localName", el.tag)
-                w.field_u64("childNodeCount", tab.dom.children_ids(nid).len())
-                w.key("attributes")
-                w.begin_object()
-                for a in el.attrs {
-                    w.field_str(a.name, a.value)
-                }
-                w.end_object()
-            }
-            .Text(t) => {
-                w.field_i64("nodeType", 3)
-                w.field_str("nodeValue", t)
-            }
-            .Document => {
-                w.field_i64("nodeType", 9)
-                w.field_u64("childNodeCount", tab.dom.children_ids(nid).len())
-            }
-            .Comment(c) => {
-                w.field_i64("nodeType", 8)
-                w.field_str("nodeValue", c)
-            }
+        if nid.index() < tab.dom.nodes.len() {
+            write_bidi_dom_node(mut w, tab.dom, nid, .None)
         }
-        w.end_object()
-        w.end_object()
     }
     w.end_array()
     w.end_object()
     bidi_ok_raw(id, w.finish())
-}
-
-priv fn resolve_bidi_target_context(params: std.json.Value) -> Option<str> {
-    if params.get_view("target") is .Some(t) {
-        if val_opt_str(t, "context") is .Some(ctx) {
-            return .Some(ctx)
-        }
-        if val_opt_str(t, "realm") is .Some(r) {
-            return .Some(r)
-        }
-    }
-    val_opt_str(params, "context")
-}
-
-priv fn write_bidi_remote_value(mut w: std.json.Writer, out: EvalOutcome) {
-    if out.value_type == "undefined" {
-        w.begin_object()
-        w.field_str("type", "undefined")
-        w.end_object()
-        return
-    }
-    if out.value_json == "null" {
-        w.begin_object()
-        w.field_str("type", "null")
-        w.end_object()
-        return
-    }
-    if out.value_type == "boolean" || out.value_type == "number" || out.value_type == "string" {
-        w.begin_object()
-        w.field_str("type", out.value_type)
-        if !out.value_json.is_empty() {
-            let _ = try {
-                w.field_raw("value", out.value_json)?
-            } catch {
-                std.json.Bad { .. } => {
-                    w.field_str("value", out.description)
-                }
-            }
-        }
-        w.end_object()
-        return
-    }
-    if out.value_json.starts_with("[") {
-        w.begin_object()
-        w.field_str("type", "array")
-        if (try std.json.Value.parse(out.value_json)).ok() is .Some(parsed) {
-            w.key("value")
-            w.begin_array()
-            for i in 0..parsed.len() {
-                if parsed.at_view(i) is .Some(item) {
-                    write_json_as_bidi_remote(mut w, item)
-                }
-            }
-            w.end_array()
-        }
-        w.end_object()
-        return
-    }
-    if out.value_json.starts_with("{") {
-        w.begin_object()
-        w.field_str("type", "object")
-        if (try std.json.Value.parse(out.value_json)).ok() is .Some(parsed) {
-            match parsed {
-                .Object { keys, values } => {
-                    w.key("value")
-                    w.begin_array()
-                    for i in 0..keys.len() {
-                        w.begin_array()
-                        w.str(keys[i])
-                        write_json_as_bidi_remote(mut w, values[i])
-                        w.end_array()
-                    }
-                    w.end_array()
-                }
-                _ => ()
-            }
-        }
-        w.end_object()
-        return
-    }
-    w.begin_object()
-    w.field_str("type", out.value_type)
-    w.field_str("value", out.description)
-    w.end_object()
-}
-
-priv fn write_json_as_bidi_remote(mut w: std.json.Writer, v: std.json.Value) {
-    match v {
-        .Null => {
-            w.begin_object()
-            w.field_str("type", "null")
-            w.end_object()
-        }
-        .Bool { value } => {
-            w.begin_object()
-            w.field_str("type", "boolean")
-            w.field_bool("value", value)
-            w.end_object()
-        }
-        .Number { .. } => {
-            w.begin_object()
-            w.field_str("type", "number")
-            let raw = v.encode()
-            let _ = try {
-                w.field_raw("value", raw)?
-            } catch {
-                std.json.Bad { .. } => {
-                    w.field_str("value", raw)
-                }
-            }
-            w.end_object()
-        }
-        .Str { value } => {
-            w.begin_object()
-            w.field_str("type", "string")
-            w.field_str("value", value)
-            w.end_object()
-        }
-        .List { items } => {
-            w.begin_object()
-            w.field_str("type", "array")
-            w.key("value")
-            w.begin_array()
-            for i in 0..items.len() {
-                write_json_as_bidi_remote(mut w, items[i])
-            }
-            w.end_array()
-            w.end_object()
-        }
-        .Object { keys, values } => {
-            w.begin_object()
-            w.field_str("type", "object")
-            w.key("value")
-            w.begin_array()
-            for i in 0..keys.len() {
-                w.begin_array()
-                w.str(keys[i])
-                write_json_as_bidi_remote(mut w, values[i])
-                w.end_array()
-            }
-            w.end_array()
-            w.end_object()
-        }
-    }
-}
-
-priv fn bidi_eval_response(id: jsonrpc.Id, ctx: str, out: EvalOutcome) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    if out.ok {
-        w.field_str("type", "success")
-        w.field_str("realm", ctx)
-        w.key("result")
-        write_bidi_remote_value(mut w, out)
-    } else {
-        let err_msg = out.exception ?? out.description
-        w.field_str("type", "exception")
-        w.field_str("realm", ctx)
-        w.key("exceptionDetails")
-        w.begin_object()
-        w.field_str("text", err_msg)
-        w.field_i64("lineNumber", 0)
-        w.field_i64("columnNumber", 0)
-        w.key("exception")
-        w.begin_object()
-        w.field_str("type", "error")
-        w.end_object()
-        w.end_object()
-    }
-    w.end_object()
-    bidi_ok_raw(id, w.finish())
-}
-
-priv fn bidi_script_evaluate(
-    mut pool: SessionPool,
-    id: jsonrpc.Id,
-    params_opt: Option<view std.json.Value>,
-) -> str {
-    let .Some(p) = params_opt else {
-        return bidi_error(id, "invalid argument", "Missing params")
-    }
-    let .Some(expr) = val_opt_str(p, "expression") else {
-        return bidi_error(id, "invalid argument", "Missing 'expression'")
-    }
-    let .Some(ctx) = resolve_bidi_target_context(p) else {
-        return bidi_error(id, "invalid argument", "Missing 'target.context'")
-    }
-    let .Some(out) = pool.eval_js(ctx, expr) else {
-        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
-    }
-    bidi_eval_response(id, ctx, out)
-}
-
-priv fn bidi_local_value_to_js(arg: std.json.Value) -> str {
-    if !arg.is_object() {
-        return arg.encode()
-    }
-    let .Some(kind) = val_opt_str(arg, "type") else {
-        return arg.encode()
-    }
-    match kind {
-        "undefined" => "undefined"
-        "null" => "null"
-        "boolean" => if val_opt_bool(arg, "value") ?? false { "true" } else { "false" }
-        "number" => match arg.get_view("value") {
-            .Some(v) => v.encode()
-            .None => "0"
-        }
-        "string" => match val_opt_str(arg, "value") {
-            .Some(s) => {
-                let w = std.json.Writer.new()
-                w.str(s)
-                w.finish()
-            }
-            .None => "\"\""
-        }
-        "array" => match arg.get_view("value") {
-            .Some(arr) => {
-                let parts: Vec<str> = []
-                for i in 0..arr.len() {
-                    if arr.at_view(i) is .Some(el) {
-                        parts.push(bidi_local_value_to_js(el))
-                    }
-                }
-                "[${std.text.join(parts, ",")}]"
-            }
-            .None => "[]"
-        }
-        "object" => match arg.get_view("value") {
-            .Some(entries) => {
-                let pairs: Vec<str> = []
-                for i in 0..entries.len() {
-                    if entries.at_view(i) is .Some(pair) {
-                        if pair.len() >= 2 {
-                            if pair.at_view(0) is .Some(kv) {
-                                if pair.at_view(1) is .Some(vv) {
-                                    let k_str = kv.as_str() ?? ""
-                                    let kw = std.json.Writer.new()
-                                    kw.str(k_str)
-                                    let js_v = bidi_local_value_to_js(vv)
-                                    pairs.push("${kw.finish()}:$js_v")
-                                }
-                            }
-                        }
-                    }
-                }
-                "({${std.text.join(pairs, ",")}})"
-            }
-            .None => "({})"
-        }
-        _ => "undefined"
-    }
-}
-
-priv fn bidi_script_call_function(
-    mut pool: SessionPool,
-    id: jsonrpc.Id,
-    params_opt: Option<view std.json.Value>,
-) -> str {
-    let .Some(p) = params_opt else {
-        return bidi_error(id, "invalid argument", "Missing params")
-    }
-    let .Some(fn_decl) = val_opt_str(p, "functionDeclaration") else {
-        return bidi_error(id, "invalid argument", "Missing 'functionDeclaration'")
-    }
-    let .Some(ctx) = resolve_bidi_target_context(p) else {
-        return bidi_error(id, "invalid argument", "Missing 'target.context'")
-    }
-    if pool.find_page_index(ctx).is_none() {
-        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
-    }
-    let arg_exprs: Vec<str> = []
-    if p.get_view("arguments") is .Some(args_val) {
-        for i in 0..args_val.len() {
-            if args_val.at_view(i) is .Some(av) {
-                arg_exprs.push(bidi_local_value_to_js(av))
-            }
-        }
-    }
-    let this_expr = match p.get_view("this") {
-        .Some(tv) => bidi_local_value_to_js(tv)
-        .None => "undefined"
-    }
-    let call_src = if arg_exprs.is_empty() {
-        "($fn_decl).call($this_expr)"
-    } else {
-        "($fn_decl).call($this_expr, ${std.text.join(arg_exprs, ", ")})"
-    }
-    let .Some(out) = pool.eval_js(ctx, call_src) else {
-        return bidi_error(id, "no such frame", "Browsing context not found: $ctx")
-    }
-    bidi_eval_response(id, ctx, out)
 }
