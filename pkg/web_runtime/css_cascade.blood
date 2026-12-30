@@ -24,6 +24,441 @@ priv struct CssRawRule {
     vp_w: f64 = 900.0
     vp_h: f64 = 600.0
     ns_uri: Option<str> = .None
+    meta_ready: bool = false
+    sel_base: str = ""
+    sel_pseudo: str = ""
+    leading_id: Option<str> = .None
+    fast_tag: str = ""
+    fast_tag_lw: str = ""
+    fast_id: str = ""
+    fast_class: str = ""
+    simple_kind: u8 = 0u8
+    is_visited_sel: bool = false
+    pre_spec: u64 = 0u64
+}
+
+priv struct CssElFastInfo {
+    is_el: bool = false
+    tag_raw: str = ""
+    tag_lw: str = ""
+    id: str = ""
+    class_raw: str = ""
+    ns: str = ""
+    is_html_ns: bool = true
+}
+
+priv fn css_build_el_fast_info(dom: web_html.Arena, nid: web_html.NodeId) -> CssElFastInfo {
+    if nid.index() >= dom.nodes.len() { return CssElFastInfo {} }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return CssElFastInfo {} }
+    let (el_ns, el_is_html_ns) = if el.r#namespace == "\0null" {
+        ("", false)
+    } else if el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml" {
+        ("http://www.w3.org/1999/xhtml", true)
+    } else {
+        (el.r#namespace.clone(), false)
+    }
+    CssElFastInfo {
+        is_el: true
+        tag_raw: el.tag.clone()
+        tag_lw: std.text.ascii_lower_str(el.tag)
+        id: el.attr("id") ?? ""
+        class_raw: el.attr("class") ?? ""
+        ns: el_ns
+        is_html_ns: el_is_html_ns
+    }
+}
+
+priv fn css_rule_fast_reject(r: CssRawRule, info: CssElFastInfo) -> bool {
+    if !r.fast_id.is_empty() && (!info.is_el || r.fast_id != info.id) { return true }
+    if !r.fast_tag_lw.is_empty() && (!info.is_el || r.fast_tag_lw != info.tag_lw) { return true }
+    if !r.fast_class.is_empty() && (!info.is_el || !css_el_has_class_token(info.class_raw, r.fast_class)) { return true }
+    false
+}
+
+priv fn css_is_simple_ident(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let b0 = s.byte(0)
+    if b0 >= '0' && b0 <= '9' { return false }
+    if b0 == '-' {
+        if n == 1 { return false }
+        let b1 = s.byte(1)
+        if b1 >= '0' && b1 <= '9' { return false }
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn css_el_has_class_token(cls_attr: str, wanted: str) -> bool {
+    let n = cls_attr.len()
+    let wn = wanted.len()
+    if n < wn || wn == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = cls_attr.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 { i += 1 } else { break }
+        }
+        let start = i
+        while i < n {
+            let b = cls_attr.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 { break }
+            i += 1
+        }
+        if i - start == wn {
+            let eq = for j in 0..wn {
+                if cls_attr.byte(start + j) != wanted.byte(j) { break false }
+            } else { true }
+            if eq { return true }
+        }
+    }
+    false
+}
+
+priv fn css_scan_sel_token_end(s: str, start: u64, n: u64) -> u64 {
+    let i = start
+    while i < n {
+        let c = s.byte(i)
+        if c == '.' || c == '#' || c == ':' { break }
+        i += 1
+    }
+    i
+}
+
+priv fn css_find_rightmost_compound_start(s: str) -> u64 {
+    let start = s.len()
+    while start > 0 {
+        let b = s.byte(start - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '>' || b == '+' || b == '~' { break }
+        start -= 1
+    }
+    start
+}
+
+priv fn css_sel_has_complex_syntax(s: str) -> bool {
+    for k in 0..s.len() {
+        let b = s.byte(k)
+        if b == ',' || b == '(' || b == '[' || b == '\\' || b == '&' || b == '|' { return true }
+    }
+    false
+}
+
+priv fn css_classify_simple_kind(has_tag: bool, saw_star: bool, id_count: u32, cls_count: u32) -> u8 {
+    if id_count == 0u32 && cls_count == 0u32 {
+        if has_tag { return 2u8 }
+        if saw_star { return 1u8 }
+        return 0u8
+    }
+    if id_count == 1u32 && cls_count == 0u32 {
+        return if has_tag { 5u8 } else { 3u8 }
+    }
+    if id_count == 0u32 && cls_count == 1u32 {
+        return if has_tag { 6u8 } else { 4u8 }
+    }
+    0u8
+}
+
+priv fn css_parse_fast_compound_key(s: str, mut r: CssRawRule) {
+    let n = s.len()
+    let start = css_find_rightmost_compound_start(s)
+    if start >= n { return }
+    let has_comb = start > 0
+    let i = start
+    let saw_star = false
+    let saw_colon = false
+    let id_count: u32 = 0u32
+    let cls_count: u32 = 0u32
+    let b0 = s.byte(i)
+    if b0 == '*' {
+        saw_star = true
+        i += 1
+    } else if b0 != '.' && b0 != '#' && b0 != ':' {
+        let end_i = css_scan_sel_token_end(s, i, n)
+        let tv: view str = s[i..end_i]
+        let t_str = tv.to_owned()
+        if !css_is_simple_ident(t_str) { return }
+        r.fast_tag_lw = std.text.ascii_lower_str(t_str)
+        r.fast_tag = move t_str
+        i = end_i
+    }
+    while i < n {
+        let b = s.byte(i)
+        if b == ':' {
+            saw_colon = true
+            break
+        }
+        if b != '#' && b != '.' {
+            r.fast_tag = ""
+            r.fast_tag_lw = ""
+            r.fast_id = ""
+            r.fast_class = ""
+            return
+        }
+        let end_i = css_scan_sel_token_end(s, i + 1, n)
+        let tok_v: view str = s[(i + 1)..end_i]
+        let tok = tok_v.to_owned()
+        if !css_is_simple_ident(tok) {
+            r.fast_tag = ""
+            r.fast_tag_lw = ""
+            r.fast_id = ""
+            r.fast_class = ""
+            return
+        }
+        if b == '#' {
+            id_count += 1u32
+            if r.fast_id.is_empty() { r.fast_id = move tok }
+        } else {
+            cls_count += 1u32
+            if r.fast_class.is_empty() { r.fast_class = move tok }
+        }
+        i = end_i
+    }
+    if !has_comb && !saw_colon && r.scopes.is_empty() {
+        r.simple_kind = css_classify_simple_kind(!r.fast_tag.is_empty(), saw_star, id_count, cls_count)
+    }
+}
+
+priv fn css_prepare_raw_rule(mut r: CssRawRule) {
+    r.meta_ready = true
+    r.sel_base = ""
+    r.sel_pseudo = ""
+    r.leading_id = .None
+    r.fast_tag = ""
+    r.fast_tag_lw = ""
+    r.fast_id = ""
+    r.fast_class = ""
+    r.simple_kind = 0u8
+    r.is_visited_sel = false
+    r.pre_spec = 0u64
+    if r.selector.starts_with("\0") { return }
+    let (sb, sp) = if !r.selector.contains(":") {
+        (r.selector.clone(), "")
+    } else {
+        css_split_selector_pseudo(r.selector)
+    }
+    r.sel_base = sb
+    r.sel_pseudo = sp
+    r.is_visited_sel = r.sel_base.contains(":visited")
+    r.pre_spec = r.spec_override ?? css_approx_specificity(r.sel_base)
+    r.leading_id = s14_selector_leading_id(r.selector)
+    let s = r.sel_base.trim()
+    if s.is_empty() {
+        if r.scopes.is_empty() { r.simple_kind = 1u8 }
+        return
+    }
+    if css_sel_has_complex_syntax(s) { return }
+    css_parse_fast_compound_key(s, mut r)
+}
+
+priv fn css_prepare_raw_rules(mut rules: Vec<CssRawRule>) {
+    for r in mut rules {
+        if !r.meta_ready {
+            css_prepare_raw_rule(mut r)
+        }
+    }
+}
+
+priv fn css_finalize_raw_rules_vp(mut rules: Vec<CssRawRule>, vw: f64, vh: f64) {
+    for elem in mut rules {
+        elem.vp_w = vw
+        elem.vp_h = vh
+        if !elem.meta_ready {
+            css_prepare_raw_rule(mut elem)
+        }
+    }
+}
+
+priv fn css_rules_cache_matches_root_wh(web: WebState, root_raw: u32, vw: f64, vh: f64) -> bool {
+    web.css_rules_cache_valid
+        && web.css_rules_cache_epoch == web.dom_mutation_epoch
+        && web.css_rules_cache_root == root_raw
+        && web.css_rules_cache_vw == vw
+        && web.css_rules_cache_vh == vh
+}
+
+priv fn css_ensure_cascaded_map_cache(mut web: WebState, root_raw: u32, vw: f64, vh: f64) {
+    if web.cascaded_map_cache_epoch != web.style_epoch
+        || web.cascaded_map_cache_dom_epoch != web.dom_mutation_epoch
+        || web.cascaded_map_cache_root != root_raw
+        || web.cascaded_map_cache_vw != vw
+        || web.cascaded_map_cache_vh != vh
+        || web.cascaded_map_cache_active != web.active_el_nid
+    {
+        web.cascaded_map_cache.clear()
+        web.cascaded_map_cache_epoch = web.style_epoch
+        web.cascaded_map_cache_dom_epoch = web.dom_mutation_epoch
+        web.cascaded_map_cache_root = root_raw
+        web.cascaded_map_cache_vw = vw
+        web.cascaded_map_cache_vh = vh
+        web.cascaded_map_cache_active = web.active_el_nid
+    }
+}
+
+priv fn css_cascaded_map_key(nid: web_html.NodeId, pseudo_opt: Option<str>) -> str {
+    let pk = match pseudo_opt {
+        .Some(p) => css_normalize_pseudo(p)
+        .None => ""
+    }
+    "${nid.raw}:$pk"
+}
+
+priv fn css_get_or_insert_cascaded_map(
+    vm: web_js.Vm,
+    mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    root_raw: u32,
+    vw: f64,
+    vh: f64,
+) -> Map<str, str> {
+    css_ensure_cascaded_map_cache(mut web, root_raw, vw, vh)
+    let key = css_cascaded_map_key(nid, pseudo_opt)
+    if web.cascaded_map_cache.lookup(key) is .Some(cm) {
+        return cm.clone()
+    }
+    let built = if !web.css_rules_has_state_pseudo
+        && !web.css_rules_has_sibling_sel
+        && !web.css_rules_has_container
+    {
+        css_collect_element_cascaded_map_memo(mut web, dom, nid, pseudo_opt, rules)
+    } else {
+        let m = css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
+        if pseudo_opt.is_none() {
+            if web.cmap_memo_fp != web.css_rules_cache_fp {
+                web.cmap_memo_sigs.clear()
+                web.cmap_memo_maps.clear()
+                web.cmap_memo_fp = web.css_rules_cache_fp.clone()
+            }
+            web.cmap_memo_maps.insert(key.clone(), m.clone())
+        }
+        m
+    }
+    web.cascaded_map_cache.insert(key, built.clone())
+    built
+}
+
+priv fn css_eval_is_safe_to_cache_el(
+    vm: web_js.Vm,
+    web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+) -> bool {
+    if vm.heap.get_own_prop(vm.global_obj, "\0s16_suppress_transitions") == .Some(.Bool(true))
+        || vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true))
+    {
+        return false
+    }
+    if dom_shadow_root_of_host(vm, web, dom, nid).is_some() {
+        return false
+    }
+    if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0css_anim_state_${nid.raw}").is_some()
+    {
+        return false
+    }
+    if pseudo_opt is .Some(p) {
+        let pk = css_normalize_pseudo(p)
+        if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$pk").is_some()
+            || vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$p").is_some()
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn css_cascaded_map_cache_live(web: WebState) -> bool {
+    web.css_rules_cache_valid
+        && web.css_rules_cache_epoch == web.dom_mutation_epoch
+        && web.cascaded_map_cache_epoch == web.style_epoch
+        && web.cascaded_map_cache_dom_epoch == web.dom_mutation_epoch
+        && web.cascaded_map_cache_root == web.css_rules_cache_root
+        && web.cascaded_map_cache_vw == web.css_rules_cache_vw
+        && web.cascaded_map_cache_vh == web.css_rules_cache_vh
+        && web.cascaded_map_cache_active == web.active_el_nid
+}
+
+priv fn css_lookup_or_collect_cmap(
+    vm: web_js.Vm,
+    web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    use_cache: bool,
+) -> Map<str, str> {
+    if use_cache && css_cascaded_map_cache_live(web) && dom_shadow_root_of_host(vm, web, dom, nid).is_none() {
+        let key = css_cascaded_map_key(nid, pseudo_opt)
+        if web.cascaded_map_cache.lookup(key) is .Some(cm) {
+            return cm.clone()
+        }
+    }
+    css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
+}
+
+priv fn css_prewarm_ancestor_cmaps(
+    vm: web_js.Vm,
+    mut web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+    root_raw: u32,
+    vw: f64,
+    vh: f64,
+) {
+    css_ensure_cascaded_map_cache(mut web, root_raw, vw, vh)
+    let cur: Option<web_html.NodeId> = if nid.index() < dom.nodes.len() { dom.nodes[nid.index()].parent } else { .None }
+    let steps: u32 = 0
+    while cur is .Some(anc) && steps < 128 {
+        steps += 1
+        if anc.index() >= dom.nodes.len() { break }
+        if dom.nodes[anc.index()].kind is .Element(_) {
+            let key = "${anc.raw}:"
+            if web.cascaded_map_cache.contains(key) { break }
+            if dom_shadow_root_of_host(vm, web, dom, anc).is_none() {
+                let _ = css_get_or_insert_cascaded_map(vm, mut web, dom, anc, .None, rules, root_raw, vw, vh)
+            }
+        }
+        cur = dom.nodes[anc.index()].parent
+    }
+}
+
+priv fn css_cached_style_lookup(
+    vm: web_js.Vm,
+    web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    use_cache: bool,
+) -> Option<str> {
+    if !use_cache { return .None }
+    if web.computed_style_cache_epoch != web.style_epoch
+        || web.computed_style_cache_dom_epoch != web.dom_mutation_epoch
+        || web.computed_style_cache_now_ms != vm.now_ms
+        || web.computed_style_cache_active != web.active_el_nid
+        || web.computed_style_cache_root != web.css_rules_cache_root
+        || web.computed_style_cache_vw != web.css_rules_cache_vw
+        || web.computed_style_cache_vh != web.css_rules_cache_vh
+    {
+        return .None
+    }
+    if !css_eval_is_safe_to_cache_el(vm, web, dom, nid, pseudo_opt) {
+        return .None
+    }
+    let pk = match pseudo_opt {
+        .Some(p) => css_normalize_pseudo(p)
+        .None => ""
+    }
+    web.computed_style_cache.lookup("${nid.raw}:$pk:$prop")
 }
 
 priv fn css_register_layer_path(full_path: str, mut layer_paths: Vec<str>) {
@@ -93,6 +528,7 @@ priv fn parse_raw_css_rules_with_ctx(css_text: str, start_order: u64, vw: f64, v
             }
         }
     }
+    css_prepare_raw_rules(mut out)
     (out, ord)
 }
 
@@ -607,6 +1043,7 @@ priv fn s16_apply_stylesheet_namespaces(css_text: str, move rules: Vec<CssRawRul
             let nr = r.clone()
             nr.selector = new_sel
             nr.ns_uri = ns_opt
+            css_prepare_raw_rule(mut nr)
             out.push(nr)
         }
     }
@@ -1279,10 +1716,7 @@ priv fn collect_document_css_rules_for_root_uncached(vm: web_js.Vm, web: WebStat
             }
         }
     }
-    for elem in mut out {
-        elem.vp_w = vw
-        elem.vp_h = vh
-    }
+    css_finalize_raw_rules_vp(mut out, vw, vh)
     // Embed active VM-aware @property / registerProperty definitions so container style() queries observe sheet.deleteRule/insertRule
     let active_reg = css_collect_registered_props(vm, web, dom)
     let reg_decls: Vec<(str, str, bool)> = []
@@ -3772,6 +4206,7 @@ priv fn css_collect_base_rules_for_root_dom(dom: web_html.Arena, root: web_html.
             }
         }
     }
+    css_prepare_raw_rules(mut out)
     out
 }
 
@@ -5044,6 +5479,7 @@ priv fn css_collect_element_cascaded_map_vm(
                     mut_r.spec_override = .Some(css_approx_specificity(sel_base))
                 }
                 mut_r.selector = if want_pseudo.is_empty() { "*" } else { "*$want_pseudo" }
+                css_prepare_raw_rule(mut mut_r)
                 eff_rules.push(move mut_r)
             }
         } else {
@@ -5392,6 +5828,53 @@ priv fn s20_selector_matches_with_vm(
     false
 }
 
+priv fn css_rule_prefilter_for_el(
+    r: CssRawRule,
+    want_pseudo: str,
+    is_closed_backdrop: bool,
+    el_info: CssElFastInfo,
+) -> Option<str> {
+    if r.selector.starts_with("\0") { return .None }
+    let (rule_pseudo, sel_base) = if r.meta_ready {
+        (r.sel_pseudo.clone(), r.sel_base.clone())
+    } else if !r.selector.contains(":") {
+        ("", r.selector.clone())
+    } else {
+        let sp = css_split_selector_pseudo(r.selector)
+        (sp.1, sp.0)
+    }
+    if rule_pseudo != want_pseudo { return .None }
+    if r.meta_ready && r.scopes.is_empty() && css_rule_fast_reject(r, el_info) { return .None }
+    if r.ns_uri is .Some(req_ns) {
+        if !el_info.is_el || el_info.ns != req_ns { return .None }
+    }
+    if is_closed_backdrop && r.container_cond.is_some() { return .None }
+    .Some(sel_base)
+}
+
+priv fn css_rule_simple_tag_ok(r: CssRawRule, sel_base: str, el_info: CssElFastInfo) -> bool {
+    if !el_info.is_el && !sel_base.is_empty() { return false }
+    if !r.fast_tag.is_empty() && !el_info.is_html_ns && el_info.tag_raw != r.fast_tag { return false }
+    true
+}
+
+priv fn css_rule_match_unscoped(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    r: CssRawRule,
+    sel_base: str,
+) -> bool {
+    if sel_base.is_empty() { return true }
+    if !r.meta_ready && s14_selector_fast_reject(dom, nid, sel_base) { return false }
+    css_matches_with_scope(dom, nid, sel_base, .None)
+}
+
+priv fn css_rule_spec_and_visited(r: CssRawRule, sel_base: str) -> (u64, bool) {
+    let spec = r.spec_override ?? (if r.meta_ready { r.pre_spec } else { css_approx_specificity(sel_base) })
+    let is_vis = if r.meta_ready { r.is_visited_sel } else { sel_base.contains(":visited") }
+    (spec, is_vis)
+}
+
 priv fn css_collect_element_cascaded_map_depth(
     dom: web_html.Arena,
     nid: web_html.NodeId,
@@ -5537,95 +6020,80 @@ priv fn css_collect_element_cascaded_map_depth(
             }
         }
     }
-    let anc_ids = s14_collect_ancestor_ids(dom, nid)
+    let el_info = css_build_el_fast_info(dom, nid)
+    let anc_ids_ready = false
+    let anc_ids: Vec<str> = []
     for r in rules {
-        if r.selector.starts_with("\0") { continue }
-        if r.ns_uri is .Some(req_ns) {
-            if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el_ns_chk) {
-                let el_ns = if el_ns_chk.r#namespace == "\0null" {
-                    ""
-                } else if el_ns_chk.r#namespace.is_empty() {
-                    "http://www.w3.org/1999/xhtml"
-                } else {
-                    el_ns_chk.r#namespace.clone()
-                }
-                if el_ns != req_ns { continue }
-            } else {
-                continue
-            }
-        }
-        if s14_selector_leading_id(r.selector) is .Some(req_id) {
-            if !anc_ids.contains(req_id) { continue }
-        }
-        let (sel_base, rule_pseudo) = if !r.selector.contains(":") {
-            if !want_pseudo.is_empty() { continue }
-            (r.selector.clone(), "")
-        } else {
-            css_split_selector_pseudo(r.selector)
-        }
-        if rule_pseudo != want_pseudo { continue }
-        if is_closed_backdrop && r.container_cond.is_some() { continue }
+        let .Some(sel_base) = css_rule_prefilter_for_el(r, want_pseudo, is_closed_backdrop, el_info) else { continue }
+        let is_scoped = !r.scopes.is_empty()
         let scope_root: Option<web_html.NodeId> = .None
         let scope_dist: u32 = 0u32
-        let is_scoped = !r.scopes.is_empty()
         let matched = false
-        if is_scoped {
-            let sel_lw_sc = std.text.ascii_lower_str(sel_base)
-            let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
-            if r.scopes.len() == 1 && !sel_base.is_empty() && mentions_scope {
-                // Backtrack across nested matching @scope roots (nearest first) until selector matches!
-                let sf = r.scopes[0]
-                let cur_sc: Option<web_html.NodeId> = .Some(nid)
-                let dist_sc: u32 = 0u32
-                let path_sc: Vec<web_html.NodeId> = []
-                let g_sc: u32 = 0
-                while cur_sc is .Some(cand) && g_sc < 256 {
-                    g_sc += 1
-                    let is_m = match sf.start_sel {
-                        .Some(ssel) => css_matches_with_scope(dom, cand, ssel, .None)
-                        .None => match sf.implicit_root {
-                            .Some(ir) => cand == ir
-                            .None => true
-                        }
-                    }
-                    if is_m {
-                        let excluded = match sf.end_sel {
-                            .Some(esel) => {
-                                let ex_hit = for pnode in path_sc {
-                                    if css_matches_with_scope(dom, pnode, esel, .Some(cand)) { break true }
-                                } else { false }
-                                let esel_lw = std.text.ascii_lower_str(esel)
-                                if !ex_hit && (esel_lw.contains(":scope") || esel.contains("&")) && css_matches_with_scope(dom, cand, esel, .Some(cand)) { true } else { ex_hit }
+        if r.meta_ready && r.simple_kind != 0u8 {
+            matched = css_rule_simple_tag_ok(r, sel_base, el_info)
+        } else {
+            let lead_id_opt = if r.meta_ready { r.leading_id.clone() } else { s14_selector_leading_id(r.selector) }
+            if lead_id_opt is .Some(req_id) {
+                if !anc_ids_ready {
+                    anc_ids = s14_collect_ancestor_ids(dom, nid)
+                    anc_ids_ready = true
+                }
+                if !anc_ids.contains(req_id) { continue }
+            }
+            if is_scoped {
+                let sel_lw_sc = std.text.ascii_lower_str(sel_base)
+                let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
+                if r.scopes.len() == 1 && !sel_base.is_empty() && mentions_scope {
+                    // Backtrack across nested matching @scope roots (nearest first) until selector matches!
+                    let sf = r.scopes[0]
+                    let cur_sc: Option<web_html.NodeId> = .Some(nid)
+                    let dist_sc: u32 = 0u32
+                    let path_sc: Vec<web_html.NodeId> = []
+                    let g_sc: u32 = 0
+                    while cur_sc is .Some(cand) && g_sc < 256 {
+                        g_sc += 1
+                        let is_m = match sf.start_sel {
+                            .Some(ssel) => css_matches_with_scope(dom, cand, ssel, .None)
+                            .None => match sf.implicit_root {
+                                .Some(ir) => cand == ir
+                                .None => true
                             }
-                            .None => false
                         }
-                        if !excluded && css_matches_with_scope(dom, nid, sel_base, .Some(cand)) {
-                            scope_root = .Some(cand)
-                            scope_dist = dist_sc
-                            matched = true
-                            break
+                        if is_m {
+                            let excluded = match sf.end_sel {
+                                .Some(esel) => {
+                                    let ex_hit = for pnode in path_sc {
+                                        if css_matches_with_scope(dom, pnode, esel, .Some(cand)) { break true }
+                                    } else { false }
+                                    let esel_lw = std.text.ascii_lower_str(esel)
+                                    if !ex_hit && (esel_lw.contains(":scope") || esel.contains("&")) && css_matches_with_scope(dom, cand, esel, .Some(cand)) { true } else { ex_hit }
+                                }
+                                .None => false
+                            }
+                            if !excluded && css_matches_with_scope(dom, nid, sel_base, .Some(cand)) {
+                                scope_root = .Some(cand)
+                                scope_dist = dist_sc
+                                matched = true
+                                break
+                            }
                         }
+                        path_sc.push(cand)
+                        cur_sc = if cand.index() < dom.nodes.len() { dom.nodes[cand.index()].parent } else { .None }
+                        dist_sc += 1u32
                     }
-                    path_sc.push(cand)
-                    cur_sc = if cand.index() < dom.nodes.len() { dom.nodes[cand.index()].parent } else { .None }
-                    dist_sc += 1u32
+                } else {
+                    let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
+                    scope_root = .Some(sr)
+                    scope_dist = sd
+                    matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
                 }
             } else {
-                let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
-                scope_root = .Some(sr)
-                scope_dist = sd
-                matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
+                matched = css_rule_match_unscoped(dom, nid, r, sel_base)
             }
-        } else {
-            if !sel_base.is_empty() && s14_selector_fast_reject(dom, nid, sel_base) {
-                continue
-            }
-            matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, .None) }
         }
         if !matched { continue }
         if !css_rule_all_cqs_match_depth(dom, nid, r, rules, !want_pseudo.is_empty(), cq_depth, mut cq_memo) { continue }
-        let spec = r.spec_override ?? css_approx_specificity(sel_base)
-        let is_visited_sel = sel_base.contains(":visited")
+        let (spec, is_visited_sel) = css_rule_spec_and_visited(r, sel_base)
         for (k, v, is_imp) in r.decls {
             let prio = css_pack_cascade_prio_tree(is_imp, r.tree_level, r.layer_order, spec, is_scoped, scope_dist, r.order)
             if compact_all && k == "all" {
@@ -5986,6 +6454,7 @@ priv fn css_resolve_custom_props_full(
     reg_props: Map<str, CssRegPropDef>,
     keyframes: Map<str, Vec<CssKeyframeStop>>,
     include_transitions: bool,
+    use_cache: bool = false,
 ) -> CssResolvedVars {
     let chain = range_ancestor_chain(dom, nid)
     let raw_vars: Map<str, str> = Map.new()
@@ -6009,7 +6478,7 @@ priv fn css_resolve_custom_props_full(
                 }
             }
         }
-        let cmap = css_collect_element_cascaded_map(dom, anc, .None, rules)
+        let cmap = css_lookup_or_collect_cmap(vm, web, dom, anc, .None, rules, use_cache)
         if cmap.lookup("font-size") is .Some(fs_raw) {
             if css.css_parse_number_and_unit(fs_raw.trim()) is .Some((fv, "px")) && fv >= 0.0 {
                 cur_fs = fv
@@ -6426,7 +6895,7 @@ priv fn css_resolve_custom_props_full(
         }
     }
     if pseudo_opt is .Some(_) {
-        let pcmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, rules)
+        let pcmap = css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
         for k in pcmap.keys_view() {
             if k.starts_with("--") {
                 if pcmap.lookup(k) is .Some(v) {
