@@ -54,7 +54,7 @@ EOF
 run_shellcheck() {
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s sh scripts/install.sh
-    shellcheck scripts/dev.sh scripts/build-appimage.sh scripts/package-release.sh scripts/ci-setup-swap.sh
+    shellcheck scripts/dev.sh scripts/build-appimage.sh scripts/package-release.sh scripts/ci-setup-swap.sh scripts/ci-wpt-canary.sh
   fi
 }
 
