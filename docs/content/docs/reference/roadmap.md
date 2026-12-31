@@ -1,6 +1,6 @@
 ---
 title: Roadmap
-description: Shipped history (v0.1–v0.14.0, Wave 1 & Wave 2) and Wave 3 Blood-alignment, engine, and daily-driver tracks.
+description: Shipped history (v0.1–v0.14.0, Waves 1–4) and remaining daily-driver parity tracks.
 icon: list
 ---
 
@@ -71,4 +71,13 @@ icon: list
 - [x] **Wire `blood-js` `BJSS` v1 snapshots & `SandboxHost` into tabs:** Wired pre-warmed checksummed `BJSS` snapshots (manifest GC leak fixed) and `SandboxConfig` step/memory/deadline traps into tabs.
 - [x] **Nightly Bloodwright replay corpus & `thirtyfour` live suite:** Shipped `.github/workflows/nightly.yml`, deterministic `scripts/replay-corpus.mjs` (`6/6` fixtures CDP + BiDi), and live `thirtyfour.protocol` BiDi tests.
 - [x] **WPT reftest/crashtest pixel runner & `testdriver-vendor.js` bridge:** Added pixel-diff reftest/crashtest support and a real `testdriver-vendor.js` automation bridge to `tools/wpt-runner` & `tools/dev`.
-- [ ] **WPT Round 3 burn-down (in progress):** Advanced from `125 → 688 / 1,818` all-pass files (**`37.8%`**, `+563` files, `0` canary regressions) and `12,248 → 22,201 / 25,087` passing subtests (**`88.5%`**) across pure-Blood IndexedDB (`71/90`), Canvas 2D (`63/110`), CSS Anchor/Grid/Subgrid/Overflow, Forms, History, Selection, WebStorage, WebSockets, UI/Pointer Events, Fetch, and WebIDL.
+- [x] **Wave 3 WPT Round 3 milestone:** Advanced `125 → 688 / 1,818` all-pass files (`37.8%`, `+563` files) and `22,201 / 25,087` subtests (`88.5%`).
+
+## Wave 4 — Unified CSS, Live HTTP/2 + WS/SSE, Persistent IndexedDB, GPU Tile Atlas & WPT Round 3 >53%
+
+- [x] **Structural unification & deduplication:** Retired legacy WebIDL codegen (`c3391f6`), deduplicated WebCrypto (**`−2,029` LOC**, `404aa93`), and unified the remaining dual CSS engine into `pkg/css` (reducing `pkg/web_runtime/css*.blood` from `40.7k → 17.2k` LOC, `074eb8a`).
+- [x] **Live HTTP/2 ALPN + multiplexed batch & WS/SSE broker:** Added `H2Transport` over `http.H2Socket` (single + same-origin multiplexed `FetchBatch`, HTTP/1.1 fallback, protocol telemetry), linear `NetBroker` in `bin/vixen-net` for RFC 6455 WebSocket & SSE over dedicated `IpcWsSseMsg` channels (`316335d`, `0d4bb6a`, `4051a91`).
+- [x] **Persistent `bsqlite` IndexedDB & pure-Blood GPU tile atlas:** Shipped linear `web_storage.IdbStore` + `pkg/browser/idb_persist.blood` wired into `BrowserDb`, and pure `caps: []` `pkg/paint/gpu_tile_atlas.blood` on `pkg/gpu` + `pkg/shader` (`27` linear types, `61` contracts, `47` `@budget` gates, `28` direct `.Blood` packages).
+- [x] **Workers, MessageChannel, CacheStorage, FileReader & WPT Round 3 surge:** Advanced WPT Round 3 (`1,818` files, `--testharness real`) to **`967 / 1,818` all-pass (`53.2%`, `+279` over Wave 3 / `+842` over baseline)** and **`22,566 / 24,429` subtests (`92.4%`)** with `42/42` CI canary green (`eventsource` **40/40**, `indexeddb` **84/90**, `webstorage` **37/45**, `websockets` **62/80**, `selection` **54/80**, `canvas` **67/110**, `css-grid` **42/69**, `html-forms` **132/220**, `css-anchor-position` **92/160**).
+- [x] **Zero-warning Bandage & `blood lint` gate:** Maintained **`0` Bandage findings, `0` complexity warnings, `0.0%` duplication, and `0` `blood lint` warnings** across all `290` files.
+- [ ] **Remaining toward `v1.0`:** Multi-realm/cross-origin iframe navigation (`browsing-the-web`, `html-history`), COOP/COEP cross-origin isolation, remaining WebIDL `idlharness` & CSS multicol/reftest edge cases, and interactive GPU tile-atlas desktop presentation.

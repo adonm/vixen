@@ -73,7 +73,28 @@ Align the engine with Blood `0.0.28`'s security defaults, region memory, linear 
 - [x] **Wire `blood-js` `BJSS` v1 snapshots & `SandboxHost` into tabs:** Wired pre-warmed checksummed `BJSS` snapshots (with 2-object manifest GC leak fixed) and `SandboxConfig` step/memory/deadline traps into `web_runtime` / `browser`.
 - [x] **Nightly Bloodwright replay corpus & `thirtyfour` live suite:** Shipped `.github/workflows/nightly.yml`, deterministic `scripts/replay-corpus.mjs` (`6/6` fixtures passing CDP + BiDi: Wikipedia, HN, GitHub README, MDN, TodoMVC, Preact SPA), and live `thirtyfour` BiDi tests.
 - [x] **WPT reftest/crashtest pixel runner & `testdriver-vendor.js` bridge:** Added pixel-diff reftest/crashtest support and a real `testdriver-vendor.js` automation bridge to `tools/wpt-runner` & `tools/dev`.
-- [ ] **WPT Round 3 burn-down (in progress):** Advanced from `125 → 688 / 1,818` all-pass files (**`37.8%`**, `+563` files from baseline, `0` canary regressions) and `12,248 → 22,201 / 25,087` passing subtests (**`88.5%`**, `+9,953` subtests) — shipping pure-Blood IndexedDB + BroadcastChannel (`71/90` files, `90.4%` subtests), Canvas 2D (`63/110`), CSS Anchor Positioning (`56/160`, `91.5%` subtests), CSS Grid/Subgrid/Overflow, HTML Forms (`108/220`, `79.3%`), Selection (`49/80`, `98.3%`), WebStorage (`32/45`, `98.7%`), WebSockets (`31/80`, `79.0%`), UI/Pointer Events, Fetch, and WebIDL. *Remaining:* multi-realm/worker/COOP-COEP tests, browsing-the-web/history navigation, and remaining reftest/layout edge cases.
+- [x] **Wave 3 WPT Round 3 milestone (`125 → 688 / 1,818`):** Surged `+563` files (`37.8%`) and `+9,953` subtests (`88.5%`) across 17 SPA suites with `0` canary regressions.
+
+---
+
+## Wave 4 — Unified CSS, Live HTTP/2 + WS/SSE, Persistent IndexedDB, GPU Tile Atlas & WPT Round 3 >50% (`main`)
+
+### Track W4-1 — Structural Unification & Deduplication
+- [x] **Retire legacy WebIDL codegen (`c3391f6`):** Retired the legacy codegen pipeline and expanded declarative `pkg/webidl/codegen_runtime.blood` → `pkg/web_runtime/webidl_generated.blood` synthesis.
+- [x] **Deduplicate WebCrypto (`404aa93`):** Consolidated duplicated WebCrypto internals in `pkg/web_runtime` (**`−2,029` net LOC**).
+- [x] **Unify dual CSS engine into `pkg/css` (`074eb8a`):** Collapsed remaining duplicated CSS engine logic out of `pkg/web_runtime/css*.blood` (`40.7k → 20.8k → 17.2k` LOC, `−23.5k` cumulative LOC in `web_runtime`) onto unified `pkg/css` (`54.3k` LOC).
+
+### Track W4-2 — Live HTTP/2, WebSocket/SSE Broker, Persistent IndexedDB & GPU Tile Atlas
+- [x] **HTTP/2 ALPN + multiplexed batch & protocol telemetry (`316335d`, `0d4bb6a`, `4051a91`):** Added `H2Transport` (`H2Transport.Live` / `Disabled`) over Blood's `http.H2Socket` with ALPN `"h2"`, optional prior-knowledge h2c, same-origin multiplexed `FetchBatch` exchange, graceful HTTP/1.1 fallback, and negotiated protocol telemetry drained into `EngineTelemetry`/Prometheus metrics.
+- [x] **Live RFC 6455 WebSocket & SSE broker (`316335d`, `0d4bb6a`):** Shipped linear `NetBroker` in `bin/vixen-net` with SSRF host validation, bounded queues, and RAII socket teardown, bridged to live `app/` window loops over a dedicated `IpcWsSseMsg` IPC channel.
+- [x] **Persistent `bsqlite` IndexedDB (`316335d`, `0d4bb6a`):** Shipped linear `web_storage.IdbStore` + origin-scoped `pkg/browser/idb_persist.blood` snapshot adapter wired into `BrowserDb` lifecycle (`VIXEN_IDB_DB` / `VIXEN_DB`).
+- [x] **Pure-Blood GPU tile-atlas foundation (`0d4bb6a`):** Added `pkg/paint/gpu_tile_atlas.blood` on first-party `pkg/gpu` + `pkg/shader` (`caps: []`, zero `unsafe`/FFI, `4` linear GPU tile/pipeline types) — bringing workspace totals to `27` linear types, `61` checked contracts, `47` `@budget` gates, and `28` direct `.Blood` packages.
+
+### Track W4-3 — Workers, Realms, Storage & WPT Round 3 Surge (>53% All-Pass)
+- [x] **Workers, MessageChannel, CacheStorage, FileReader & DOM/Events/Forms/Canvas hardening (`4901e77`, `32efb20`, `f062604`):** Implemented `Worker`/`SharedWorker`, `MessageChannel`/`MessagePort`, `CacheStorage`, `FileReader`, and hardened Storage, IndexedDB, WebSocket, EventSource, Location, History, PointerEvents, UIEvents, HTML Forms, Selection, Canvas 2D, and CSS Anchor/Grid/Subgrid/Overflow.
+- [x] **WPT Round 3 SPA Corpus (`1,818` files, `--testharness real`):** Surged to **`967 / 1,818` all-pass (`53.2%`, `+279` over Wave 3 / `+842` over baseline)** and **`22,566 / 24,429` passing subtests (`92.4%`)** with **`42/42` (`2,232/2,232`)** CI canary green — `eventsource` **40/40 (100%)**, `indexeddb` **84/90 (93.3%)**, `webstorage` **37/45 (82.2%)**, `websockets` **62/80 (77.5%)**, `selection` **54/80 (67.5%, 98.5% subtests)**, `canvas` **67/110 (60.9%)**, `css-grid` **42/69 (60.9%)**, `html-forms` **132/220 (60.0%)**, `pointerevents` **52/90 (57.8%)**, `css-anchor-position` **92/160 (57.5%, 95.2% subtests)**, `css-subgrid` **69/131 (52.7%)**, `css-overflow` **84/160 (52.5%)**.
+- [x] **Zero-warning Bandage & `blood lint` gate (`b869b3d`, `b98d1bc`, `4051a91`):** Held **`0` Bandage findings (`0` errors/warnings/advice/complexity, `0.0%` dup)** and **`0` `blood lint` warnings** across all `290` files.
+- [ ] **Remaining toward `v1.0`:** Multi-realm/cross-origin iframe navigation (`browsing-the-web`, `html-history`), COOP/COEP cross-origin isolation, remaining WebIDL `idlharness` & CSS multicol/reftest edge cases, and interactive GPU tile-atlas desktop presentation.
 
 ---
 

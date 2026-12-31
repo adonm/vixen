@@ -6,7 +6,7 @@ icon: code
 
 Workspace tasks are driven by `./scripts/dev.sh` (which delegates orchestration to pure-Blood `tools/dev`) or directly via `blood`.
 
-## Test Lanes (`931` Test Blocks)
+## Test Lanes (`939` Test Blocks)
 
 :::tabs
 ::tab[Fast VM Lane]
