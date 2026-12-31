@@ -1079,6 +1079,9 @@ priv fn sel_op_contains_node(
         fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "containsNode requires a Node"))
     }
     let .Some(r) = sel_first_range(vm, sel_oid) else { return .Bool(false) }
+    if js_value_to_dom_node(vm, web, args[0]) is .Some(cnid) {
+        if !sel_node_in_flattened_tree(vm, web, dom, cnid) { return .Bool(false) }
+    }
     if args.len() >= 2 && args[1].is_truthy(vm.heap) {
         return call_range_selection_native(mut vm, mut web, fid, NAT_RANGE_INTERSECTS_NODE, .Object(r), [args[0]], mut dom, has_dom)? ?? .Bool(false)
     }
@@ -1195,7 +1198,7 @@ priv fn call_selection_method_native(
     }
     if native_id == NAT_SEL_TO_STRING {
         let .Some(r) = sel_first_range(vm, sel_oid) else { return .Some(.Str(vm.heap.alloc_str(""))) }
-        return .Some(.Str(vm.heap.alloc_str(range_to_string_impl(vm, web, dom, r))))
+        return .Some(.Str(vm.heap.alloc_str(sel_range_to_string_rendered(vm, web, dom, r))))
     }
     .None
 }
@@ -1230,6 +1233,14 @@ priv fn call_range_selection_native(
     }
     let .Object(sel_oid) = receiver else {
         fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on Selection"))
+    }
+    if has_dom {
+        if sel_first_range(vm, sel_oid) is .Some(r_chk) && sel_range_is_in_detached_shadow(vm, web, dom, r_chk) {
+            if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
+                vm.heap.array_set_len(aid, 0)
+            }
+            vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
+        }
     }
     let is_back = (vm.heap.get_own_prop(sel_oid, "\0dir") ?? .Number(0.0)).to_number(vm.heap) != 0.0
     if call_selection_getter_native(mut vm, native_id, sel_oid, is_back) is .Some(v) {
@@ -1820,4 +1831,468 @@ priv fn range_find_partial_boundary_children(
         }
     }
     .Some((kids, first_part, last_part))
+}
+
+
+// =========================================================================
+// Track R3 Shard B: Selection.modify (with Bidi visual order), toString <br>,
+// Shadow-DOM containsNode / disconnected shadow range cleanup
+// =========================================================================
+
+priv fn sel_is_rtl_cp(cp: u32) -> bool {
+    (cp >= 0x0590u32 && cp <= 0x05FFu32)
+        || (cp >= 0x0600u32 && cp <= 0x06FFu32)
+        || (cp >= 0x0750u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB50u32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+}
+
+priv fn sel_is_ltr_cp(cp: u32) -> bool {
+    (cp >= 0x0041u32 && cp <= 0x005Au32)
+        || (cp >= 0x0061u32 && cp <= 0x007Au32)
+        || (cp >= 0x00C0u32 && cp <= 0x02AFu32)
+        || (cp >= 0x0370u32 && cp <= 0x052Fu32)
+        || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0x3040u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+}
+
+priv fn sel_first_strong_is_rtl(text: str) -> bool {
+    for cu in web_js.utf16_units_of_str(text) {
+        let cp = cu.to_u32()
+        if sel_is_rtl_cp(cp) { return true }
+        if sel_is_ltr_cp(cp) { return false }
+    }
+    false
+}
+
+priv fn sel_elem_dir_override(vm: web_js.Vm, web: WebState, dom: web_html.Arena, n: web_html.NodeId, text: str) -> Option<bool> {
+    if n.index() >= dom.nodes.len() || !(dom.nodes[n.index()].kind is .Element(_)) { return .None }
+    if sel_elem_inline_style_prop(vm, web, dom, n, "unicode-bidi") == .Some("plaintext") {
+        return .Some(sel_first_strong_is_rtl(text))
+    }
+    let .Some(dv) = s14_get_null_ns_attr(vm, web, dom, n, "dir") else { return .None }
+    let lw = std.text.ascii_lower_str(dv.trim())
+    if lw == "rtl" { return .Some(true) }
+    if lw == "ltr" { return .Some(false) }
+    if lw == "auto" { return .Some(sel_first_strong_is_rtl(text)) }
+    .None
+}
+
+priv fn sel_resolve_para_is_rtl(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, text: str) -> bool {
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(n) && guard < 64 {
+        guard += 1
+        if sel_elem_dir_override(vm, web, dom, n, text) is .Some(is_r) { return is_r }
+        cur = if n.index() < dom.nodes.len() { dom.nodes[n.index()].parent } else { .None }
+    }
+    false
+}
+
+priv fn sel_text_utf16_cps(text: str) -> (Vec<u32>, Vec<u64>) {
+    let units = web_js.utf16_units_of_str(text)
+    let cps: Vec<u32> = []
+    let u16_starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        u16_starts.push(i)
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1 < units.len() {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                cps.push(0x10000u32 + ((u - 0xD800u32) * 1024u32) + (lo - 0xDC00u32))
+                i += 2
+                continue
+            }
+        }
+        cps.push(u)
+        i += 1
+    }
+    u16_starts.push(units.len())
+    (cps, u16_starts)
+}
+
+@derive(Copy)
+priv struct SelBidiRun {
+    start_ci: u64
+    end_ci: u64
+    is_rtl: bool
+}
+
+priv fn sel_resolve_neutral_dir(cls: Vec<u8>, i: u64, base_rtl: bool) -> bool {
+    let n = cls.len()
+    let prev_c: u8 = 0u8
+    let pi = i
+    while pi > 0 {
+        pi -= 1
+        if cls[pi] != 0u8 { prev_c = cls[pi]; break }
+    }
+    let next_c: u8 = 0u8
+    let ni = i + 1
+    while ni < n {
+        if cls[ni] != 0u8 { next_c = cls[ni]; break }
+        ni += 1
+    }
+    if prev_c != 0u8 && prev_c == next_c { prev_c == 2u8 } else { base_rtl }
+}
+
+priv fn sel_build_bidi_visual_runs(cps: Vec<u32>, base_rtl: bool) -> Vec<SelBidiRun> {
+    let n = cps.len()
+    if n == 0 { return [] }
+    let cls: Vec<u8> = Vec.with_capacity(n)
+    for cp in cps {
+        if sel_is_rtl_cp(cp) { cls.push(2u8) } else if sel_is_ltr_cp(cp) { cls.push(1u8) } else { cls.push(0u8) }
+    }
+    let resolved: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        if cls[i] == 2u8 { resolved.push(true) }
+        else if cls[i] == 1u8 { resolved.push(false) }
+        else { resolved.push(sel_resolve_neutral_dir(cls, i, base_rtl)) }
+    }
+    // Group into logical runs
+    let runs: Vec<SelBidiRun> = []
+    let rs: u64 = 0
+    while rs < n {
+        let dir = resolved[rs]
+        let re = rs + 1
+        while re < n && resolved[re] == dir { re += 1 }
+        runs.push(SelBidiRun { start_ci: rs, end_ci: re, is_rtl: dir })
+        rs = re
+    }
+    // Reorder runs visually: in RTL base, reverse run list
+    if base_rtl {
+        let rev: Vec<SelBidiRun> = []
+        let ri = runs.len()
+        while ri > 0 {
+            ri -= 1
+            rev.push(SelBidiRun { start_ci: runs[ri].start_ci, end_ci: runs[ri].end_ci, is_rtl: runs[ri].is_rtl })
+        }
+        return rev
+    }
+    runs
+}
+
+priv fn sel_step_visual_char(text: str, cur_off: u64, base_rtl: bool, go_right: bool) -> u64 {
+    let (cps, u16s) = sel_text_utf16_cps(text)
+    let n = cps.len()
+    if n == 0 { return 0u64 }
+    let runs = sel_build_bidi_visual_runs(cps, base_rtl)
+    // Build visual character list: each entry is (left_u16_off, right_u16_off)
+    let vis_l: Vec<u64> = []
+    let vis_r: Vec<u64> = []
+    for run in runs {
+        if run.is_rtl {
+            let ci = run.end_ci
+            while ci > run.start_ci {
+                ci -= 1
+                vis_l.push(u16s[ci + 1])
+                vis_r.push(u16s[ci])
+            }
+        } else {
+            for ci in run.start_ci..run.end_ci {
+                vis_l.push(u16s[ci])
+                vis_r.push(u16s[ci + 1])
+            }
+        }
+    }
+    let vn = vis_l.len()
+    if vn == 0 { return cur_off }
+    if go_right { sel_vis_find_right(vis_l, vis_r, cur_off) } else { sel_vis_find_left(vis_l, vis_r, cur_off) }
+}
+
+priv fn sel_vis_find_right(vis_l: Vec<u64>, vis_r: Vec<u64>, cur_off: u64) -> u64 {
+    let vn = vis_l.len()
+    for i in 0..vn { if vis_l[i] == cur_off { return vis_r[i] } }
+    for i in 0..vn { if vis_r[i] == cur_off { return if i + 1 < vn { vis_r[i + 1] } else { cur_off } } }
+    cur_off
+}
+
+priv fn sel_vis_find_left(vis_l: Vec<u64>, vis_r: Vec<u64>, cur_off: u64) -> u64 {
+    let vn = vis_l.len()
+    let j = vn
+    while j > 0 { j -= 1; if vis_r[j] == cur_off { return vis_l[j] } }
+    let k = vn
+    while k > 0 { k -= 1; if vis_l[k] == cur_off { return if k > 0 { vis_l[k - 1] } else { cur_off } } }
+    cur_off
+}
+
+priv fn sel_step_word_logical(text: str, cur_off: u64, forward: bool) -> u64 {
+    let (cps, u16s) = sel_text_utf16_cps(text)
+    let n = cps.len()
+    if n == 0 { return 0u64 }
+    let ci: u64 = 0
+    while ci < n && u16s[ci] < cur_off { ci += 1 }
+    if forward {
+        while ci < n && (cps[ci] == 32u32 || cps[ci] == 9u32 || cps[ci] == 10u32) { ci += 1 }
+        while ci < n && cps[ci] != 32u32 && cps[ci] != 9u32 && cps[ci] != 10u32 { ci += 1 }
+        return u16s[ci]
+    }
+    while ci > 0 && (cps[ci - 1] == 32u32 || cps[ci - 1] == 9u32 || cps[ci - 1] == 10u32) { ci -= 1 }
+    while ci > 0 && cps[ci - 1] != 32u32 && cps[ci - 1] != 9u32 && cps[ci - 1] != 10u32 { ci -= 1 }
+    u16s[ci]
+}
+
+priv fn sel_compute_modify_offset(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    fnid: web_html.NodeId, text: str, target_off: u64, dir: str, gran: str,
+) -> u64 {
+    let u16_len = web_js.utf16_units_of_str(text).len()
+    let base_rtl = sel_resolve_para_is_rtl(vm, web, dom, fnid, text)
+    if gran == "lineboundary" || gran == "paragraphboundary" || gran == "documentboundary" || gran == "sentenceboundary" {
+        let to_start = if dir == "backward" { true } else if dir == "forward" { false } else if dir == "left" { !base_rtl } else { base_rtl }
+        return if to_start { 0u64 } else { u16_len }
+    }
+    if gran == "word" {
+        let fwd = if dir == "forward" { true } else if dir == "backward" { false } else if dir == "right" { !base_rtl } else { base_rtl }
+        return sel_step_word_logical(text, target_off, fwd)
+    }
+    if dir == "forward" {
+        let (_, u16s) = sel_text_utf16_cps(text)
+        for u in u16s { if u > target_off { return u } }
+        return target_off
+    }
+    if dir == "backward" {
+        let (_, u16s) = sel_text_utf16_cps(text)
+        let res = 0u64
+        for u in u16s { if u < target_off { res = u } else { break } }
+        return res
+    }
+    if dir == "right" || dir == "left" {
+        return sel_step_visual_char(text, target_off, base_rtl, dir == "right")
+    }
+    target_off
+}
+
+priv fn sel_op_modify(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena, has_dom: bool,
+    receiver: web_js.Value, args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Object(sel_oid) = receiver else { return .Undefined }
+    if !has_dom { return .Undefined }
+    let .Some(r) = sel_first_range(vm, sel_oid) else { return .Undefined }
+    let alter = if !args.is_empty() && !(args[0] is .Undefined) {
+        std.text.ascii_lower_str(dom_to_string_vm(mut vm, mut web, mut dom, args[0])?)
+    } else { "move" }
+    let dir = if args.len() >= 2 && !(args[1] is .Undefined) {
+        std.text.ascii_lower_str(dom_to_string_vm(mut vm, mut web, mut dom, args[1])?)
+    } else { "forward" }
+    let gran = if args.len() >= 3 && !(args[2] is .Undefined) {
+        std.text.ascii_lower_str(dom_to_string_vm(mut vm, mut web, mut dom, args[2])?)
+    } else { "character" }
+    if alter != "move" && alter != "extend" { return .Undefined }
+    let is_back = (vm.heap.get_own_prop(sel_oid, "\0dir") ?? .Number(0.0)).to_number(vm.heap) != 0.0
+    let focus_v = vm.heap.get_prop(r, if is_back { "startContainer" } else { "endContainer" })
+    let focus_off = vm.heap.get_prop(r, if is_back { "startOffset" } else { "endOffset" }).to_number(vm.heap).to_u64()
+    let .Some(raw_fnid) = js_value_to_dom_node(vm, web, focus_v) else { return .Undefined }
+    if raw_fnid.index() >= dom.nodes.len() { return .Undefined }
+    let fnid = raw_fnid
+    let target_v = focus_v
+    let target_off = focus_off
+    if !(dom.nodes[fnid.index()].kind is .Text(_)) {
+        let kids = dom.children_ids(fnid)
+        if !kids.is_empty() {
+            let pick = if target_off < kids.len() { kids[target_off] } else { kids[kids.len() - 1] }
+            if pick.index() < dom.nodes.len() && dom.nodes[pick.index()].kind is .Text(pt) {
+                fnid = pick
+                target_v = dom_node_to_js_value(vm, web, pick)
+                target_off = if target_off < kids.len() { 0u64 } else { web_js.utf16_units_of_str(pt).len() }
+            }
+        }
+    }
+    let text_opt: Option<str> = match dom.nodes[fnid.index()].kind {
+        .Text(t) => .Some(t.clone())
+        _ => .None
+    }
+    let .Some(text) = text_opt else { return .Undefined }
+    let new_off = sel_compute_modify_offset(vm, web, dom, fnid, text, target_off, dir, gran)
+    if alter == "move" {
+        return sel_op_collapse(mut vm, mut web, mut dom, has_dom, sel_oid, [target_v, .Number(new_off.to_f64())])?
+    }
+    sel_op_extend(mut vm, mut web, mut dom, has_dom, sel_oid, is_back, [target_v, .Number(new_off.to_f64())])?
+}
+
+priv fn sel_elem_inline_style_prop(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, wanted: str) -> Option<str> {
+    let raw = s14_get_null_ns_attr(vm, web, dom, nid, "style") ?? ""
+    if raw.is_empty() { return .None }
+    let out: Option<str> = .None
+    for decl in raw.split(";") {
+        let t = decl.trim()
+        if (try t.find(":")).ok() is .Some(ci) {
+            let kv: view str = t[0..ci]
+            let vv: view str = t[(ci + 1)..t.len()]
+            if std.text.ascii_lower_str(kv.to_owned().trim()) == wanted {
+                out = .Some(std.text.ascii_lower_str(vv.to_owned().trim()))
+            }
+        }
+    }
+    out
+}
+
+priv fn sel_elem_blocks_render(vm: web_js.Vm, web: WebState, dom: web_html.Arena, n: web_html.NodeId, check_contents: bool) -> bool {
+    if n.index() >= dom.nodes.len() || !(dom.nodes[n.index()].kind is .Element(_)) { return false }
+    if s14_get_null_ns_attr(vm, web, dom, n, "hidden").is_some() || s14_get_null_ns_attr(vm, web, dom, n, "inert").is_some() {
+        return true
+    }
+    if sel_elem_inline_style_prop(vm, web, dom, n, "display") is .Some(d) {
+        if d == "none" || (check_contents && d == "contents") { return true }
+    }
+    sel_elem_inline_style_prop(vm, web, dom, n, "user-select") == .Some("none")
+}
+
+priv fn sel_node_is_unrendered_or_unselectable(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, check_self_contents: bool,
+) -> bool {
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let is_self = true
+    let guard: u32 = 0
+    while cur is .Some(n) && guard < 64 {
+        guard += 1
+        if sel_elem_blocks_render(vm, web, dom, n, is_self && check_self_contents) { return true }
+        let par_opt: Option<web_html.NodeId> = if n.index() < dom.nodes.len() { dom.nodes[n.index()].parent } else { .None }
+        if par_opt is .Some(par) && dom_shadow_root_of_host(vm, web, dom, par).is_some() {
+            if !sel_is_assigned_to_slot(vm, web, dom, par, n) { return true }
+        }
+        is_self = false
+        cur = par_opt
+    }
+    false
+}
+
+priv fn sel_is_assigned_to_slot(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, host: web_html.NodeId, child: web_html.NodeId,
+) -> bool {
+    let .Some(sr) = dom_shadow_root_of_host(vm, web, dom, host) else { return true }
+    let wanted_slot = if child.index() < dom.nodes.len() && dom.nodes[child.index()].kind is .Element(_) {
+        s14_get_null_ns_attr(vm, web, dom, child, "slot") ?? ""
+    } else { "" }
+    for sn in dom_preorder_subtree(dom, sr) {
+        if sn.index() < dom.nodes.len() && dom.tag_of(sn) == .Some("slot") {
+            let sname = s14_get_null_ns_attr(vm, web, dom, sn, "name") ?? ""
+            if sname == wanted_slot { return true }
+        }
+    }
+    false
+}
+
+priv fn sel_slot_has_assigned_nodes(vm: web_js.Vm, web: WebState, dom: web_html.Arena, slot_nid: web_html.NodeId) -> bool {
+    let sroot = dom_get_root_node(vm, web, dom, slot_nid, false)
+    let .Some(shost) = dom_shadow_host_of(vm, web, dom, sroot) else { return false }
+    let sname = s14_get_null_ns_attr(vm, web, dom, slot_nid, "name") ?? ""
+    for hk in dom.children_ids(shost) {
+        let kslot = if hk.index() < dom.nodes.len() && dom.nodes[hk.index()].kind is .Element(_) {
+            s14_get_null_ns_attr(vm, web, dom, hk, "slot") ?? ""
+        } else { "" }
+        if kslot == sname { return true }
+    }
+    false
+}
+
+priv fn sel_node_in_flattened_tree(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+) -> bool {
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(n) && guard < 64 {
+        guard += 1
+        let par_opt: Option<web_html.NodeId> = if n.index() < dom.nodes.len() { dom.nodes[n.index()].parent } else { .None }
+        if par_opt is .Some(par) {
+            if dom_shadow_root_of_host(vm, web, dom, par).is_some() {
+                if !sel_is_assigned_to_slot(vm, web, dom, par, n) { return false }
+            }
+            if par.index() < dom.nodes.len() && dom.tag_of(par) == .Some("slot") {
+                if sel_slot_has_assigned_nodes(vm, web, dom, par) { return false }
+            }
+        }
+        cur = par_opt
+    }
+    true
+}
+
+priv fn sel_range_is_in_detached_shadow(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, r: web_js.ObjId,
+) -> bool {
+    let (sc, _, _, _) = range_read_endpoints(vm, r)
+    let .Some(snid) = js_value_to_dom_node(vm, web, sc) else { return false }
+    let root = dom_get_root_node(vm, web, dom, snid, false)
+    if dom_shadow_host_of(vm, web, dom, root).is_some() {
+        return !dom_is_shadow_connected(vm, web, dom, snid)
+    }
+    false
+}
+
+priv fn sel_is_html_br(dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        let is_html = el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+        return is_html && el.tag == "br"
+    }
+    false
+}
+
+priv fn sel_node_fully_inside_range(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, cur: web_html.NodeId,
+    sc: web_js.Value, so: u64, ec: web_js.Value, eo: u64,
+) -> bool {
+    let .Some(p) = dom.nodes[cur.index()].parent else { return false }
+    let idx = dom_child_index(dom, p, cur)
+    let pv = dom_node_to_js_value(vm, web, p)
+    let ge = range_compare_bp(vm, web, dom, pv, idx, sc, so) is .Some(c) && c >= 0
+    let le = range_compare_bp(vm, web, dom, pv, idx + 1, ec, eo) is .Some(c) && c <= 0
+    ge && le
+}
+
+priv fn sel_collect_rendered_string_node(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    cur: web_html.NodeId,
+    sc: web_js.Value, so: u64, ec: web_js.Value, eo: u64,
+    mut out: str, depth: u32,
+) {
+    if depth > 64 || cur.index() >= dom.nodes.len() { return }
+    if dom.nodes[cur.index()].kind is .Text(t) {
+        if sel_node_is_unrendered_or_unselectable(vm, web, dom, cur, false) { return }
+        let cv = dom_node_to_js_value(vm, web, cur)
+        let is_start = cv.strict_eq(sc, vm.heap)
+        let is_end = cv.strict_eq(ec, vm.heap)
+        if is_start || is_end {
+            let a = if is_start { so } else { 0u64 }
+            let b = if is_end { eo } else { web_js.utf16_units_of_str(t).len() }
+            if a < b { out.push(range_substring_utf16(t, a, b - a)) }
+            return
+        }
+        if sel_node_fully_inside_range(vm, web, dom, cur, sc, so, ec, eo) { out.push(t) }
+        return
+    }
+    if sel_is_html_br(dom, cur) {
+        if !sel_node_is_unrendered_or_unselectable(vm, web, dom, cur, true)
+            && sel_node_fully_inside_range(vm, web, dom, cur, sc, so, ec, eo)
+        {
+            out.push("\n")
+        }
+        return
+    }
+    for cid in dom.children_ids(cur) {
+        sel_collect_rendered_string_node(vm, web, dom, cid, sc, so, ec, eo, mut out, depth + 1)
+    }
+}
+
+priv fn sel_range_to_string_rendered(vm: web_js.Vm, web: WebState, dom: web_html.Arena, r: web_js.ObjId) -> str {
+    if vm.heap.get_prop(r, "collapsed").is_truthy(vm.heap) { return "" }
+    let (sc, so, ec, eo) = range_read_endpoints(vm, r)
+    if sc.strict_eq(ec, vm.heap) {
+        if js_value_to_dom_node(vm, web, sc) is .Some(nid) && nid.index() < dom.nodes.len() {
+            if dom.nodes[nid.index()].kind is .Text(t) {
+                if sel_node_is_unrendered_or_unselectable(vm, web, dom, nid, false) { return "" }
+                return if so < eo { range_substring_utf16(t, so, eo - so) } else { "" }
+            }
+        }
+    }
+    let root_v = range_common_ancestor(vm, web, dom, sc, ec)
+    let .Some(root_nid) = js_value_to_dom_node(vm, web, root_v) else {
+        return range_to_string_impl(vm, web, dom, r)
+    }
+    let out = ""
+    sel_collect_rendered_string_node(vm, web, dom, root_nid, sc, so, ec, eo, mut out, 0)
+    out
 }
