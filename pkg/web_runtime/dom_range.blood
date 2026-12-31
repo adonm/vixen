@@ -606,12 +606,54 @@ priv fn sel_node_child_count(vm: web_js.Vm, web: WebState, dom: web_html.Arena, 
     dom.children_ids(nid).len()
 }
 
-priv fn sel_replace_range(mut vm: web_js.Vm, sel_oid: web_js.ObjId, r: web_js.ObjId, dir: f64) {
+priv fn w4_schedule_selectionchange(mut vm: web_js.Vm, mut web: WebState, sel_oid: web_js.ObjId) {
+    if vm.heap.get_own_prop(sel_oid, "\0selchange_sched") is .Some(.Bool(true)) { return }
+    vm.heap.set_prop(sel_oid, "\0selchange_sched", .Bool(true))
+    let cb_fid = vm.heap.alloc_bound_native_fn(NAT_R3_FORMS_METHOD, "", .Some(.Str(vm.heap.alloc_str("w4_fire_selchange"))))
+    let tid = web.next_timer_id
+    web.next_timer_id += 1
+    let order = web.timer_seq
+    web.timer_seq += 1
+    web.timers.push(TimerTask { id: tid, delay_ms: 0, order, callback: .Function(cb_fid), interval_ms: .None, fire_at_ms: vm.now_ms })
+}
+
+priv fn w4_sel_clear_composed(mut vm: web_js.Vm, sel_oid: web_js.ObjId) {
+    let _ = vm.heap.delete_prop(sel_oid, "\0comp_sc")
+    let _ = vm.heap.delete_prop(sel_oid, "\0comp_so")
+    let _ = vm.heap.delete_prop(sel_oid, "\0comp_ec")
+    let _ = vm.heap.delete_prop(sel_oid, "\0comp_eo")
+}
+
+priv fn w4_find_editing_host(dom: web_html.Arena, start: web_html.NodeId) -> Option<web_html.NodeId> {
+    let cur: Option<web_html.NodeId> = .Some(start)
+    let host: Option<web_html.NodeId> = .None
+    let g: u32 = 0
+    while cur is .Some(n) && g < 128 {
+        g += 1
+        if n.index() >= dom.nodes.len() { break }
+        if dom.nodes[n.index()].kind is .Element(el) {
+            if el.attr("contenteditable") is .Some(cv) {
+                let lw = std.text.ascii_lower_str(cv.trim())
+                if lw == "false" {
+                    if host.is_some() { return host }
+                    return .None
+                }
+                host = .Some(n)
+            }
+        }
+        cur = dom.nodes[n.index()].parent
+    }
+    host
+}
+
+priv fn sel_replace_range(mut vm: web_js.Vm, mut web: WebState, sel_oid: web_js.ObjId, r: web_js.ObjId, dir: f64) {
     if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
         vm.heap.array_set_len(aid, 0)
         let _ = vm.heap.array_push(aid, .Object(r))
     }
+    w4_sel_clear_composed(mut vm, sel_oid)
     vm.heap.set_prop(sel_oid, "\0dir", .Number(dir))
+    w4_schedule_selectionchange(mut vm, mut web, sel_oid)
 }
 
 priv fn sel_op_add_range(
@@ -643,10 +685,13 @@ priv fn sel_op_add_range(
 priv fn sel_op_collapse(
     mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
     has_dom: bool, sel_oid: web_js.ObjId, args: [web_js.Value],
-) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     if args.is_empty() || args[0] is .Null {
         if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-            vm.heap.array_set_len(aid, 0)
+            if vm.heap.array_len(aid) > 0 {
+                vm.heap.array_set_len(aid, 0)
+                w4_schedule_selectionchange(mut vm, mut web, sel_oid)
+            }
         }
         return .Undefined
     }
@@ -674,7 +719,14 @@ priv fn sel_op_collapse(
     vm.heap.set_prop(r, "endOffset", .Number(off.to_f64()))
     range_refresh_derived(mut vm, mut web, dom, r)
     register_live_range(mut vm, mut web, r)
-    sel_replace_range(mut vm, sel_oid, r, 0.0)
+    sel_replace_range(mut vm, mut web, sel_oid, r, 0.0)
+    if has_dom {
+        if js_value_to_dom_node(vm, web, args[0]) is .Some(cnid) {
+            if w4_find_editing_host(dom, cnid) is .Some(ehost) {
+                s13_focus_element(mut vm, mut web, mut dom, ehost, has_dom)?
+            }
+        }
+    }
     .Undefined
 }
 
@@ -699,7 +751,7 @@ priv fn sel_op_select_all_children(
     vm.heap.set_prop(nr, "endOffset", .Number(end_off.to_f64()))
     range_refresh_derived(mut vm, mut web, dom, nr)
     register_live_range(mut vm, mut web, nr)
-    sel_replace_range(mut vm, sel_oid, nr, 0.0)
+    sel_replace_range(mut vm, mut web, sel_oid, nr, 0.0)
     .Undefined
 }
 
@@ -722,11 +774,17 @@ priv fn sel_op_set_base_and_extent(
         fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidNodeTypeError", "Cannot select DocumentType"))
     }
     let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
+    let same_tree = range_compare_bp(vm, web, dom, args[0], ao, args[2], fo).is_some()
     let back = match sel_compare_shadow_including_bp(vm, web, dom, args[0], ao, args[2], fo) {
         .Some(c) => c > 0
         .None => false
     }
-    if back {
+    if !same_tree {
+        vm.heap.set_prop(nr, "startContainer", args[2])
+        vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
+        vm.heap.set_prop(nr, "endContainer", args[2])
+        vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
+    } else if back {
         vm.heap.set_prop(nr, "startContainer", args[2])
         vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
         vm.heap.set_prop(nr, "endContainer", args[0])
@@ -739,7 +797,20 @@ priv fn sel_op_set_base_and_extent(
     }
     range_refresh_derived(mut vm, mut web, dom, nr)
     register_live_range(mut vm, mut web, nr)
-    sel_replace_range(mut vm, sel_oid, nr, if back { 1.0 } else { 0.0 })
+    sel_replace_range(mut vm, mut web, sel_oid, nr, if back { 1.0 } else { 0.0 })
+    if !same_tree {
+        if back {
+            vm.heap.set_prop(sel_oid, "\0comp_sc", args[2])
+            vm.heap.set_prop(sel_oid, "\0comp_so", .Number(fo.to_f64()))
+            vm.heap.set_prop(sel_oid, "\0comp_ec", args[0])
+            vm.heap.set_prop(sel_oid, "\0comp_eo", .Number(ao.to_f64()))
+        } else {
+            vm.heap.set_prop(sel_oid, "\0comp_sc", args[0])
+            vm.heap.set_prop(sel_oid, "\0comp_so", .Number(ao.to_f64()))
+            vm.heap.set_prop(sel_oid, "\0comp_ec", args[2])
+            vm.heap.set_prop(sel_oid, "\0comp_eo", .Number(fo.to_f64()))
+        }
+    }
     .Undefined
 }
 
@@ -795,7 +866,7 @@ priv fn sel_op_extend(
     }
     range_refresh_derived(mut vm, mut web, dom, nr)
     register_live_range(mut vm, mut web, nr)
-    sel_replace_range(mut vm, sel_oid, nr, dir)
+    sel_replace_range(mut vm, mut web, sel_oid, nr, dir)
     .Undefined
 }
 
@@ -1149,6 +1220,9 @@ priv fn call_selection_method_native(
             fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "getRangeAt requires 1 argument"))
         }
         let idx = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64()
+        if vm.heap.get_own_prop(sel_oid, "\0comp_sc") is .Some(csc) && !(csc is .Undefined) {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Index $idx is out of range"))
+        }
         if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) && idx < vm.heap.array_len(aid) {
             return .Some(vm.heap.array_get(aid, idx))
         }
@@ -1163,12 +1237,18 @@ priv fn call_selection_method_native(
         }
         if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) && vm.heap.array_len(aid) > 0 && vm.heap.array_get(aid, 0).strict_eq(args[0], vm.heap) {
             vm.heap.array_set_len(aid, 0)
+            w4_schedule_selectionchange(mut vm, mut web, sel_oid)
             return .Some(.Undefined)
         }
         fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotFoundError", "Range is not in selection"))
     }
     if native_id == NAT_SEL_REMOVE_ALL_RANGES {
-        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) { vm.heap.array_set_len(aid, 0) }
+        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
+            if vm.heap.array_len(aid) > 0 {
+                vm.heap.array_set_len(aid, 0)
+                w4_schedule_selectionchange(mut vm, mut web, sel_oid)
+            }
+        }
         vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
         return .Some(.Undefined)
     }
@@ -2017,6 +2097,14 @@ priv fn sel_vis_find_left(vis_l: Vec<u64>, vis_r: Vec<u64>, cur_off: u64) -> u64
     cur_off
 }
 
+priv fn w4_word_script_class(cp: u32) -> u8 {
+    if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 { return 0u8 }
+    if (cp >= 0xAC00u32 && cp <= 0xD7A3u32) || (cp >= 0x1100u32 && cp <= 0x11FFu32) || (cp >= 0x3130u32 && cp <= 0x318Fu32) {
+        return 2u8
+    }
+    1u8
+}
+
 priv fn sel_step_word_logical(text: str, cur_off: u64, forward: bool) -> u64 {
     let (cps, u16s) = sel_text_utf16_cps(text)
     let n = cps.len()
@@ -2024,12 +2112,18 @@ priv fn sel_step_word_logical(text: str, cur_off: u64, forward: bool) -> u64 {
     let ci: u64 = 0
     while ci < n && u16s[ci] < cur_off { ci += 1 }
     if forward {
-        while ci < n && (cps[ci] == 32u32 || cps[ci] == 9u32 || cps[ci] == 10u32) { ci += 1 }
-        while ci < n && cps[ci] != 32u32 && cps[ci] != 9u32 && cps[ci] != 10u32 { ci += 1 }
+        while ci < n && w4_word_script_class(cps[ci]) == 0u8 { ci += 1 }
+        if ci < n {
+            let cls = w4_word_script_class(cps[ci])
+            while ci < n && w4_word_script_class(cps[ci]) == cls { ci += 1 }
+        }
         return u16s[ci]
     }
-    while ci > 0 && (cps[ci - 1] == 32u32 || cps[ci - 1] == 9u32 || cps[ci - 1] == 10u32) { ci -= 1 }
-    while ci > 0 && cps[ci - 1] != 32u32 && cps[ci - 1] != 9u32 && cps[ci - 1] != 10u32 { ci -= 1 }
+    while ci > 0 && w4_word_script_class(cps[ci - 1]) == 0u8 { ci -= 1 }
+    if ci > 0 {
+        let cls = w4_word_script_class(cps[ci - 1])
+        while ci > 0 && w4_word_script_class(cps[ci - 1]) == cls { ci -= 1 }
+    }
     u16s[ci]
 }
 
@@ -2068,7 +2162,7 @@ priv fn sel_op_modify(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena, has_dom: bool,
     receiver: web_js.Value, args: Vec<web_js.Value>,
-) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     let .Object(sel_oid) = receiver else { return .Undefined }
     if !has_dom { return .Undefined }
     let .Some(r) = sel_first_range(vm, sel_oid) else { return .Undefined }
@@ -2146,10 +2240,16 @@ priv fn sel_node_is_unrendered_or_unselectable(
 ) -> bool {
     let cur: Option<web_html.NodeId> = .Some(nid)
     let is_self = true
+    let resolved_user_sel: Option<bool> = .None
     let guard: u32 = 0
     while cur is .Some(n) && guard < 64 {
         guard += 1
         if sel_elem_blocks_render(vm, web, dom, n, is_self && check_self_contents) { return true }
+        if resolved_user_sel.is_none() && n.index() < dom.nodes.len() && dom.nodes[n.index()].kind is .Element(_) {
+            let us = sel_elem_inline_style_prop(vm, web, dom, n, "user-select") ?? ""
+            if us == "none" { resolved_user_sel = .Some(true) }
+            else if us == "text" || us == "all" || us == "contain" { resolved_user_sel = .Some(false) }
+        }
         let par_opt: Option<web_html.NodeId> = if n.index() < dom.nodes.len() { dom.nodes[n.index()].parent } else { .None }
         if par_opt is .Some(par) && dom_shadow_root_of_host(vm, web, dom, par).is_some() {
             if !sel_is_assigned_to_slot(vm, web, dom, par, n) { return true }
@@ -2157,7 +2257,7 @@ priv fn sel_node_is_unrendered_or_unselectable(
         is_self = false
         cur = par_opt
     }
-    false
+    resolved_user_sel ?? false
 }
 
 priv fn sel_is_assigned_to_slot(
@@ -2243,6 +2343,33 @@ priv fn sel_node_fully_inside_range(
     ge && le
 }
 
+priv fn w4_trim_rendered_text_edges(dom: web_html.Arena, nid: web_html.NodeId, raw: str) -> str {
+    let par_opt = dom.nodes[nid.index()].parent
+    let par_tag = match par_opt { .Some(p) => dom.tag_of(p) ?? "", .None => "" }
+    if par_tag == "pre" || par_tag == "textarea" { return raw.clone() }
+    let is_first = dom.nodes[nid.index()].prev_sibling.is_none()
+    let is_last = dom.nodes[nid.index()].next_sibling.is_none()
+    let is_block = par_tag == "div" || par_tag == "p" || par_tag == "section" || par_tag == "article" || par_tag == "body" || par_tag == "li" || par_tag == "td" || par_tag == "th"
+    if !is_block { return raw.clone() }
+    let s: u64 = 0
+    let e = raw.len()
+    if is_first {
+        while s < e {
+            let b = raw.byte(s)
+            if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 { s += 1 } else { break }
+        }
+    }
+    if is_last {
+        while e > s {
+            let b = raw.byte(e - 1)
+            if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 { e -= 1 } else { break }
+        }
+    }
+    if s == 0 && e == raw.len() { return raw.clone() }
+    let sub: view str = raw[s..e]
+    sub.to_owned()
+}
+
 priv fn sel_collect_rendered_string_node(
     vm: web_js.Vm, web: WebState, dom: web_html.Arena,
     cur: web_html.NodeId,
@@ -2261,7 +2388,10 @@ priv fn sel_collect_rendered_string_node(
             if a < b { out.push(range_substring_utf16(t, a, b - a)) }
             return
         }
-        if sel_node_fully_inside_range(vm, web, dom, cur, sc, so, ec, eo) { out.push(t) }
+        if sel_node_fully_inside_range(vm, web, dom, cur, sc, so, ec, eo) {
+            let chunk = w4_trim_rendered_text_edges(dom, cur, t)
+            out.push(chunk)
+        }
         return
     }
     if sel_is_html_br(dom, cur) {

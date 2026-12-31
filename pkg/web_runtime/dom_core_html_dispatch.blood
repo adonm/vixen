@@ -1058,6 +1058,19 @@ priv fn dom_core_s14_opt_coll_add(
             other => js_value_to_dom_node(vm, web, other)
         }
     } else { .None }
+    if ref_opt == .Some(el_nid) { return .Undefined }
+    if el_nid == sel_nid || dom_is_ancestor_or_self(dom, el_nid, sel_nid) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot insert ancestor into select"))
+    }
+    let insert_parent = match ref_opt {
+        .Some(rn) => {
+            if !dom_is_ancestor_or_self(dom, sel_nid, rn) {
+                fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotFoundError", "The node before which the new node is to be inserted is not a descendant of this select."))
+            }
+            dom.nodes[rn.index()].parent ?? sel_nid
+        }
+        .None => sel_nid
+    }
     if dom.nodes[el_nid.index()].parent is .Some(old_p) {
         let old_conn = dom_is_shadow_connected(vm, web, dom, old_p)
         let _ = dom.remove_child(old_p, el_nid)
@@ -1065,7 +1078,7 @@ priv fn dom_core_s14_opt_coll_add(
     }
     let target_doc = dom_owner_doc_oid(vm, web, sel_nid)
     let prev_doc = dom_owner_doc_oid(vm, web, el_nid)
-    dom_insert_before(mut dom, sel_nid, el_nid, ref_opt)
+    dom_insert_before(mut dom, insert_parent, el_nid, ref_opt)
     dom_adopt_subtree(mut vm, mut web, dom, el_nid, target_doc)
     if prev_doc.raw != target_doc.raw { s12_ce_notify_adopted_subtree(mut vm, mut web, mut dom, el_nid, prev_doc, target_doc)? }
     web.dom_mutation_epoch += 1
@@ -1926,6 +1939,84 @@ priv fn dom_core_has_editable_ancestor(dom: web_html.Arena, start: web_html.Node
     false
 }
 
+priv fn dom_core_s20_exec_insert_text(
+    mut vm: web_js.Vm, mut web: WebState,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ins_text = if args.len() >= 3 { dom_to_string_vm(mut vm, mut web, mut dom, args[2])? } else { "" }
+    let target_opt: Option<web_html.NodeId> = match web.active_el_nid {
+        .Some(raw) => .Some(web_html.NodeId { raw })
+        .None => {
+            let doc_oid0 = if receiver is .Object(o) { o } else { web.document_obj }
+            let sel_oid0 = get_or_create_doc_selection(mut vm, mut web, doc_oid0)
+            match sel_first_range(vm, sel_oid0) {
+                .Some(r0) => js_value_to_dom_node(vm, web, vm.heap.get_prop(r0, "startContainer"))
+                .None => .None
+            }
+        }
+    }
+    let .Some(tnid) = target_opt else { return .Bool(false) }
+    if tnid.index() >= dom.nodes.len() { return .Bool(false) }
+    let tag = dom.tag_of(tnid) ?? ""
+    if tag == "input" {
+        let cur_v = dom_input_current_value_vm(vm, web, dom, tnid)
+        let next_v = "${cur_v}${ins_text}"
+        let _ = html_input_set_value(mut vm, mut web, mut dom, tnid, next_v)?
+    } else if tag == "textarea" {
+        let cur_v = dom_textarea_current_value(vm, web, dom, tnid)
+        let next_v = "${cur_v}${ins_text}"
+        let ep = ce_ensure_extra_props(mut vm, mut web, tnid)
+        vm.heap.set_prop(ep, "\0textarea_val", .Str(vm.heap.alloc_str(next_v)))
+        vm.heap.set_prop(ep, "\0dirty_value", .Bool(true))
+        let new_pos = next_v.len().to_f64()
+        vm.heap.set_prop(ep, "\0sel_start", .Number(new_pos))
+        vm.heap.set_prop(ep, "\0sel_end", .Number(new_pos))
+    } else if dom_core_has_editable_ancestor(dom, tnid) {
+        let txt_nid = dom.create_text(ins_text)
+        dom.append_child(tnid, txt_nid)
+        web.dom_mutation_epoch += 1
+    }
+    let inp_ev = make_event_object(mut vm, mut web, "input", true, false, true, false, .Undefined, true)
+    if s12_proto_of(vm, "InputEvent") is .Some(ip) { vm.heap.set_proto(inp_ev, .Some(ip)) }
+    vm.heap.set_prop(inp_ev, "data", .Str(vm.heap.alloc_str(ins_text)))
+    vm.heap.set_prop(inp_ev, "inputType", .Str(vm.heap.alloc_str("insertText")))
+    vm.heap.set_prop(inp_ev, "isComposing", .Bool(false))
+    let _ = dom_dispatch_event(mut vm, mut web, tnid, [.Object(inp_ev)], mut dom, has_dom)?
+    .Bool(true)
+}
+
+priv fn w4_delete_in_text_control(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    nid: web_html.NodeId, tag: str, forward: bool,
+) -> bool needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let val = dom_input_current_value_vm(vm, web, dom, nid)
+    let vlen = web_js.utf16_units_of_str(val).len()
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let ss = match vm.heap.get_own_prop(ep, "\0sel_start") { .Some(.Number(f)) => std.num.min(f.to_u64(), vlen), _ => vlen }
+    let se = match vm.heap.get_own_prop(ep, "\0sel_end") { .Some(.Number(f)) => std.num.min(f.to_u64(), vlen), _ => ss }
+    let (ds, de): (u64, u64) = if ss < se { (ss, se) }
+        else if !forward && ss > 0 { (ss - 1, ss) }
+        else if forward && se < vlen { (se, se + 1) }
+        else { return false }
+    let prefix = range_substring_utf16(val, 0, ds)
+    let suffix = range_substring_utf16(val, de, vlen - de)
+    let next_v = "${prefix}${suffix}"
+    if tag == "input" {
+        let _ = html_input_set_value(mut vm, mut web, mut dom, nid, next_v)?
+    } else {
+        vm.heap.set_prop(ep, "\0textarea_val", .Str(vm.heap.alloc_str(next_v)))
+        vm.heap.set_prop(ep, "\0dirty_value", .Bool(true))
+    }
+    vm.heap.set_prop(ep, "\0sel_start", .Number(ds.to_f64()))
+    vm.heap.set_prop(ep, "\0sel_end", .Number(ds.to_f64()))
+    let doc_sel = get_or_create_doc_selection(mut vm, mut web, web.document_obj)
+    w4_schedule_selectionchange(mut vm, mut web, doc_sel)
+    true
+}
+
 priv fn dom_core_s20_doc_exec_command(
     mut vm: web_js.Vm, mut web: WebState,
     receiver: web_js.Value,
@@ -1935,7 +2026,16 @@ priv fn dom_core_s20_doc_exec_command(
 ) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     if !has_dom || args.is_empty() { return .Bool(false) }
     let cmd = std.text.ascii_lower_str(dom_to_string_vm(mut vm, mut web, mut dom, args[0])?.trim())
+    if cmd == "inserttext" {
+        return dom_core_s20_exec_insert_text(mut vm, mut web, receiver, args, mut dom, has_dom)?
+    }
     if cmd != "delete" && cmd != "forwarddelete" { return .Bool(false) }
+    if dom.focused_node is .Some(fnid) && fnid.index() < dom.nodes.len() {
+        let ftag = dom.tag_of(fnid) ?? ""
+        if (ftag == "input" || ftag == "textarea") && dom.get_element_attr(fnid, "readonly").is_none() && !s13_is_disabled_form_control(dom, fnid) {
+            return .Bool(w4_delete_in_text_control(mut vm, mut web, mut dom, fnid, ftag, cmd == "forwarddelete")?)
+        }
+    }
     let doc_oid = if receiver is .Object(o) { o } else { web.document_obj }
     let sel_oid = get_or_create_doc_selection(mut vm, mut web, doc_oid)
     let .Some(r_oid) = sel_first_range(vm, sel_oid) else { return .Bool(false) }

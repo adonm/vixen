@@ -1060,20 +1060,8 @@ priv fn obj_dispatch_window_load_pre(mut vm: web_js.Vm, mut web: WebState, mut d
     }
 }
 
-priv fn obj_dispatch_body_onload(mut vm: web_js.Vm, mut web: WebState, ev_oid: web_js.ObjId, mut dom: web_html.Arena) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
-    if dom_find_first_tag_in(dom, web_html.ROOT_NODE, "body") is .Some(body_nid) {
-        if dom.get_element_attr(body_nid, "onload") is .Some(onload_code) {
-            if !onload_code.trim().is_empty() {
-                if vm.heap.env_get(vm.global_env, "eval") is .Some(eval_fn) {
-                    let prev_ev = vm.heap.get_own_prop(vm.global_obj, "event")
-                    vm.heap.set_prop(vm.global_obj, "event", .Object(ev_oid))
-                    let csid = vm.heap.alloc_str(onload_code)
-                    let _ = dom_invoke_value(mut vm, mut web, mut dom, eval_fn, .Object(vm.global_obj), [.Str(csid)])?
-                    s12_evh_restore_realm_event(mut vm, vm.global_obj, prev_ev)
-                }
-            }
-        }
-    }
+priv fn obj_dispatch_body_onload(mut vm: web_js.Vm, mut web: WebState, ev_oid: web_js.ObjId, mut dom: web_html.Arena) -> () needs { web_js.HostBridge } {
+    let _ = ev_oid
     css_sync_transitions_all(mut vm, mut web, dom)
 }
 
@@ -1126,7 +1114,7 @@ priv fn obj_dispatch_event(
     vm.heap.set_prop(ev_oid, "currentTarget", .Null)
     vm.heap.set_prop(ev_oid, "eventPhase", .Number(0.0))
     if has_dom && target_oid.raw == vm.global_obj.raw && ev_type == "load" {
-        obj_dispatch_body_onload(mut vm, mut web, ev_oid, mut dom)?
+        obj_dispatch_body_onload(mut vm, mut web, ev_oid, mut dom)
     }
     .Bool(!vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap))
 }
@@ -1216,17 +1204,24 @@ priv fn dom_dispatch_click_pre(
     if std.text.ascii_lower_str(ael.tag) != "input" { return (click_act_target, false, .None, false) }
     let it = std.text.ascii_lower_str(ael.attr("type") ?? "text")
     if it == "checkbox" {
-        let cur_c = dom.get_element_attr(anid, "checked").is_some()
-        if cur_c { dom_attrs_remove_by_name(mut vm, mut web, mut dom, anid, "checked", true) }
-        else { dom_attrs_set_simple(mut vm, mut web, mut dom, anid, "checked", "") }
+        let cur_c = html_input_get_checked(vm, web, dom, anid)
+        let ep_cb = ce_ensure_extra_props(mut vm, mut web, anid)
+        let pre_indet = if vm.heap.get_own_prop(ep_cb, "\0indeterminate_dirty") is .Some(.Bool(true)) {
+            (vm.heap.get_own_prop(ep_cb, "\0indeterminate_val") ?? .Bool(false)).is_truthy(vm.heap)
+        } else {
+            dom.get_element_attr(anid, "defaultindeterminate").is_some()
+        }
+        vm.heap.set_prop(ep_cb, "\0indeterminate_pre_click", .Bool(pre_indet))
+        html_input_set_checked(mut vm, mut web, mut dom, anid, !cur_c)
+        vm.heap.set_prop(ep_cb, "\0indeterminate_dirty", .Bool(true))
+        vm.heap.set_prop(ep_cb, "\0indeterminate_val", .Bool(false))
         return (click_act_target, cur_c, .None, true)
     }
     if it == "radio" {
-        let cur_c = dom.get_element_attr(anid, "checked").is_some()
+        let cur_c = html_input_get_checked(vm, web, dom, anid)
         if !cur_c {
             let prev_radio = s13_find_other_checked_radio(vm, web, dom, anid)
-            if prev_radio is .Some(old_r) { dom_attrs_remove_by_name(mut vm, mut web, mut dom, old_r, "checked", true) }
-            dom_attrs_set_simple(mut vm, mut web, mut dom, anid, "checked", "")
+            html_input_set_checked(mut vm, mut web, mut dom, anid, true)
             return (click_act_target, cur_c, prev_radio, true)
         }
         return (click_act_target, cur_c, .None, false)
@@ -1464,15 +1459,696 @@ priv fn dom_dispatch_cleanup_state(
     vm.heap.set_prop(ev_oid, "eventPhase", .Number(0.0))
 }
 
+priv fn w4_ptr_ensure_map(mut vm: web_js.Vm, key: str) -> web_js.ObjId {
+    if vm.heap.get_own_prop(vm.global_obj, key) is .Some(.Object(oid)) { return oid }
+    let oid = vm.heap.alloc_object()
+    vm.heap.set_prop(vm.global_obj, key, .Object(oid))
+    oid
+}
+
+priv fn w4_ptr_id_key(pid: i64) -> str { "p_${pid}" }
+
+priv fn w4_ptr_is_pointer_event_type(t: str) -> bool {
+    t == "pointerdown" || t == "pointermove" || t == "pointerup" || t == "pointercancel"
+        || t == "pointerover" || t == "pointerout" || t == "pointerenter" || t == "pointerleave"
+        || t == "pointerrawupdate"
+}
+
+priv fn w4_ptr_is_boundary_type(t: str) -> bool {
+    t == "pointerover" || t == "pointerout" || t == "pointerenter" || t == "pointerleave"
+}
+
+priv fn w4_ptr_is_mouse_boundary_type(t: str) -> bool {
+    t == "mouseover" || t == "mouseout" || t == "mouseenter" || t == "mouseleave"
+}
+
+priv fn w4_ptr_map_get_nid(vm: web_js.Vm, map_oid: web_js.ObjId, key: str) -> Option<web_html.NodeId> {
+    if vm.heap.get_own_prop(map_oid, key) is .Some(.Number(nf)) {
+        return .Some(web_html.NodeId { raw: nf.to_u32() })
+    }
+    .None
+}
+
+priv fn w4_ptr_make_synth_ev(
+    mut vm: web_js.Vm, mut web: WebState,
+    ev_type: str, src_oid: Option<web_js.ObjId>,
+    bubbles: bool, cancelable: bool, composed: bool,
+    rel_target: web_js.Value,
+) -> web_js.ObjId {
+    let oid = make_event_object(mut vm, mut web, ev_type, bubbles, cancelable, composed, false, .Undefined, true)
+    vm.heap.set_prop(oid, "isTrusted", .Bool(true))
+    vm.heap.set_prop(oid, "\0is_trusted", .Bool(true))
+    if s12_proto_of(vm, "PointerEvent") is .Some(pp) { vm.heap.set_proto(oid, .Some(pp)) }
+    vm.heap.set_prop(oid, "\0is_mouse_event", .Bool(true))
+    vm.heap.set_prop(oid, "\0ptr_internal", .Bool(true))
+    vm.heap.set_prop(oid, "relatedTarget", rel_target)
+    if src_oid is .Some(so) {
+        for k in ["pointerId", "pointerType", "width", "height", "pressure", "tangentialPressure",
+                  "tiltX", "tiltY", "twist", "altitudeAngle", "azimuthAngle", "isPrimary",
+                  "persistentDeviceId", "screenX", "screenY", "clientX", "clientY",
+                  "ctrlKey", "shiftKey", "altKey", "metaKey", "buttons", "view"] {
+            if vm.heap.has_prop(so, k) { vm.heap.set_prop(oid, k, vm.heap.get_prop(so, k)) }
+        }
+        vm.heap.set_prop(oid, "button", .Number(0.0))
+        vm.heap.set_prop(oid, "detail", .Number(0.0))
+    } else {
+        vm.heap.set_prop(oid, "pointerId", .Number(1.0))
+        vm.heap.set_prop(oid, "pointerType", .Str(vm.heap.alloc_str("mouse")))
+        vm.heap.set_prop(oid, "isPrimary", .Bool(true))
+        vm.heap.set_prop(oid, "width", .Number(1.0))
+        vm.heap.set_prop(oid, "height", .Number(1.0))
+        vm.heap.set_prop(oid, "pressure", .Number(0.0))
+        vm.heap.set_prop(oid, "tangentialPressure", .Number(0.0))
+        vm.heap.set_prop(oid, "tiltX", .Number(0.0))
+        vm.heap.set_prop(oid, "tiltY", .Number(0.0))
+        vm.heap.set_prop(oid, "twist", .Number(0.0))
+        vm.heap.set_prop(oid, "altitudeAngle", .Number(std.f64.PI / 2.0))
+        vm.heap.set_prop(oid, "azimuthAngle", .Number(0.0))
+        vm.heap.set_prop(oid, "persistentDeviceId", .Number(0.0))
+        vm.heap.set_prop(oid, "screenX", .Number(0.0))
+        vm.heap.set_prop(oid, "screenY", .Number(0.0))
+        vm.heap.set_prop(oid, "clientX", .Number(0.0))
+        vm.heap.set_prop(oid, "clientY", .Number(0.0))
+        vm.heap.set_prop(oid, "offsetX", .Number(0.0))
+        vm.heap.set_prop(oid, "offsetY", .Number(0.0))
+        vm.heap.set_prop(oid, "pageX", .Number(0.0))
+        vm.heap.set_prop(oid, "pageY", .Number(0.0))
+        vm.heap.set_prop(oid, "button", .Number(0.0))
+        vm.heap.set_prop(oid, "buttons", .Number(0.0))
+        vm.heap.set_prop(oid, "detail", .Number(0.0))
+        vm.heap.set_prop(oid, "ctrlKey", .Bool(false))
+        vm.heap.set_prop(oid, "shiftKey", .Bool(false))
+        vm.heap.set_prop(oid, "altKey", .Bool(false))
+        vm.heap.set_prop(oid, "metaKey", .Bool(false))
+        vm.heap.set_prop(oid, "view", .Null)
+    }
+    oid
+}
+
+priv fn w4_ptr_ancestors(dom: web_html.Arena, nid: web_html.NodeId) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let g: u32 = 0
+    while cur is .Some(cn) && g < 256 {
+        g += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) { out.push(cn) }
+        cur = dom.nodes[cn.index()].parent
+    }
+    out
+}
+
+priv fn w4_ptr_contains_nid(list: Vec<web_html.NodeId>, target: web_html.NodeId) -> bool {
+    for n in list { if n == target { return true } }
+    false
+}
+
+priv fn w4_ptr_transition_hover(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    prev_opt: Option<web_html.NodeId>, next_opt: Option<web_html.NodeId>,
+    src_oid: Option<web_js.ObjId>, has_dom: bool,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if prev_opt == next_opt { return }
+    let prev_chain = match prev_opt { .Some(p) => w4_ptr_ancestors(dom, p), .None => [] }
+    let next_chain = match next_opt { .Some(n) => w4_ptr_ancestors(dom, n), .None => [] }
+    let next_val: web_js.Value = match next_opt { .Some(n) => dom_node_value(n), .None => .Null }
+    let prev_val: web_js.Value = match prev_opt { .Some(p) => dom_node_value(p), .None => .Null }
+    if prev_opt is .Some(p) && p.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, p) {
+        let out_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerout", src_oid, true, true, true, next_val)
+        let _ = dom_dispatch_event(mut vm, mut web, p, [.Object(out_ev)], mut dom, has_dom)?
+        for pn in prev_chain {
+            if !w4_ptr_contains_nid(next_chain, pn) && dom_is_shadow_connected(vm, web, dom, pn) {
+                let lv_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerleave", src_oid, false, false, false, next_val)
+                let _ = dom_dispatch_event(mut vm, mut web, pn, [.Object(lv_ev)], mut dom, has_dom)?
+            }
+        }
+    }
+    if next_opt is .Some(n) && n.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, n) {
+        let ov_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerover", src_oid, true, true, true, prev_val)
+        let _ = dom_dispatch_event(mut vm, mut web, n, [.Object(ov_ev)], mut dom, has_dom)?
+        let ni = next_chain.len()
+        while ni > 0 {
+            ni -= 1
+            let nn = next_chain[ni]
+            if !w4_ptr_contains_nid(prev_chain, nn) && dom_is_shadow_connected(vm, web, dom, nn) {
+                let en_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerenter", src_oid, false, false, false, prev_val)
+                let _ = dom_dispatch_event(mut vm, mut web, nn, [.Object(en_ev)], mut dom, has_dom)?
+            }
+        }
+    }
+}
+
+priv fn w4_ptr_process_pending_capture(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    pkey: str, src_oid: Option<web_js.ObjId>, hit_target: Option<web_html.NodeId>, has_dom: bool,
+) -> Option<web_html.NodeId> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending")
+    let cap_map = w4_ptr_ensure_map(mut vm, "\0ptr_captured")
+    let over_map = w4_ptr_ensure_map(mut vm, "\0ptr_over")
+    let active_opt = w4_ptr_map_get_nid(vm, cap_map, pkey)
+    let pending_opt = w4_ptr_map_get_nid(vm, pend_map, pkey)
+    if pending_opt is .Some(pn) && (pn.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, pn)) {
+        let _ = vm.heap.delete_prop(pend_map, pkey)
+        pending_opt = .None
+    }
+    if active_opt != pending_opt {
+        if active_opt is .Some(old_n) {
+            let _ = vm.heap.delete_prop(cap_map, pkey)
+            let lost_target = if old_n.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, old_n) {
+                old_n
+            } else {
+                web_html.ROOT_NODE
+            }
+            let lost_ev = w4_ptr_make_synth_ev(mut vm, mut web, "lostpointercapture", src_oid, true, false, true, .Null)
+            let _ = dom_dispatch_event(mut vm, mut web, lost_target, [.Object(lost_ev)], mut dom, has_dom)?
+        }
+        // Re-read pending in case lostpointercapture listener mutated or disconnected it
+        pending_opt = w4_ptr_map_get_nid(vm, pend_map, pkey)
+        if pending_opt is .Some(pn2) && (pn2.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, pn2)) {
+            let _ = vm.heap.delete_prop(pend_map, pkey)
+            pending_opt = .None
+        }
+        if pending_opt is .Some(new_n) {
+            let cur_over = w4_ptr_map_get_nid(vm, over_map, pkey)
+            if cur_over != .Some(new_n) {
+                w4_ptr_transition_hover(mut vm, mut web, mut dom, cur_over, .Some(new_n), src_oid, has_dom)?
+                vm.heap.set_prop(over_map, pkey, .Number(new_n.raw.to_f64()))
+            }
+            vm.heap.set_prop(cap_map, pkey, .Number(new_n.raw.to_f64()))
+            let got_ev = w4_ptr_make_synth_ev(mut vm, mut web, "gotpointercapture", src_oid, true, false, true, .Null)
+            let _ = dom_dispatch_event(mut vm, mut web, new_n, [.Object(got_ev)], mut dom, has_dom)?
+        } else if active_opt is .Some(old_n2) {
+            if hit_target is .Some(ht) && ht != old_n2 {
+                let cur_over2 = w4_ptr_map_get_nid(vm, over_map, pkey)
+                w4_ptr_transition_hover(mut vm, mut web, mut dom, cur_over2, .Some(ht), src_oid, has_dom)?
+                vm.heap.set_prop(over_map, pkey, .Number(ht.raw.to_f64()))
+            }
+        }
+    }
+    w4_ptr_map_get_nid(vm, cap_map, pkey)
+}
+
+priv fn w4_ptr_capture_api(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    name: str, receiver: web_js.Value, args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    let pid_f = if args.is_empty() { 0.0 } else { dom_to_number_vm(mut vm, mut web, mut dom, args[0])? }
+    let pid = if std.f64.is_finite(pid_f) { pid_f.to_i64() } else { 0i64 }
+    let pkey = w4_ptr_id_key(pid)
+    let act_map = w4_ptr_ensure_map(mut vm, "\0ptr_active")
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending")
+    if name == "hasPointerCapture" {
+        return .Bool(w4_ptr_map_get_nid(vm, pend_map, pkey) == .Some(nid))
+    }
+    let active_btns_opt = vm.heap.get_own_prop(act_map, pkey)
+    let is_active_ptr = match active_btns_opt {
+        .Some(.Number(b)) => b >= 0.0
+        _ => false
+    }
+    if !is_active_ptr {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotFoundError", "No active pointer with the given id is found."))
+    }
+    if name == "releasePointerCapture" {
+        if w4_ptr_map_get_nid(vm, pend_map, pkey) == .Some(nid) {
+            let _ = vm.heap.delete_prop(pend_map, pkey)
+        }
+        return .Undefined
+    }
+    // setPointerCapture
+    if nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, nid) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidStateError", "Target element is not connected."))
+    }
+    // Pointer lock supercedes capture (spec: throw InvalidStateError)
+    if vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") is .Some(.Number(lnf)) {
+        let ln = web_html.NodeId { raw: lnf.to_u32() }
+        if ln.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, ln) {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidStateError", "Cannot set pointer capture while pointer is locked."))
+        }
+    }
+    // If pointer is not in active buttons state, silently return
+    let has_active_buttons = match active_btns_opt {
+        .Some(.Number(b)) => b > 0.0
+        _ => false
+    }
+    if !has_active_buttons { return .Undefined }
+    vm.heap.set_prop(pend_map, pkey, .Number(nid.raw.to_f64()))
+    .Undefined
+}
+
+priv fn w4_ptr_lock_api(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    name: str, receiver: web_js.Value, has_dom: bool,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if name == "exitPointerLock" {
+        let had = vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") is .Some(.Number(_))
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0ptr_lock_el")
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0ptr_lock_cx")
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0ptr_lock_cy")
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0ptr_lock_sx")
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0ptr_lock_sy")
+        if had {
+            let plc_ev = make_event_object(mut vm, mut web, "pointerlockchange", true, false, false, false, .Undefined, true)
+            let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(plc_ev)], mut dom, has_dom)?
+        }
+        return .Undefined
+    }
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    if nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, nid) {
+        let ple_ev = make_event_object(mut vm, mut web, "pointerlockerror", true, false, false, false, .Undefined, true)
+        let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(ple_ev)], mut dom, has_dom)?
+        return .Undefined
+    }
+    vm.heap.set_prop(vm.global_obj, "\0ptr_lock_el", .Number(nid.raw.to_f64()))
+    if vm.heap.get_own_prop(vm.global_obj, "\0ptr_last_cx") is .Some(lcx) { vm.heap.set_prop(vm.global_obj, "\0ptr_lock_cx", lcx) }
+    if vm.heap.get_own_prop(vm.global_obj, "\0ptr_last_cy") is .Some(lcy) { vm.heap.set_prop(vm.global_obj, "\0ptr_lock_cy", lcy) }
+    if vm.heap.get_own_prop(vm.global_obj, "\0ptr_last_sx") is .Some(lsx) { vm.heap.set_prop(vm.global_obj, "\0ptr_lock_sx", lsx) }
+    if vm.heap.get_own_prop(vm.global_obj, "\0ptr_last_sy") is .Some(lsy) { vm.heap.set_prop(vm.global_obj, "\0ptr_lock_sy", lsy) }
+    // Release any active pointer captures on pointer lock
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending")
+    let cap_map = w4_ptr_ensure_map(mut vm, "\0ptr_captured")
+    for pk in vm.heap.object_keys(pend_map) {
+        let _ = vm.heap.delete_prop(pend_map, pk)
+    }
+    for pk in vm.heap.object_keys(cap_map) {
+        let _ = vm.heap.delete_prop(pend_map, pk)
+        let _ = w4_ptr_process_pending_capture(mut vm, mut web, mut dom, pk, .None, .None, has_dom)?
+    }
+    let plc_ev = make_event_object(mut vm, mut web, "pointerlockchange", true, false, false, false, .Undefined, true)
+    let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(plc_ev)], mut dom, has_dom)?
+    .Undefined
+}
+
+priv fn w4_ptr_on_node_disconnected(mut vm: web_js.Vm, dom: web_html.Arena, victim: web_html.NodeId) {
+    let pend_opt = vm.heap.get_own_prop(vm.global_obj, "\0ptr_pending")
+    let .Some(.Object(pend_map)) = pend_opt else { return }
+    let to_del: Vec<str> = []
+    for k in vm.heap.object_keys(pend_map) {
+        if w4_ptr_map_get_nid(vm, pend_map, k) is .Some(pn) {
+            if pn == victim || dom_is_ancestor_or_self(dom, victim, pn) {
+                to_del.push(k.clone())
+            }
+        }
+    }
+    for k in to_del { let _ = vm.heap.delete_prop(pend_map, k) }
+}
+
+priv fn w4_find_accesskey_target(dom: web_html.Arena, root: web_html.NodeId, key_lw: str) -> Option<web_html.NodeId> {
+    let stack: Vec<web_html.NodeId> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? root
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.get_element_attr(cur, "accesskey") is .Some(ak) {
+            if std.text.ascii_lower_str(ak.trim()) == key_lw { return .Some(cur) }
+        }
+        let kids = dom.children_ids(cur)
+        let i = kids.len()
+        while i > 0 { i -= 1; stack.push(kids[i]) }
+    }
+    .None
+}
+
+priv fn w4_ptr_ensure_coalesced(mut vm: web_js.Vm, ev_oid: web_js.ObjId) {
+    let need = match vm.heap.get_own_prop(ev_oid, "\0coalesced_events") {
+        .Some(.Array(aid)) => vm.heap.array_len(aid) == 0
+        _ => true
+    }
+    if need {
+        let caid = vm.heap.alloc_array_with([.Object(ev_oid)])
+        vm.heap.set_prop(ev_oid, "\0coalesced_events", .Array(caid))
+    }
+}
+
+priv fn w4_ptr_emit_leave_only(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    prev_n: web_html.NodeId, next_n: web_html.NodeId, src_oid: Option<web_js.ObjId>, has_dom: bool,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let prev_chain = w4_ptr_ancestors(dom, prev_n)
+    let next_chain = w4_ptr_ancestors(dom, next_n)
+    let next_val = dom_node_value(next_n)
+    let out_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerout", src_oid, true, true, true, next_val)
+    let _ = dom_dispatch_event(mut vm, mut web, prev_n, [.Object(out_ev)], mut dom, has_dom)?
+    for pn in prev_chain {
+        if !w4_ptr_contains_nid(next_chain, pn) && dom_is_shadow_connected(vm, web, dom, pn) {
+            let lv_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerleave", src_oid, false, false, false, next_val)
+            let _ = dom_dispatch_event(mut vm, mut web, pn, [.Object(lv_ev)], mut dom, has_dom)?
+        }
+    }
+}
+
+priv fn w4_ptr_should_suppress_non_ptr(vm: web_js.Vm, dom: web_html.Arena, ev_oid: web_js.ObjId, target_in: web_html.NodeId, ev_type_in: str) -> bool {
+    if ev_type_in == "keypress" && vm.heap.get_prop(ev_oid, "view") is .Object(_) {
+        return vm.heap.get_prop(ev_oid, "ctrlKey").is_truthy(vm.heap) || vm.heap.get_prop(ev_oid, "metaKey").is_truthy(vm.heap)
+    }
+    if ev_type_in == "click" && s13_is_disabled_form_control(dom, target_in) {
+        return vm.heap.get_own_prop(ev_oid, "pointerId") is .Some(.Number(pid_c)) && pid_c >= 1.0
+    }
+    if w4_ptr_is_mouse_boundary_type(ev_type_in) {
+        if vm.heap.get_own_prop(vm.global_obj, "\0ptr_captured") is .Some(.Object(cm)) {
+            return w4_ptr_map_get_nid(vm, cm, "p_1") is .Some(cap_m) && cap_m != target_in
+        }
+    }
+    false
+}
+
+priv fn w4_ptr_apply_lock_if_active(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    ev_oid: web_js.ObjId, ev_type: str, pid: i64,
+) -> Option<(bool, web_html.NodeId)> {
+    let .Some(.Number(lnf)) = vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") else { return .None }
+    let ln = web_html.NodeId { raw: lnf.to_u32() }
+    if ln.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, ln) { return .None }
+    if w4_ptr_is_boundary_type(ev_type) { return .Some((true, ln)) }
+    for (pk, ek) in [("\0ptr_lock_cx", "clientX"), ("\0ptr_lock_cy", "clientY"), ("\0ptr_lock_sx", "screenX"), ("\0ptr_lock_sy", "screenY")] {
+        if vm.heap.get_own_prop(vm.global_obj, pk) is .Some(v) { vm.heap.set_prop(ev_oid, ek, v) }
+    }
+    if ev_type == "pointermove" && pid >= 1 { w4_ptr_ensure_coalesced(mut vm, ev_oid) }
+    .Some((false, ln))
+}
+
+priv fn w4_ptr_record_last_coords(mut vm: web_js.Vm, ev_oid: web_js.ObjId) {
+    for (ek, pk) in [("clientX", "\0ptr_last_cx"), ("clientY", "\0ptr_last_cy"), ("screenX", "\0ptr_last_sx"), ("screenY", "\0ptr_last_sy")] {
+        if vm.heap.has_prop(ev_oid, ek) { vm.heap.set_prop(vm.global_obj, pk, vm.heap.get_prop(ev_oid, ek)) }
+    }
+}
+
+priv fn w4_ptr_track_over_state(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    over_map: web_js.ObjId, pkey: str, ev_oid: web_js.ObjId, ev_type: str, target_in: web_html.NodeId, has_dom: bool,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if ev_type == "pointerout" {
+        let _ = vm.heap.delete_prop(over_map, pkey)
+        return
+    }
+    if ev_type == "pointerover" {
+        if vm.heap.get_prop(ev_oid, "relatedTarget") is .Null {
+            if w4_ptr_map_get_nid(vm, over_map, pkey) is .Some(prev_ov) && prev_ov != target_in && prev_ov.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, prev_ov) {
+                w4_ptr_emit_leave_only(mut vm, mut web, mut dom, prev_ov, target_in, .Some(ev_oid), has_dom)?
+                vm.heap.set_prop(ev_oid, "relatedTarget", dom_node_value(prev_ov))
+            }
+        }
+        vm.heap.set_prop(over_map, pkey, .Number(target_in.raw.to_f64()))
+        return
+    }
+    if ev_type == "pointermove" || ev_type == "pointerdown" {
+        vm.heap.set_prop(over_map, pkey, .Number(target_in.raw.to_f64()))
+    }
+}
+
+priv fn w4_ptr_maybe_dispatch_rawupdate(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    ev_oid: web_js.ObjId, eff_target: web_html.NodeId, has_dom: bool,
+) -> web_html.NodeId needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let loc_proto = vm.heap.get_prop(web.location_obj, "protocol").to_display(vm.heap)
+    let loc_href = vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap)
+    if loc_proto != "https:" && !loc_href.contains(".https.") { return eff_target }
+    w4_ptr_ensure_coalesced(mut vm, ev_oid)
+    let anc_before = w4_ptr_ancestors(dom, eff_target)
+    let raw_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerrawupdate", .Some(ev_oid), true, false, true, .Null)
+    w4_ptr_ensure_coalesced(mut vm, raw_ev)
+    let _ = dom_dispatch_event(mut vm, mut web, eff_target, [.Object(raw_ev)], mut dom, has_dom)?
+    if eff_target.index() >= dom.nodes.len() || dom_is_shadow_connected(vm, web, dom, eff_target) {
+        return eff_target
+    }
+    for ai in 1..anc_before.len() {
+        let par_n = anc_before[ai]
+        if par_n.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, par_n) {
+            let ov_p = w4_ptr_make_synth_ev(mut vm, mut web, "pointerover", .Some(ev_oid), true, true, true, .Null)
+            let _ = dom_dispatch_event(mut vm, mut web, par_n, [.Object(ov_p)], mut dom, has_dom)?
+            return par_n
+        }
+    }
+    eff_target
+}
+
+priv fn w4_ptr_pre_dispatch(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    ev_oid: web_js.ObjId, target_in: web_html.NodeId, ev_type_in: str, has_dom: bool,
+) -> (bool, web_html.NodeId, str, Option<str>) needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return (false, target_in, ev_type_in.clone(), .None) }
+    if (vm.heap.get_own_prop(ev_oid, "\0ptr_internal") ?? .Bool(false)).is_truthy(vm.heap) {
+        return (false, target_in, ev_type_in.clone(), .None)
+    }
+    if w4_ptr_should_suppress_non_ptr(vm, dom, ev_oid, target_in, ev_type_in) {
+        return (true, target_in, ev_type_in.clone(), .None)
+    }
+    if !w4_ptr_is_pointer_event_type(ev_type_in) { return (false, target_in, ev_type_in.clone(), .None) }
+    let pid_f = vm.heap.get_prop(ev_oid, "pointerId").to_number(vm.heap)
+    let pid = if std.f64.is_finite(pid_f) { pid_f.to_i64() } else { 0i64 }
+    let pkey = w4_ptr_id_key(pid)
+    let btns_f = vm.heap.get_prop(ev_oid, "buttons").to_number(vm.heap)
+    let btns = if std.f64.is_finite(btns_f) { btns_f } else { 0.0 }
+    let act_map = w4_ptr_ensure_map(mut vm, "\0ptr_active")
+    let prev_btns = match vm.heap.get_own_prop(act_map, pkey) { .Some(.Number(b)) => b, _ => -1.0 }
+    let ev_type = ev_type_in.clone()
+    // Chorded mouse buttons: button state change while already pressed -> pointermove
+    if pid >= 1 && ev_type == "pointerdown" && prev_btns > 0.0 && btns > 0.0 && btns != prev_btns {
+        ev_type = "pointermove"
+        vm.heap.set_prop(ev_oid, "type", .Str(vm.heap.alloc_str("pointermove")))
+    } else if pid >= 1 && ev_type == "pointerup" && btns > 0.0 {
+        ev_type = "pointermove"
+        vm.heap.set_prop(ev_oid, "type", .Str(vm.heap.alloc_str("pointermove")))
+    }
+    if ev_type == "pointerdown" {
+        let eff_b = if btns > 0.0 { btns } else { 1.0 }
+        vm.heap.set_prop(act_map, pkey, .Number(eff_b))
+    } else if ev_type == "pointerup" {
+        vm.heap.set_prop(act_map, pkey, .Number(0.0))
+    } else if ev_type == "pointercancel" {
+        vm.heap.set_prop(act_map, pkey, .Number(0.0))
+    } else {
+        vm.heap.set_prop(act_map, pkey, .Number(btns))
+    }
+    let over_map = w4_ptr_ensure_map(mut vm, "\0ptr_over")
+    if w4_ptr_apply_lock_if_active(mut vm, web, dom, ev_oid, ev_type, pid) is .Some((sup, ln)) {
+        return (sup, ln, ev_type, .Some(pkey))
+    }
+    if pid >= 1 { w4_ptr_record_last_coords(mut vm, ev_oid) }
+    let cap_opt = w4_ptr_process_pending_capture(mut vm, mut web, mut dom, pkey, .Some(ev_oid), .Some(target_in), has_dom)?
+    let eff_target = match cap_opt {
+        .Some(cap_n) => {
+            if w4_ptr_is_boundary_type(ev_type) { return (true, cap_n, ev_type, .Some(pkey)) }
+            cap_n
+        }
+        .None => {
+            w4_ptr_track_over_state(mut vm, mut web, mut dom, over_map, pkey, ev_oid, ev_type, target_in, has_dom)?
+            target_in
+        }
+    }
+    let final_target = if ev_type == "pointermove" && pid >= 1 {
+        w4_ptr_maybe_dispatch_rawupdate(mut vm, mut web, mut dom, ev_oid, eff_target, has_dom)?
+    } else { eff_target }
+    (false, final_target, ev_type, .Some(pkey))
+}
+
+priv fn w4_is_implicit_submit_blocking_input(dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if dom.tag_of(nid) != .Some("input") { return false }
+    let ty = std.text.ascii_lower_str((dom.get_element_attr(nid, "type") ?? "text").trim())
+    ty == "text" || ty == "search" || ty == "url" || ty == "tel" || ty == "email"
+        || ty == "password" || ty == "number"
+}
+
+priv fn w4_try_implicit_form_submit(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    inp_nid: web_html.NodeId, has_dom: bool,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(form_nid) = s13_find_form_owner_raw(vm, web, dom, inp_nid) else { return }
+    if !dom_is_shadow_connected(vm, web, dom, form_nid) { return }
+    let root = dom_get_root_node(vm, web, dom, form_nid, false)
+    let def_btn: Option<web_html.NodeId> = .None
+    let blocking_count: u32 = 0
+    for cur in dom_preorder_subtree(dom, root) {
+        if cur.index() >= dom.nodes.len() { continue }
+        if s13_find_form_owner_raw(vm, web, dom, cur) != .Some(form_nid) { continue }
+        if def_btn.is_none() && s20_is_submit_button_for_form(vm, web, dom, cur) {
+            def_btn = .Some(cur)
+        }
+        if w4_is_implicit_submit_blocking_input(dom, cur) {
+            blocking_count += 1
+        }
+    }
+    if def_btn is .Some(btn) {
+        if s13_is_disabled_form_control(dom, btn) { return }
+        let no_val = dom.get_element_attr(form_nid, "novalidate").is_some() || dom.get_element_attr(btn, "formnovalidate").is_some()
+        if !no_val && !s20_validate_form_controls(mut vm, mut web, mut dom, form_nid, has_dom)? { return }
+        let sub_ev = make_event_object(mut vm, mut web, "submit", true, true, false, false, .Undefined, true)
+        vm.heap.set_prop(sub_ev, "isTrusted", .Bool(true))
+        vm.heap.set_prop(sub_ev, "\0is_trusted", .Bool(true))
+        if s12_proto_of(vm, "SubmitEvent") is .Some(sp) { vm.heap.set_proto(sub_ev, .Some(sp)) }
+        vm.heap.set_prop(sub_ev, "submitter", dom_node_value(btn))
+        let _ = dom_dispatch_event(mut vm, mut web, form_nid, [.Object(sub_ev)], mut dom, has_dom)?
+    } else if w4_is_implicit_submit_blocking_input(dom, inp_nid) && blocking_count <= 1 {
+        let no_val = dom.get_element_attr(form_nid, "novalidate").is_some()
+        if !no_val && !s20_validate_form_controls(mut vm, mut web, mut dom, form_nid, has_dom)? { return }
+        let sub_ev = make_event_object(mut vm, mut web, "submit", true, true, false, false, .Undefined, true)
+        vm.heap.set_prop(sub_ev, "isTrusted", .Bool(true))
+        vm.heap.set_prop(sub_ev, "\0is_trusted", .Bool(true))
+        if s12_proto_of(vm, "SubmitEvent") is .Some(sp) { vm.heap.set_proto(sub_ev, .Some(sp)) }
+        vm.heap.set_prop(sub_ev, "submitter", .Null)
+        let _ = dom_dispatch_event(mut vm, mut web, form_nid, [.Object(sub_ev)], mut dom, has_dom)?
+    }
+}
+
+priv fn w4_textarea_move_vert(val: str, vlen: u64, pos: u64, down: bool) -> u64 {
+    let units = web_js.utf16_units_of_str(val)
+    let ls = pos
+    while ls > 0 && units[ls - 1] != 10u16 { ls -= 1 }
+    let col = pos - ls
+    if down {
+        let le = pos
+        while le < vlen && units[le] != 10u16 { le += 1 }
+        if le >= vlen { return vlen }
+        let nls = le + 1
+        let nle = nls
+        while nle < vlen && units[nle] != 10u16 { nle += 1 }
+        return std.num.min(nls + col, nle)
+    }
+    if ls == 0 { return 0u64 }
+    let ple = ls - 1
+    let pls = ple
+    while pls > 0 && units[pls - 1] != 10u16 { pls -= 1 }
+    std.num.min(pls + col, ple)
+}
+
+priv fn w4_arrow_step_horiz(kstr: str, shift: bool, dir: str, vlen: u64, ss: u64, se: u64) -> (u64, u64) {
+    if kstr == "ArrowRight" {
+        let nxt = if se < vlen { se + 1 } else { vlen }
+        if shift { return (ss, nxt) }
+        let p = if ss < se { se } else { nxt }
+        return (p, p)
+    }
+    let prev = if ss > 0 { ss - 1 } else { 0 }
+    if shift {
+        if se > ss && dir != "backward" { return (ss, se - 1) }
+        return (prev, se)
+    }
+    let p = if ss < se { ss } else { prev }
+    (p, p)
+}
+
+priv fn w4_text_control_arrow_key(
+    mut vm: web_js.Vm, ep: web_js.ObjId, val: str, vlen: u64, is_ta: bool,
+    kstr: str, shift: bool, ss: u64, se: u64,
+) {
+    let dir = (vm.heap.get_own_prop(ep, "\0sel_dir") ?? .Str(vm.heap.alloc_str("none"))).to_display(vm.heap)
+    let (ns, ne): (u64, u64) = if kstr == "ArrowRight" || kstr == "ArrowLeft" {
+        w4_arrow_step_horiz(kstr, shift, dir, vlen, ss, se)
+    } else if kstr == "ArrowDown" {
+        let p = if is_ta { w4_textarea_move_vert(val, vlen, se, true) } else { vlen }
+        if shift { (ss, p) } else { (p, p) }
+    } else {
+        let p = if is_ta { w4_textarea_move_vert(val, vlen, ss, false) } else { 0u64 }
+        if shift { (p, se) } else { (p, p) }
+    }
+    vm.heap.set_prop(ep, "\0sel_start", .Number(ns.to_f64()))
+    vm.heap.set_prop(ep, "\0sel_end", .Number(ne.to_f64()))
+    if shift && kstr == "ArrowLeft" && ns < ss {
+        vm.heap.set_prop(ep, "\0sel_dir", .Str(vm.heap.alloc_str("backward")))
+    } else if shift && kstr == "ArrowRight" {
+        vm.heap.set_prop(ep, "\0sel_dir", .Str(vm.heap.alloc_str("forward")))
+    }
+}
+
+priv fn w4_handle_control_keydown(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    nid: web_html.NodeId, kstr: str, shift: bool, has_dom: bool,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let tag = dom.tag_of(nid) ?? ""
+    if tag == "select" && (kstr == "ArrowDown" || kstr == "ArrowUp") && !s13_is_disabled_form_control(dom, nid) {
+        let opts = s14_select_option_nodes(dom, nid)
+        let sel_opts = r3_select_selected_option_nodes(vm, web, dom, nid)
+        let cur_idx: i64 = if sel_opts.is_empty() { -1i64 } else {
+            let found = -1i64
+            for i in 0..opts.len() { if opts[i] == sel_opts[0] { found = i.to_i64(); break } }
+            found
+        }
+        let next_idx: i64 = if kstr == "ArrowDown" { cur_idx + 1 } else { cur_idx - 1 }
+        while next_idx >= 0 && next_idx.to_u64() < opts.len() && s16_option_is_disabled(dom, opts[next_idx.to_u64()]) {
+            next_idx = if kstr == "ArrowDown" { next_idx + 1 } else { next_idx - 1 }
+        }
+        if next_idx >= 0 && next_idx.to_u64() < opts.len() && next_idx != cur_idx {
+            let _ = s14_opt_coll_set(mut vm, mut web, mut dom, nid, "selectedIndex", .Number(next_idx.to_f64()))?
+            let in_ev = make_event_object(mut vm, mut web, "input", true, false, true, false, .Undefined, true)
+            vm.heap.set_prop(in_ev, "isTrusted", .Bool(true)); vm.heap.set_prop(in_ev, "\0is_trusted", .Bool(true))
+            let _ = dom_dispatch_event(mut vm, mut web, nid, [.Object(in_ev)], mut dom, has_dom)?
+            let ch_ev = make_event_object(mut vm, mut web, "change", true, false, false, false, .Undefined, true)
+            vm.heap.set_prop(ch_ev, "isTrusted", .Bool(true)); vm.heap.set_prop(ch_ev, "\0is_trusted", .Bool(true))
+            let _ = dom_dispatch_event(mut vm, mut web, nid, [.Object(ch_ev)], mut dom, has_dom)?
+        }
+        return
+    }
+    if tag != "input" && tag != "textarea" { return }
+    let val = dom_input_current_value_vm(vm, web, dom, nid)
+    let vlen = web_js.utf16_units_of_str(val).len()
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let ss = match vm.heap.get_own_prop(ep, "\0sel_start") { .Some(.Number(f)) => std.num.min(f.to_u64(), vlen), _ => 0u64 }
+    let se = match vm.heap.get_own_prop(ep, "\0sel_end") { .Some(.Number(f)) => std.num.min(f.to_u64(), vlen), _ => ss }
+    if kstr == "Backspace" && ss < se && dom.get_element_attr(nid, "readonly").is_none() && !s13_is_disabled_form_control(dom, nid) {
+        let _ = w4_delete_in_text_control(mut vm, mut web, mut dom, nid, tag, false)?
+        return
+    }
+    if kstr == "ArrowRight" || kstr == "ArrowLeft" || kstr == "ArrowDown" || kstr == "ArrowUp" {
+        w4_text_control_arrow_key(mut vm, ep, val, vlen, tag == "textarea", kstr, shift, ss, se)
+    }
+}
+
+priv fn w4_ptr_post_dispatch(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    ev_oid: web_js.ObjId, orig_hit: web_html.NodeId, ev_type: str, pkey_opt: Option<str>, has_dom: bool,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return }
+    if ev_type == "keydown" && !vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap) {
+        let kstr = vm.heap.get_prop(ev_oid, "key").to_display(vm.heap)
+        let alt = vm.heap.get_prop(ev_oid, "altKey").is_truthy(vm.heap)
+        let shift = vm.heap.get_prop(ev_oid, "shiftKey").is_truthy(vm.heap)
+        let ctrl = vm.heap.get_prop(ev_oid, "ctrlKey").is_truthy(vm.heap)
+        if (alt && shift) || (ctrl && alt) {
+            if kstr.len() == 1 {
+                if w4_find_accesskey_target(dom, web_html.ROOT_NODE, std.text.ascii_lower_str(kstr)) is .Some(ak_el) {
+                    if !s13_is_disabled_form_control(dom, ak_el) {
+                        let cev = w4_ptr_make_synth_ev(mut vm, mut web, "click", .None, true, true, true, .Null)
+                        vm.heap.set_prop(cev, "pointerId", .Number(-1.0))
+                        vm.heap.set_prop(cev, "pointerType", .Str(vm.heap.alloc_str("")))
+                        vm.heap.set_prop(cev, "isPrimary", .Bool(false))
+                        let _ = dom_dispatch_event(mut vm, mut web, ak_el, [.Object(cev)], mut dom, has_dom)?
+                    }
+                }
+            }
+        } else if kstr == "Enter" && dom.tag_of(orig_hit) == .Some("input") && !s13_is_disabled_form_control(dom, orig_hit) {
+            w4_try_implicit_form_submit(mut vm, mut web, mut dom, orig_hit, has_dom)?
+        } else {
+            w4_handle_control_keydown(mut vm, mut web, mut dom, orig_hit, kstr, shift, has_dom)?
+        }
+    }
+    let .Some(pkey) = pkey_opt else { return }
+    if ev_type != "pointerup" && ev_type != "pointercancel" { return }
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending")
+    let _ = vm.heap.delete_prop(pend_map, pkey)
+    let hit_after: Option<web_html.NodeId> = if ev_type == "pointerup" { .Some(orig_hit) } else { .None }
+    let _ = w4_ptr_process_pending_capture(mut vm, mut web, mut dom, pkey, .Some(ev_oid), hit_after, has_dom)?
+    let ptype = vm.heap.get_prop(ev_oid, "pointerType").to_display(vm.heap)
+    if ev_type == "pointercancel" || ptype != "mouse" {
+        let act_map = w4_ptr_ensure_map(mut vm, "\0ptr_active")
+        let _ = vm.heap.delete_prop(act_map, pkey)
+    }
+}
+
 priv fn dom_dispatch_event(
     mut vm: web_js.Vm, mut web: WebState,
-    target: web_html.NodeId,
+    target_in: web_html.NodeId,
     args: Vec<web_js.Value>,
     mut dom: web_html.Arena,
     has_dom: bool,
 ) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     let ev_oid = validate_dispatch_event_arg(mut vm, mut web, args)?
-    let ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
+    let raw_ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
+    let (ptr_suppress, target, ev_type_raw, ptr_pkey) = w4_ptr_pre_dispatch(mut vm, mut web, mut dom, ev_oid, target_in, raw_ev_type, has_dom)?
+    let ev_type = ev_type_raw.clone()
+    if ptr_suppress { return .Bool(true) }
     let is_trusted_ev = (vm.heap.get_own_prop(ev_oid, "\0is_trusted") ?? .Bool(false)).is_truthy(vm.heap)
     if has_dom && ev_type == "load" && target.index() < dom.nodes.len() && dom.tag_of(target) == .Some("iframe") {
         let ep_dup = ce_ensure_extra_props(mut vm, mut web, target)
@@ -1524,7 +2200,8 @@ priv fn dom_dispatch_event(
     vm.heap.set_prop(ev_oid, "\0composedPath", .Array(s12_build_composed_path_for(mut vm, mut web, dom, path_entries, include_window, .Some(target))))
 
     let is_mouse_ev = has_dom && s12_is_mouse_event_obj(vm, ev_oid)
-    if is_mouse_ev { s20_set_mouse_offset_coords(mut vm, mut web, dom, ev_oid, target) }
+    let is_non_ptr_click = ev_type == "click" && vm.heap.get_own_prop(ev_oid, "pointerId") is .Some(.Number(pid_nc)) && pid_nc < 0.0
+    if is_mouse_ev && !is_non_ptr_click { s20_set_mouse_offset_coords(mut vm, mut web, dom, ev_oid, target) }
     let (click_act_target, act_prev_checked, act_prev_radio, act_did_toggle) = dom_dispatch_click_pre(mut vm, mut web, mut dom, path_entries, ev_oid, ev_type, bubbles, has_dom)
 
     dom_dispatch_capture_phase(mut vm, mut web, mut dom, target, ev_oid, ev_type, path_entries, include_window, is_mouse_ev, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid, has_dom)?
@@ -1542,6 +2219,7 @@ priv fn dom_dispatch_event(
         let da_ev = make_event_object(mut vm, mut web, "DOMActivate", true, true, true, false, .Undefined, true)
         let _ = dom_dispatch_event(mut vm, mut web, target, [.Object(da_ev)], mut dom, has_dom)?
     }
+    w4_ptr_post_dispatch(mut vm, mut web, mut dom, ev_oid, target_in, ev_type, ptr_pkey, has_dom)?
     .Bool(!vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap))
 }
 
@@ -2626,6 +3304,7 @@ priv fn s16_is_node_unfocusable_for_fixup(
     act_rules: Vec<CssRawRule>,
 ) -> bool {
     if !dom_is_shadow_connected(vm, web, dom, act_nid) { return true }
+    if s13_is_disabled_form_control(dom, act_nid) { return true }
     let cur: Option<web_html.NodeId> = .Some(act_nid)
     let guard: u32 = 0
     while cur is .Some(cn) && guard < 256 {

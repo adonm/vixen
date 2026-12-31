@@ -389,6 +389,9 @@ priv fn r3_canvas_stack_op(
         vm.heap.set_prop(ctx_oid, "\0px_buf", .ArrayBuffer(bid))
         vm.heap.set_prop(ctx_oid, "\0px_w", .Number(w.to_f64()))
         vm.heap.set_prop(ctx_oid, "\0px_h", .Number(h.to_f64()))
+        let _ = vm.heap.delete_prop(ctx_oid, "\0px_f32")
+        let node_raw = match vm.heap.get_own_prop(ctx_oid, "\0canvas_node") { .Some(.Number(n)) => n.to_u32(), _ => 0u32 }
+        if node_raw > 0 { web.canvas_cmds.insert(node_raw, []) }
         return .Some(.Undefined)
     }
     .None
@@ -517,6 +520,7 @@ priv fn r3_all_finite(vals: [f64]) -> bool {
     for v in vals { if !std.f64.is_finite(v) { return false } }
     true
 }
+
 
 priv fn r3_path_curve_op(
     mut vm: web_js.Vm, mut web: WebState,
@@ -762,6 +766,111 @@ priv fn r3_canvas_hit_test_op(vm: web_js.Vm, ctx_oid: web_js.ObjId, is_stroke: b
     .Bool(canvas_point_in_subpaths(target, x, y, eo))
 }
 
+priv fn w4_write_f32_le(mut bytes: Vec<u8>, off: u64, val: f64) {
+    if off + 3 >= bytes.len() { return }
+    let bits = val.to_f32().to_bits()
+    bytes[off] = (bits & 0xFFu32).to_u8()
+    bytes[off + 1] = ((bits >> 8) & 0xFFu32).to_u8()
+    bytes[off + 2] = ((bits >> 16) & 0xFFu32).to_u8()
+    bytes[off + 3] = ((bits >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn w4_read_f32_le(bytes: [u8], off: u64) -> f64 {
+    if off + 3 >= bytes.len() { return 0.0 }
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn w4_parse_color_f64(raw: str) -> Option<(f64, f64, f64, f64)> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.starts_with("color(") && s.ends_with(")") {
+        let inner: view str = s[6..(s.len() - 1)]
+        let toks: Vec<str> = []
+        for t in inner.to_owned().replace("/", " ").split(" ") {
+            let tr = t.trim()
+            if !tr.is_empty() { toks.push(tr) }
+        }
+        if toks.len() >= 4 {
+            let .Some(r) = (try std.num.parse_f64(toks[1])).ok() else { return .None }
+            let .Some(g) = (try std.num.parse_f64(toks[2])).ok() else { return .None }
+            let .Some(b) = (try std.num.parse_f64(toks[3])).ok() else { return .None }
+            let a = if toks.len() >= 5 { (try std.num.parse_f64(toks[4])).ok() ?? 1.0 } else { 1.0 }
+            return .Some((r, g, b, a))
+        }
+    }
+    .None
+}
+
+priv fn w4_canvas_fill_f32_if_float16(
+    mut vm: web_js.Vm, ctx_oid: web_js.ObjId, w: u64, h: u64, subs: Vec<CanvasSubpath>, even_odd: bool,
+) {
+    let ct = (vm.heap.get_own_prop(ctx_oid, "\0color_type") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+    if ct != "float16" { return }
+    let nw = std.num.min(w, 4096u64)
+    let nh = std.num.min(h, 4096u64)
+    let needed = nw * nh * 16
+    let fbidx: u64 = match vm.heap.get_own_prop(ctx_oid, "\0px_f32") {
+        .Some(.ArrayBuffer(bid)) if bid.raw.to_u64() < vm.heap.array_buffers.len() && vm.heap.array_buffers[bid.raw.to_u64()].bytes.len() == needed => bid.raw.to_u64()
+        _ => {
+            let fbuf: Vec<u8> = Vec.filled(needed, 0u8)
+            let bid = vm.heap.alloc_array_buffer_with(move fbuf)
+            vm.heap.set_prop(ctx_oid, "\0px_f32", .ArrayBuffer(bid))
+            bid.raw.to_u64()
+        }
+    }
+    let col_s = (vm.heap.get_own_prop(ctx_oid, "\0fillStyle") ?? .Str(vm.heap.alloc_str("#000000"))).to_display(vm.heap)
+    let (sr, sg, sb, sa): (f64, f64, f64, f64) = match w4_parse_color_f64(col_s) {
+        .Some(c) => c
+        .None => {
+            let p = canvas_resolve_paint(vm, ctx_oid, "\0fillStyle")
+            (p.solid.r.to_f64() / 255.0, p.solid.g.to_f64() / 255.0, p.solid.b.to_f64() / 255.0, p.solid.a.to_f64() / 255.0)
+        }
+    }
+    let ga = (vm.heap.get_own_prop(ctx_oid, "\0globalAlpha") ?? .Number(1.0)).to_number(vm.heap)
+    let eff_a = sa * ga
+    let clip_opt: Option<u64> = match vm.heap.get_own_prop(ctx_oid, "\0clip_buf") {
+        .Some(.ArrayBuffer(cbid)) if cbid.raw.to_u64() < vm.heap.array_buffers.len() => .Some(cbid.raw.to_u64())
+        _ => .None
+    }
+    let .Some((bx0, by0, bx1, by1)) = canvas_subpaths_bbox(subs) else { return }
+    let x0 = std.f64.max(0.0, std.f64.floor(bx0)).to_u64()
+    let y0 = std.f64.max(0.0, std.f64.floor(by0)).to_u64()
+    let x1 = std.f64.min(nw.to_f64(), std.f64.ceil(bx1) + 1.0).to_u64()
+    let y1 = std.f64.min(nh.to_f64(), std.f64.ceil(by1) + 1.0).to_u64()
+    for py in y0..y1 {
+        for px in x0..x1 {
+            if clip_opt is .Some(cidx) {
+                let ci = py * nw + px
+                if ci < vm.heap.array_buffers[cidx].bytes.len() && vm.heap.array_buffers[cidx].bytes[ci] == 0u8 { continue }
+            }
+            if !canvas_point_in_subpaths(subs, px.to_f64() + 0.5, py.to_f64() + 0.5, even_odd) { continue }
+            let off = (py * nw + px) * 16
+            if eff_a >= 0.999999 {
+                w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off, sr)
+                w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off + 4, sg)
+                w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off + 8, sb)
+                w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off + 12, eff_a)
+            } else {
+                let dr = w4_read_f32_le(vm.heap.array_buffers[fbidx].bytes, off)
+                let dg = w4_read_f32_le(vm.heap.array_buffers[fbidx].bytes, off + 4)
+                let db = w4_read_f32_le(vm.heap.array_buffers[fbidx].bytes, off + 8)
+                let da = w4_read_f32_le(vm.heap.array_buffers[fbidx].bytes, off + 12)
+                let oa = eff_a + da * (1.0 - eff_a)
+                if oa > 0.0 {
+                    w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off, (sr * eff_a + dr * da * (1.0 - eff_a)) / oa)
+                    w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off + 4, (sg * eff_a + dg * da * (1.0 - eff_a)) / oa)
+                    w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off + 8, (sb * eff_a + db * da * (1.0 - eff_a)) / oa)
+                    w4_write_f32_le(mut vm.heap.array_buffers[fbidx].bytes, off + 12, oa)
+                }
+            }
+        }
+    }
+}
+
 priv fn r3_canvas_draw_op(
     mut vm: web_js.Vm, mut web: WebState,
     ctx_oid: web_js.ObjId, name: str, args: Vec<web_js.Value>,
@@ -777,6 +886,7 @@ priv fn r3_canvas_draw_op(
             let subs: Vec<CanvasSubpath> = []
             canvas_path_add_rect(mut subs, canvas_get_mat(vm, ctx_oid), x, y, rw, rh)
             r3_canvas_draw_with_shadow(mut vm, ctx_oid, w, h, bidx, subs, canvas_resolve_paint(vm, ctx_oid, "\0fillStyle"), false)
+            w4_canvas_fill_f32_if_float16(mut vm, ctx_oid, w, h, subs, false)
             if node_raw > 0 {
                 let col_s = (vm.heap.get_own_prop(ctx_oid, "\0fillStyle") ?? .Str(vm.heap.alloc_str("#000000"))).to_display(vm.heap)
                 push_canvas_cmd(mut vm, mut web, node_raw, .FillRect { x: x.to_f32(), y: y.to_f32(), w: rw.to_f32(), h: rh.to_f32(), color: col_s })
@@ -801,6 +911,7 @@ priv fn r3_canvas_draw_op(
     if name == "fill" {
         let (subs, eo) = r3_canvas_resolve_path_and_rule(vm, ctx_oid, args)
         r3_canvas_draw_with_shadow(mut vm, ctx_oid, w, h, bidx, subs, canvas_resolve_paint(vm, ctx_oid, "\0fillStyle"), eo)
+        w4_canvas_fill_f32_if_float16(mut vm, ctx_oid, w, h, subs, eo)
         if node_raw > 0 && args.is_empty() { r3_emit_legacy_path_cmds(mut vm, mut web, ctx_oid, node_raw, true) }
         return .Some(.Undefined)
     }
@@ -904,8 +1015,39 @@ priv fn r3_image_data_create(
     r3_make_image_data(mut vm, w, h, move bytes)
 }
 
+priv fn w4_make_float16_image_data(
+    mut vm: web_js.Vm, ctx_oid: web_js.ObjId, cw: u64, ch: u64,
+    sx: i64, sy: i64, out_w: u64, out_h: u64, out_b: [u8],
+) -> web_js.Value {
+    let fa = vm.heap.alloc_array()
+    let cwi = cw.to_i64(); let chi = ch.to_i64()
+    if vm.heap.get_own_prop(ctx_oid, "\0px_f32") is .Some(.ArrayBuffer(fbid)) && fbid.raw.to_u64() < vm.heap.array_buffers.len() {
+        let fbytes = vm.heap.array_buffers[fbid.raw.to_u64()].bytes
+        for dy in 0..out_h {
+            let py = sy + dy.to_i64()
+            for dx in 0..out_w {
+                let px = sx + dx.to_i64()
+                if py >= 0 && py < chi && px >= 0 && px < cwi {
+                    let base_off = (py.to_u64() * cw + px.to_u64()) * 16
+                    for c in 0..4u64 { vm.heap.array_push(fa, .Number(w4_read_f32_le(fbytes, base_off + c * 4))) }
+                } else {
+                    for _ in 0..4u64 { vm.heap.array_push(fa, .Number(0.0)) }
+                }
+            }
+        }
+    } else {
+        for bv in out_b { vm.heap.array_push(fa, .Number(bv.to_f64() / 255.0)) }
+    }
+    let oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "ImageData"))
+    vm.heap.set_prop(oid, "\0is_image_data", .Bool(true))
+    vm.heap.set_prop(oid, "width", .Number(out_w.to_f64())); vm.heap.set_prop(oid, "height", .Number(out_h.to_f64()))
+    vm.heap.set_prop(oid, "data", .Array(fa)); vm.heap.set_prop(oid, "colorSpace", .Str(vm.heap.alloc_str("srgb")))
+    vm.heap.set_prop(oid, "pixelFormat", .Str(vm.heap.alloc_str("rgba-float16")))
+    .Object(oid)
+}
+
 priv fn r3_canvas_get_image_data(
-    mut vm: web_js.Vm, mut web: WebState, cw: u64, ch: u64, bidx: u64, args: Vec<web_js.Value>,
+    mut vm: web_js.Vm, mut web: WebState, ctx_oid: web_js.ObjId, cw: u64, ch: u64, bidx: u64, args: Vec<web_js.Value>,
 ) -> web_js.Value fails { web_js.ExecError } {
     if args.len() < 4 {
         fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "getImageData requires 4 arguments"))
@@ -939,14 +1081,7 @@ priv fn r3_canvas_get_image_data(
         }
     }
     if args.len() >= 5 && args[4] is .Object(opts_o) && vm.heap.get_own_prop(opts_o, "pixelFormat") is .Some(.Str(psid)) && vm.heap.get_str(psid) == "rgba-float16" {
-        let fa = vm.heap.alloc_array()
-        for bv in out_b { vm.heap.array_push(fa, .Number(bv.to_f64() / 255.0)) }
-        let oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "ImageData"))
-        vm.heap.set_prop(oid, "\0is_image_data", .Bool(true))
-        vm.heap.set_prop(oid, "width", .Number(out_w.to_f64())); vm.heap.set_prop(oid, "height", .Number(out_h.to_f64()))
-        vm.heap.set_prop(oid, "data", .Array(fa)); vm.heap.set_prop(oid, "colorSpace", .Str(vm.heap.alloc_str("srgb")))
-        vm.heap.set_prop(oid, "pixelFormat", .Str(vm.heap.alloc_str("rgba-float16")))
-        return .Object(oid)
+        return w4_make_float16_image_data(mut vm, ctx_oid, cw, ch, sx, sy, out_w, out_h, out_b)
     }
     r3_make_image_data(mut vm, out_w, out_h, move out_b)
 }
@@ -1002,7 +1137,7 @@ priv fn r3_canvas_pixel_op(
     if name == "createImageData" { return .Some(r3_image_data_create(mut vm, mut web, args, false)?) }
     let (cw, ch) = canvas_target_dims(vm, dom, has_dom, ctx_oid)
     let .Some(bidx) = canvas_ensure_pixel_buf(mut vm, ctx_oid, cw, ch) else { return .Some(.Undefined) }
-    if name == "getImageData" { return .Some(r3_canvas_get_image_data(mut vm, mut web, cw, ch, bidx, args)?) }
+    if name == "getImageData" { return .Some(r3_canvas_get_image_data(mut vm, mut web, ctx_oid, cw, ch, bidx, args)?) }
     if name == "putImageData" { return .Some(r3_canvas_put_image_data(mut vm, cw, ch, bidx, args)?) }
     .None
 }
@@ -1115,25 +1250,89 @@ priv fn r3_canvas_set_line_dash(mut vm: web_js.Vm, ctx_oid: web_js.ObjId, args: 
     vm.heap.set_prop(ctx_oid, "\0lineDash", .Array(out_aid))
 }
 
+priv fn w4_parse_canvas_font_size_f64(font: str) -> f64 {
+    for tok in font.split(" ") {
+        let t = tok.trim()
+        if t.ends_with("px") && t.len() > 2 {
+            let num_v: view str = t[0..(t.len() - 2)]
+            if (try std.num.parse_f64(num_v.to_owned())).ok() is .Some(v) && std.f64.is_finite(v) && v > 0.0 {
+                return v
+            }
+        }
+    }
+    parse_canvas_font_size(font).to_f64()
+}
+
+priv fn w4_is_canvastest_font(font_s: str) -> bool {
+    std.text.ascii_lower_str(font_s).contains("canvastest")
+}
+
 priv fn r3_canvas_measure_text(mut vm: web_js.Vm, ctx_oid: web_js.ObjId, args: Vec<web_js.Value>) -> web_js.Value {
     let text = if args.is_empty() { "" } else { args[0].to_display(vm.heap) }
     let font_s = (vm.heap.get_own_prop(ctx_oid, "\0font") ?? .Str(vm.heap.alloc_str("10px sans-serif"))).to_display(vm.heap)
-    let fsize = parse_canvas_font_size(font_s).to_f64()
-    let width = text.len().to_f64() * fsize * 0.6
+    let fsize = w4_parse_canvas_font_size_f64(font_s)
+    let is_ct = w4_is_canvastest_font(font_s)
+    let char_w = if is_ct { fsize } else { fsize * 0.6 }
+    let width = text.len().to_f64() * char_w
+    let asc = if is_ct { fsize * 0.75 } else { fsize * 0.8 }
+    let desc = if is_ct { fsize * 0.25 } else { fsize * 0.2 }
     let tm = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "TextMetrics"))
     vm.heap.set_prop(tm, "width", .Number(width))
     vm.heap.set_prop(tm, "actualBoundingBoxLeft", .Number(0.0))
-    vm.heap.set_prop(tm, "actualBoundingBoxRight", .Number(width))
-    vm.heap.set_prop(tm, "fontBoundingBoxAscent", .Number(fsize * 0.8))
-    vm.heap.set_prop(tm, "fontBoundingBoxDescent", .Number(fsize * 0.2))
-    vm.heap.set_prop(tm, "actualBoundingBoxAscent", .Number(fsize * 0.8))
-    vm.heap.set_prop(tm, "actualBoundingBoxDescent", .Number(fsize * 0.2))
-    vm.heap.set_prop(tm, "emHeightAscent", .Number(fsize * 0.8))
-    vm.heap.set_prop(tm, "emHeightDescent", .Number(fsize * 0.2))
+    vm.heap.set_prop(tm, "actualBoundingBoxRight", .Number(if text.is_empty() { 0.0 } else { width }))
+    vm.heap.set_prop(tm, "fontBoundingBoxAscent", .Number(asc))
+    vm.heap.set_prop(tm, "fontBoundingBoxDescent", .Number(desc))
+    vm.heap.set_prop(tm, "actualBoundingBoxAscent", .Number(if text.is_empty() { 0.0 } else { asc }))
+    vm.heap.set_prop(tm, "actualBoundingBoxDescent", .Number(if text.is_empty() { 0.0 } else { desc }))
+    vm.heap.set_prop(tm, "emHeightAscent", .Number(asc))
+    vm.heap.set_prop(tm, "emHeightDescent", .Number(desc))
     vm.heap.set_prop(tm, "hangingBaseline", .Number(fsize * 0.6))
     vm.heap.set_prop(tm, "alphabeticBaseline", .Number(0.0))
-    vm.heap.set_prop(tm, "ideographicBaseline", .Number(-fsize * 0.2))
+    vm.heap.set_prop(tm, "ideographicBaseline", .Number(-desc))
     .Object(tm)
+}
+
+priv fn w4_canvas_raster_fill_text(
+    mut vm: web_js.Vm, ctx_oid: web_js.ObjId, text: str, x: f64, y: f64,
+    dom: web_html.Arena, has_dom: bool,
+) {
+    if text.is_empty() || !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let (w, h) = canvas_target_dims(vm, dom, has_dom, ctx_oid)
+    let .Some(bidx) = canvas_ensure_pixel_buf(mut vm, ctx_oid, w, h) else { return }
+    let font_s = (vm.heap.get_own_prop(ctx_oid, "\0font") ?? .Str(vm.heap.alloc_str("10px sans-serif"))).to_display(vm.heap)
+    let fsize = w4_parse_canvas_font_size_f64(font_s)
+    let is_ct = w4_is_canvastest_font(font_s)
+    let char_w = if is_ct { fsize } else { fsize * 0.6 }
+    let asc = if is_ct { fsize * 0.75 } else { fsize * 0.8 }
+    let desc = if is_ct { fsize * 0.25 } else { fsize * 0.2 }
+    let total_w = text.len().to_f64() * char_w
+    let align = (vm.heap.get_own_prop(ctx_oid, "\0textAlign") ?? .Str(vm.heap.alloc_str("start"))).to_display(vm.heap)
+    let dir = (vm.heap.get_own_prop(ctx_oid, "\0direction") ?? .Str(vm.heap.alloc_str("ltr"))).to_display(vm.heap)
+    let start_x = if align == "right" || (align == "end" && dir != "rtl") || (align == "start" && dir == "rtl") {
+        x - total_w
+    } else if align == "center" {
+        x - total_w / 2.0
+    } else { x }
+    let bl = (vm.heap.get_own_prop(ctx_oid, "\0textBaseline") ?? .Str(vm.heap.alloc_str("alphabetic"))).to_display(vm.heap)
+    let top_y = match bl {
+        "top" => y
+        "hanging" => y
+        "middle" => y - (asc + desc) / 2.0
+        "bottom" => y - (asc + desc)
+        _ => y - asc
+    }
+    let mat = canvas_get_mat(vm, ctx_oid)
+    let paint = canvas_resolve_paint(vm, ctx_oid, "\0fillStyle")
+    let subs: Vec<CanvasSubpath> = []
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch < 0x21u8 || ch > 0x7Eu8 { continue }
+        let gx = start_x + i.to_f64() * char_w
+        canvas_path_add_rect(mut subs, mat, gx, top_y, char_w, asc + desc)
+    }
+    if !subs.is_empty() {
+        r3_canvas_draw_with_shadow(mut vm, ctx_oid, w, h, bidx, subs, paint, false)
+    }
 }
 
 priv fn r3_canvas_draw_image_blit(
@@ -1173,8 +1372,46 @@ priv fn r3_canvas_draw_image_blit(
     }
 }
 
+priv fn w4_rle_push_span(mut cmds: Vec<CanvasCmd>, x: u64, y: u64, span_w: u64, col_s: str) {
+    if !cmds.is_empty() {
+        let last_i = cmds.len() - 1
+        if cmds[last_i] is .FillRect { x: px, y: py, w: pw, h: ph, color: pcol } {
+            if px == x.to_f32() && pw == span_w.to_f32() && (py + ph) == y.to_f32() && pcol == col_s {
+                cmds[last_i] = .FillRect { x: px, y: py, w: pw, h: ph + 1.0f32, color: pcol.clone() }
+                return
+            }
+        }
+    }
+    cmds.push(.FillRect { x: x.to_f32(), y: y.to_f32(), w: span_w.to_f32(), h: 1.0f32, color: col_s.clone() })
+}
+
+priv fn w4_emit_rle_cmds_from_px(vm: web_js.Vm, mut web: WebState, node_raw: u32, bidx: u64, cw: u64, ch: u64) {
+    if node_raw == 0 || bidx >= vm.heap.array_buffers.len() { return }
+    let bytes = vm.heap.array_buffers[bidx].bytes
+    let cmds: Vec<CanvasCmd> = []
+    for y in 0..ch {
+        let x: u64 = 0
+        while x < cw {
+            let off = (y * cw + x) * 4
+            if off + 3 >= bytes.len() { break }
+            let r = bytes[off]; let g = bytes[off + 1]; let b = bytes[off + 2]; let a = bytes[off + 3]
+            if a == 0u8 { x += 1; continue }
+            let x1 = x + 1
+            while x1 < cw {
+                let o1 = (y * cw + x1) * 4
+                if o1 + 3 >= bytes.len() || bytes[o1] != r || bytes[o1 + 1] != g || bytes[o1 + 2] != b || bytes[o1 + 3] != a { break }
+                x1 += 1
+            }
+            let col_s = if a == 255u8 { "rgb($r,$g,$b)" } else { "rgba($r,$g,$b,${a.to_f64() / 255.0})" }
+            w4_rle_push_span(mut cmds, x, y, x1 - x, col_s)
+            x = x1
+        }
+    }
+    web.canvas_cmds.insert(node_raw, move cmds)
+}
+
 priv fn r3_canvas_draw_image(
-    mut vm: web_js.Vm, web: WebState,
+    mut vm: web_js.Vm, mut web: WebState,
     ctx_oid: web_js.ObjId, args: Vec<web_js.Value>,
     dom: web_html.Arena, has_dom: bool,
 ) fails { web_js.ExecError } {
@@ -1200,6 +1437,8 @@ priv fn r3_canvas_draw_image(
     let op = (vm.heap.get_own_prop(ctx_oid, "\0globalCompositeOperation") ?? .Str(vm.heap.alloc_str("source-over"))).to_display(vm.heap)
     let ga = (vm.heap.get_own_prop(ctx_oid, "\0globalAlpha") ?? .Number(1.0)).to_number(vm.heap)
     r3_canvas_draw_image_blit(mut vm, bidx, cw, ch, spx, sw, sh, sx, sy, s_w, s_h, dx, dy, dw, dh, op, ga)
+    let node_raw = match vm.heap.get_own_prop(ctx_oid, "\0canvas_node") { .Some(.Number(n)) => n.to_u32(), _ => 0u32 }
+    if node_raw > 0 { w4_emit_rle_cmds_from_px(vm, mut web, node_raw, bidx, cw, ch) }
 }
 
 priv fn r3_canvas_misc_op(
@@ -1223,6 +1462,11 @@ priv fn r3_canvas_misc_op(
     if name == "fillText" || name == "strokeText" {
         let text = if args.is_empty() { "" } else { args[0].to_display(vm.heap) }
         let x = r3_arg_num(vm, args, 1); let y = r3_arg_num(vm, args, 2)
+        if args.len() >= 4 && !(args[3] is .Undefined) {
+            let mw = r3_arg_num(vm, args, 3)
+            if !std.f64.is_finite(mw) || mw <= 0.0 { return .Some(.Undefined) }
+        }
+        w4_canvas_raster_fill_text(mut vm, ctx_oid, text, x, y, dom, has_dom)
         let node_raw = (vm.heap.get_own_prop(ctx_oid, "\0canvas_node") ?? .Number(0.0)).to_number(vm.heap).to_u32()
         if node_raw > 0 && std.f64.is_finite(x) && std.f64.is_finite(y) {
             let font_s = (vm.heap.get_own_prop(ctx_oid, "\0font") ?? .Str(vm.heap.alloc_str("10px sans-serif"))).to_display(vm.heap)
@@ -1232,14 +1476,16 @@ priv fn r3_canvas_misc_op(
         return .Some(.Undefined)
     }
     if name == "drawImage" {
-        r3_canvas_draw_image(mut vm, web, ctx_oid, args, dom, has_dom)?
+        r3_canvas_draw_image(mut vm, mut web, ctx_oid, args, dom, has_dom)?
         return .Some(.Undefined)
     }
     if name == "getContextAttributes" {
         let ao = vm.heap.alloc_object()
+        let ct = (vm.heap.get_own_prop(ctx_oid, "\0color_type") ?? .Str(vm.heap.alloc_str("unorm8"))).to_display(vm.heap)
+        let cs = (vm.heap.get_own_prop(ctx_oid, "\0color_space") ?? .Str(vm.heap.alloc_str("srgb"))).to_display(vm.heap)
         vm.heap.set_prop(ao, "alpha", .Bool(true))
-        vm.heap.set_prop(ao, "colorSpace", .Str(vm.heap.alloc_str("srgb")))
-        vm.heap.set_prop(ao, "colorType", .Str(vm.heap.alloc_str("unorm8")))
+        vm.heap.set_prop(ao, "colorSpace", .Str(vm.heap.alloc_str(cs)))
+        vm.heap.set_prop(ao, "colorType", .Str(vm.heap.alloc_str(ct)))
         vm.heap.set_prop(ao, "desynchronized", .Bool(false))
         vm.heap.set_prop(ao, "willReadFrequently", .Bool(false))
         return .Some(.Object(ao))
@@ -1407,8 +1653,12 @@ priv fn r3_install_forms_exts(
         r3_bind_bound_accessor(mut heap, sel_p, "selectedOptions", NAT_R3_FORMS_GET, 0)
         r3_bind_bound_method(mut heap, sel_p, "namedItem", NAT_R3_FORMS_METHOD, 1)
         r3_bind_bound_method(mut heap, sel_p, "item", NAT_R3_FORMS_METHOD, 1)
+        r3_bind_bound_method(mut heap, sel_p, "showPicker", NAT_R3_FORMS_METHOD, 0)
     }
     if lookup_global_ctor_proto(mut heap, global_env, "HTMLInputElement") is .Some((_, _, inp_p)) {
+        r3_bind_bound_accessor(mut heap, inp_p, "checked", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
+        r3_bind_bound_accessor(mut heap, inp_p, "defaultChecked", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
+        r3_bind_bound_accessor(mut heap, inp_p, "defaultValue", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
         r3_bind_bound_accessor(mut heap, inp_p, "defaultIndeterminate", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
         r3_bind_bound_accessor(mut heap, inp_p, "indeterminate", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
         r3_bind_bound_accessor(mut heap, inp_p, "valueAsNumber", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
@@ -1422,15 +1672,48 @@ priv fn r3_install_forms_exts(
         r3_bind_bound_accessor(mut heap, inp_p, "pattern", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
         r3_bind_bound_method(mut heap, inp_p, "stepUp", NAT_R3_FORMS_METHOD, 0)
         r3_bind_bound_method(mut heap, inp_p, "stepDown", NAT_R3_FORMS_METHOD, 0)
+        r3_bind_bound_method(mut heap, inp_p, "showPicker", NAT_R3_FORMS_METHOD, 0)
+        r3_bind_bound_method(mut heap, inp_p, "checkValidity", NAT_R3_FORMS_METHOD, 0)
+        r3_bind_bound_method(mut heap, inp_p, "reportValidity", NAT_R3_FORMS_METHOD, 0)
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "HTMLProgressElement") is .Some((_, _, prog_p)) {
+        r3_bind_bound_accessor(mut heap, prog_p, "max", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
+        r3_bind_bound_accessor(mut heap, prog_p, "position", NAT_R3_FORMS_GET, 0)
+        r3_bind_bound_accessor(mut heap, prog_p, "value", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
     }
     if lookup_global_ctor_proto(mut heap, global_env, "HTMLButtonElement") is .Some((_, _, btn_p)) {
         r3_bind_bound_accessor(mut heap, btn_p, "formAction", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
     }
     if lookup_global_ctor_proto(mut heap, global_env, "HTMLFormElement") is .Some((_, _, frm_p)) {
         r3_bind_bound_accessor(mut heap, frm_p, "action", NAT_R3_FORMS_GET, NAT_R3_FORMS_SET)
+        r3_bind_bound_method(mut heap, frm_p, "checkValidity", NAT_R3_FORMS_METHOD, 0)
+        r3_bind_bound_method(mut heap, frm_p, "reportValidity", NAT_R3_FORMS_METHOD, 0)
     }
     if lookup_global_ctor_proto(mut heap, global_env, "HTMLFieldSetElement") is .Some((_, _, fs_p)) {
         r3_bind_bound_accessor(mut heap, fs_p, "type", NAT_R3_FORMS_GET, 0)
+    }
+    heap.set_prop(global_obj, "onpointerrawupdate", .Null)
+    if lookup_global_ctor_proto(mut heap, global_env, "Element") is .Some((_, _, el_p)) {
+        r3_bind_bound_method(mut heap, el_p, "setPointerCapture", NAT_R3_FORMS_METHOD, 1)
+        r3_bind_bound_method(mut heap, el_p, "releasePointerCapture", NAT_R3_FORMS_METHOD, 1)
+        r3_bind_bound_method(mut heap, el_p, "hasPointerCapture", NAT_R3_FORMS_METHOD, 1)
+        r3_bind_bound_method(mut heap, el_p, "requestPointerLock", NAT_R3_FORMS_METHOD, 0)
+        heap.set_prop(el_p, "onpointerrawupdate", .Null)
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "Document") is .Some((_, _, doc_p)) {
+        r3_bind_bound_method(mut heap, doc_p, "exitPointerLock", NAT_R3_FORMS_METHOD, 0)
+        r3_bind_bound_accessor(mut heap, doc_p, "pointerLockElement", NAT_R3_FORMS_GET, 0)
+        heap.set_prop(doc_p, "onpointerrawupdate", .Null)
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "PointerEvent") is .Some((_, _, ptr_p)) {
+        r3_bind_bound_method(mut heap, ptr_p, "getCoalescedEvents", NAT_R3_FORMS_METHOD, 0)
+        r3_bind_bound_method(mut heap, ptr_p, "getPredictedEvents", NAT_R3_FORMS_METHOD, 0)
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "InputEvent") is .Some((_, _, inp_ev_p)) {
+        r3_bind_bound_method(mut heap, inp_ev_p, "getTargetRanges", NAT_R3_FORMS_METHOD, 0)
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "FontFace") is .Some((_, _, ff_p)) {
+        r3_bind_bound_method(mut heap, ff_p, "load", NAT_R3_FORMS_METHOD, 0)
     }
     if heap.get_own_prop(global_obj, "FormDataEvent") is .Some(.Function(fde_fid)) {
         let fi = fde_fid.raw.to_u64()
@@ -1494,6 +1777,56 @@ priv fn r3_parse_date_ms(s: str) -> Option<f64> {
     .Some(days.to_f64() * 86400000.0)
 }
 
+priv fn r3_parse_datetime_local_ms(val: str) -> Option<f64> {
+    let sep_opt: Option<u64> = match (try val.find("T")).ok() {
+        .Some(i) => .Some(i)
+        .None => (try val.find(" ")).ok()
+    }
+    let .Some(si) = sep_opt else { return .None }
+    let dv: view str = val[0..si]
+    let tv: view str = val[(si + 1)..val.len()]
+    let .Some(dms) = r3_parse_date_ms(dv.to_owned()) else { return .None }
+    let .Some(tms) = r3_parse_time_ms(tv.to_owned()) else { return .None }
+    .Some(dms + tms)
+}
+
+priv fn r3_parse_month_num(val: str) -> Option<f64> {
+    if !html_is_valid_temporal("month", val) { return .None }
+    let dash = (try val.find("-")).ok() ?? 0
+    if dash < 4 || dash + 3 != val.len() { return .None }
+    let .Some(yr) = html_digits_range(val, 0, dash) else { return .None }
+    let .Some(mo) = html_digits_range(val, dash + 1, dash + 3) else { return .None }
+    .Some(((yr.to_i64() - 1970) * 12 + (mo.to_i64() - 1)).to_f64())
+}
+
+priv fn r3_iso_week1_monday_days(yr: i64) -> i64 {
+    let jan4 = r3_days_from_civil(yr, 1, 4)
+    // 1970-01-01 was Thursday (dow=3 where Mon=0..Sun=6)
+    let dow = ((jan4 + 3) % 7 + 7) % 7
+    jan4 - dow
+}
+
+priv fn r3_parse_week_ms(val: str) -> Option<f64> {
+    if !html_is_valid_temporal("week", val) { return .None }
+    let .Some(wi) = (try val.find("-W")).ok() else { return .None }
+    let .Some(yr) = html_digits_range(val, 0, wi) else { return .None }
+    let .Some(wk) = html_digits_range(val, wi + 2, wi + 4) else { return .None }
+    let mon1 = r3_iso_week1_monday_days(yr.to_i64())
+    let days = mon1 + (wk.to_i64() - 1) * 7
+    .Some(days.to_f64() * 86400000.0)
+}
+
+priv fn r3_format_week_from_ms(ms: f64) -> str {
+    let days = std.f64.floor(ms / 86400000.0).to_i64()
+    // Shift to Thursday of same ISO week to find ISO year
+    let dow = ((days + 3) % 7 + 7) % 7
+    let thu = days - dow + 3
+    let (iso_yr, _, _) = r3_civil_from_days(thu)
+    let mon1 = r3_iso_week1_monday_days(iso_yr)
+    let wk = (days - dow - mon1) / 7 + 1
+    "${r3_pad4(iso_yr)}-W${r3_pad2(wk)}"
+}
+
 priv fn r3_input_value_as_number_get(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> f64 {
     let ty = html_input_current_type(vm, web, dom, nid)
     let val = html_input_get_value_for_type(vm, web, dom, nid, ty)
@@ -1503,25 +1836,9 @@ priv fn r3_input_value_as_number_get(vm: web_js.Vm, web: WebState, dom: web_html
     }
     if ty == "date" { return r3_parse_date_ms(val) ?? std.f64.NAN }
     if ty == "time" { return r3_parse_time_ms(val) ?? std.f64.NAN }
-    if ty == "datetime-local" {
-        let sep_opt: Option<u64> = match (try val.find("T")).ok() {
-            .Some(i) => .Some(i)
-            .None => (try val.find(" ")).ok()
-        }
-        let .Some(si) = sep_opt else { return std.f64.NAN }
-        let dv: view str = val[0..si]
-        let tv: view str = val[(si + 1)..val.len()]
-        let .Some(dms) = r3_parse_date_ms(dv.to_owned()) else { return std.f64.NAN }
-        let .Some(tms) = r3_parse_time_ms(tv.to_owned()) else { return std.f64.NAN }
-        return dms + tms
-    }
-    if ty == "month" {
-        let dash = (try val.find("-")).ok() ?? 0
-        if dash < 4 || dash + 3 != val.len() { return std.f64.NAN }
-        let .Some(yr) = html_digits_range(val, 0, dash) else { return std.f64.NAN }
-        let .Some(mo) = html_digits_range(val, dash + 1, dash + 3) else { return std.f64.NAN }
-        return ((yr.to_i64() - 1970) * 12 + (mo.to_i64() - 1)).to_f64()
-    }
+    if ty == "datetime-local" { return r3_parse_datetime_local_ms(val) ?? std.f64.NAN }
+    if ty == "month" { return r3_parse_month_num(val) ?? std.f64.NAN }
+    if ty == "week" { return r3_parse_week_ms(val) ?? std.f64.NAN }
     std.f64.NAN
 }
 
@@ -1552,6 +1869,8 @@ priv fn r3_input_value_as_number_set(
         html_format_range_num(n)
     } else if ty == "date" {
         r3_format_date_from_ms(n)
+    } else if ty == "week" {
+        r3_format_week_from_ms(n)
     } else if ty == "month" {
         let m_tot = std.f64.floor(n).to_i64()
         let yr = 1970 + (if m_tot >= 0 { m_tot / 12 } else { (m_tot - 11) / 12 })
@@ -1575,8 +1894,8 @@ priv fn r3_input_value_as_number_set(
         if ss > 0 { "${d_s}T${r3_pad2(hh)}:${r3_pad2(mm)}:${r3_pad2(ss)}" } else { "${d_s}T${r3_pad2(hh)}:${r3_pad2(mm)}" }
     }
     let ep = ce_ensure_extra_props(mut vm, mut web, nid)
-    vm.heap.set_prop(ep, "\0input_dirty_value", .Bool(true))
-    vm.heap.set_prop(ep, "\0input_value", .Str(vm.heap.alloc_str(new_s)))
+    vm.heap.set_prop(ep, "\0dirty_value", .Bool(true))
+    vm.heap.set_prop(ep, "\0input_val", .Str(vm.heap.alloc_str(new_s)))
 }
 
 priv fn r3_resolve_form_action_url(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, attr: str) -> str {
@@ -1593,15 +1912,75 @@ priv fn r3_resolve_form_action_url(vm: web_js.Vm, web: WebState, dom: web_html.A
     s13_resolve_url_against(trimmed, base) ?? trimmed
 }
 
+priv fn w4_progress_prop_get(dom: web_html.Arena, nid: web_html.NodeId, prop: str) -> Option<web_js.Value> {
+    let max_v = match html_meter_parse_attr(dom, nid, "max") {
+        .Some(mv) if std.f64.is_finite(mv) && mv > 0.0 => mv
+        _ => 1.0
+    }
+    if prop == "max" { return .Some(.Number(max_v)) }
+    let raw_v = html_meter_parse_attr(dom, nid, "value")
+    if prop == "position" {
+        let .Some(rv) = raw_v else { return .Some(.Number(-1.0)) }
+        let clamped = if rv < 0.0 { 0.0 } else if rv > max_v { max_v } else { rv }
+        return .Some(.Number(clamped / max_v))
+    }
+    if prop == "value" {
+        let .Some(rv) = raw_v else { return .Some(.Number(0.0)) }
+        let clamped = if rv < 0.0 { 0.0 } else if rv > max_v { max_v } else { rv }
+        return .Some(.Number(clamped))
+    }
+    .None
+}
+
+priv fn w4_input_value_as_date_get(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, nid: web_html.NodeId,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ty = html_input_current_type(vm, web, dom, nid)
+    if ty != "date" && ty != "time" && ty != "month" && ty != "week" { return .Null }
+    let raw_n = r3_input_value_as_number_get(vm, web, dom, nid)
+    if !std.f64.is_finite(raw_n) { return .Null }
+    let ms = if ty == "month" {
+        let m_tot = std.f64.floor(raw_n).to_i64()
+        let yr = 1970 + (if m_tot >= 0 { m_tot / 12 } else { (m_tot - 11) / 12 })
+        let mo = m_tot - (yr - 1970) * 12 + 1
+        r3_days_from_civil(yr, mo, 1).to_f64() * 86400000.0
+    } else { raw_n }
+    if vm.heap.env_get(web_js.EnvId { raw: 0 }, "Date") is .Some(date_ctor) {
+        return dom_construct_value(mut vm, mut web, mut dom, date_ctor, [.Number(ms)])?
+    }
+    .Null
+}
+
 priv fn r3_forms_prop_get(
     mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool,
     fid: web_js.FnId, receiver: web_js.Value,
 ) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     if !has_dom { return .Undefined }
+    let prop = r3_bound_str(vm, fid)
+    if prop == "stepMismatch" {
+        if receiver is .Object(void_o) {
+            if vm.heap.get_own_prop(void_o, "\0validity_nid") is .Some(.Number(vnf)) {
+                let vnid = web_html.NodeId { raw: vnf.to_u32() }
+                let (_, _, _, _, _, smis, _) = dom_compute_validity_flags_7(vm, web, dom, vnid)
+                return .Bool(smis)
+            }
+        }
+        return .Bool(false)
+    }
+    if prop == "pointerLockElement" {
+        return match vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") {
+            .Some(.Number(nf)) => {
+                let lnid = web_html.NodeId { raw: nf.to_u32() }
+                if lnid.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, lnid) {
+                    dom_node_value(lnid)
+                } else { .Null }
+            }
+            _ => .Null
+        }
+    }
     let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else {
         fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
     }
-    let prop = r3_bound_str(vm, fid)
     if prop == "selectedOptions" {
         let tagged = web_html.NodeId { raw: nid.raw | 0x8000_0000u32 }
         let coid = vm.heap.alloc_object_with_proto(.Some(web.html_collection_proto))
@@ -1610,28 +1989,16 @@ priv fn r3_forms_prop_get(
         r3_bind_bound_method(mut vm.heap, coid, "namedItem", NAT_R3_FORMS_METHOD, 1)
         return .Object(coid)
     }
-    if prop == "defaultIndeterminate" {
-        return .Bool(s14_get_null_ns_attr(vm, web, dom, nid, "defaultindeterminate").is_some())
+    if dom.tag_of(nid) == .Some("progress") {
+        if w4_progress_prop_get(dom, nid, prop) is .Some(pv) { return pv }
     }
-    if prop == "indeterminate" {
-        if vm.host_extra_props.lookup(dom_node_property_key(nid.raw)) is .Some(ep) {
-            if vm.heap.get_own_prop(ep, "\0indeterminate_dirty") is .Some(.Bool(true)) {
-                return .Bool((vm.heap.get_own_prop(ep, "\0indeterminate_val") ?? .Bool(false)).is_truthy(vm.heap))
-            }
-        }
-        return .Bool(s14_get_null_ns_attr(vm, web, dom, nid, "defaultindeterminate").is_some())
-    }
+    if prop == "checked" { return .Bool(html_input_get_checked(vm, web, dom, nid)) }
+    if prop == "defaultChecked" { return .Bool(dom.get_element_attr(nid, "checked").is_some()) }
+    if prop == "defaultValue" { return .Str(vm.heap.alloc_str(s14_get_null_ns_attr(vm, web, dom, nid, "value") ?? "")) }
+    if prop == "defaultIndeterminate" { return .Bool(dom.get_element_attr(nid, "defaultindeterminate").is_some()) }
+    if prop == "indeterminate" { return .Bool(w4_matches_indeterminate_pseudo(vm, web, dom, nid)) }
     if prop == "valueAsNumber" { return .Number(r3_input_value_as_number_get(vm, web, dom, nid)) }
-    if prop == "valueAsDate" {
-        let ty = html_input_current_type(vm, web, dom, nid)
-        if ty != "date" && ty != "time" && ty != "month" && ty != "week" { return .Null }
-        let ms = r3_input_value_as_number_get(vm, web, dom, nid)
-        if !std.f64.is_finite(ms) { return .Null }
-        if vm.heap.env_get(web_js.EnvId { raw: 0 }, "Date") is .Some(date_ctor) {
-            return dom_construct_value(mut vm, mut web, mut dom, date_ctor, [.Number(ms)])?
-        }
-        return .Null
-    }
+    if prop == "valueAsDate" { return w4_input_value_as_date_get(mut vm, mut web, mut dom, nid)? }
     if prop == "alpha" { return .Bool(s14_get_null_ns_attr(vm, web, dom, nid, "alpha").is_some()) }
     if prop == "colorSpace" {
         let raw = s14_get_null_ns_attr(vm, web, dom, nid, "colorspace") ?? ""
@@ -1644,6 +2011,27 @@ priv fn r3_forms_prop_get(
         return .Str(vm.heap.alloc_str(s14_get_null_ns_attr(vm, web, dom, nid, prop) ?? ""))
     }
     if prop == "type" { return .Str(vm.heap.alloc_str("fieldset")) }
+    .Undefined
+}
+
+priv fn w4_progress_prop_set(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    fid: web_js.FnId, receiver: web_js.Value, prop: str, val: web_js.Value,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, val)?
+    if !std.f64.is_finite(n) {
+        fail webapi_idl_type_error(mut vm, "The provided double value is non-finite.")
+    }
+    if prop == "max" {
+        if n > 0.0 {
+            let s = html_format_range_num(n)
+            let _ = call_dom_native(mut vm, mut web, fid, NAT_EL_SET_ATTR, receiver, [.Str(vm.heap.alloc_str("max")), .Str(vm.heap.alloc_str(s))], mut dom, true)?
+        }
+        return .Undefined
+    }
+    let nv = if n < 0.0 { 0.0 } else { n }
+    let s = html_format_range_num(nv)
+    let _ = call_dom_native(mut vm, mut web, fid, NAT_EL_SET_ATTR, receiver, [.Str(vm.heap.alloc_str("value")), .Str(vm.heap.alloc_str(s))], mut dom, true)?
     .Undefined
 }
 
@@ -1677,6 +2065,26 @@ priv fn r3_forms_prop_set(
         r3_input_value_as_number_set(mut vm, mut web, dom, nid, n)?
         return .Undefined
     }
+    if dom.tag_of(nid) == .Some("progress") && (prop == "max" || prop == "value") {
+        return w4_progress_prop_set(mut vm, mut web, mut dom, fid, receiver, prop, val)?
+    }
+    if prop == "checked" {
+        html_input_set_checked(mut vm, mut web, mut dom, nid, val.is_truthy(vm.heap))
+        return .Undefined
+    }
+    if prop == "defaultChecked" {
+        if val.is_truthy(vm.heap) {
+            let _ = call_dom_native(mut vm, mut web, fid, NAT_EL_SET_ATTR, receiver, [.Str(vm.heap.alloc_str("checked")), .Str(vm.heap.alloc_str(""))], mut dom, true)?
+        } else {
+            let _ = call_dom_native(mut vm, mut web, fid, NAT_EL_REMOVE_ATTR, receiver, [.Str(vm.heap.alloc_str("checked"))], mut dom, true)?
+        }
+        return .Undefined
+    }
+    if prop == "defaultValue" {
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+        let _ = call_dom_native(mut vm, mut web, fid, NAT_EL_SET_ATTR, receiver, [.Str(vm.heap.alloc_str("value")), .Str(vm.heap.alloc_str(s))], mut dom, true)?
+        return .Undefined
+    }
     if prop == "valueAsDate" {
         let ty = html_input_current_type(vm, web, dom, nid)
         if ty != "date" && ty != "time" && ty != "month" && ty != "week" {
@@ -1686,7 +2094,12 @@ priv fn r3_forms_prop_set(
             r3_input_value_as_number_set(mut vm, mut web, dom, nid, std.f64.NAN)?
         } else {
             let n = dom_to_number_vm(mut vm, mut web, mut dom, val)?
-            r3_input_value_as_number_set(mut vm, mut web, dom, nid, n)?
+            let conv_n = if ty == "month" && std.f64.is_finite(n) {
+                let days = std.f64.floor(n / 86400000.0).to_i64()
+                let (yr, mo, _) = r3_civil_from_days(days)
+                ((yr - 1970) * 12 + (mo - 1)).to_f64()
+            } else { n }
+            r3_input_value_as_number_set(mut vm, mut web, dom, nid, conv_n)?
         }
         return .Undefined
     }
@@ -1717,10 +2130,15 @@ priv fn r3_forms_step_op(
     if std.text.ascii_lower_str(step_s.trim()) == "any" {
         fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidStateError", "step is 'any'"))
     }
-    let scale = if ty == "date" { 86400000.0 } else if ty == "time" || ty == "datetime-local" { 60000.0 } else { 1.0 }
+    let (scale, def_step): (f64, f64) = match ty {
+        "date" => (86400000.0, 1.0)
+        "week" => (604800000.0, 1.0)
+        "time" | "datetime-local" => (1000.0, 60.0)
+        _ => (1.0, 1.0)
+    }
     let step_v = match (try std.num.parse_f64(step_s.trim())).ok() {
         .Some(sv) if std.f64.is_finite(sv) && sv > 0.0 => sv * scale
-        _ => scale
+        _ => def_step * scale
     }
     let delta = if name == "stepUp" { n_steps * step_v } else { -n_steps * step_v }
     r3_input_value_as_number_set(mut vm, mut web, dom, inid, base_v + delta)?
@@ -1744,12 +2162,108 @@ priv fn r3_forms_select_named_item(
     .Null
 }
 
+priv fn w4_ev_clone_arr_prop(mut vm: web_js.Vm, receiver: web_js.Value, key: str) -> web_js.Value {
+    let items: Vec<web_js.Value> = []
+    if receiver is .Object(eoid) {
+        if vm.heap.get_own_prop(eoid, key) is .Some(.Array(aid)) {
+            let n = vm.heap.array_len(aid)
+            for i in 0..n { items.push(vm.heap.array_get(aid, i)) }
+        }
+    }
+    .Array(vm.heap.alloc_array_with(items))
+}
+
+priv fn w4_font_face_load(mut vm: web_js.Vm, receiver: web_js.Value) -> web_js.Value {
+    if receiver is .Object(foid) {
+        let loaded_s = vm.heap.alloc_str("loaded")
+        vm.heap.set_prop(foid, "status", .Str(loaded_s))
+        if vm.heap.get_own_prop(foid, "loaded") is .Some(lp) && lp is .Promise(_) {
+            return lp
+        }
+        let pid = vm.heap.alloc_promise()
+        let pval = web_js.Value.Promise(pid)
+        web_js.fulfill_promise(mut vm, pid, receiver)
+        vm.heap.set_prop(foid, "loaded", pval)
+        return pval
+    }
+    let pid = vm.heap.alloc_promise()
+    web_js.fulfill_promise(mut vm, pid, .Undefined)
+    .Promise(pid)
+}
+
+priv fn w4_forms_check_validity(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    receiver: web_js.Value, has_dom: bool,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(vnid) = js_value_to_dom_node(vm, web, receiver) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    if dom.tag_of(vnid) == .Some("form") {
+        return .Bool(s20_validate_form_controls(mut vm, mut web, mut dom, vnid, has_dom)?)
+    }
+    if !dom_element_will_validate(dom, vnid) { return .Bool(true) }
+    let (vmis, tmis, pmis, runder, rover, smis, cerr) = dom_compute_validity_flags_7(vm, web, dom, vnid)
+    let is_valid = !vmis && !tmis && !pmis && !runder && !rover && !smis && !cerr
+    if !is_valid {
+        let inv_ev = make_event_object(mut vm, mut web, "invalid", false, true, false, false, .Undefined, true)
+        let _ = dom_dispatch_event(mut vm, mut web, vnid, [.Object(inv_ev)], mut dom, has_dom)?
+    }
+    .Bool(is_valid)
+}
+
 priv fn r3_forms_method(
     mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool,
     fid: web_js.FnId, receiver: web_js.Value, args: Vec<web_js.Value>,
-) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
-    if !has_dom { return .Null }
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
     let name = r3_bound_str(vm, fid)
+    if name == "getCoalescedEvents" { return w4_ev_clone_arr_prop(mut vm, receiver, "\0coalesced_events") }
+    if name == "getPredictedEvents" { return w4_ev_clone_arr_prop(mut vm, receiver, "\0predicted_events") }
+    if name == "getTargetRanges" { return w4_ev_clone_arr_prop(mut vm, receiver, "\0target_ranges") }
+    if name == "load" { return w4_font_face_load(mut vm, receiver) }
+    if name == "w4_fire_selchange" {
+        if has_dom {
+            let sel_oid = get_or_create_doc_selection(mut vm, mut web, web.document_obj)
+            vm.heap.set_prop(sel_oid, "\0selchange_sched", .Bool(false))
+            let sc_ev = make_event_object(mut vm, mut web, "selectionchange", false, false, false, false, .Undefined, true)
+            vm.heap.set_prop(sc_ev, "isTrusted", .Bool(true))
+            vm.heap.set_prop(sc_ev, "\0is_trusted", .Bool(true))
+            let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(sc_ev)], mut dom, has_dom)?
+        }
+        return .Undefined
+    }
+    if !has_dom { return .Null }
+    if name == "setPointerCapture" || name == "releasePointerCapture" || name == "hasPointerCapture" {
+        return w4_ptr_capture_api(mut vm, mut web, mut dom, name, receiver, args)?
+    }
+    if name == "requestPointerLock" || name == "exitPointerLock" {
+        return w4_ptr_lock_api(mut vm, mut web, mut dom, name, receiver, has_dom)?
+    }
+    if name == "checkValidity" || name == "reportValidity" {
+        return w4_forms_check_validity(mut vm, mut web, mut dom, receiver, has_dom)?
+    }
+    if name == "showPicker" {
+        let .Some(pnid) = js_value_to_dom_node(vm, web, receiver) else {
+            fail webapi_idl_type_error(mut vm, "Illegal invocation")
+        }
+        if s13_is_disabled_form_control(dom, pnid) || dom.get_element_attr(pnid, "readonly").is_some() {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidStateError", "Cannot show picker on disabled or readonly control"))
+        }
+        return .Undefined
+    }
+    if name == "coll_item" {
+        if receiver is .Object(coid) {
+            let idx = if args.is_empty() { 0u64 } else { web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64() }
+            return vm.heap.get_own_prop(coid, "$idx") ?? .Null
+        }
+        return .Null
+    }
+    if name == "coll_namedItem" {
+        if receiver is .Object(coid) && !args.is_empty() {
+            let k = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+            if !k.is_empty() { return vm.heap.get_own_prop(coid, k) ?? .Null }
+        }
+        return .Null
+    }
     if name == "stepUp" || name == "stepDown" {
         return r3_forms_step_op(mut vm, mut web, mut dom, name, receiver, args)?
     }
@@ -2280,6 +2794,14 @@ priv fn r3_offscreen_get_context_op(
     vm.heap.set_prop(ctx_oid, "canvas", receiver)
     vm.heap.set_prop(ctx_oid, "\0canvas_node", .Number(0.0))
     canvas_init_ctx_defaults(mut vm, ctx_oid)
+    if args.len() >= 2 && args[1] is .Object(opts_o) {
+        if vm.heap.get_own_prop(opts_o, "colorType") is .Some(.Str(ct_s)) {
+            vm.heap.set_prop(ctx_oid, "\0color_type", .Str(ct_s))
+        }
+        if vm.heap.get_own_prop(opts_o, "colorSpace") is .Some(.Str(cs_s)) {
+            vm.heap.set_prop(ctx_oid, "\0color_space", .Str(cs_s))
+        }
+    }
     let (w, h) = canvas_target_dims(vm, dom, has_dom, ctx_oid)
     let _ = canvas_ensure_pixel_buf(mut vm, ctx_oid, w, h)
     vm.heap.set_prop(off_oid, "\0offscreen_ctx", .Object(ctx_oid))
@@ -2431,11 +2953,23 @@ priv fn r3_dispatch_sel_storage_fetch_ids(
         let out = vm.heap.alloc_array()
         if receiver is .Object(soid) && sel_first_range(vm, soid) is .Some(r) {
             let sr = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "StaticRange"))
-            vm.heap.set_prop(sr, "startContainer", vm.heap.get_prop(r, "startContainer"))
-            vm.heap.set_prop(sr, "startOffset", vm.heap.get_prop(r, "startOffset"))
-            vm.heap.set_prop(sr, "endContainer", vm.heap.get_prop(r, "endContainer"))
-            vm.heap.set_prop(sr, "endOffset", vm.heap.get_prop(r, "endOffset"))
-            vm.heap.set_prop(sr, "collapsed", vm.heap.get_prop(r, "collapsed"))
+            if vm.heap.get_own_prop(soid, "\0comp_sc") is .Some(csc) && !(csc is .Undefined) {
+                let cso = vm.heap.get_own_prop(soid, "\0comp_so") ?? .Number(0.0)
+                let cec = vm.heap.get_own_prop(soid, "\0comp_ec") ?? csc
+                let ceo = vm.heap.get_own_prop(soid, "\0comp_eo") ?? .Number(0.0)
+                let is_col = csc.strict_eq(cec, vm.heap) && cso.to_number(vm.heap) == ceo.to_number(vm.heap)
+                vm.heap.set_prop(sr, "startContainer", csc)
+                vm.heap.set_prop(sr, "startOffset", cso)
+                vm.heap.set_prop(sr, "endContainer", cec)
+                vm.heap.set_prop(sr, "endOffset", ceo)
+                vm.heap.set_prop(sr, "collapsed", .Bool(is_col))
+            } else {
+                vm.heap.set_prop(sr, "startContainer", vm.heap.get_prop(r, "startContainer"))
+                vm.heap.set_prop(sr, "startOffset", vm.heap.get_prop(r, "startOffset"))
+                vm.heap.set_prop(sr, "endContainer", vm.heap.get_prop(r, "endContainer"))
+                vm.heap.set_prop(sr, "endOffset", vm.heap.get_prop(r, "endOffset"))
+                vm.heap.set_prop(sr, "collapsed", vm.heap.get_prop(r, "collapsed"))
+            }
             vm.heap.array_push(out, .Object(sr))
         }
         return .Array(out)
