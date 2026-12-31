@@ -954,6 +954,316 @@ priv fn execute_tab_remaining_scripts(
 /// Stateful sandboxed tab request handler retaining live `dom`, `vm`, `RuleIndex`,
 /// and `IncrementalLayoutState` across `RenderPage`, `DispatchEvent`, `Tick`,
 /// and `EvalJs` requests with strict single-origin isolation.
+priv struct TabJsRenderOutcome {
+    dom: web_html.Arena
+    js_logs: Vec<str> = []
+    js_errors: Vec<str> = []
+    storage_updates: Vec<browser_ipc.KeyValue> = []
+    paint_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    js_instructions: u64 = 0
+    js_live_objects: u64 = 0
+    js_reclaimed_objects: u64 = 0
+}
+
+priv fn eval_res_to_tab_resp(
+    id: u64,
+    rt: web_runtime.WebRuntime,
+    move eval_res: Result<web_js.Value, web_js.Error>,
+) -> browser_ipc.TabResp {
+    match move eval_res {
+        .Ok(val) => browser_ipc.TabResp.EvalJsResult {
+            id
+            ok: true
+            value: rt.display(val)
+            error: ""
+        }
+        .Err(e) => browser_ipc.TabResp.EvalJsResult {
+            id
+            ok: false
+            value: ""
+            error: rt.format_error(e)
+        }
+    }
+}
+
+priv fn handle_tab_eval_js(
+    id: u64,
+    source: str,
+    mut session: LiveTabSession,
+) -> browser_ipc.TabResp needs { web_runtime.Fetch } {
+    let maybe_vm = std.mem.replace(mut session.vm, .None)
+    match move maybe_vm {
+        .Some(rt) => {
+            let eval_res = try rt.eval_with_fetch(source, mut session.dom)
+            let resp = eval_res_to_tab_resp(id, rt, move eval_res)
+            session.dom_snaps_valid = false
+            session.vm = .Some(move rt)
+            resp
+        }
+        .None => {
+            let dom = web_html.Arena.new()
+            let rt = boot_tab_runtime(mut session)
+            rt.set_user_agent("Vixen/0.14 (Blood)")
+            let eval_res = try rt.eval_with_fetch(source, mut dom)
+            eval_res_to_tab_resp(id, rt, move eval_res)
+        }
+    }
+}
+
+priv fn register_tab_external_modules(
+    mut rt: web_runtime.WebRuntime,
+    base_url: web_cap.Url,
+    external_scripts: Vec<browser_ipc.KeyValue>,
+) {
+    for kv in external_scripts {
+        tab_plan.register_module_with_aliases(mut rt, kv.key, kv.value)
+        if (try base_url.resolve(kv.key)).ok() is .Some(resolved) {
+            let abs = resolved.to_string()
+            if abs != kv.key {
+                tab_plan.register_module_with_aliases(mut rt, abs, kv.value)
+            }
+        }
+    }
+}
+
+priv fn run_tab_render_js(
+    mut session: LiveTabSession,
+    parsed_url: web_cap.Url,
+    markup: str,
+    external_scripts: Vec<browser_ipc.KeyValue>,
+    origin_storage: Vec<browser_ipc.KeyValue>,
+    allow_storage: bool,
+    palette: css.Palette,
+) -> TabJsRenderOutcome needs { web_runtime.Fetch } {
+    let ext_script_map: Map<str, str> = Map.new()
+    for kv in external_scripts {
+        ext_script_map.insert(kv.key.clone(), kv.value.clone())
+    }
+    let dom = web_html.Arena.new()
+    let js_errors: Vec<str> = []
+    let rt = boot_tab_runtime(mut session)
+    rt.set_user_agent("Vixen/0.14 (Blood)")
+    rt.set_location(parsed_url.to_string())
+    if allow_storage {
+        for kv in origin_storage {
+            rt.web.storage.insert(kv.key.clone(), kv.value.clone())
+        }
+    }
+    if tab_plan.markup_may_have_scripts_or_dsd(markup) {
+        if !external_scripts.is_empty() {
+            rt.set_preloaded_scripts(tab_build_preloaded_scripts(parsed_url, markup, external_scripts))
+        }
+        let parse_errs = rt.parse_document_with_fetch(markup, mut dom)
+        rt.clear_preloaded_scripts()
+        tab_push_parse_errors(rt, parse_errs, mut js_errors)
+    } else {
+        dom = web_html.parse_html(markup)
+    }
+    let base_url = tab_plan.effective_base_url(parsed_url, dom)
+    register_tab_external_modules(mut rt, base_url, external_scripts)
+    let plan = tab_plan.plan_document_scripts(dom)
+    execute_tab_remaining_scripts(mut rt, mut dom, plan, base_url, ext_script_map, mut js_errors)
+    let gc_stats = rt.collect_garbage()
+    let js_instructions = rt.vm.instructions
+    let js_logs = rt.vm.console_logs.clone()
+    let storage_updates = snapshot_storage(rt, allow_storage)
+    let paint_cmds = tab_plan.convert_canvas_cmds(rt.web.canvas_cmds, palette)
+    session.vm = .Some(move rt)
+    TabJsRenderOutcome {
+        dom: move dom
+        js_logs
+        js_errors
+        storage_updates
+        paint_cmds
+        js_instructions
+        js_live_objects: gc_stats.live_objects
+        js_reclaimed_objects: gc_stats.reclaimed_objects
+    }
+}
+
+priv fn handle_tab_render_page(
+    id: u64,
+    url: str,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Vec<browser_ipc.KeyValue>,
+    viewport_width: f64,
+    dark_mode: bool,
+    font_metrics: browser_ipc.FontMetricsWire,
+    origin_storage: Vec<browser_ipc.KeyValue>,
+    allow_js: bool,
+    allow_storage: bool,
+    include_debug_dumps: bool,
+    mut session: LiveTabSession,
+) -> browser_ipc.TabResp needs { web_runtime.Fetch } {
+    let parsed_res = try web_cap.Url.parse(url)
+    let parsed_url = match move parsed_res {
+        .Ok(u) => u
+        .Err(e) => return browser_ipc.TabResp.Error {
+            id
+            message: "invalid URL `$url`: ${e.message()}"
+        }
+    }
+    let site_key = browser_ipc.site_key_for_url(parsed_url)
+    if session.assigned_site.is_empty() {
+        session.assigned_site = site_key.clone()
+    } else if session.assigned_site != site_key {
+        return browser_ipc.TabResp.Error {
+            id
+            message: "site-isolation violation: worker locked to ${session.assigned_site}, rejected $site_key"
+        }
+    }
+
+    let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 {
+        viewport_width.to_f32()
+    } else {
+        1024.0
+    }
+    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let metrics_spec = font_metrics_from_wire(font_metrics)
+
+    let js_out = if allow_js {
+        run_tab_render_js(mut session, parsed_url, markup, external_scripts, origin_storage, allow_storage, palette)
+    } else {
+        session.vm = .None
+        let storage_updates: Vec<browser_ipc.KeyValue> = []
+        if allow_storage {
+            for kv in origin_storage {
+                storage_updates.push(kv.clone())
+            }
+        }
+        TabJsRenderOutcome {
+            dom: web_html.parse_html(markup)
+            storage_updates
+        }
+    }
+
+    let media = css.MediaContext { viewport_width: vp_width, dark_mode }
+    tab_plan.resolve_responsive_images(mut js_out.dom, media, 1.0)
+    let canvas_cmd_count = count_canvas_cmds(js_out.paint_cmds)
+
+    session.active_url = .Some(parsed_url.clone())
+    session.dom = move js_out.dom
+    session.external_sheets = external_sheets.clone()
+    session.viewport_width = vp_width
+    session.dark_mode = dark_mode
+    session.font_metrics = metrics_spec
+    session.allow_js = allow_js
+    session.allow_storage = allow_storage
+    run_tab_full_render(mut session, parsed_url, js_out.paint_cmds)
+
+    browser_ipc.TabResp.RenderResult {
+        id
+        site_key
+        title: session.doc.title.clone()
+        display_list_bin: session.display_list.to_binary()
+        display_list_json: if include_debug_dumps { session.display_list.to_json() } else { "" }
+        layout_text: if include_debug_dumps { session.doc.dump_text() } else { "" }
+        layout_json: if include_debug_dumps { session.doc.dump_json() } else { "" }
+        canvas_cmd_count
+        storage_updates: js_out.storage_updates
+        js_logs: js_out.js_logs
+        js_errors: js_out.js_errors
+        dom_nodes: session.doc.dom_nodes
+        layout_blocks: session.doc.blocks.len()
+        links: session.doc.links.len()
+        images_found: session.doc.images.len()
+        js_instructions: js_out.js_instructions
+        js_live_objects: js_out.js_live_objects
+        js_reclaimed_objects: js_out.js_reclaimed_objects
+    }
+}
+
+priv fn handle_tab_dispatch_event(
+    id: u64,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+    include_debug_dumps: bool,
+    mut session: LiveTabSession,
+) -> browser_ipc.TabResp needs { web_runtime.Fetch } {
+    let .Some(active_url) = session.active_url.clone() else {
+        return browser_ipc.TabResp.Error {
+            id
+            message: "DispatchEvent received before RenderPage"
+        }
+    }
+    if !session.allow_js {
+        return idle_frame_update(id, session)
+    }
+    let maybe_vm = std.mem.replace(mut session.vm, .None)
+    let .Some(rt) = move maybe_vm else {
+        return idle_frame_update(id, session)
+    }
+    let ev = rt.dispatch_user_event_with_fetch(
+        mut session.dom,
+        web_html.NodeId { raw: dom_id },
+        event_type,
+        key,
+        value,
+    )
+    let pending_work = rt.has_pending_work()
+    let resp = build_frame_update(
+        id,
+        mut session,
+        rt,
+        active_url,
+        ev.dom_mutated,
+        ev.canvas_mutated,
+        ev.default_prevented,
+        ev.listeners_invoked,
+        0,
+        0,
+        pending_work,
+        0,
+        include_debug_dumps,
+        move ev.errors,
+    )
+    session.vm = .Some(move rt)
+    resp
+}
+
+priv fn handle_tab_tick(
+    id: u64,
+    now_ms: u64,
+    include_debug_dumps: bool,
+    mut session: LiveTabSession,
+) -> browser_ipc.TabResp needs { web_runtime.Fetch } {
+    let .Some(active_url) = session.active_url.clone() else {
+        return browser_ipc.TabResp.Error {
+            id
+            message: "Tick received before RenderPage"
+        }
+    }
+    if !session.allow_js {
+        return idle_frame_update(id, session)
+    }
+    let maybe_vm = std.mem.replace(mut session.vm, .None)
+    let .Some(rt) = move maybe_vm else {
+        return idle_frame_update(id, session)
+    }
+    let tick = rt.tick_with_fetch(mut session.dom, now_ms)
+    let resp = build_frame_update(
+        id,
+        mut session,
+        rt,
+        active_url,
+        tick.dom_mutated,
+        tick.canvas_mutated,
+        false,
+        0,
+        tick.fired_timers,
+        tick.fired_raf,
+        tick.pending_work,
+        tick.next_delay_ms,
+        include_debug_dumps,
+        move tick.errors,
+    )
+    session.vm = .Some(move rt)
+    resp
+}
+
 pub fn handle_tab_req_session(
     req: browser_ipc.TabReq,
     mut session: LiveTabSession,
@@ -975,51 +1285,7 @@ pub fn handle_tab_req_session(
                 caps: TAB_CAPS
             }
         }
-        .EvalJs { id, source } => {
-            let maybe_vm = std.mem.replace(mut session.vm, .None)
-            match move maybe_vm {
-                .Some(rt) => {
-                    let eval_res = try rt.eval_with_fetch(source, mut session.dom)
-                    let resp = match move eval_res {
-                        .Ok(val) => browser_ipc.TabResp.EvalJsResult {
-                            id
-                            ok: true
-                            value: rt.display(val)
-                            error: ""
-                        }
-                        .Err(e) => browser_ipc.TabResp.EvalJsResult {
-                            id
-                            ok: false
-                            value: ""
-                            error: rt.format_error(e)
-                        }
-                    }
-                    session.dom_snaps_valid = false
-                    session.vm = .Some(move rt)
-                    resp
-                }
-                .None => {
-                    let dom = web_html.Arena.new()
-                    let rt = boot_tab_runtime(mut session)
-                    rt.set_user_agent("Vixen/0.14 (Blood)")
-                    let eval_res = try rt.eval_with_fetch(source, mut dom)
-                    match move eval_res {
-                        .Ok(val) => browser_ipc.TabResp.EvalJsResult {
-                            id
-                            ok: true
-                            value: rt.display(val)
-                            error: ""
-                        }
-                        .Err(e) => browser_ipc.TabResp.EvalJsResult {
-                            id
-                            ok: false
-                            value: ""
-                            error: rt.format_error(e)
-                        }
-                    }
-                }
-            }
-        }
+        .EvalJs { id, source } => handle_tab_eval_js(id, source, mut session)
         .RenderPage {
             id,
             url,
@@ -1033,205 +1299,31 @@ pub fn handle_tab_req_session(
             allow_js,
             allow_storage,
             include_debug_dumps,
-        } => {
-            let parsed_res = try web_cap.Url.parse(url)
-            let parsed_url = match move parsed_res {
-                .Ok(u) => u
-                .Err(e) => return browser_ipc.TabResp.Error {
-                    id
-                    message: "invalid URL `$url`: ${e.message()}"
-                }
-            }
-            let site_key = browser_ipc.site_key_for_url(parsed_url)
-            if session.assigned_site.is_empty() {
-                session.assigned_site = site_key.clone()
-            } else if session.assigned_site != site_key {
-                return browser_ipc.TabResp.Error {
-                    id
-                    message: "site-isolation violation: worker locked to ${session.assigned_site}, rejected $site_key"
-                }
-            }
-
-            let ext_script_map: Map<str, str> = Map.new()
-            for kv in external_scripts {
-                ext_script_map.insert(kv.key.clone(), kv.value.clone())
-            }
-            let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 {
-                viewport_width.to_f32()
-            } else {
-                1024.0
-            }
-            let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
-            let metrics_spec = font_metrics_from_wire(font_metrics)
-
-            let js_logs: Vec<str> = []
-            let js_errors: Vec<str> = []
-            let storage_updates: Vec<browser_ipc.KeyValue> = []
-            let paint_cmds: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
-            let js_instructions: u64 = 0
-            let js_live_objects: u64 = 0
-            let js_reclaimed_objects: u64 = 0
-            let dom = web_html.Arena.new()
-
-            if allow_js {
-                let rt = boot_tab_runtime(mut session)
-                rt.set_user_agent("Vixen/0.14 (Blood)")
-                rt.set_location(parsed_url.to_string())
-                if allow_storage {
-                    for kv in origin_storage {
-                        rt.web.storage.insert(kv.key.clone(), kv.value.clone())
-                    }
-                }
-                if tab_plan.markup_may_have_scripts_or_dsd(markup) {
-                    if !external_scripts.is_empty() {
-                        rt.set_preloaded_scripts(tab_build_preloaded_scripts(parsed_url, markup, external_scripts))
-                    }
-                    let parse_errs = rt.parse_document_with_fetch(markup, mut dom)
-                    rt.clear_preloaded_scripts()
-                    tab_push_parse_errors(rt, parse_errs, mut js_errors)
-                } else {
-                    dom = web_html.parse_html(markup)
-                }
-                let base_url = tab_plan.effective_base_url(parsed_url, dom)
-                for kv in external_scripts {
-                    tab_plan.register_module_with_aliases(mut rt, kv.key, kv.value)
-                    if (try base_url.resolve(kv.key)).ok() is .Some(resolved) {
-                        let abs = resolved.to_string()
-                        if abs != kv.key {
-                            tab_plan.register_module_with_aliases(mut rt, abs, kv.value)
-                        }
-                    }
-                }
-                let plan = tab_plan.plan_document_scripts(dom)
-                execute_tab_remaining_scripts(mut rt, mut dom, plan, base_url, ext_script_map, mut js_errors)
-                let gc_stats = rt.collect_garbage()
-                js_instructions = rt.vm.instructions
-                js_live_objects = gc_stats.live_objects
-                js_reclaimed_objects = gc_stats.reclaimed_objects
-                js_logs = rt.vm.console_logs.clone()
-                storage_updates = snapshot_storage(rt, allow_storage)
-                paint_cmds = tab_plan.convert_canvas_cmds(rt.web.canvas_cmds, palette)
-                session.vm = .Some(move rt)
-            } else {
-                dom = web_html.parse_html(markup)
-                session.vm = .None
-                if allow_storage {
-                    for kv in origin_storage {
-                        storage_updates.push(kv.clone())
-                    }
-                }
-            }
-
-            let media = css.MediaContext { viewport_width: vp_width, dark_mode }
-            tab_plan.resolve_responsive_images(mut dom, media, 1.0)
-            let canvas_cmd_count = count_canvas_cmds(paint_cmds)
-
-            session.active_url = .Some(parsed_url.clone())
-            session.dom = move dom
-            session.external_sheets = external_sheets.clone()
-            session.viewport_width = vp_width
-            session.dark_mode = dark_mode
-            session.font_metrics = metrics_spec
-            session.allow_js = allow_js
-            session.allow_storage = allow_storage
-            run_tab_full_render(mut session, parsed_url, paint_cmds)
-
-            browser_ipc.TabResp.RenderResult {
-                id
-                site_key
-                title: session.doc.title.clone()
-                display_list_bin: session.display_list.to_binary()
-                display_list_json: if include_debug_dumps { session.display_list.to_json() } else { "" }
-                layout_text: if include_debug_dumps { session.doc.dump_text() } else { "" }
-                layout_json: if include_debug_dumps { session.doc.dump_json() } else { "" }
-                canvas_cmd_count
-                storage_updates
-                js_logs
-                js_errors
-                dom_nodes: session.doc.dom_nodes
-                layout_blocks: session.doc.blocks.len()
-                links: session.doc.links.len()
-                images_found: session.doc.images.len()
-                js_instructions
-                js_live_objects
-                js_reclaimed_objects
-            }
-        }
-        .DispatchEvent { id, dom_id, event_type, key, value, include_debug_dumps } => {
-            let .Some(active_url) = session.active_url.clone() else {
-                return browser_ipc.TabResp.Error {
-                    id
-                    message: "DispatchEvent received before RenderPage"
-                }
-            }
-            if !session.allow_js {
-                return idle_frame_update(id, session)
-            }
-            let maybe_vm = std.mem.replace(mut session.vm, .None)
-            let .Some(rt) = move maybe_vm else {
-                return idle_frame_update(id, session)
-            }
-            let ev = rt.dispatch_user_event_with_fetch(
-                mut session.dom,
-                web_html.NodeId { raw: dom_id },
-                event_type,
-                key,
-                value,
-            )
-            let pending_work = rt.has_pending_work()
-            let resp = build_frame_update(
-                id,
-                mut session,
-                rt,
-                active_url,
-                ev.dom_mutated,
-                ev.canvas_mutated,
-                ev.default_prevented,
-                ev.listeners_invoked,
-                0,
-                0,
-                pending_work,
-                0,
-                include_debug_dumps,
-                move ev.errors,
-            )
-            session.vm = .Some(move rt)
-            resp
-        }
-        .Tick { id, now_ms, include_debug_dumps } => {
-            let .Some(active_url) = session.active_url.clone() else {
-                return browser_ipc.TabResp.Error {
-                    id
-                    message: "Tick received before RenderPage"
-                }
-            }
-            if !session.allow_js {
-                return idle_frame_update(id, session)
-            }
-            let maybe_vm = std.mem.replace(mut session.vm, .None)
-            let .Some(rt) = move maybe_vm else {
-                return idle_frame_update(id, session)
-            }
-            let tick = rt.tick_with_fetch(mut session.dom, now_ms)
-            let resp = build_frame_update(
-                id,
-                mut session,
-                rt,
-                active_url,
-                tick.dom_mutated,
-                tick.canvas_mutated,
-                false,
-                0,
-                tick.fired_timers,
-                tick.fired_raf,
-                tick.pending_work,
-                tick.next_delay_ms,
-                include_debug_dumps,
-                move tick.errors,
-            )
-            session.vm = .Some(move rt)
-            resp
-        }
+        } => handle_tab_render_page(
+            id,
+            url,
+            markup,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            origin_storage,
+            allow_js,
+            allow_storage,
+            include_debug_dumps,
+            mut session,
+        )
+        .DispatchEvent { id, dom_id, event_type, key, value, include_debug_dumps } => handle_tab_dispatch_event(
+            id,
+            dom_id,
+            event_type,
+            key,
+            value,
+            include_debug_dumps,
+            mut session,
+        )
+        .Tick { id, now_ms, include_debug_dumps } => handle_tab_tick(id, now_ms, include_debug_dumps, mut session)
         .SubFetchResp { req_id, .. } => browser_ipc.TabResp.Error {
             id: req_id
             message: "unexpected SubFetchResp outside active fetch()"
@@ -1241,22 +1333,6 @@ pub fn handle_tab_req_session(
             message: "shutdown requested"
         }
     }
-}
-
-/// Compatibility wrapper delegating stateless calls to `LiveTabSession`.
-priv fn handle_tab_req(
-    req: browser_ipc.TabReq,
-    mut assigned_site: str,
-    mut next_sub_req_id: u64,
-) -> browser_ipc.TabResp needs { web_runtime.Fetch } {
-    let session = LiveTabSession {
-        assigned_site: assigned_site.clone()
-        next_sub_req_id
-    }
-    let resp = handle_tab_req_session(req, mut session)
-    assigned_site = session.assigned_site.clone()
-    next_sub_req_id = session.next_sub_req_id
-    resp
 }
 
 /// Bidirectional `Stdio` IPC `web_runtime.Fetch` layer brokering sandboxed JS `fetch()`
