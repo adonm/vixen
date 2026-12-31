@@ -1,0 +1,1274 @@
+namespace web_storage
+
+/// Default per-origin IndexedDB storage quota (50 MiB).
+pub const DEFAULT_IDB_ORIGIN_QUOTA_BYTES: u64 = 50 * 1024 * 1024
+
+/// Persisted metadata for an origin-scoped IndexedDB database.
+@derive(Eq, Show)
+pub struct IdbDatabaseInfo {
+    pub id: i64
+    pub origin: str
+    pub name: str
+    pub version: u64
+}
+
+/// Persisted metadata for an IndexedDB object store.
+@derive(Eq, Show)
+pub struct IdbObjectStoreInfo {
+    pub id: i64
+    pub db_id: i64
+    pub name: str
+    pub key_path: str
+    pub auto_increment: bool
+    pub next_key: u64
+}
+
+/// Persisted metadata for an IndexedDB secondary index.
+@derive(Eq, Show)
+pub struct IdbIndexInfo {
+    pub id: i64
+    pub store_id: i64
+    pub name: str
+    pub key_path: str
+    pub unique_flag: bool
+    pub multi_entry: bool
+}
+
+/// One persisted IndexedDB key/value record (sortable binary key blob + JSON value).
+@derive(Eq, Show)
+pub struct IdbRecord {
+    pub key_blob: Vec<u8>
+    pub value_json: str
+}
+
+/// Lexicographic binary key-range filter for `IdbStore.scan_range`.
+@derive(Eq, Show)
+pub struct IdbKeyRange {
+    pub lower: Option<Vec<u8>> = .None
+    pub upper: Option<Vec<u8>> = .None
+    pub lower_open: bool = false
+    pub upper_open: bool = false
+}
+
+/// Object-store creation spec used inside `IdbStore.upgrade_database_atomic`.
+@derive(Eq, Show)
+pub struct IdbStoreSpec {
+    pub name: str
+    pub key_path: str = ""
+    pub auto_increment: bool = false
+}
+
+/// Options controlling IndexedDB index uniqueness and multi-entry key extraction.
+@derive(Copy, Eq, Show)
+pub struct IdbIndexOptions {
+    pub unique_flag: bool = false
+    pub multi_entry: bool = false
+}
+
+/// Index creation spec used inside `IdbStore.upgrade_database_atomic`.
+@derive(Eq, Show)
+pub struct IdbIndexSpec {
+    pub store_name: str
+    pub name: str
+    pub key_path: str
+    pub unique_flag: bool = false
+    pub multi_entry: bool = false
+}
+
+/// Snapshot of one IndexedDB index for origin-level sync with `web_runtime`.
+@derive(Eq, Show)
+pub struct IdbIndexSnapshot {
+    pub name: str
+    pub key_path: str
+    pub unique_flag: bool = false
+    pub multi_entry: bool = false
+}
+
+/// Snapshot of one IndexedDB object store (metadata, indexes, and records).
+@derive(Eq, Show)
+pub struct IdbStoreSnapshot {
+    pub name: str
+    pub key_path: str = ""
+    pub auto_increment: bool = false
+    pub next_key: u64 = 1u64
+    pub indexes: Vec<IdbIndexSnapshot> = []
+    pub records: Vec<IdbRecord> = []
+}
+
+/// Snapshot of one IndexedDB database and all its stores.
+@derive(Eq, Show)
+pub struct IdbDatabaseSnapshot {
+    pub name: str
+    pub version: u64
+    pub stores: Vec<IdbStoreSnapshot> = []
+}
+
+/// Complete origin-isolated IndexedDB snapshot for Phase B mount/sync.
+@derive(Eq, Show)
+pub struct IdbOriginSnapshot {
+    pub origin: str
+    pub databases: Vec<IdbDatabaseSnapshot> = []
+}
+
+/// Origin-isolated persistent IndexedDB store backed by pure-Blood `bsqlite`.
+/// Linear ownership guarantees clean SQLite handle teardown via `IdbStore.close(move store)`.
+pub linear struct IdbStore {
+    priv inner: bsqlite.Database
+    priv origin_quota_bytes: u64
+}
+
+priv fn init_idb_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    configure_pragmas(mut db)
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS idb_databases (
+            id INTEGER PRIMARY KEY,
+            origin TEXT NOT NULL,
+            name TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            UNIQUE (origin, name)
+        );
+        CREATE TABLE IF NOT EXISTS idb_stores (
+            id INTEGER PRIMARY KEY,
+            db_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            key_path TEXT NOT NULL DEFAULT '',
+            auto_increment INTEGER NOT NULL DEFAULT 0,
+            next_key INTEGER NOT NULL DEFAULT 1,
+            UNIQUE (db_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS idb_records (
+            store_id INTEGER NOT NULL,
+            key_blob BLOB NOT NULL,
+            value_json TEXT NOT NULL,
+            PRIMARY KEY (store_id, key_blob)
+        );
+        CREATE TABLE IF NOT EXISTS idb_indexes (
+            id INTEGER PRIMARY KEY,
+            store_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            key_path TEXT NOT NULL,
+            unique_flag INTEGER NOT NULL DEFAULT 0,
+            multi_entry INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (store_id, name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_idb_databases_origin ON idb_databases(origin, name);
+        CREATE INDEX IF NOT EXISTS idx_idb_stores_db ON idb_stores(db_id, name);
+        CREATE INDEX IF NOT EXISTS idx_idb_records_store ON idb_records(store_id, key_blob);
+        CREATE INDEX IF NOT EXISTS idx_idb_indexes_store ON idb_indexes(store_id, name);
+        """
+    try {
+        let _ = db.exec(ddl)?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+priv fn cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else { fail .InvalidData("missing blob column $col") }
+    let .Some(slice) = cell.as_blob() else { fail .InvalidData("expected blob in column $col") }
+    let out: Vec<u8> = Vec.with_capacity(slice.len())
+    for i in 0..slice.len() {
+        out.push(slice[i])
+    }
+    out
+}
+
+priv fn validate_non_empty(label: str, val: str) fails { Error } {
+    if val.trim().is_empty() {
+        fail .InvalidData("$label must not be empty")
+    }
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() {
+        -1i32
+    } else if a.len() > b.len() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > data.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn key_matches_range(key: [u8], range: IdbKeyRange) -> bool {
+    if range.lower is .Some(lo) {
+        let c = bytes_cmp(key, lo.view_of())
+        if range.lower_open {
+            if c <= 0i32 { return false }
+        } else if c < 0i32 {
+            return false
+        }
+    }
+    if range.upper is .Some(hi) {
+        let c = bytes_cmp(key, hi.view_of())
+        if range.upper_open {
+            if c >= 0i32 { return false }
+        } else if c > 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Encode an unsigned 64-bit auto-increment key as a sortable 8-byte big-endian key blob.
+pub fn IdbStore.encode_auto_key(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_be(n)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an 8-byte big-endian auto-increment key blob back to `u64`.
+pub fn IdbStore.decode_auto_key(key_blob: [u8]) -> Option<u64> {
+    if key_blob.len() != 8u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..8u64 {
+        acc = (acc << 8u64) | key_blob[i].to_u64()
+    }
+    .Some(acc)
+}
+
+/// Open a fresh in-memory IndexedDB SQLite store.
+pub fn IdbStore.open_memory() -> IdbStore needs { std.sys.Fs } fails { Error } {
+    let inner = try { bsqlite.Database.open_memory_rw()? } catch {
+        e => fail .Sql(e)
+    }
+    errdefer bsqlite.Database.close(move inner)
+    init_idb_schema(mut inner)?
+    IdbStore {
+        inner: move inner
+        origin_quota_bytes: DEFAULT_IDB_ORIGIN_QUOTA_BYTES
+    }
+}
+
+/// Open (or create) a durable file-backed IndexedDB SQLite store at `path`.
+pub fn IdbStore.open_file(path: str) -> IdbStore needs { std.sys.Fs } fails { Error } {
+    let inner = try { bsqlite.Database.open_rw(path)? } catch {
+        e => fail .Sql(e)
+    }
+    errdefer bsqlite.Database.close(move inner)
+    init_idb_schema(mut inner)?
+    IdbStore {
+        inner: move inner
+        origin_quota_bytes: DEFAULT_IDB_ORIGIN_QUOTA_BYTES
+    }
+}
+
+/// Configure the per-origin byte quota enforced on every IndexedDB write.
+pub fn IdbStore.set_origin_quota(mut store: IdbStore, max_bytes: u64) {
+    store.origin_quota_bytes = max_bytes
+}
+
+/// Return the currently configured per-origin byte quota.
+pub fn IdbStore.origin_quota(store: IdbStore) -> u64 {
+    store.origin_quota_bytes
+}
+
+/// Close and consume the linear `IdbStore`, flushing and releasing SQLite resources.
+pub fn IdbStore.close(move store: IdbStore) needs { std.sys.Fs } {
+    let IdbStore { inner, .. } = move store
+    bsqlite.Database.close(move inner)
+}
+
+// ============================================================================
+// Internal SQL Helpers (Shared by Direct Calls and Atomic Transactions)
+// ============================================================================
+
+priv fn idb_exec(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { Error } {
+    try {
+        db.exec_params(sql, params)?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+priv fn idb_query(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+priv fn idb_tx<T>(
+    mut db: bsqlite.Database,
+    body: (mut bsqlite.Database) -> T fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
+    try { let _ = db.exec("BEGIN IMMEDIATE")? } catch { e => fail .Sql(e) }
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let res = body(mut db)?
+    try { let _ = db.exec("COMMIT")? } catch { e => fail .Sql(e) }
+    res
+}
+priv fn idb_query_database(
+    mut db: bsqlite.Database,
+    origin: str,
+    name: str,
+) -> Option<IdbDatabaseInfo> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(name),
+    ]
+    let rows = try {
+        db.query_params(
+            "SELECT id, origin, name, version FROM idb_databases WHERE origin = ?1 AND name = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(IdbDatabaseInfo {
+        id: cell_i64(rows, 0, 0)?
+        origin: cell_str(rows, 0, 1)?
+        name: cell_str(rows, 0, 2)?
+        version: cell_u64(rows, 0, 3)?
+    })
+}
+
+priv fn idb_query_store_by_id(
+    mut db: bsqlite.Database,
+    store_id: i64,
+) -> Option<IdbObjectStoreInfo> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(store_id)]
+    let rows = try {
+        db.query_params(
+            "SELECT id, db_id, name, key_path, auto_increment, next_key FROM idb_stores WHERE id = ?1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(IdbObjectStoreInfo {
+        id: cell_i64(rows, 0, 0)?
+        db_id: cell_i64(rows, 0, 1)?
+        name: cell_str(rows, 0, 2)?
+        key_path: cell_str(rows, 0, 3)?
+        auto_increment: cell_bool(rows, 0, 4)?
+        next_key: cell_u64(rows, 0, 5)?
+    })
+}
+
+priv fn idb_query_store_by_name(
+    mut db: bsqlite.Database,
+    db_id: i64,
+    name: str,
+) -> Option<IdbObjectStoreInfo> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(db_id),
+        bsqlite.OwnedVal.text(name),
+    ]
+    let rows = try {
+        db.query_params(
+            "SELECT id, db_id, name, key_path, auto_increment, next_key FROM idb_stores WHERE db_id = ?1 AND name = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(IdbObjectStoreInfo {
+        id: cell_i64(rows, 0, 0)?
+        db_id: cell_i64(rows, 0, 1)?
+        name: cell_str(rows, 0, 2)?
+        key_path: cell_str(rows, 0, 3)?
+        auto_increment: cell_bool(rows, 0, 4)?
+        next_key: cell_u64(rows, 0, 5)?
+    })
+}
+
+priv fn idb_origin_for_store(
+    mut db: bsqlite.Database,
+    store_id: i64,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(store_id)]
+    let rows = try {
+        db.query_params(
+            "SELECT d.origin FROM idb_databases d JOIN idb_stores s ON s.db_id = d.id WHERE s.id = ?1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        fail .InvalidData("unknown object store id $store_id")
+    }
+    cell_str(rows, 0, 0)?
+}
+
+priv fn idb_origin_usage_inner(
+    mut db: bsqlite.Database,
+    origin: str,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(origin)]
+    let rows = try {
+        db.query_params(
+            "SELECT COALESCE(SUM(LENGTH(r.key_blob) + LENGTH(r.value_json)), 0) FROM idb_records r JOIN idb_stores s ON r.store_id = s.id JOIN idb_databases d ON s.db_id = d.id WHERE d.origin = ?1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        return 0u64
+    }
+    cell_u64(rows, 0, 0)?
+}
+
+priv fn idb_existing_record_bytes(
+    mut db: bsqlite.Database,
+    store_id: i64,
+    key_blob: [u8],
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(store_id),
+        bsqlite.OwnedVal.blob(key_blob),
+    ]
+    let rows = try {
+        db.query_params(
+            "SELECT LENGTH(key_blob) + LENGTH(value_json) FROM idb_records WHERE store_id = ?1 AND key_blob = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(cell_u64(rows, 0, 0)?)
+}
+
+priv fn idb_put_record_inner(
+    mut db: bsqlite.Database,
+    store_id: i64,
+    origin: str,
+    quota_bytes: u64,
+    key_blob: [u8],
+    value_json: str,
+    no_overwrite: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if key_blob.is_empty() {
+        fail .InvalidData("IndexedDB key_blob must not be empty")
+    }
+    let existing = idb_existing_record_bytes(mut db, store_id, key_blob)?
+    if no_overwrite && existing.is_some() {
+        fail .InvalidData("ConstraintError: key already exists in store $store_id")
+    }
+    let new_cost = key_blob.len() + value_json.len()
+    let prev_cost = existing ?? 0u64
+    if quota_bytes > 0u64 && new_cost > prev_cost {
+        let cur_usage = idb_origin_usage_inner(mut db, origin)?
+        let delta = new_cost - prev_cost
+        if cur_usage + delta > quota_bytes {
+            fail .InvalidData("QuotaExceededError: origin $origin usage ${cur_usage + delta} exceeds quota $quota_bytes")
+        }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(store_id),
+        bsqlite.OwnedVal.blob(key_blob),
+        bsqlite.OwnedVal.text(value_json),
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT INTO idb_records (store_id, key_blob, value_json) VALUES (?1, ?2, ?3) ON CONFLICT(store_id, key_blob) DO UPDATE SET value_json = excluded.value_json",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+}
+
+priv fn idb_create_store_inner(
+    mut db: bsqlite.Database,
+    db_id: i64,
+    name: str,
+    key_path: str,
+    auto_increment: bool,
+    next_key: u64,
+) -> IdbObjectStoreInfo needs { std.sys.Fs } fails { Error } {
+    validate_non_empty("object store name", name)?
+    let eff_next = if next_key == 0u64 { 1u64 } else { next_key }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(db_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(key_path),
+        bsqlite.OwnedVal.bool(auto_increment),
+        bsqlite.OwnedVal.Int(u64_to_sql_i64(eff_next)),
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT INTO idb_stores (db_id, name, key_path, auto_increment, next_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let id = db.last_insert_rowid()
+    IdbObjectStoreInfo {
+        id
+        db_id
+        name: name.clone()
+        key_path: key_path.clone()
+        auto_increment
+        next_key: eff_next
+    }
+}
+
+priv fn idb_delete_store_inner(
+    mut db: bsqlite.Database,
+    db_id: i64,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(info) = idb_query_store_by_name(mut db, db_id, name)? else {
+        return false
+    }
+    let sid_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(info.id)]
+    try {
+        let _ = db.exec_params("DELETE FROM idb_records WHERE store_id = ?1", sid_params.view_of())?
+        let _ = db.exec_params("DELETE FROM idb_indexes WHERE store_id = ?1", sid_params.view_of())?
+        let _ = db.exec_params("DELETE FROM idb_stores WHERE id = ?1", sid_params.view_of())?
+    } catch {
+        e => fail .Sql(e)
+    }
+    true
+}
+
+priv fn idb_create_index_inner(
+    mut db: bsqlite.Database,
+    store_id: i64,
+    name: str,
+    key_path: str,
+    unique_flag: bool,
+    multi_entry: bool,
+) -> IdbIndexInfo needs { std.sys.Fs } fails { Error } {
+    validate_non_empty("index name", name)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(store_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(key_path),
+        bsqlite.OwnedVal.bool(unique_flag),
+        bsqlite.OwnedVal.bool(multi_entry),
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT INTO idb_indexes (store_id, name, key_path, unique_flag, multi_entry) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    IdbIndexInfo {
+        id: db.last_insert_rowid()
+        store_id
+        name: name.clone()
+        key_path: key_path.clone()
+        unique_flag
+        multi_entry
+    }
+}
+
+priv fn idb_delete_database_inner(
+    mut db: bsqlite.Database,
+    origin: str,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(info) = idb_query_database(mut db, origin, name)? else {
+        return false
+    }
+    let db_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(info.id)]
+    try {
+        let _ = db.exec_params(
+            "DELETE FROM idb_records WHERE store_id IN (SELECT id FROM idb_stores WHERE db_id = ?1)",
+            db_params.view_of(),
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM idb_indexes WHERE store_id IN (SELECT id FROM idb_stores WHERE db_id = ?1)",
+            db_params.view_of(),
+        )?
+        let _ = db.exec_params("DELETE FROM idb_stores WHERE db_id = ?1", db_params.view_of())?
+        let _ = db.exec_params("DELETE FROM idb_databases WHERE id = ?1", db_params.view_of())?
+    } catch {
+        e => fail .Sql(e)
+    }
+    true
+}
+
+// ============================================================================
+// Public Database, Store, Index & Record API
+// ============================================================================
+
+/// Open or upgrade an origin-scoped IndexedDB database.
+/// - `version == 0`: opens existing database at its current version, or creates version 1.
+/// - `version > current`: bumps version atomically.
+/// - `version < current`: fails `Error.InvalidData` (VersionError).
+pub fn IdbStore.open_database(
+    mut store: IdbStore,
+    origin: str,
+    name: str,
+    version: u64,
+) -> IdbDatabaseInfo needs { std.sys.Fs } fails { Error } {
+    validate_non_empty("origin", origin)?
+    validate_non_empty("database name", name)?
+    idb_tx(mut store.inner) { mut inner =>
+        if idb_query_database(mut inner, origin, name)? is .Some(existing) {
+            if version == 0u64 || version == existing.version {
+                return existing
+            }
+            if version < existing.version {
+                fail Error.InvalidData(
+                    "VersionError: cannot open $name at v$version (< existing v${existing.version})",
+                )
+            }
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(u64_to_sql_i64(version)),
+                bsqlite.OwnedVal.Int(existing.id),
+            ]
+            let _ = idb_exec(mut inner, "UPDATE idb_databases SET version = ?1 WHERE id = ?2", params.view_of())?
+            return IdbDatabaseInfo {
+                id: existing.id
+                origin: existing.origin
+                name: existing.name
+                version
+            }
+        }
+        let init_ver = if version == 0u64 { 1u64 } else { version }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(origin),
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.Int(u64_to_sql_i64(init_ver)),
+        ]
+        let _ = idb_exec(
+            mut inner,
+            "INSERT INTO idb_databases (origin, name, version) VALUES (?1, ?2, ?3)",
+            params.view_of(),
+        )?
+        IdbDatabaseInfo {
+            id: inner.last_insert_rowid()
+            origin: origin.clone()
+            name: name.clone()
+            version: init_ver
+        }
+    }?
+}
+
+/// Look up metadata for `(origin, name)` without creating it.
+pub fn IdbStore.get_database(
+    mut store: IdbStore,
+    origin: str,
+    name: str,
+) -> Option<IdbDatabaseInfo> needs { std.sys.Fs } fails { Error } {
+    idb_query_database(mut store.inner, origin, name)?
+}
+
+/// List all IndexedDB databases belonging strictly to `origin`, ordered by name.
+pub fn IdbStore.list_databases(
+    mut store: IdbStore,
+    origin: str,
+) -> Vec<IdbDatabaseInfo> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(origin)]
+    let rows = try {
+        store.inner.query_params(
+            "SELECT id, origin, name, version FROM idb_databases WHERE origin = ?1 ORDER BY name ASC",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Vec<IdbDatabaseInfo> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(IdbDatabaseInfo {
+            id: cell_i64(rows, i, 0)?
+            origin: cell_str(rows, i, 1)?
+            name: cell_str(rows, i, 2)?
+            version: cell_u64(rows, i, 3)?
+        })
+    }
+    out
+}
+
+/// Atomically delete an origin-scoped database and all of its stores, indexes, and records.
+pub fn IdbStore.delete_database(
+    mut store: IdbStore,
+    origin: str,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    idb_tx(mut store.inner) { mut inner =>
+        idb_delete_database_inner(mut inner, origin, name)?
+    }?
+}
+
+/// Atomically apply a version upgrade transaction (version bump + store/index creation/deletion).
+/// Any error rolls back ALL version, store, and index changes cleanly.
+pub fn IdbStore.upgrade_database_atomic(
+    mut store: IdbStore,
+    origin: str,
+    name: str,
+    new_version: u64,
+    create_stores: Vec<IdbStoreSpec>,
+    delete_stores: Vec<str>,
+    create_indexes: Vec<IdbIndexSpec>,
+    delete_indexes: Vec<(str, str)>,
+) -> IdbDatabaseInfo needs { std.sys.Fs } fails { Error } {
+    validate_non_empty("origin", origin)?
+    validate_non_empty("database name", name)?
+    if new_version == 0u64 {
+        fail .InvalidData("upgrade version must be >= 1")
+    }
+    idb_tx(mut store.inner) { mut inner =>
+        let db_id = match idb_query_database(mut inner, origin, name)? {
+            .Some(existing) => {
+                if new_version <= existing.version {
+                    fail Error.InvalidData(
+                        "VersionError: upgrade target v$new_version must exceed v${existing.version}",
+                    )
+                }
+                let up_params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Int(u64_to_sql_i64(new_version)),
+                    bsqlite.OwnedVal.Int(existing.id),
+                ]
+                let _ = idb_exec(mut inner, "UPDATE idb_databases SET version = ?1 WHERE id = ?2", up_params.view_of())?
+                existing.id
+            }
+            .None => {
+                let ins_params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(origin),
+                    bsqlite.OwnedVal.text(name),
+                    bsqlite.OwnedVal.Int(u64_to_sql_i64(new_version)),
+                ]
+                let _ = idb_exec(
+                    mut inner,
+                    "INSERT INTO idb_databases (origin, name, version) VALUES (?1, ?2, ?3)",
+                    ins_params.view_of(),
+                )?
+                inner.last_insert_rowid()
+            }
+        }
+        for del_name in delete_stores {
+            let _ = idb_delete_store_inner(mut inner, db_id, del_name)?
+        }
+        for spec in create_stores {
+            let _ = idb_create_store_inner(mut inner, db_id, spec.name, spec.key_path, spec.auto_increment, 1u64)?
+        }
+        for (st_name, idx_name) in delete_indexes {
+            let .Some(st) = idb_query_store_by_name(mut inner, db_id, st_name)? else {
+                fail Error.InvalidData("cannot delete index $idx_name on missing store $st_name")
+            }
+            let dp: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(st.id),
+                bsqlite.OwnedVal.text(idx_name),
+            ]
+            let _ = idb_exec(mut inner, "DELETE FROM idb_indexes WHERE store_id = ?1 AND name = ?2", dp.view_of())?
+        }
+        for idx_spec in create_indexes {
+            let .Some(st) = idb_query_store_by_name(mut inner, db_id, idx_spec.store_name)? else {
+                fail Error.InvalidData("cannot create index ${idx_spec.name} on missing store ${idx_spec.store_name}")
+            }
+            let _ = idb_create_index_inner(
+                mut inner,
+                st.id,
+                idx_spec.name,
+                idx_spec.key_path,
+                idx_spec.unique_flag,
+                idx_spec.multi_entry,
+            )?
+        }
+        IdbDatabaseInfo {
+            id: db_id
+            origin: origin.clone()
+            name: name.clone()
+            version: new_version
+        }
+    }?
+}
+
+/// Create a new object store inside database `db_id`.
+pub fn IdbStore.create_store(
+    mut store: IdbStore,
+    db_id: i64,
+    name: str,
+    key_path: str,
+    auto_increment: bool,
+) -> IdbObjectStoreInfo needs { std.sys.Fs } fails { Error } {
+    idb_create_store_inner(mut store.inner, db_id, name, key_path, auto_increment, 1u64)?
+}
+
+/// Fetch one object store by `(db_id, name)`.
+pub fn IdbStore.get_store(
+    mut store: IdbStore,
+    db_id: i64,
+    name: str,
+) -> Option<IdbObjectStoreInfo> needs { std.sys.Fs } fails { Error } {
+    idb_query_store_by_name(mut store.inner, db_id, name)?
+}
+
+/// List all object stores in database `db_id`, ordered by name.
+pub fn IdbStore.list_stores(
+    mut store: IdbStore,
+    db_id: i64,
+) -> Vec<IdbObjectStoreInfo> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(db_id)]
+    let rows = try {
+        store.inner.query_params(
+            "SELECT id, db_id, name, key_path, auto_increment, next_key FROM idb_stores WHERE db_id = ?1 ORDER BY name ASC",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Vec<IdbObjectStoreInfo> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(IdbObjectStoreInfo {
+            id: cell_i64(rows, i, 0)?
+            db_id: cell_i64(rows, i, 1)?
+            name: cell_str(rows, i, 2)?
+            key_path: cell_str(rows, i, 3)?
+            auto_increment: cell_bool(rows, i, 4)?
+            next_key: cell_u64(rows, i, 5)?
+        })
+    }
+    out
+}
+
+/// Atomically delete an object store along with all of its records and indexes.
+pub fn IdbStore.delete_store(
+    mut store: IdbStore,
+    db_id: i64,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    idb_tx(mut store.inner) { mut inner =>
+        idb_delete_store_inner(mut inner, db_id, name)?
+    }?
+}
+
+/// Create an index metadata definition on object store `store_id`.
+pub fn IdbStore.create_index(
+    mut store: IdbStore,
+    store_id: i64,
+    name: str,
+    key_path: str,
+    options: IdbIndexOptions,
+) -> IdbIndexInfo needs { std.sys.Fs } fails { Error } {
+    idb_create_index_inner(
+        mut store.inner,
+        store_id,
+        name,
+        key_path,
+        options.unique_flag,
+        options.multi_entry,
+    )?
+}
+
+/// Delete an index definition from `store_id`.
+pub fn IdbStore.delete_index(
+    mut store: IdbStore,
+    store_id: i64,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(store_id),
+        bsqlite.OwnedVal.text(name),
+    ]
+    let changed = try {
+        store.inner.exec_params(
+            "DELETE FROM idb_indexes WHERE store_id = ?1 AND name = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    changed > 0i64
+}
+
+/// List all indexes defined on `store_id`, ordered by name.
+pub fn IdbStore.list_indexes(
+    mut store: IdbStore,
+    store_id: i64,
+) -> Vec<IdbIndexInfo> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(store_id)]
+    let rows = try {
+        store.inner.query_params(
+            "SELECT id, store_id, name, key_path, unique_flag, multi_entry FROM idb_indexes WHERE store_id = ?1 ORDER BY name ASC",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Vec<IdbIndexInfo> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(IdbIndexInfo {
+            id: cell_i64(rows, i, 0)?
+            store_id: cell_i64(rows, i, 1)?
+            name: cell_str(rows, i, 2)?
+            key_path: cell_str(rows, i, 3)?
+            unique_flag: cell_bool(rows, i, 4)?
+            multi_entry: cell_bool(rows, i, 5)?
+        })
+    }
+    out
+}
+
+/// Insert or update a record in `store_id`, enforcing origin quota and optional `no_overwrite`.
+pub fn IdbStore.put_record(
+    mut store: IdbStore,
+    store_id: i64,
+    key_blob: [u8],
+    value_json: str,
+    no_overwrite: bool,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let quota = store.origin_quota_bytes
+    idb_tx(mut store.inner) { mut inner =>
+        let origin = idb_origin_for_store(mut inner, store_id)?
+        idb_put_record_inner(mut inner, store_id, origin, quota, key_blob, value_json, no_overwrite)?
+    }?
+    let out: Vec<u8> = Vec.with_capacity(key_blob.len())
+    for i in 0..key_blob.len() { out.push(key_blob[i]) }
+    out
+}
+
+/// Atomically allocate the next auto-increment key for `store_id`, bump `next_key`,
+/// enforce origin quota, and insert `(key_blob, value_json)`.
+pub fn IdbStore.put_auto_record(
+    mut store: IdbStore,
+    store_id: i64,
+    value_json: str,
+) -> (u64, Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let quota = store.origin_quota_bytes
+    idb_tx(mut store.inner) { mut inner =>
+        let .Some(st) = idb_query_store_by_id(mut inner, store_id)? else {
+            fail Error.InvalidData("unknown object store id $store_id")
+        }
+        if !st.auto_increment {
+            fail Error.InvalidData("store ${st.name} does not have auto_increment enabled")
+        }
+        let origin = idb_origin_for_store(mut inner, store_id)?
+        let key_num = st.next_key
+        let key_blob = IdbStore.encode_auto_key(key_num)
+        idb_put_record_inner(mut inner, store_id, origin, quota, key_blob.view_of(), value_json, true)?
+        let bump_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(u64_to_sql_i64(key_num + 1u64)),
+            bsqlite.OwnedVal.Int(store_id),
+        ]
+        let _ = idb_exec(mut inner, "UPDATE idb_stores SET next_key = ?1 WHERE id = ?2", bump_params.view_of())?
+        (key_num, move key_blob)
+    }?
+}
+
+/// Atomically insert a batch of records into `store_id`. If any record fails (duplicate key with
+/// `no_overwrite` or origin quota exceeded), the entire batch rolls back cleanly.
+pub fn IdbStore.put_batch(
+    mut store: IdbStore,
+    store_id: i64,
+    records: Vec<IdbRecord>,
+    no_overwrite: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if records.is_empty() {
+        return
+    }
+    let quota = store.origin_quota_bytes
+    idb_tx(mut store.inner) { mut inner =>
+        let origin = idb_origin_for_store(mut inner, store_id)?
+        for rec in records {
+            idb_put_record_inner(
+                mut inner,
+                store_id,
+                origin,
+                quota,
+                rec.key_blob.view_of(),
+                rec.value_json,
+                no_overwrite,
+            )?
+        }
+    }?
+}
+
+/// Look up one record's JSON value by exact `key_blob`.
+pub fn IdbStore.get_record(
+    mut store: IdbStore,
+    store_id: i64,
+    key_blob: [u8],
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(store_id),
+        bsqlite.OwnedVal.blob(key_blob),
+    ]
+    let rows = try {
+        store.inner.query_params(
+            "SELECT value_json FROM idb_records WHERE store_id = ?1 AND key_blob = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(cell_str(rows, 0, 0)?)
+}
+
+/// Delete a single record by `key_blob`; returns `true` if a row was removed.
+pub fn IdbStore.delete_record(
+    mut store: IdbStore,
+    store_id: i64,
+    key_blob: [u8],
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(store_id),
+        bsqlite.OwnedVal.blob(key_blob),
+    ]
+    let changed = try {
+        store.inner.exec_params(
+            "DELETE FROM idb_records WHERE store_id = ?1 AND key_blob = ?2",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    changed > 0i64
+}
+
+/// Remove all records from `store_id` and return the deleted row count.
+pub fn IdbStore.clear_store(
+    mut store: IdbStore,
+    store_id: i64,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(store_id)]
+    let changed = try {
+        store.inner.exec_params("DELETE FROM idb_records WHERE store_id = ?1", params.view_of())?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if changed < 0i64 { 0u64 } else { changed.to_u64() }
+}
+
+/// Count persisted records in `store_id`.
+pub fn IdbStore.count_records(
+    mut store: IdbStore,
+    store_id: i64,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(store_id)]
+    let rows = try {
+        store.inner.query_params("SELECT COUNT(*) FROM idb_records WHERE store_id = ?1", params.view_of())?
+    } catch {
+        e => fail .Sql(e)
+    }
+    if rows.is_empty() { 0u64 } else { cell_u64(rows, 0, 0)? }
+}
+
+priv fn idb_load_all_store_records(
+    mut db: bsqlite.Database,
+    store_id: i64,
+) -> Vec<IdbRecord> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(store_id)]
+    let rows = try {
+        db.query_params(
+            "SELECT key_blob, value_json FROM idb_records WHERE store_id = ?1 ORDER BY key_blob ASC",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail .Sql(e)
+    }
+    let out: Vec<IdbRecord> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(IdbRecord {
+            key_blob: cell_blob(rows, i, 0)?
+            value_json: cell_str(rows, i, 1)?
+        })
+    }
+    out
+}
+
+/// Scan records in `store_id` matching `range` in ascending `key_blob` order (`limit == 0` = unbounded).
+pub fn IdbStore.scan_range(
+    mut store: IdbStore,
+    store_id: i64,
+    range: IdbKeyRange,
+    limit: u64,
+) -> Vec<IdbRecord> needs { std.sys.Fs } fails { Error } {
+    let all = idb_load_all_store_records(mut store.inner, store_id)?
+    let out: Vec<IdbRecord> = []
+    for rec in all {
+        if key_matches_range(rec.key_blob.view_of(), range) {
+            out.push(rec.clone())
+            if limit > 0u64 && out.len() >= limit {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Scan records in `store_id` whose `key_blob` begins with `prefix`, in ascending order (`limit == 0` = unbounded).
+pub fn IdbStore.scan_prefix(
+    mut store: IdbStore,
+    store_id: i64,
+    prefix: [u8],
+    limit: u64,
+) -> Vec<IdbRecord> needs { std.sys.Fs } fails { Error } {
+    let all = idb_load_all_store_records(mut store.inner, store_id)?
+    let out: Vec<IdbRecord> = []
+    for rec in all {
+        if bytes_starts_with(rec.key_blob.view_of(), prefix) {
+            out.push(rec.clone())
+            if limit > 0u64 && out.len() >= limit {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Total persisted bytes (`LENGTH(key_blob) + LENGTH(value_json)`) across all databases of `origin`.
+pub fn IdbStore.origin_usage_bytes(
+    mut store: IdbStore,
+    origin: str,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    idb_origin_usage_inner(mut store.inner, origin)?
+}
+
+// ============================================================================
+// Origin Snapshot Export / Import API (for Phase B `web_indexeddb` Mounting)
+// ============================================================================
+
+/// Export a complete, deterministic snapshot of all IndexedDB databases, stores, indexes,
+/// and records belonging strictly to `origin`.
+pub fn IdbStore.export_origin_snapshot(
+    mut store: IdbStore,
+    origin: str,
+) -> IdbOriginSnapshot needs { std.sys.Fs } fails { Error } {
+    let dbs = store.list_databases(origin)?
+    let out_dbs: Vec<IdbDatabaseSnapshot> = Vec.with_capacity(dbs.len())
+    for db_info in dbs {
+        let stores = store.list_stores(db_info.id)?
+        let out_stores: Vec<IdbStoreSnapshot> = Vec.with_capacity(stores.len())
+        for st_info in stores {
+            let idxs = store.list_indexes(st_info.id)?
+            let out_idxs: Vec<IdbIndexSnapshot> = Vec.with_capacity(idxs.len())
+            for idx in idxs {
+                out_idxs.push(IdbIndexSnapshot {
+                    name: idx.name.clone()
+                    key_path: idx.key_path.clone()
+                    unique_flag: idx.unique_flag
+                    multi_entry: idx.multi_entry
+                })
+            }
+            let recs = idb_load_all_store_records(mut store.inner, st_info.id)?
+            out_stores.push(IdbStoreSnapshot {
+                name: st_info.name.clone()
+                key_path: st_info.key_path.clone()
+                auto_increment: st_info.auto_increment
+                next_key: st_info.next_key
+                indexes: move out_idxs
+                records: move recs
+            })
+        }
+        out_dbs.push(IdbDatabaseSnapshot {
+            name: db_info.name.clone()
+            version: db_info.version
+            stores: move out_stores
+        })
+    }
+    IdbOriginSnapshot {
+        origin: origin.clone()
+        databases: move out_dbs
+    }
+}
+
+/// Atomically replace all IndexedDB databases for `snapshot.origin` while leaving all other
+/// origins untouched and strictly enforcing `origin_quota_bytes`.
+pub fn IdbStore.import_origin_snapshot(
+    mut store: IdbStore,
+    snapshot: IdbOriginSnapshot,
+) needs { std.sys.Fs } fails { Error } {
+    validate_non_empty("origin", snapshot.origin)?
+    let quota = store.origin_quota_bytes
+    idb_tx(mut store.inner) { mut inner =>
+        let existing_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot.origin)]
+        let existing_rows = idb_query(
+            mut inner,
+            "SELECT name FROM idb_databases WHERE origin = ?1",
+            existing_params.view_of(),
+        )?
+        for i in 0..existing_rows.len() {
+            let db_name = cell_str(existing_rows, i, 0)?
+            let _ = idb_delete_database_inner(mut inner, snapshot.origin, db_name)?
+        }
+        for db_snap in snapshot.databases {
+            validate_non_empty("database name", db_snap.name)?
+            let ver = if db_snap.version == 0u64 { 1u64 } else { db_snap.version }
+            let db_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(snapshot.origin),
+                bsqlite.OwnedVal.text(db_snap.name),
+                bsqlite.OwnedVal.Int(u64_to_sql_i64(ver)),
+            ]
+            let _ = idb_exec(
+                mut inner,
+                "INSERT INTO idb_databases (origin, name, version) VALUES (?1, ?2, ?3)",
+                db_params.view_of(),
+            )?
+            let db_id = inner.last_insert_rowid()
+            for st_snap in db_snap.stores {
+                let st_info = idb_create_store_inner(
+                    mut inner,
+                    db_id,
+                    st_snap.name,
+                    st_snap.key_path,
+                    st_snap.auto_increment,
+                    st_snap.next_key,
+                )?
+                for idx_snap in st_snap.indexes {
+                    let _ = idb_create_index_inner(
+                        mut inner,
+                        st_info.id,
+                        idx_snap.name,
+                        idx_snap.key_path,
+                        idx_snap.unique_flag,
+                        idx_snap.multi_entry,
+                    )?
+                }
+                for rec in st_snap.records {
+                    idb_put_record_inner(
+                        mut inner,
+                        st_info.id,
+                        snapshot.origin,
+                        quota,
+                        rec.key_blob.view_of(),
+                        rec.value_json,
+                        false,
+                    )?
+                }
+            }
+        }
+    }?
+}
