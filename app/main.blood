@@ -3800,6 +3800,7 @@ priv fn prepare_window_bootstrap(
         "Isolated"
     }
     seed_coordinator_process(mut model.browser)
+    configure_browser_idb_from_env(mut model.browser)
     let cur_db = std.mem.replace(mut db_opt, .None)
     if move cur_db is .Some(db) {
         let _ = try { load_browser_from_db(mut db, mut model.browser)?; true } catch {
@@ -3837,6 +3838,11 @@ priv struct WindowLoopState {
     last_win_h: u32
     last_inspector: bool
     last_js_tick_ms: u64 = 0
+    ws_conns: Map<u64, u64> = Map.new()
+    ws_sent_counts: Map<u64, u64> = Map.new()
+    ws_failed: Map<u64, bool> = Map.new()
+    sse_streams: Map<u64, u64> = Map.new()
+    sse_failed: Map<u64, bool> = Map.new()
 }
 
 priv fn init_window_loop_state(
@@ -3943,16 +3949,261 @@ priv fn sync_window_viewport_size(
     scene.invalidate()
 }
 
+priv fn sync_shared_net_telemetry(
+    net_tel: std.sync.Shared<std.sync.Mutex<browser.EngineTelemetry>>,
+    mut dst: browser.EngineTelemetry,
+) {
+    let snap = std.sync.Shared.with_mutex<browser.EngineTelemetry, (str, u64, u64)>(
+        net_tel,
+        { mut src =>
+            let out = (src.http_protocol.clone(), src.h2_requests, src.http11_requests)
+            src.h2_requests = 0u64
+            src.http11_requests = 0u64
+            out
+        },
+    )
+    if !snap.0.is_empty() { dst.http_protocol = snap.0 }
+    dst.h2_requests += snap.1
+    dst.http11_requests += snap.2
+}
+
+priv fn active_tab_has_live_sockets(model: AppModel) -> bool {
+    let idx = model.browser.active_tab
+    if idx >= model.browser.tabs.len() { return false }
+    if model.browser.tabs[idx].vm is .Some(rt) {
+        return !rt.web.web_sockets.is_empty() || !rt.web.event_sources.is_empty()
+    }
+    false
+}
+
+priv fn ipc_ws_sse_exchange(
+    ch: std.sync.Channel<IpcWsSseMsg>,
+    move msg: IpcWsSseMsg,
+    reply: std.sync.Channel<Result<vixen.net_ipc.Response, browser_ipc.Error>>,
+) -> Option<vixen.net_ipc.Response> {
+    match ch.send(move msg) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_ws_sse_msg(move item)
+            }
+            return .None
+        }
+    }
+    let res = try { reply.recv()? } catch {
+        std.sync.ChannelClosed {} => return .None
+    }
+    res.ok()
+}
+
+priv fn ws_sse_handle_key(tab_raw: u64, local_id: u32) -> u64 {
+    (tab_raw << 32u64) | local_id.to_u64()
+}
+
+priv fn pump_one_websocket(
+    mut rt: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    ws_idx: u64,
+    tab_raw: u64,
+    origin: str,
+    ws_ch: std.sync.Channel<IpcWsSseMsg>,
+    mut loop_st: WindowLoopState,
+) -> bool {
+    let ws_id = rt.web.web_sockets[ws_idx].id
+    let ws_url = rt.web.web_sockets[ws_idx].url.clone()
+    let ready = rt.web.web_sockets[ws_idx].ready_state
+    let key = ws_sse_handle_key(tab_raw, ws_id)
+
+    if ready >= 2u8 {
+        if loop_st.ws_conns.lookup(key) is .Some(conn_id) {
+            let reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+            defer std.sync.Channel.release(move reply)
+            let _ = ipc_ws_sse_exchange(
+                ws_ch,
+                .WsClose { conn_id, code: 1000u16, reason: "", reply: reply.sink() },
+                reply,
+            )
+            let _ = loop_st.ws_conns.remove(key)
+        }
+        return false
+    }
+
+    if loop_st.ws_conns.lookup(key).is_none() {
+        if loop_st.ws_failed.lookup(key).is_some() { return false }
+        let reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+        defer std.sync.Channel.release(move reply)
+        let resp = ipc_ws_sse_exchange(
+            ws_ch,
+            .WsOpen { url: ws_url, protocols: [], origin: origin.clone(), reply: reply.sink() },
+            reply,
+        )
+        if resp is .Some(.WsOpened { ok: true, conn_id, .. }) {
+            loop_st.ws_conns.insert(key, conn_id)
+            loop_st.ws_sent_counts.insert(key, 0u64)
+            let _ = rt.ws_open(mut dom, ws_id)
+            return true
+        }
+        loop_st.ws_failed.insert(key, true)
+        return false
+    }
+
+    let .Some(conn_id) = loop_st.ws_conns.lookup(key) else { return false }
+    let sent_so_far = loop_st.ws_sent_counts.lookup(key) ?? 0u64
+    let total_sent = rt.web.web_sockets[ws_idx].sent_messages.len()
+    for si in sent_so_far..total_sent {
+        let payload = rt.web.web_sockets[ws_idx].sent_messages[si].clone()
+        let reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+        defer std.sync.Channel.release(move reply)
+        let _ = ipc_ws_sse_exchange(
+            ws_ch,
+            .WsSend { conn_id, text: move payload, reply: reply.sink() },
+            reply,
+        )
+    }
+    if total_sent > sent_so_far {
+        loop_st.ws_sent_counts.insert(key, total_sent)
+    }
+
+    let poll_reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+    defer std.sync.Channel.release(move poll_reply)
+    let polled = ipc_ws_sse_exchange(
+        ws_ch,
+        .WsPoll { conn_id, max_frames: 16u32, reply: poll_reply.sink() },
+        poll_reply,
+    )
+    let changed = false
+    if polled is .Some(.WsFrames { ok: true, frames, closed, .. }) {
+        for fi in 0..frames.len() {
+            if !frames[fi].is_binary && !frames[fi].text.is_empty() {
+                let _ = rt.ws_deliver_message(mut dom, ws_id, frames[fi].text.clone())
+                changed = true
+            }
+        }
+        if closed {
+            let _ = loop_st.ws_conns.remove(key)
+        }
+    }
+    changed
+}
+
+priv fn pump_one_event_source(
+    mut rt: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    es_idx: u64,
+    tab_raw: u64,
+    origin: str,
+    ws_ch: std.sync.Channel<IpcWsSseMsg>,
+    mut loop_st: WindowLoopState,
+) -> bool {
+    let es_id = rt.web.event_sources[es_idx].id
+    let es_url = rt.web.event_sources[es_idx].url.clone()
+    let ready = rt.web.event_sources[es_idx].ready_state
+    let key = ws_sse_handle_key(tab_raw, es_id)
+
+    if ready >= 2u8 {
+        if loop_st.sse_streams.lookup(key) is .Some(stream_id) {
+            let reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+            defer std.sync.Channel.release(move reply)
+            let _ = ipc_ws_sse_exchange(
+                ws_ch,
+                .SseClose { stream_id, reply: reply.sink() },
+                reply,
+            )
+            let _ = loop_st.sse_streams.remove(key)
+        }
+        return false
+    }
+
+    if loop_st.sse_streams.lookup(key).is_none() {
+        if loop_st.sse_failed.lookup(key).is_some() { return false }
+        let reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+        defer std.sync.Channel.release(move reply)
+        let resp = ipc_ws_sse_exchange(
+            ws_ch,
+            .SseOpen { url: es_url, origin: origin.clone(), reply: reply.sink() },
+            reply,
+        )
+        if resp is .Some(.SseOpened { ok: true, stream_id, .. }) {
+            loop_st.sse_streams.insert(key, stream_id)
+            rt.web.event_sources[es_idx].ready_state = 1u8
+            return true
+        }
+        loop_st.sse_failed.insert(key, true)
+        return false
+    }
+
+    let .Some(stream_id) = loop_st.sse_streams.lookup(key) else { return false }
+    let poll_reply = std.sync.Channel.unbounded<Result<vixen.net_ipc.Response, browser_ipc.Error>>()
+    defer std.sync.Channel.release(move poll_reply)
+    let polled = ipc_ws_sse_exchange(
+        ws_ch,
+        .SsePoll { stream_id, max_events: 16u32, reply: poll_reply.sink() },
+        poll_reply,
+    )
+    let changed = false
+    if polled is .Some(.SseEvents { ok: true, events, closed, .. }) {
+        for ei in 0..events.len() {
+            let ev_type = if events[ei].event.is_empty() { "message" } else { events[ei].event.clone() }
+            let _ = rt.sse_deliver_event(
+                mut dom,
+                es_id,
+                ev_type,
+                events[ei].data.clone(),
+                events[ei].id.clone(),
+            )
+            changed = true
+        }
+        if closed {
+            let _ = loop_st.sse_streams.remove(key)
+        }
+    }
+    changed
+}
+
+priv fn pump_active_tab_ws_sse(
+    mut model: AppModel,
+    ws_ch: std.sync.Channel<IpcWsSseMsg>,
+    mut loop_st: WindowLoopState,
+) -> bool {
+    let idx = model.browser.active_tab
+    if idx >= model.browser.tabs.len() { return false }
+    let tab_raw = model.browser.tabs[idx].id.raw.to_u64()
+    let origin = model.browser.tabs[idx].url.origin()
+    let taken_vm = std.mem.replace(mut model.browser.tabs[idx].vm, .None)
+    let .Some(rt) = move taken_vm else { return false }
+    let changed = false
+    let ws_len = rt.web.web_sockets.len()
+    for wi in 0..ws_len {
+        if pump_one_websocket(mut rt, mut model.browser.tabs[idx].dom, wi, tab_raw, origin, ws_ch, mut loop_st) {
+            changed = true
+        }
+    }
+    let es_len = rt.web.event_sources.len()
+    for ei in 0..es_len {
+        if pump_one_event_source(mut rt, mut model.browser.tabs[idx].dom, ei, tab_raw, origin, ws_ch, mut loop_st) {
+            changed = true
+        }
+    }
+    model.browser.tabs[idx].vm = .Some(move rt)
+    changed
+}
+
 priv fn tick_active_tab_js_if_due(
     mut model: AppModel,
     mut loop_st: WindowLoopState,
     mut scene: ui.Scene<Msg>,
+    ws_ch: std.sync.Channel<IpcWsSseMsg>,
+    net_tel: std.sync.Shared<std.sync.Mutex<browser.EngineTelemetry>>,
 ) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
-    if !model.browser.active_tab_has_pending_work() { return }
+    sync_shared_net_telemetry(net_tel, mut model.browser.telemetry)
+    let has_sockets = active_tab_has_live_sockets(model)
+    if !model.browser.active_tab_has_pending_work() && !has_sockets { return }
     let now_ms = std.sys.Clock.now() / 1_000_000
     if now_ms < loop_st.last_js_tick_ms + 16 { return }
     loop_st.last_js_tick_ms = now_ms
-    if model.browser.tick_incremental_live(now_ms) {
+    let ws_changed = if has_sockets { pump_active_tab_ws_sse(mut model, ws_ch, mut loop_st) } else { false }
+    let js_changed = model.browser.tick_incremental_live(now_ms)
+    if ws_changed || js_changed {
         sync_active_tab_local(mut model, false)
         scene.invalidate()
     }
@@ -4097,6 +4348,8 @@ priv fn run_gpu_window(
     initial: Option<str>,
     sandbox_disabled: bool,
     single_process: bool,
+    ws_ch: std.sync.Channel<IpcWsSseMsg>,
+    net_tel: std.sync.Shared<std.sync.Mutex<browser.EngineTelemetry>>,
 ) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, wayland_shm.WaylandShm } {
     let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
     let WindowBootstrap {
@@ -4157,7 +4410,7 @@ priv fn run_gpu_window(
         loop {
             poll_nav_results_and_record_visit(mut model, res_ch, mut db_opt, mut scene)
             let (cur_w, cur_h) = sync_wayland_window_state(mut model, mut surf.win, mut scene, mut loop_st)
-            tick_active_tab_js_if_due(mut model, mut loop_st, mut scene)
+            tick_active_tab_js_if_due(mut model, mut loop_st, mut scene, ws_ch, net_tel)
             let active = step_wayland_window_frame(mut model, mut surf.win, mut scene, mut loop_st, cur_w, cur_h)
             if scene.quit || !surf.win.is_open() { break }
 
@@ -4229,6 +4482,8 @@ priv fn run_native_ui_window(
     initial: Option<str>,
     sandbox_disabled: bool,
     single_process: bool,
+    ws_ch: std.sync.Channel<IpcWsSseMsg>,
+    net_tel: std.sync.Shared<std.sync.Mutex<browser.EngineTelemetry>>,
 ) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
     let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
     let WindowBootstrap {
@@ -4280,7 +4535,7 @@ priv fn run_native_ui_window(
             poll_nav_results_and_record_visit(mut model, res_ch, mut db_opt, mut scene)
             let (cur_w, cur_h) = native_logical_size(surf.win, loop_st.last_win_w, loop_st.last_win_h)
             sync_window_viewport_size(mut model, mut loop_st, cur_w, cur_h, mut scene)
-            tick_active_tab_js_if_due(mut model, mut loop_st, mut scene)
+            tick_active_tab_js_if_due(mut model, mut loop_st, mut scene, ws_ch, net_tel)
             let active = step_native_ui_frame(mut model, mut surf.win, mut scene, mut loop_st)
             if scene.quit || !surf.win.is_open() { break }
 
@@ -4359,6 +4614,59 @@ pub linear enum IpcNetMsg {
 pub fn drop_ipc_net_msg(move msg: IpcNetMsg) {
     match move msg {
         .Single { reply, .. } => {
+            std.sync.Sink.release(move reply)
+        }
+    }
+}
+
+pub linear enum IpcWsSseMsg {
+    WsOpen {
+        url: str
+        protocols: Vec<str>
+        origin: str
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+    WsSend {
+        conn_id: u64
+        text: str
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+    WsPoll {
+        conn_id: u64
+        max_frames: u32
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+    WsClose {
+        conn_id: u64
+        code: u16
+        reason: str
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+    SseOpen {
+        url: str
+        origin: str
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+    SsePoll {
+        stream_id: u64
+        max_events: u32
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+    SseClose {
+        stream_id: u64
+        reply: std.sync.Sink<Result<vixen.net_ipc.Response, browser_ipc.Error>>
+    }
+}
+
+pub fn drop_ipc_ws_sse_msg(move msg: IpcWsSseMsg) {
+    match move msg {
+        .WsOpen { reply, .. }
+        | .WsSend { reply, .. }
+        | .WsPoll { reply, .. }
+        | .WsClose { reply, .. }
+        | .SseOpen { reply, .. }
+        | .SsePoll { reply, .. }
+        | .SseClose { reply, .. } => {
             std.sync.Sink.release(move reply)
         }
     }
@@ -4526,6 +4834,7 @@ priv fn execute_ipc_work_item(
 priv fn run_ipc_net_bridge_worker(
     net_bin: str,
     rx: std.sync.Channel<IpcNetMsg>,
+    net_tel: std.sync.Shared<std.sync.Mutex<browser.EngineTelemetry>>,
 ) needs { std.sys.Process } {
     let sup = ProcessSupervisor.new(net_bin, "")
     defer ProcessSupervisor.shutdown(move sup)
@@ -4536,7 +4845,61 @@ priv fn run_ipc_net_bridge_worker(
         match move msg {
             .Single { index, item, reply } => {
                 let res = execute_ipc_work_item(mut sup, item)
+                std.sync.Shared.with_mutex<browser.EngineTelemetry, ()>(
+                    net_tel,
+                    { mut tel => sup.sync_protocol_telemetry(mut tel) },
+                )
                 let _ = reply.send((index, res))
+                std.sync.Sink.release(move reply)
+            }
+        }
+    }
+}
+
+priv fn run_ipc_ws_sse_worker(
+    net_bin: str,
+    rx: std.sync.Channel<IpcWsSseMsg>,
+) needs { std.sys.Process } {
+    let sup = ProcessSupervisor.new(net_bin, "")
+    defer ProcessSupervisor.shutdown(move sup)
+    loop {
+        let msg = try { rx.recv()? } catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match move msg {
+            .WsOpen { url, protocols, origin, reply } => {
+                let res = try sup.ws_open(url, protocols, [], origin)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .WsSend { conn_id, text, reply } => {
+                let res = try sup.ws_send(conn_id, .Text, text, "", false)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .WsPoll { conn_id, max_frames, reply } => {
+                let res = try sup.ws_poll(conn_id, max_frames)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .WsClose { conn_id, code, reason, reply } => {
+                let res = try sup.ws_close(conn_id, code, reason)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .SseOpen { url, origin, reply } => {
+                let res = try sup.sse_open(url, "", [], origin)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .SsePoll { stream_id, max_events, reply } => {
+                let res = try sup.sse_poll(stream_id, max_events)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .SseClose { stream_id, reply } => {
+                let res = try sup.sse_close(stream_id)
+                let _ = reply.send(move res)
                 std.sync.Sink.release(move reply)
             }
         }
@@ -4989,12 +5352,15 @@ pub fn main() -> u8 {
 
         let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
         let net_ch = std.sync.Channel.unbounded<IpcNetMsg>()
+        let ws_sse_ch = std.sync.Channel.unbounded<IpcWsSseMsg>()
+        let net_tel = std.sync.Shared.new_mutex<browser.EngineTelemetry>(browser.EngineTelemetry {})
         provide { std.tasks.PoolTasks } {
             scope {
-                let net_worker0 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch) }
-                let net_worker1 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch) }
-                let net_worker2 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch) }
-                let net_worker3 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch) }
+                let net_worker0 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch, net_tel) }
+                let net_worker1 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch, net_tel) }
+                let net_worker2 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch, net_tel) }
+                let net_worker3 = fork { run_ipc_net_bridge_worker(net_bin.clone(), net_ch, net_tel) }
+                let ws_sse_worker = fork { run_ipc_ws_sse_worker(net_bin.clone(), ws_sse_ch) }
                 let rc = provide {
                     IpcHttpClient(net_ch),
                     LiveNet,
@@ -5004,11 +5370,11 @@ pub fn main() -> u8 {
                         .Window { initial, no_sandbox, single_process } => {
                             if std.os.linux() {
                                 provide { wayland_shm.WaylandShm } {
-                                    run_gpu_window(initial, no_sandbox, single_process)
+                                    run_gpu_window(initial, no_sandbox, single_process, ws_sse_ch, net_tel)
                                 }
                             } else {
                                 provide { ui.WindowHost } {
-                                    run_native_ui_window(initial, no_sandbox, single_process)
+                                    run_native_ui_window(initial, no_sandbox, single_process, ws_sse_ch, net_tel)
                                 }
                             }
                         }
@@ -5016,11 +5382,15 @@ pub fn main() -> u8 {
                     }
                 }
                 net_ch.close()
+                ws_sse_ch.close()
                 let _ = std.tasks.Task.join_ok(move net_worker0)
                 let _ = std.tasks.Task.join_ok(move net_worker1)
                 let _ = std.tasks.Task.join_ok(move net_worker2)
                 let _ = std.tasks.Task.join_ok(move net_worker3)
+                let _ = std.tasks.Task.join_ok(move ws_sse_worker)
                 std.sync.Channel.close_drain(move net_ch, drop_ipc_net_msg)
+                std.sync.Channel.close_drain(move ws_sse_ch, drop_ipc_ws_sse_msg)
+                std.sync.Shared.release_mutex<browser.EngineTelemetry>(move net_tel)
                 rc
             }
         }
