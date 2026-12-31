@@ -26,4 +26,4 @@ icon: check
 
 - **Unit, Property & Mutation Tests:** `896` Blood test blocks across `22` workspace packages (`0` `unsafe`, `0` FFI in engine), `pkg/verify` + `verify.breaks` suites across all `8` core packages, and `37` `@budget` allocation gates.
 - **Statistical Benchmarks:** `100` `pub fn bench_*` functions runnable via `blood bench`, plus `tools/dev` `bench-browser` offline whole-browser benchmark suite.
-- **CI & Nightly Gates:** GitHub Actions runs `Verify (linux & macos)`, `hardened` (`--guard` & `--asan`), `WPT real-testharness canary`, `Bandage static analysis` (**0 lint findings**, **0.0% duplication**), plus nightly `--fuzz` and replay corpus checks.
+- **CI & Nightly Gates:** GitHub Actions runs `Verify (linux & macos)`, `hardened` (`--guard` & `--asan`), `WPT real-testharness canary`, `Bandage static analysis` (**0 findings across 270 files**, **0.0% duplication**, `--fail-on warn`), plus nightly `--fuzz` and replay corpus checks.

@@ -52,13 +52,13 @@ icon: list
 
 - [x] **Thorn retirement & native Blood toolchain:** Retired Thorn (`project.js`, `thorn/`, `thorn.lock`) onto native `workspace.blood { toolchain: "0.0.28" }` + `blood toolchain`. *Remaining:* tag semver releases for `blood-font-raster`, `blood-woff`, `blood-wayland-shm`, and `blood-js`.
 - [x] **Expand `pkg/verify`, `@budget`, `blood bench` & sanitizer gates:** Wired `pkg/verify` (state-machine, fuzzing, `verify.breaks`) across all `8` core packages, `37` `@budget` gates, `100` `blood bench` functions, `Tasks.Deterministic` parity in `vixen-net`, and `test-hardened` (`--guard`, `--asan`, `--fuzz`) in CI & nightly. *Remaining:* `--tsan`/`--ubsan` lanes and `blood bench --save/--compare` CI diffing.
-- [ ] **Zero-finding Bandage ratchet (matching `blood-js` Wave 4):** Cleared **all Bandage lint findings to `0`** across all `232` files (**`0.0%` duplication**) and ratcheted `bandage-baseline.json` from `618 → 302`. *Remaining:* burn down the `302` `high-complexity` functions in `pkg/web_runtime/` (`186` in `css*.blood`, `116` in `dom*/web*.blood`), tighten duplication `5% → 1%`, and promote CI to `--fail-on warn`.
+- [x] **Zero-finding Bandage ratchet (matching `blood-js` Wave 4):** Burned down all `302` remaining `high-complexity` functions in `pkg/web_runtime/` plus all advice findings to **`0` findings across `270` files** (**`0.0%` duplication**), ratcheted `bandage-baseline.json` `618 → 302 → 0`, tightened duplication `5% → 1%`, and promoted CI + `dev quality` to `--fail-on warn`.
 - [ ] **Adopt additional `.Blood` first-party packages where they net-reduce code:** Evaluate `pkg/log`, `pkg/cache`, `pkg/pool`, `pkg/metrics`, and `pkg/crypto/awslc` + `pkg/tls/awslc` to replace hand-rolled utilities and unaudited TLS where appropriate.
 
 ### Track E1 — Engine Unification & Code Reduction
 
 - [x] **Land deferred V3 handoffs & CSS Color 4/5 consolidation:** Landed `style_epoch` layout cache invalidation, first-class `@position-try`/`position-area`, and unified 16-space CSS Color 4/5 into `pkg/css/color.blood` (`−990` net LOC).
-- [ ] **Retire duplicated CSS engine in `pkg/web_runtime/css_*.blood`:** Consolidate remaining `40.7k` LOC across `pkg/web_runtime/css_{animations,cascade,computed,values}.blood` + `cssom.blood` (`186` of the `302` remaining complexity findings) into `pkg/css/` (target `-15k to -25k` net LOC, single source of truth).
+- [ ] **Retire duplicated CSS engine in `pkg/web_runtime/css_*.blood`:** Extracted pure value validation/parsing, cascade/CQ/vars, computed-style helpers, animation math, and CSSOM serialization into `pkg/css/`, reducing `pkg/web_runtime/css*.blood` from `40.7k → 23.6k` LOC (`-17.1k` LOC in `web_runtime`, `-4,895` net workspace LOC, `186 → 0` complexity findings). *Remaining:* consolidate the remaining DOM/JS-coupled CSSOM/computed bridge.
 - [ ] **Complete `pkg/webidl` codegen migration:** Replace hand-written DOM/CSSOM/Web API binding boilerplate in `pkg/web_runtime` (`925` `NAT_` IDs) with generated bindings over `pkg/webidl/registry.blood` + `codegen_v2.blood`.
 
 ### Track E2 — OS-Kernel Sandbox & Daily-Driver GUI Isolation
