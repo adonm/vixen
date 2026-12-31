@@ -11,12 +11,20 @@ pub const DEFAULT_DISK_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024
 /// Larger responses are written to content-addressed BLAKE3 files under `<cache_dir>/blobs/`.
 pub const DEFAULT_INLINE_THRESHOLD_BYTES: u64 = 16 * 1024
 
+/// Default weighted RAM budget for the hot content-addressed blob cache (4 MiB).
+pub const DEFAULT_HOT_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+/// Default entry ceiling for the hot content-addressed blob cache.
+pub const DEFAULT_HOT_CACHE_MAX_ENTRIES: u64 = 64u64
+
 /// Configuration for `DiskHttpCache`.
 @derive(Copy, Eq, Show)
 pub struct DiskHttpCacheConfig {
     pub max_bytes: u64 = DEFAULT_DISK_CACHE_MAX_BYTES
     pub inline_threshold_bytes: u64 = DEFAULT_INLINE_THRESHOLD_BYTES
     pub is_shared: bool = false
+    pub hot_max_bytes: u64 = DEFAULT_HOT_CACHE_MAX_BYTES
+    pub hot_max_entries: u64 = DEFAULT_HOT_CACHE_MAX_ENTRIES
 }
 
 /// Lookup result returned by `DiskHttpCache.lookup`.
@@ -67,13 +75,14 @@ priv struct CacheIndexRow {
     byte_size: u64
 }
 
-/// Persistent SQLite + content-addressed blob HTTP cache enforcing RFC 9111 semantics
-/// and bounded LRU eviction.
+/// Persistent SQLite + content-addressed blob HTTP cache enforcing RFC 9111 semantics,
+/// bounded disk LRU eviction, and a weighted in-memory `cache.Cache` hot-blob tier.
 pub linear struct DiskHttpCache {
     priv inner: bsqlite.Database
     priv cache_dir: str
     priv config: DiskHttpCacheConfig
     priv next_access_seq: u64
+    priv hot_blobs: cache.Cache<str, Vec<u8>>
 }
 
 priv fn init_http_cache_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
@@ -340,10 +349,16 @@ priv fn write_content_blob(
 
 priv fn load_row_body(
     cache_dir: str,
+    mut hot_blobs: cache.Cache<str, Vec<u8>>,
     row: CacheIndexRow,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if row.body_path is .Some(rel) {
         if !rel.is_empty() {
+            if !row.blob_hash.is_empty() {
+                if hot_blobs.get(row.blob_hash) is .Some(cached) {
+                    return .Some(move cached)
+                }
+            }
             let full_path = std.path.join(cache_dir, rel)
             let bytes = match try std.sys.Fs.read(full_path) {
                 .Ok(b) => b
@@ -351,6 +366,9 @@ priv fn load_row_body(
             }
             if !row.blob_hash.is_empty() && blake3_hex(bytes.view_of()) != row.blob_hash {
                 return .None
+            }
+            if !row.blob_hash.is_empty() {
+                let _ = hot_blobs.put_weighted(row.blob_hash.clone(), bytes.clone(), bytes.len())
             }
             return .Some(move bytes)
         }
@@ -360,6 +378,7 @@ priv fn load_row_body(
 
 priv fn cleanup_unreferenced_blob(
     mut db: bsqlite.Database,
+    mut hot_blobs: cache.Cache<str, Vec<u8>>,
     cache_dir: str,
     blob_hash: str,
     body_path: Option<str>,
@@ -377,6 +396,7 @@ priv fn cleanup_unreferenced_blob(
     }
     let refs = if rows.is_empty() { 0u64 } else { cell_u64(rows, 0u64, 0u64)? }
     if refs == 0u64 {
+        let _ = hot_blobs.remove(blob_hash)
         let full_path = std.path.join(cache_dir, rel)
         let removed = try {
             std.sys.Fs.remove(full_path)?
@@ -391,6 +411,7 @@ priv fn cleanup_unreferenced_blob(
 
 priv fn delete_entry_pk(
     mut db: bsqlite.Database,
+    mut hot_blobs: cache.Cache<str, Vec<u8>>,
     cache_dir: str,
     url_key: str,
     vary_hash: str,
@@ -409,7 +430,7 @@ priv fn delete_entry_pk(
     } catch {
         e => fail .Sql(e)
     }
-    cleanup_unreferenced_blob(mut db, cache_dir, blob_hash, body_path)?
+    cleanup_unreferenced_blob(mut db, mut hot_blobs, cache_dir, blob_hash, body_path)?
 }
 
 priv fn DiskHttpCache.alloc_seq(mut cache: DiskHttpCache) -> u64 {
@@ -466,7 +487,7 @@ priv fn DiskHttpCache.evict_lru_to_budget(
             let bh = cell_str(victims, i, 2u64)?
             let bp = cell_opt_str(victims, i, 3u64)?
             let sz = cell_u64(victims, i, 4u64)?
-            delete_entry_pk(mut cache.inner, cache.cache_dir, vk, vh, bh, bp)?
+            delete_entry_pk(mut cache.inner, mut cache.hot_blobs, cache.cache_dir, vk, vh, bh, bp)?
             total = if total >= sz { total - sz } else { 0u64 }
         }
     }
@@ -518,16 +539,38 @@ pub fn DiskHttpCache.open_dir_with_config(
     } else {
         config.max_bytes
     }
+    let eff_hot_bytes = if config.hot_max_bytes == 0u64 {
+        DEFAULT_HOT_CACHE_MAX_BYTES
+    } else {
+        config.hot_max_bytes
+    }
+    let eff_hot_entries = if config.hot_max_entries == 0u64 {
+        DEFAULT_HOT_CACHE_MAX_ENTRIES
+    } else {
+        config.hot_max_entries
+    }
+    let hot_blobs = try {
+        cache.Cache.new<str, Vec<u8>>(cache.Config {
+            max_entries: eff_hot_entries
+            max_weight: eff_hot_bytes
+            policy: cache.Policy.TinyLfu
+        })?
+    } catch {
+        _ => fail .InvalidData("invalid hot blob cache configuration")
+    }
     let eff_cfg = DiskHttpCacheConfig {
         max_bytes: eff_max
         inline_threshold_bytes: config.inline_threshold_bytes
         is_shared: config.is_shared
+        hot_max_bytes: eff_hot_bytes
+        hot_max_entries: eff_hot_entries
     }
     DiskHttpCache {
         inner: move inner
         cache_dir: clean_dir
         config: eff_cfg
         next_access_seq: max_seq
+        hot_blobs: move hot_blobs
     }
 }
 
@@ -545,8 +588,13 @@ pub fn DiskHttpCache.open_dir(
 
 /// Consume and cleanly close the persistent HTTP cache handle.
 pub fn DiskHttpCache.close(move cache: DiskHttpCache) needs { std.sys.Fs } {
-    let DiskHttpCache { inner, cache_dir: _, config: _, next_access_seq: _ } = move cache
+    let DiskHttpCache { inner, cache_dir: _, config: _, next_access_seq: _, hot_blobs: _ } = move cache
     bsqlite.Database.close(move inner)
+}
+
+/// Return point-in-time occupancy and hit/miss counters for the in-memory hot blob cache tier.
+pub fn DiskHttpCache.hot_cache_stats(cache: DiskHttpCache) -> cache.Stats {
+    cache.hot_blobs.stats()
 }
 
 /// Query current entry count, byte occupancy, and inline vs blob-file distribution.
@@ -606,7 +654,7 @@ pub fn DiskHttpCache.invalidate(
         e => fail .Sql(e)
     }
     for i in 0..blobs.len() {
-        cleanup_unreferenced_blob(mut cache.inner, cache.cache_dir, blobs[i].0, blobs[i].1)?
+        cleanup_unreferenced_blob(mut cache.inner, mut cache.hot_blobs, cache.cache_dir, blobs[i].0, blobs[i].1)?
     }
 }
 
@@ -687,7 +735,7 @@ priv fn DiskHttpCache.upsert_entry(
     }
     if prev_blob is .Some((old_hash, old_path)) {
         if old_hash != blob_hash || old_path != body_path {
-            cleanup_unreferenced_blob(mut cache.inner, cache.cache_dir, old_hash, old_path)?
+            cleanup_unreferenced_blob(mut cache.inner, mut cache.hot_blobs, cache.cache_dir, old_hash, old_path)?
         }
     }
 }
@@ -760,10 +808,11 @@ pub fn DiskHttpCache.lookup(
     for i in 0..rows.len() {
         let row = rows[i]
         if !row_matches_vary(row.vary_values, request_headers) { continue }
-        let .Some(body) = load_row_body(cache.cache_dir, row) else {
+        let .Some(body) = load_row_body(cache.cache_dir, mut cache.hot_blobs, row) else {
             // Blob missing or hash mismatch on disk — prune corrupt index row and treat as miss.
             delete_entry_pk(
                 mut cache.inner,
+                mut cache.hot_blobs,
                 cache.cache_dir,
                 row.url_key,
                 row.vary_hash,
@@ -831,9 +880,10 @@ pub fn DiskHttpCache.merge_not_modified(
         return .None
     }
     let old_row = rows[idx]
-    let .Some(body) = load_row_body(cache.cache_dir, old_row) else {
+    let .Some(body) = load_row_body(cache.cache_dir, mut cache.hot_blobs, old_row) else {
         delete_entry_pk(
             mut cache.inner,
+            mut cache.hot_blobs,
             cache.cache_dir,
             old_row.url_key,
             old_row.vary_hash,
@@ -855,6 +905,7 @@ pub fn DiskHttpCache.merge_not_modified(
     {
         delete_entry_pk(
             mut cache.inner,
+            mut cache.hot_blobs,
             cache.cache_dir,
             old_row.url_key,
             old_row.vary_hash,
@@ -867,6 +918,7 @@ pub fn DiskHttpCache.merge_not_modified(
     if new_vary_hash != old_row.vary_hash {
         delete_entry_pk(
             mut cache.inner,
+            mut cache.hot_blobs,
             cache.cache_dir,
             old_row.url_key,
             old_row.vary_hash,

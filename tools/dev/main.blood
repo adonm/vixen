@@ -394,7 +394,7 @@ Core workspace commands:
                          --skip-tag, --all, --replay, -k, --show-output, --slowest, --list, --native.
   test                   Run full local pure + I/O package test suite (test-fast + test-io)
   test-hardened [TARGET...] [options]
-                         Run hardened sanitizer & fuzzing lanes (--guard, --asan, --fuzz SPEC)
+                         Run hardened sanitizer & fuzzing lanes (--guard, --asan, --tsan, --ubsan, --fuzz SPEC)
                          Defaults to --guard + --asan on browser_ipc/web_cap/paint/web_storage PBT suites.
   test-native            Run all workspace packages natively (blood test)
   verify                 Full CI gate: version, fetch, check, lint, test
@@ -415,6 +415,9 @@ Fast WPT, benchmark & swarm commands:
   bench-all [options]    Unified full-engine benchmark scorecard across engine subsystems
                          Supports --samples <N>, --only <pkg1,pkg2>, -k <substr>, --out <json>,
                          --md <markdown>, --diff <baseline.json>, and --fail-on-regression
+  bench-compare [TARGET...] [options]
+                         Run native `blood bench --save / --compare` statistical regression diffing
+                         (exits 2 on instruction, allocation, buffer-copy, wall-time, or RSS regressions)
   bench-browser [opts]   Offline whole-browser benchmark suite (Speedometer-style SPA, 10k-DOM
                          parse/style/layout/paint waterfall, scroll/restyle p50/p95/p99, --diff gate)
   webidl-gen [--specs core|browser] [--out PATH] [--base 5000] [--prefix PREFIX] [--metadata-only]
@@ -1448,6 +1451,8 @@ pub struct HardenedConfig {
     pub fuzz: str
     pub run_guard: bool
     pub run_asan: bool
+    pub run_tsan: bool
+    pub run_ubsan: bool
     pub all_tags: bool
     pub show_output: bool
     pub fail_fast: bool
@@ -1457,12 +1462,15 @@ pub struct HardenedConfig {
 priv fn hardened_usage_text() -> str {
     r#"Usage: dev test-hardened [TARGET...] [options]
 
-Run Blood's hardened memory-safety and coverage-guided fuzzing lanes.
+Run Blood's hardened memory/thread/UB sanitizer and coverage-guided fuzzing lanes.
 With no mode flag, runs both --guard and --asan across default critical PBT suites.
+Sanitizers (--asan, --tsan, --ubsan) always run as separate Blood test invocations.
 
 Options:
   --guard                Run guarded-allocator lane (blood test --guard)
   --asan                 Run AddressSanitizer lane (blood test --asan)
+  --tsan                 Run ThreadSanitizer lane (blood test --tsan)
+  --ubsan                Run UndefinedBehaviorSanitizer lane (blood test --ubsan)
   --fuzz N|Ns            Run VM coverage-guided fuzzing lane (blood test --fuzz SPEC)
   --trials N             Override PBT trial count
   --tag TAG              Tag filter (repeatable)
@@ -1481,6 +1489,14 @@ priv fn hardened_asan_default_targets() -> Vec<str> {
     ["pkg/browser_ipc", "pkg/web_cap", "pkg/web_storage"]
 }
 
+priv fn hardened_tsan_default_targets() -> Vec<str> {
+    ["pkg/browser_ipc", "pkg/web_cap", "pkg/web_storage"]
+}
+
+priv fn hardened_ubsan_default_targets() -> Vec<str> {
+    ["pkg/browser_ipc", "pkg/web_cap", "pkg/paint"]
+}
+
 priv fn hardened_fuzz_default_targets() -> Vec<str> {
     ["pkg/web_cap", "pkg/browser_ipc", "pkg/web_html", "pkg/css"]
 }
@@ -1489,6 +1505,8 @@ priv fn apply_hardened_bool_flag(a: str, mut cfg: HardenedConfig) -> bool {
     if a == "-h" || a == "--help" { cfg.help = true; return true }
     if a == "--guard" { cfg.run_guard = true; return true }
     if a == "--asan" { cfg.run_asan = true; return true }
+    if a == "--tsan" { cfg.run_tsan = true; return true }
+    if a == "--ubsan" { cfg.run_ubsan = true; return true }
     if a == "--all" || a == "--no-tag" { cfg.all_tags = true; return true }
     if a == "--show-output" { cfg.show_output = true; return true }
     if a == "-x" || a == "--fail-fast" { cfg.fail_fast = true; return true }
@@ -1509,8 +1527,8 @@ priv fn apply_hardened_value_flag(flag: str, val: str, mut cfg: HardenedConfig) 
 pub fn parse_hardened_args(args: Vec<str>) -> Result<HardenedConfig, str> {
     let cfg = HardenedConfig {
         targets: [], filters: [], tags: [], trials: "", fuzz: "",
-        run_guard: false, run_asan: false, all_tags: false,
-        show_output: false, fail_fast: false, help: false,
+        run_guard: false, run_asan: false, run_tsan: false, run_ubsan: false,
+        all_tags: false, show_output: false, fail_fast: false, help: false,
     }
     let i: u64 = 0
     while i < args.len() {
@@ -1531,7 +1549,7 @@ pub fn parse_hardened_args(args: Vec<str>) -> Result<HardenedConfig, str> {
         cfg.targets.push(a.clone())
         i += 1
     }
-    if !cfg.run_guard && !cfg.run_asan && cfg.fuzz.is_empty() {
+    if !cfg.run_guard && !cfg.run_asan && !cfg.run_tsan && !cfg.run_ubsan && cfg.fuzz.is_empty() {
         cfg.run_guard = true
         cfg.run_asan = true
     }
@@ -1570,6 +1588,12 @@ pub fn build_hardened_lane_args(cfg: HardenedConfig, lane: str) -> Vec<str> {
     } else if lane == "asan" {
         out.push("--asan")
         append_hardened_common(mut out, cfg, hardened_asan_default_targets(), false)
+    } else if lane == "tsan" {
+        out.push("--tsan")
+        append_hardened_common(mut out, cfg, hardened_tsan_default_targets(), false)
+    } else if lane == "ubsan" {
+        out.push("--ubsan")
+        append_hardened_common(mut out, cfg, hardened_ubsan_default_targets(), false)
     } else {
         out.push("--fuzz")
         out.push(cfg.fuzz.clone())
@@ -1583,9 +1607,13 @@ priv fn run_hardened_lane(
     env_map: Map<str, str>,
     lane: str,
     blood_args: Vec<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.Log } {
     let cmd_str = std.text.join(blood_args, " ")
     write_out("[test-hardened] ($lane) blood $cmd_str\n")
+    std.Log.log(.Info, "dev.hardened", "starting hardened lane", [
+        .Str("lane", lane),
+        .Str("cmd", cmd_str),
+    ])
     let run_env = if lane == "fuzz" {
         env_with_override(env_map, "BLOOD_TEST_VM", "1")
     } else {
@@ -1597,8 +1625,17 @@ priv fn run_hardened_lane(
     let elapsed_s = (t1 - t0).to_f64() / 1_000_000_000.0
     if rc == 0u8 {
         write_out("ok: test-hardened ($lane) in ${format_fixed_2(elapsed_s)}s\n")
+        std.Log.log(.Info, "dev.hardened", "hardened lane passed", [
+            .Str("lane", lane),
+            .Float("elapsed_s", elapsed_s),
+        ])
     } else {
         write_err("[test-hardened] ($lane) exited with code $rc in ${format_fixed_2(elapsed_s)}s")
+        std.Log.log(.Warn, "dev.hardened", "hardened lane failed", [
+            .Str("lane", lane),
+            .Uint("exit_code", rc.to_u64()),
+            .Float("elapsed_s", elapsed_s),
+        ])
     }
     rc
 }
@@ -1607,7 +1644,7 @@ priv fn cmd_test_hardened(
     root: str,
     env_map: Map<str, str>,
     args: Vec<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.Log } {
     let cfg = match parse_hardened_args(args) {
         .Ok(c) => c
         .Err(e) => {
@@ -1625,6 +1662,14 @@ priv fn cmd_test_hardened(
     }
     if cfg.run_asan {
         let rc = run_hardened_lane(root, env_map, "asan", build_hardened_lane_args(cfg, "asan"))
+        if rc != 0u8 { return rc }
+    }
+    if cfg.run_tsan {
+        let rc = run_hardened_lane(root, env_map, "tsan", build_hardened_lane_args(cfg, "tsan"))
+        if rc != 0u8 { return rc }
+    }
+    if cfg.run_ubsan {
+        let rc = run_hardened_lane(root, env_map, "ubsan", build_hardened_lane_args(cfg, "ubsan"))
         if rc != 0u8 { return rc }
     }
     if !cfg.fuzz.is_empty() {
@@ -1964,6 +2009,15 @@ priv fn cmd_verify(
     run_inherit("blood", native_args, root, env_without_key(env_map, "BLOOD_TEST_VM"))
 }
 
+/// Build the structured `pkg/log` filter spec from `VIXEN_DEV_LOG` (defaulting to `Warn`
+/// so standard CLI output stays clean unless structured logging is opted into).
+pub fn dev_log_filter_spec() -> log.Filter.Spec needs { std.sys.Env } {
+    match std.sys.Env.var("VIXEN_DEV_LOG") {
+        .Some(raw) => log.Filter.Spec.parse(raw)
+        .None => log.Filter.Spec.level(.Warn)
+    }
+}
+
 pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1971,6 +2025,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     std.sys.Clock,
     std.tasks.Tasks,
+    std.Log,
 } {
     let root = resolve_workspace_root()
     let env_map = build_workspace_env(root)
@@ -2016,6 +2071,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "bench-build" => cmd_bench_build(root, env_map, env_list, rest)
         "bench" => cmd_bench(root, env_map, env_list, rest)
         "bench-all" => cmd_bench_all(root, env_list, rest)
+        "bench-compare" => cmd_bench_compare(root, env_list, rest)
         "bench-browser" => cmd_bench_browser(root, env_map, env_list, rest)
         "webidl-gen" => cmd_webidl_gen(root, rest)
         "audit-safety" => cmd_audit_safety(root, rest)
@@ -2041,6 +2097,13 @@ pub fn main() -> u8 {
         std.sys.Clock.Live,
         std.tasks.PoolTasks,
     } {
-        dispatch(std.os.args())
+        let log_spec = dev_log_filter_spec()
+        provide {
+            std.Log.Null,
+            log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Trace }),
+            log.Filter.By(move log_spec),
+        } {
+            dispatch(std.os.args())
+        }
     }
 }

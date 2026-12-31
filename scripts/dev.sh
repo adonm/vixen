@@ -29,12 +29,12 @@ Commands:
   test-io            Run I/O packages natively (tools/dev)
   test-changed       Run tests only for changed packages (tools/dev)
   pbt                Run native Blood property-based tests (tools/dev)
-  test-hardened      Run hardened --guard, --asan, and --fuzz lanes (tools/dev)
+  test-hardened      Run hardened --guard, --asan, --tsan, --ubsan, and --fuzz lanes (tools/dev)
   test-vm            Alias for test-fast (pure VM lane)
   audit-safety       Capability/unsafe/FFI workspace audit (tools/dev)
   quality            Run bandage against bandage.toml + baseline (tools/dev)
   wpt-build|wpt      Build/run the unified WPT runner (tools/dev)
-  bench-build|bench|bench-all|bench-browser  JS/engine/whole-browser benchmarks (tools/dev)
+  bench-build|bench|bench-all|bench-browser|bench-compare  JS/engine/browser benchmarks & --compare (tools/dev)
   worktree|worktree-clean      Isolated swarm worktrees at ../.vixen-wt (tools/dev)
   build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
   build-dev [TARGET...]  Fast local dev build (--dev); defaults to all three binaries
@@ -377,7 +377,7 @@ case "$cmd" in
   fetch)
     blood pkg fetch
     ;;
-  check|test-fast|test-io|test-changed|pbt|test-hardened|test-native|wpt-build|wpt|bench-build|bench|bench-all|bench-browser|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
+  check|test-fast|test-io|test-changed|pbt|test-hardened|test-native|wpt-build|wpt|bench-build|bench|bench-all|bench-browser|bench-compare|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
     ensure_vixen_dev
     exec .tmp/vixen-dev "$cmd" "$@"
     ;;

@@ -369,6 +369,8 @@ pub struct State {
     pub js_startup_snapshot: Vec<u8> = []
     pub js_startup_snapshot_ready: bool = false
     pub sandbox_config: web_js.SandboxConfig = web_runtime.default_tab_sandbox_config()
+    pub style_cache: StyleSheetCache = StyleSheetCache.new(DEFAULT_STYLE_CACHE_CAPACITY)
+    pub telemetry: EngineTelemetry = EngineTelemetry {}
 }
 
 priv fn ensure_state_js_snapshot(mut s: State) {
@@ -398,6 +400,26 @@ pub fn State.rasterize_active_tab_incremental(
     let idx = s.active_tab
     if idx >= s.tabs.len() { return .None }
     .Some(s.tabs[idx].rasterize_incremental(width, height, damage))
+}
+
+/// Export structured browser engine telemetry in Prometheus (`0.0.4`) text format.
+pub fn State.export_metrics_prometheus(s: State) -> str {
+    s.telemetry.export_prometheus()
+}
+
+/// Export structured browser engine telemetry in OpenMetrics (`1.0.0`) text format.
+pub fn State.export_metrics_openmetrics(s: State) -> str {
+    s.telemetry.export_openmetrics()
+}
+
+/// Return point-in-time occupancy and hit/miss counters for the parsed stylesheet LRU cache.
+pub fn State.style_cache_stats(s: State) -> cache.Stats {
+    s.style_cache.stats()
+}
+
+/// Clear all entries in the parsed stylesheet LRU cache.
+pub fn State.clear_style_cache(mut s: State) {
+    s.style_cache.clear()
 }
 
 /// Create a new headless browser state starting on `about:blank`.
@@ -463,6 +485,8 @@ pub fn State.new_static_page_mode(
     } else {
         user_agent.clone()
     }
+    let style_cache = StyleSheetCache.new()
+    let telemetry = EngineTelemetry {}
     let built = build_static_page_pipeline(
         initial_url,
         initial_html,
@@ -478,8 +502,12 @@ pub fn State.new_static_page_mode(
         paint_mode,
         [],
         web_runtime.default_tab_sandbox_config(),
+        mut style_cache,
+        mut telemetry,
     )
     let tab = tab_from_built(TabId { raw: 1 }, initial_url, move initial_html, move built, paint_mode, 1.0)
+    telemetry.active_tabs = 1i64
+    telemetry.commits += 1u64
     State {
         tabs: [move tab]
         viewport_width
@@ -490,6 +518,8 @@ pub fn State.new_static_page_mode(
         settings
         headless_no_paint: paint_mode == .HeadlessNoPaint
         paint_mode
+        style_cache: move style_cache
+        telemetry: move telemetry
     }
 }
 
@@ -535,6 +565,8 @@ pub fn State.new_with_page_mode(
         .Err(_) => []
     }
     let sandbox_config = web_runtime.default_tab_sandbox_config()
+    let style_cache = StyleSheetCache.new()
+    let telemetry = EngineTelemetry {}
     let built = run_pipeline_with_resources_tz_mode(
         initial_url,
         initial_html,
@@ -552,8 +584,12 @@ pub fn State.new_with_page_mode(
         paint_mode,
         snap.view_of(),
         sandbox_config,
+        mut style_cache,
+        mut telemetry,
     )
     let tab = tab_from_built(TabId { raw: 1 }, initial_url, move initial_html, move built, paint_mode, 1.0)
+    telemetry.active_tabs = 1i64
+    telemetry.commits += 1u64
     State {
         tabs: [move tab]
         viewport_width
@@ -567,6 +603,8 @@ pub fn State.new_with_page_mode(
         js_startup_snapshot: move snap
         js_startup_snapshot_ready: true
         sandbox_config
+        style_cache: move style_cache
+        telemetry: move telemetry
     }
 }
 
@@ -701,10 +739,14 @@ pub fn State.new_tab_with_page(
         eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     let tab = tab_from_built(id, url, move html, move built, eff_mode, s.settings.default_zoom)
     s.tabs.push(move tab)
     s.active_tab = s.tabs.len() - 1
+    s.telemetry.active_tabs = s.tabs.len().to_i64()
+    s.telemetry.commits += 1u64
     id
 }
 
@@ -733,10 +775,14 @@ pub fn State.new_tab_static(
         eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     let tab = tab_from_built(id, url, move html, move built, eff_mode, s.settings.default_zoom)
     s.tabs.push(move tab)
     s.active_tab = s.tabs.len() - 1
+    s.telemetry.active_tabs = s.tabs.len().to_i64()
+    s.telemetry.commits += 1u64
     id
 }
 
@@ -760,6 +806,7 @@ pub fn State.close_tab(mut s: State, index: u64) {
     if s.active_tab >= s.tabs.len() {
         s.active_tab = s.tabs.len() - 1
     }
+    s.telemetry.active_tabs = s.tabs.len().to_i64()
 }
 
 pub fn State.select_tab(mut s: State, index: u64) {
@@ -906,10 +953,27 @@ priv fn scan_sheets_features(sheets: Vec<css.Stylesheet>) -> (bool, bool) {
     (has_custom_props, has_container_queries)
 }
 
+priv fn parse_sheet_with_cache(
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
+    raw: str,
+    media: css.MediaContext,
+) -> css.Stylesheet {
+    let res = style_cache.parse_or_cached(raw, media)
+    if res.1 {
+        telemetry.style_cache_hits += 1u64
+    } else {
+        telemetry.style_cache_misses += 1u64
+    }
+    move res.0
+}
+
 priv fn build_tab_style_index(
     dom: web_html.Arena,
     external_sheets: Vec<str>,
     media: css.MediaContext,
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
 ) -> (Vec<css.Stylesheet>, css.RuleIndex, u64, bool, bool, bool) {
     let inline_info = collect_inline_style_sheets_and_shadow(dom)
     let inline_sheets = move inline_info.0
@@ -917,10 +981,10 @@ priv fn build_tab_style_index(
     let style_hash = hash_raw_stylesheets(external_sheets, inline_sheets)
     let parsed: Vec<css.Stylesheet> = Vec.with_capacity(external_sheets.len() + inline_sheets.len())
     for raw in external_sheets {
-        parsed.push(css.parse_stylesheet_with_context(raw, media))
+        parsed.push(parse_sheet_with_cache(mut style_cache, mut telemetry, raw, media))
     }
     for raw in inline_sheets {
-        parsed.push(css.parse_stylesheet_with_context(raw, media))
+        parsed.push(parse_sheet_with_cache(mut style_cache, mut telemetry, raw, media))
     }
     let feats = scan_sheets_features(parsed)
     let index = css.RuleIndex.build(parsed)
@@ -1418,7 +1482,7 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
         rule_index_opt = std.mem.replace(mut s.tabs[idx].rule_index, .None)
         font_faces = resolve_font_faces_from_parsed(parsed_sheets, base_url)
     } else {
-        let built_idx = build_tab_style_index(s.tabs[idx].dom, s.tabs[idx].external_sheets, media)
+        let built_idx = build_tab_style_index(s.tabs[idx].dom, s.tabs[idx].external_sheets, media, mut s.style_cache, mut s.telemetry)
         parsed_sheets = move built_idx.0
         rule_index_opt = .Some(move built_idx.1)
         has_custom_props = built_idx.4
@@ -2185,6 +2249,8 @@ pub fn State.reparse_active_with(
         prep.eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     s.apply_reparsed_at(prep.idx, move prep.html, move built)
 }
@@ -2213,6 +2279,8 @@ pub fn State.reparse_active_with_live(
         prep.eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     s.apply_reparsed_at(prep.idx, move prep.html, move built)
 }
@@ -2664,7 +2732,9 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].external_scripts = move external_scripts
     s.tabs[idx].loading = false
     s.tabs[idx].error = .None
+    let commit_ms = built.metrics.load_ms.to_f64()
     s.apply_built_pipeline_to_tab(idx, move built)
+    s.telemetry.record_commit_ms(commit_ms)
 
     if push_history {
         let keep = s.tabs[idx].history_index + 1
@@ -2721,6 +2791,8 @@ priv fn State.commit_page_at(
         eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     s.apply_built_page_at(
         idx,
@@ -2771,6 +2843,8 @@ priv fn State.commit_page_at_live(
         eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     s.apply_built_page_at(
         idx,
@@ -3081,6 +3155,8 @@ priv fn State.commit_static_page_at(
         eff_mode,
         s.js_startup_snapshot.view_of(),
         s.sandbox_config,
+        mut s.style_cache,
+        mut s.telemetry,
     )
     s.apply_built_page_at(idx, url, move html, [], Map.new(), move built, push_history)
 }
@@ -3523,6 +3599,7 @@ pub fn State.navigate_url_with(
     push_history: bool,
     resolve_internal: (web_cap.Url) -> Option<str>,
 ) -> () needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    s.telemetry.navigations += 1u64
     let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
     let page = fetch_page_url_with_media(url, media, mut s.policy, resolve_internal)?
     s.commit_fetched_page_live(move page, push_history)
@@ -4050,48 +4127,56 @@ priv fn finalize_pipeline_result(
     }
 }
 
+priv struct PipelineEnv {
+    viewport_width: f32
+    dark_mode: bool
+    font_metrics: layout.FontMetricsSpec
+    load_ms: u64
+    tz_name: str
+    tz_offset_minutes: i32
+    user_agent: str
+    paint_mode: paint.Mode
+    sandbox_config: web_js.SandboxConfig
+}
+
 priv fn run_pipeline_core(
     url: web_cap.Url,
     markup: str,
     external_sheets: Vec<str>,
     external_scripts: Map<str, str>,
-    viewport_width: f32,
-    dark_mode: bool,
-    font_metrics: layout.FontMetricsSpec,
+    env: PipelineEnv,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
-    load_ms: u64,
-    tz_name: str,
-    tz_offset_minutes: i32,
-    user_agent: str,
-    paint_mode: paint.Mode,
     startup_snapshot: [u8],
-    sandbox_config: web_js.SandboxConfig,
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
 ) -> PipelineResult needs { web_runtime.Fetch } {
     let sp = run_pipeline_scripts_phase(
         url,
         markup,
         external_scripts,
-        dark_mode,
+        env.dark_mode,
         mut policy,
         mut origin_storage,
-        load_ms,
-        tz_name,
-        tz_offset_minutes,
-        user_agent,
+        env.load_ms,
+        env.tz_name,
+        env.tz_offset_minutes,
+        env.user_agent,
         startup_snapshot,
-        sandbox_config,
+        env.sandbox_config,
     )
     finish_pipeline_from_scripts(
         url,
         move sp,
         external_sheets,
         external_scripts.len(),
-        viewport_width,
-        dark_mode,
-        font_metrics,
-        load_ms,
-        paint_mode,
+        env.viewport_width,
+        env.dark_mode,
+        env.font_metrics,
+        env.load_ms,
+        env.paint_mode,
+        mut style_cache,
+        mut telemetry,
     )
 }
 
@@ -4106,6 +4191,8 @@ priv fn finish_pipeline_from_scripts(
     font_metrics: layout.FontMetricsSpec,
     load_ms: u64,
     paint_mode: paint.Mode,
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
 ) -> PipelineResult {
     let dom = move sp.dom
     let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
@@ -4113,7 +4200,7 @@ priv fn finish_pipeline_from_scripts(
     let final_base = effective_base_url(url, dom)
     resolve_responsive_images(mut dom, media, 1.0)
 
-    let built_idx = build_tab_style_index(dom, external_sheets, media)
+    let built_idx = build_tab_style_index(dom, external_sheets, media, mut style_cache, mut telemetry)
     let parsed_sheets = move built_idx.0
     let rule_index = move built_idx.1
     let style_hash = built_idx.2
@@ -4177,6 +4264,8 @@ priv fn build_static_page_pipeline(
     paint_mode: paint.Mode,
     startup_snapshot: [u8],
     sandbox_config: web_js.SandboxConfig,
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
 ) -> PipelineResult {
     let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
     let sp = run_no_script_phase(
@@ -4203,6 +4292,8 @@ priv fn build_static_page_pipeline(
         font_metrics,
         load_ms,
         paint_mode,
+        mut style_cache,
+        mut telemetry,
     )
 }
 
@@ -4383,25 +4474,25 @@ priv fn run_pipeline_with_resources_tz_mode(
     paint_mode: paint.Mode,
     startup_snapshot: [u8],
     sandbox_config: web_js.SandboxConfig,
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
 ) -> PipelineResult {
+    let env = PipelineEnv {
+        viewport_width, dark_mode, font_metrics, load_ms,
+        tz_name: tz_name.clone(), tz_offset_minutes, user_agent: user_agent.clone(), paint_mode, sandbox_config,
+    }
     provide { web_runtime.Fetch.Offline } {
         run_pipeline_core(
             url,
             html,
             external_sheets,
             external_scripts,
-            viewport_width,
-            dark_mode,
-            font_metrics,
+            env,
             mut policy,
             mut origin_storage,
-            load_ms,
-            tz_name,
-            tz_offset_minutes,
-            user_agent,
-            paint_mode,
             startup_snapshot,
-            sandbox_config,
+            mut style_cache,
+            mut telemetry,
         )
     }
 }
@@ -4421,6 +4512,8 @@ priv fn run_pipeline_with_resources_tz(
     tz_offset_minutes: i32,
     user_agent: str,
 ) -> PipelineResult {
+    let sc = StyleSheetCache.new(16u64)
+    let tel = EngineTelemetry {}
     run_pipeline_with_resources_tz_mode(
         url,
         html,
@@ -4438,6 +4531,8 @@ priv fn run_pipeline_with_resources_tz(
         .Full,
         [],
         web_runtime.default_tab_sandbox_config(),
+        mut sc,
+        mut tel,
     )
 }
 
@@ -4458,6 +4553,8 @@ priv fn run_pipeline_live_tz_mode(
     paint_mode: paint.Mode,
     startup_snapshot: [u8],
     sandbox_config: web_js.SandboxConfig,
+    mut style_cache: StyleSheetCache,
+    mut telemetry: EngineTelemetry,
 ) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
     let policy_snapshot = policy.clone()
     let fetch_base = if markup.contains("<base") || markup.contains("<BASE") {
@@ -4465,24 +4562,22 @@ priv fn run_pipeline_live_tz_mode(
     } else {
         url.clone()
     }
+    let env = PipelineEnv {
+        viewport_width, dark_mode, font_metrics, load_ms,
+        tz_name: tz_name.clone(), tz_offset_minutes, user_agent: user_agent.clone(), paint_mode, sandbox_config,
+    }
     provide { BrowserJsFetch(fetch_base, policy_snapshot) } {
         run_pipeline_core(
             url,
             markup,
             external_sheets,
             external_scripts,
-            viewport_width,
-            dark_mode,
-            font_metrics,
+            env,
             mut policy,
             mut origin_storage,
-            load_ms,
-            tz_name,
-            tz_offset_minutes,
-            user_agent,
-            paint_mode,
             startup_snapshot,
-            sandbox_config,
+            mut style_cache,
+            mut telemetry,
         )
     }
 }
@@ -4502,6 +4597,8 @@ priv fn run_pipeline_live_tz(
     tz_offset_minutes: i32,
     user_agent: str,
 ) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let sc = StyleSheetCache.new(16u64)
+    let tel = EngineTelemetry {}
     run_pipeline_live_tz_mode(
         url,
         markup,
@@ -4519,6 +4616,8 @@ priv fn run_pipeline_live_tz(
         .Full,
         [],
         web_runtime.default_tab_sandbox_config(),
+        mut sc,
+        mut tel,
     )
 }
 
@@ -4655,6 +4754,8 @@ pub fn run_pipeline_with_mode(
     load_ms: u64,
     paint_mode: paint.Mode,
 ) -> PipelineResult {
+    let sc = StyleSheetCache.new(16u64)
+    let tel = EngineTelemetry {}
     run_pipeline_with_resources_tz_mode(
         url,
         html,
@@ -4672,6 +4773,8 @@ pub fn run_pipeline_with_mode(
         paint_mode,
         [],
         web_runtime.default_tab_sandbox_config(),
+        mut sc,
+        mut tel,
     )
 }
 
