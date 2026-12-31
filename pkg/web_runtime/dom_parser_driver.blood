@@ -56,7 +56,7 @@ priv fn dom_parser_ce_def_disables_shadow(vm: web_js.Vm, def_oid: web_js.ObjId) 
 }
 
 priv fn dom_parser_node_owner_doc(
-    vm: web_js.Vm, web: WebState,
+    _vm: web_js.Vm, web: WebState,
     doc_oid: web_js.ObjId,
     doc_nid: web_html.NodeId,
     nid: web_html.NodeId,
@@ -106,6 +106,258 @@ priv fn dom_parser_sync_window_named_element(
     }
 }
 
+priv fn dom_parser_setup_created_element(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    doc_nid: web_html.NodeId,
+    node: web_html.NodeId,
+    parent: Option<web_html.NodeId>,
+) -> (u8, Option<str>, bool) {
+    let .Element(el) = dom.nodes[node.index()].kind else { return (0u8, .None, false) }
+    let node_ce_state = el.ce_state
+    if !el.is_html_namespace() { return (node_ce_state, .None, false) }
+    let tag_lw = std.text.ascii_lower_str(el.tag)
+    let is_attr = el.attr("is")
+    let id_attr = el.attr("id")
+    let has_cer_attr = el.attr("customelementregistry").is_some()
+    let is_link_or_style = tag_lw == "link" || tag_lw == "style"
+    if is_attr is .Some(iv) {
+        let ep = ce_ensure_extra_props(mut vm, mut web, node)
+        if vm.heap.get_own_prop(ep, "\0ce_is").is_none() {
+            vm.heap.set_prop(ep, "\0ce_is", .Str(vm.heap.alloc_str(iv)))
+        }
+    }
+    if node_ce_state == 0 && (is_valid_custom_element_name(tag_lw) || is_attr.is_some()) {
+        s13_set_el_ce_state(mut dom, node, 1)
+        node_ce_state = 1
+    }
+    if has_cer_attr {
+        s13_set_node_cer_force(mut vm, mut web, node, .None)
+        s13_set_node_keep_null(mut vm, mut web, node)
+    } else if dom.nodes[node.index()].parsed_ce_registry_null {
+        if s13_node_effective_cer(vm, web, dom, node).is_none() {
+            s13_set_node_cer_force(mut vm, mut web, node, .None)
+        } else {
+            dom.nodes[node.index()].parsed_ce_registry_null = false
+        }
+    } else if parent is .Some(pnid) && pnid != doc_nid {
+        let p_cer = s13_node_effective_cer(vm, web, dom, pnid)
+        if p_cer is .Some(cer_o) && s13_cer_is_scoped(vm, web, cer_o) {
+            s13_set_node_cer(mut vm, mut web, node, .Some(cer_o))
+        }
+    }
+    let inserted_form_id: Option<str> = if tag_lw == "form" {
+        match id_attr {
+            .Some(fid) if !fid.is_empty() => .Some(fid.clone())
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    (node_ce_state, inserted_form_id, is_link_or_style)
+}
+
+priv fn dom_parser_invoke_connected_ce_cb(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    node: web_html.NodeId,
+    cc_v: web_js.Value,
+    effects: Vec<web_html.ParseEffect>,
+    ei: u64,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let future_nodes: Vec<u32> = []
+    for fi in (ei + 1)..effects.len() {
+        match effects[fi] {
+            .NodeCreated { node: fnid, .. } => { future_nodes.push(fnid.raw) }
+            .TextInserted { node: fnid, merged: false, .. } => { future_nodes.push(fnid.raw) }
+            _ => {}
+        }
+    }
+    let deferred_kids: Vec<web_html.NodeId> = []
+    if !future_nodes.is_empty() {
+        for c in dom.children_ids(node) {
+            if future_nodes.contains(c.raw) {
+                let _ = dom.remove_child(node, c)
+                deferred_kids.push(c)
+            }
+        }
+    }
+    let _ = ce_rq_push_element_queue(mut vm, mut web)
+    ce_rq_enqueue_cb(mut vm, mut web, node, cc_v, [], true, .None)
+    let cb_r = try ce_rq_pop_and_invoke(mut vm, mut web, mut dom)
+    for dk in deferred_kids {
+        if dk.index() < dom.nodes.len() && dom.nodes[dk.index()].parent.is_none() {
+            dom.append_child(node, dk)
+        }
+    }
+    if cb_r is .Err(e) { fail e }
+}
+
+priv fn dom_parser_notify_connected_ce(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    node: web_html.NodeId,
+    effects: Vec<web_html.ParseEffect>,
+    ei: u64,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ep = ce_ensure_extra_props(mut vm, mut web, node)
+    let already_conn = (vm.heap.get_own_prop(ep, "\0ce_connected") ?? .Bool(false)).is_truthy(vm.heap)
+    if !already_conn {
+        vm.heap.set_prop(ep, "\0ce_connected", .Bool(true))
+        if ce_saved_or_current_def(vm, web, dom, node) is .Some(def_oid) {
+            if ce_lookup_cb_on_def(vm, web, def_oid, "connectedCallback") is .Some(cc_v) {
+                dom_parser_invoke_connected_ce_cb(mut vm, mut web, mut dom, node, cc_v, effects, ei)?
+            }
+        }
+    }
+    if s12_ei_is_form_associated(vm, web, dom, node) {
+        let q_opt: Option<web_js.ArrId> = .None
+        ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, node, false, true)
+        ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, node, false, true)
+        if q_opt.is_some() {
+            ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+        }
+    }
+}
+
+priv fn dom_parser_effect_node_created(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    doc_oid: web_js.ObjId,
+    doc_nid: web_html.NodeId,
+    effects: Vec<web_html.ParseEffect>,
+    ei: u64,
+    node: web_html.NodeId,
+    parent: Option<web_html.NodeId>,
+    prev: Option<web_html.NodeId>,
+    next: Option<web_html.NodeId>,
+) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if node.index() >= dom.nodes.len() { return }
+    let owner_doc = if parent is .Some(pnid) && pnid.index() < dom.nodes.len() {
+        dom_parser_node_owner_doc(vm, web, doc_oid, doc_nid, pnid)
+    } else {
+        doc_oid
+    }
+    if !web.node_owner_doc.contains(node.raw) {
+        web.node_owner_doc.insert(node.raw, owner_doc)
+    }
+    if dom.nodes[node.index()].template_content is .Some(tc) && !web.node_owner_doc.contains(tc.raw) {
+        let inert_doc = s13_inert_template_doc_for(mut vm, mut web, mut dom, owner_doc)
+        web.node_owner_doc.insert(tc.raw, inert_doc)
+    }
+    dom_parser_sync_window_named_element(mut vm, web, owner_doc, node, dom)
+    let (node_ce_state, inserted_form_id, is_link_or_style) =
+        dom_parser_setup_created_element(mut vm, mut web, mut dom, doc_nid, node, parent)
+    if parent is .Some(pnid) {
+        notify_mutation_full(mut vm, mut web, dom, "childList", pnid, [node], [], prev, next, .None, .None, .None)
+        if node_ce_state == 2 && dom_is_shadow_connected(vm, web, dom, node) {
+            dom_parser_notify_connected_ce(mut vm, mut web, mut dom, node, effects, ei)?
+        }
+        if inserted_form_id is .Some(fid) {
+            let q_opt: Option<web_js.ArrId> = .None
+            let root = dom_get_root_node(vm, web, dom, node, false)
+            ce_face_refresh_by_form_ids_in(mut vm, mut web, mut q_opt, dom, root, [fid], false)
+            if q_opt.is_some() {
+                ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
+            }
+        }
+        if is_link_or_style && dom_is_shadow_connected(vm, web, dom, node) {
+            s13_load_and_schedule_link_or_style(mut vm, mut web, dom, node, false)
+        }
+        s12_check_slot_changes(mut vm, mut web, dom, pnid)
+    }
+    web.dom_mutation_epoch += 1
+}
+
+priv fn dom_parser_effect_text_inserted(
+    mut vm: web_js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    doc_oid: web_js.ObjId,
+    doc_nid: web_html.NodeId,
+    node: web_html.NodeId,
+    parent: web_html.NodeId,
+    prev: Option<web_html.NodeId>,
+    next: Option<web_html.NodeId>,
+    data: str,
+    merged: bool,
+) {
+    if node.index() >= dom.nodes.len() { return }
+    let owner_doc = if parent.index() < dom.nodes.len() {
+        dom_parser_node_owner_doc(vm, web, doc_oid, doc_nid, parent)
+    } else {
+        doc_oid
+    }
+    if !web.node_owner_doc.contains(node.raw) {
+        web.node_owner_doc.insert(node.raw, owner_doc)
+    }
+    if !merged {
+        notify_mutation_full(mut vm, mut web, dom, "childList", parent, [node], [], prev, next, .None, .None, .None)
+    } else {
+        let cur_txt = dom.text_content(node)
+        let old_len = if cur_txt.len() >= data.len() { cur_txt.len() - data.len() } else { 0u64 }
+        let old_v: view str = cur_txt[0..old_len]
+        notify_mutation_full(mut vm, mut web, dom, "characterData", node, [], [], .None, .None, .None, .None, .Some(old_v.to_owned()))
+    }
+    web.dom_mutation_epoch += 1
+}
+
+priv fn dom_parser_effect_declarative_shadow(
+    mut vm: web_js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    doc_oid: web_js.ObjId,
+    doc_nid: web_html.NodeId,
+    host: web_html.NodeId,
+    shadow: web_html.NodeId,
+    template: web_html.NodeId,
+    open: bool,
+    delegates_focus: bool,
+    clonable: bool,
+    serializable: bool,
+    slot_manual: bool,
+    registry_null: bool,
+    move reference_target: Option<str>,
+) {
+    if host.index() >= dom.nodes.len() || shadow.index() >= dom.nodes.len() { return }
+    let host_doc = dom_parser_node_owner_doc(vm, web, doc_oid, doc_nid, host)
+    dom.nodes[shadow.index()].shadow_host = .Some(host)
+    dom.nodes[shadow.index()].shadow_open = open
+    dom.nodes[shadow.index()].shadow_delegates_focus = delegates_focus
+    dom.nodes[shadow.index()].shadow_clonable = clonable
+    dom.nodes[shadow.index()].shadow_serializable = serializable
+    dom.nodes[shadow.index()].shadow_declarative = true
+    dom.nodes[shadow.index()].shadow_slot_manual = slot_manual
+    dom.nodes[shadow.index()].shadow_custom_element_registry_null = registry_null
+    dom.nodes[shadow.index()].shadow_reference_target = move reference_target
+    dom.nodes[host.index()].shadow_root = .Some(shadow)
+    dom.nodes[host.index()].shadow_open = open
+    web.node_owner_doc.insert(shadow.raw, host_doc)
+    if template.index() < dom.nodes.len() {
+        web.node_owner_doc.insert(template.raw, host_doc)
+    }
+    web.shadow_roots.insert(host.raw, shadow)
+    web.shadow_root_hosts.insert(shadow.raw, host)
+    web.shadow_root_modes.insert(shadow.raw, if open { "open" } else { "closed" })
+    if slot_manual {
+        vm.heap.set_prop(vm.global_obj, "\0sr_manual_${shadow.raw}", .Bool(true))
+    }
+    if registry_null {
+        s13_set_node_cer_force(mut vm, mut web, shadow, .None)
+    } else {
+        match s13_doc_effective_cer(vm, web, host_doc) {
+            .Some(cer_o) => {
+                s13_set_node_cer_force(mut vm, mut web, shadow, .Some(cer_o))
+                if s13_cer_is_scoped(vm, web, cer_o) {
+                    s13_cer_track_root(mut vm, mut web, cer_o, shadow)
+                }
+            }
+            .None => {
+                s13_set_node_cer_force(mut vm, mut web, shadow, .None)
+            }
+        }
+    }
+    web.dom_mutation_epoch += 1
+}
+
 priv fn dom_parser_apply_effects(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -117,151 +369,10 @@ priv fn dom_parser_apply_effects(
         let eff = effects[ei].clone()
         match move eff {
             .NodeCreated { node, parent, prev, next } => {
-                if node.index() >= dom.nodes.len() { continue }
-                let owner_doc = if parent is .Some(pnid) && pnid.index() < dom.nodes.len() {
-                    dom_parser_node_owner_doc(vm, web, doc_oid, doc_nid, pnid)
-                } else {
-                    doc_oid
-                }
-                if !web.node_owner_doc.contains(node.raw) {
-                    web.node_owner_doc.insert(node.raw, owner_doc)
-                }
-                if dom.nodes[node.index()].template_content is .Some(tc) {
-                    if !web.node_owner_doc.contains(tc.raw) {
-                        let inert_doc = s13_inert_template_doc_for(mut vm, mut web, mut dom, owner_doc)
-                        web.node_owner_doc.insert(tc.raw, inert_doc)
-                    }
-                }
-                dom_parser_sync_window_named_element(mut vm, web, owner_doc, node, dom)
-                let node_ce_state: u8 = 0
-                let inserted_form_id: Option<str> = .None
-                let is_link_or_style = false
-                if dom.nodes[node.index()].kind is .Element(el) {
-                    let is_html = el.is_html_namespace()
-                    let tag_lw = std.text.ascii_lower_str(el.tag)
-                    let is_attr = el.attr("is")
-                    let id_attr = el.attr("id")
-                    let has_cer_attr = el.attr("customelementregistry").is_some()
-                    node_ce_state = el.ce_state
-                    if is_html {
-                        if tag_lw == "link" || tag_lw == "style" {
-                            is_link_or_style = true
-                        }
-                        if is_attr is .Some(iv) {
-                            let ep = ce_ensure_extra_props(mut vm, mut web, node)
-                            if vm.heap.get_own_prop(ep, "\0ce_is").is_none() {
-                                vm.heap.set_prop(ep, "\0ce_is", .Str(vm.heap.alloc_str(iv)))
-                            }
-                        }
-                        if node_ce_state == 0 && (is_valid_custom_element_name(tag_lw) || is_attr.is_some()) {
-                            s13_set_el_ce_state(mut dom, node, 1)
-                            node_ce_state = 1
-                        }
-                        if has_cer_attr {
-                            s13_set_node_cer_force(mut vm, mut web, node, .None)
-                            s13_set_node_keep_null(mut vm, mut web, node)
-                        } else if dom.nodes[node.index()].parsed_ce_registry_null {
-                            if s13_node_effective_cer(vm, web, dom, node).is_none() {
-                                s13_set_node_cer_force(mut vm, mut web, node, .None)
-                            } else {
-                                dom.nodes[node.index()].parsed_ce_registry_null = false
-                            }
-                        } else if parent is .Some(pnid) && pnid != doc_nid {
-                            let p_cer = s13_node_effective_cer(vm, web, dom, pnid)
-                            if p_cer is .Some(cer_o) && s13_cer_is_scoped(vm, web, cer_o) {
-                                s13_set_node_cer(mut vm, mut web, node, .Some(cer_o))
-                            }
-                        }
-                        if tag_lw == "form" {
-                            if id_attr is .Some(fid) && !fid.is_empty() {
-                                inserted_form_id = .Some(fid.clone())
-                            }
-                        }
-                    }
-                }
-                if parent is .Some(pnid) {
-                    notify_mutation_full(mut vm, mut web, dom, "childList", pnid, [node], [], prev, next, .None, .None, .None)
-                    if node_ce_state == 2 && dom_is_shadow_connected(vm, web, dom, node) {
-                        let ep = ce_ensure_extra_props(mut vm, mut web, node)
-                        let already_conn = (vm.heap.get_own_prop(ep, "\0ce_connected") ?? .Bool(false)).is_truthy(vm.heap)
-                        if !already_conn {
-                            vm.heap.set_prop(ep, "\0ce_connected", .Bool(true))
-                            if ce_saved_or_current_def(vm, web, dom, node) is .Some(def_oid) {
-                                if ce_lookup_cb_on_def(vm, web, def_oid, "connectedCallback") is .Some(cc_v) {
-                                    // Detach any parsed children whose NodeCreated/TextInserted effect
-                                    // has not been replayed yet so connectedCallback sees pre-children DOM!
-                                    let future_nodes: Vec<u32> = []
-                                    for fi in (ei + 1)..effects.len() {
-                                        match effects[fi] {
-                                            .NodeCreated { node: fnid, .. } => { future_nodes.push(fnid.raw) }
-                                            .TextInserted { node: fnid, merged: false, .. } => { future_nodes.push(fnid.raw) }
-                                            _ => {}
-                                        }
-                                    }
-                                    let deferred_kids: Vec<web_html.NodeId> = []
-                                    if !future_nodes.is_empty() {
-                                        for c in dom.children_ids(node) {
-                                            if future_nodes.contains(c.raw) {
-                                                let _ = dom.remove_child(node, c)
-                                                deferred_kids.push(c)
-                                            }
-                                        }
-                                    }
-                                    let _ = ce_rq_push_element_queue(mut vm, mut web)
-                                    ce_rq_enqueue_cb(mut vm, mut web, node, cc_v, [], true, .None)
-                                    let cb_r = try ce_rq_pop_and_invoke(mut vm, mut web, mut dom)
-                                    for dk in deferred_kids {
-                                        if dk.index() < dom.nodes.len() && dom.nodes[dk.index()].parent.is_none() {
-                                            dom.append_child(node, dk)
-                                        }
-                                    }
-                                    if cb_r is .Err(e) { fail e }
-                                }
-                            }
-                        }
-                        if s12_ei_is_form_associated(vm, web, dom, node) {
-                            let q_opt: Option<web_js.ArrId> = .None
-                            ce_face_reset_form_owner_in(mut vm, mut web, mut q_opt, dom, node, false, true)
-                            ce_face_update_disabled_in(mut vm, mut web, mut q_opt, dom, node, false, true)
-                            if q_opt.is_some() {
-                                ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
-                            }
-                        }
-                    }
-                    if inserted_form_id is .Some(fid) {
-                        let q_opt: Option<web_js.ArrId> = .None
-                        let root = dom_get_root_node(vm, web, dom, node, false)
-                        ce_face_refresh_by_form_ids_in(mut vm, mut web, mut q_opt, dom, root, [fid], false)
-                        if q_opt.is_some() {
-                            ce_rq_pop_and_invoke(mut vm, mut web, mut dom)?
-                        }
-                    }
-                    if is_link_or_style && dom_is_shadow_connected(vm, web, dom, node) {
-                        s13_load_and_schedule_link_or_style(mut vm, mut web, dom, node, false)
-                    }
-                    s12_check_slot_changes(mut vm, mut web, dom, pnid)
-                }
-                web.dom_mutation_epoch += 1
+                dom_parser_effect_node_created(mut vm, mut web, mut dom, doc_oid, doc_nid, effects, ei, node, parent, prev, next)?
             }
             .TextInserted { node, parent, prev, next, data, merged } => {
-                if node.index() >= dom.nodes.len() { continue }
-                let owner_doc = if parent.index() < dom.nodes.len() {
-                    dom_parser_node_owner_doc(vm, web, doc_oid, doc_nid, parent)
-                } else {
-                    doc_oid
-                }
-                if !web.node_owner_doc.contains(node.raw) {
-                    web.node_owner_doc.insert(node.raw, owner_doc)
-                }
-                if !merged {
-                    notify_mutation_full(mut vm, mut web, dom, "childList", parent, [node], [], prev, next, .None, .None, .None)
-                } else {
-                    let cur_txt = dom.text_content(node)
-                    let old_len = if cur_txt.len() >= data.len() { cur_txt.len() - data.len() } else { 0u64 }
-                    let old_v: view str = cur_txt[0..old_len]
-                    notify_mutation_full(mut vm, mut web, dom, "characterData", node, [], [], .None, .None, .None, .None, .Some(old_v.to_owned()))
-                }
-                web.dom_mutation_epoch += 1
+                dom_parser_effect_text_inserted(mut vm, mut web, dom, doc_oid, doc_nid, node, parent, prev, next, data, merged)
             }
             .NodeRemoved { parent, node, prev, next } => {
                 if node.index() < dom.nodes.len() && parent.index() < dom.nodes.len() {
@@ -279,69 +390,20 @@ priv fn dom_parser_apply_effects(
                 }
             }
             .DeclarativeShadowAttached {
-                host,
-                shadow,
-                template,
-                open,
-                delegates_focus,
-                clonable,
-                serializable,
-                slot_manual,
-                registry_null,
-                reference_target,
+                host, shadow, template, open, delegates_focus, clonable, serializable, slot_manual, registry_null, reference_target,
             } => {
-                if host.index() >= dom.nodes.len() || shadow.index() >= dom.nodes.len() { continue }
-                let host_doc = dom_parser_node_owner_doc(vm, web, doc_oid, doc_nid, host)
-                dom.nodes[shadow.index()].shadow_host = .Some(host)
-                dom.nodes[shadow.index()].shadow_open = open
-                dom.nodes[shadow.index()].shadow_delegates_focus = delegates_focus
-                dom.nodes[shadow.index()].shadow_clonable = clonable
-                dom.nodes[shadow.index()].shadow_serializable = serializable
-                dom.nodes[shadow.index()].shadow_declarative = true
-                dom.nodes[shadow.index()].shadow_slot_manual = slot_manual
-                dom.nodes[shadow.index()].shadow_custom_element_registry_null = registry_null
-                dom.nodes[shadow.index()].shadow_reference_target = move reference_target
-                dom.nodes[host.index()].shadow_root = .Some(shadow)
-                dom.nodes[host.index()].shadow_open = open
-                web.node_owner_doc.insert(shadow.raw, host_doc)
-                if template.index() < dom.nodes.len() {
-                    web.node_owner_doc.insert(template.raw, host_doc)
-                }
-                web.shadow_roots.insert(host.raw, shadow)
-                web.shadow_root_hosts.insert(shadow.raw, host)
-                web.shadow_root_modes.insert(shadow.raw, if open { "open" } else { "closed" })
-                if slot_manual {
-                    vm.heap.set_prop(vm.global_obj, "\0sr_manual_${shadow.raw}", .Bool(true))
-                }
-                if registry_null {
-                    s13_set_node_cer_force(mut vm, mut web, shadow, .None)
-                } else {
-                    let doc_cer = s13_doc_effective_cer(vm, web, host_doc)
-                    match doc_cer {
-                        .Some(cer_o) => {
-                            s13_set_node_cer_force(mut vm, mut web, shadow, .Some(cer_o))
-                            if s13_cer_is_scoped(vm, web, cer_o) {
-                                s13_cer_track_root(mut vm, mut web, cer_o, shadow)
-                            }
-                        }
-                        .None => {
-                            s13_set_node_cer_force(mut vm, mut web, shadow, .None)
-                        }
-                    }
-                }
-                web.dom_mutation_epoch += 1
+                dom_parser_effect_declarative_shadow(
+                    mut vm, mut web, mut dom, doc_oid, doc_nid,
+                    host, shadow, template, open, delegates_focus, clonable, serializable, slot_manual, registry_null, move reference_target,
+                )
             }
             .ScriptState { node, parser_document, intended_document, already_started, force_async } => {
                 if node.index() < dom.nodes.len() {
                     let _ = intended_document
                     let ep = ce_ensure_extra_props(mut vm, mut web, node)
                     vm.heap.set_prop(ep, "\0script_parser_doc", .Number(parser_document.raw.to_f64()))
-                    if already_started {
-                        vm.heap.set_prop(ep, "\0script_already_started", .Bool(true))
-                    }
-                    if force_async {
-                        vm.heap.set_prop(ep, "\0script_force_async", .Bool(true))
-                    }
+                    if already_started { vm.heap.set_prop(ep, "\0script_already_started", .Bool(true)) }
+                    if force_async { vm.heap.set_prop(ep, "\0script_force_async", .Bool(true)) }
                 }
             }
             .QuirksMode { quirks } => {
@@ -427,6 +489,86 @@ priv fn dom_parser_prealloc_builtin_ce(
     nid
 }
 
+priv fn dom_parser_resolve_token_cer(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    doc_nid: web_html.NodeId,
+    owner_doc_oid: web_js.ObjId,
+    req: web_html.CreateElementRequest,
+    in_inert_tpl: bool,
+    has_own_cer_attr: bool,
+) -> Option<web_js.ObjId> {
+    if in_inert_tpl || has_own_cer_attr { return .None }
+    if req.intended_parent == doc_nid || req.intended_parent.index() >= dom.nodes.len() {
+        return if req.keep_registry_null { .None } else { s13_doc_effective_cer(vm, web, owner_doc_oid) }
+    }
+    let p_cer = s13_node_effective_cer(vm, web, dom, req.intended_parent)
+    if p_cer.is_some() { return p_cer }
+    if dom_is_document_node(vm, web, dom, req.intended_parent) && !req.keep_registry_null {
+        return s13_doc_effective_cer(vm, web, owner_doc_oid)
+    }
+    .None
+}
+
+priv fn dom_parser_ce_def_matches(
+    vm: web_js.Vm, web: WebState,
+    eff_cer: Option<web_js.ObjId>,
+    ce_name: str,
+    local_lw: str,
+    is_customized_builtin: bool,
+) -> bool {
+    let .Some(def_oid) = s12_ce_def_obj_in_cer(vm, web, eff_cer, ce_name) else { return false }
+    let ext_opt: Option<str> = match vm.heap.get_own_prop(def_oid, "extends") {
+        .Some(.Str(es)) => .Some(vm.heap.get_str(es).clone())
+        _ => .None
+    }
+    if is_customized_builtin { ext_opt == .Some(local_lw.clone()) } else { ext_opt.is_none() }
+}
+
+priv fn dom_parser_bump_dmi_counter(mut vm: web_js.Vm, oid: web_js.ObjId) -> f64 {
+    let pv = (vm.heap.get_own_prop(oid, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
+    vm.heap.set_prop(oid, "\0throw_dmi_counter", .Number(pv + 1.0))
+    pv
+}
+
+priv fn dom_parser_restore_dmi_counters(
+    mut vm: web_js.Vm,
+    doc_oid: web_js.ObjId,
+    owner_doc_oid: web_js.ObjId,
+    diff_owner: bool,
+    prev_dmi_doc: f64,
+    prev_dmi_owner: f64,
+) {
+    vm.heap.set_prop(doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_doc))
+    if diff_owner {
+        vm.heap.set_prop(owner_doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_owner))
+    }
+}
+
+priv fn dom_parser_associate_form_pointer(
+    mut vm: web_js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    final_nid: web_html.NodeId,
+    req: web_html.CreateElementRequest,
+) {
+    if ce_el_state(dom, final_nid) != 2 || !s12_ei_is_form_associated(vm, web, dom, final_nid) { return }
+    let .Some(form_nid) = req.form_pointer else { return }
+    if req.parsing_template_contents || req.fragment_context_present || dom.get_element_attr(final_nid, "form").is_some() {
+        return
+    }
+    let parent_root = dom_get_root_node(vm, web, dom, req.intended_parent, false)
+    let form_root = dom_get_root_node(vm, web, dom, form_nid, false)
+    if parent_root != form_root { return }
+    let fep = ce_ensure_extra_props(mut vm, mut web, final_nid)
+    vm.heap.set_prop(fep, "\0ce_form_owner", .Number(form_nid.raw.to_f64()))
+    vm.heap.set_prop(fep, "\0ce_parser_inserted", .Bool(true))
+    if ce_saved_or_current_def(vm, web, dom, final_nid) is .Some(fdef) {
+        if ce_lookup_cb_on_def(vm, web, fdef, "formAssociatedCallback") is .Some(fac_v) {
+            ce_rq_enqueue_cb(mut vm, mut web, final_nid, fac_v, [dom_node_value(form_nid)], true, .None)
+        }
+    }
+}
+
 priv fn dom_parser_create_element_for_token(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -451,46 +593,14 @@ priv fn dom_parser_create_element_for_token(
     } else {
         doc_oid
     }
-    let eff_cer: Option<web_js.ObjId> = if in_inert_tpl || has_own_cer_attr {
-        .None
-    } else if req.intended_parent == doc_nid {
-        if req.keep_registry_null { .None } else { s13_doc_effective_cer(vm, web, owner_doc_oid) }
-    } else if req.intended_parent.index() < dom.nodes.len() {
-        let p_cer = s13_node_effective_cer(vm, web, dom, req.intended_parent)
-        if p_cer.is_some() { p_cer } else if dom_is_document_node(vm, web, dom, req.intended_parent) && !req.keep_registry_null {
-            s13_doc_effective_cer(vm, web, owner_doc_oid)
-        } else {
-            .None
-        }
-    } else if req.keep_registry_null {
-        .None
-    } else {
-        s13_doc_effective_cer(vm, web, owner_doc_oid)
-    }
+    let eff_cer = dom_parser_resolve_token_cer(vm, web, dom, doc_nid, owner_doc_oid, req, in_inert_tpl, has_own_cer_attr)
     let local_lw = std.text.ascii_lower_str(req.local_name)
-    let is_valid_local = is_valid_custom_element_name(local_lw)
-    let is_customized_builtin = !is_valid_local && req.is_value.is_some()
+    let is_customized_builtin = !is_valid_custom_element_name(local_lw) && req.is_value.is_some()
     let ce_name = if is_customized_builtin { req.is_value ?? local_lw.clone() } else { local_lw.clone() }
-    let def_opt = s12_ce_def_obj_in_cer(vm, web, eff_cer, ce_name)
-    let matches_def = match def_opt {
-        .Some(def_oid) => {
-            let ext_opt: Option<str> = match vm.heap.get_own_prop(def_oid, "extends") {
-                .Some(.Str(es)) => .Some(vm.heap.get_str(es).clone())
-                _ => .None
-            }
-            if is_customized_builtin {
-                ext_opt == .Some(local_lw.clone())
-            } else {
-                ext_opt.is_none()
-            }
-        }
-        .None => false
-    }
-    if !matches_def {
+    if !dom_parser_ce_def_matches(vm, web, eff_cer, ce_name, local_lw, is_customized_builtin) {
         return .Uncustomized
     }
-    let will_execute_script = force_sync_ce || (!req.fragment_context_present && req.will_execute_script_eligible)
-    if !will_execute_script {
+    if !(force_sync_ce || (!req.fragment_context_present && req.will_execute_script_eligible)) {
         return .Uncustomized
     }
 
@@ -499,22 +609,14 @@ priv fn dom_parser_create_element_for_token(
     dom_parser_maybe_microtask_checkpoint(mut vm, mut web, mut dom, base_call_depth)?
 
     // Re-lookup definition after microtask checkpoint in case a microtask modified state
-    let def_oid = match s12_ce_def_obj_in_cer(vm, web, eff_cer, ce_name) {
-        .Some(d) => d
-        .None => return .Uncustomized
+    let .Some(def_oid) = s12_ce_def_obj_in_cer(vm, web, eff_cer, ce_name) else {
+        return .Uncustomized
     }
 
     // Increment throw-on-dynamic-markup-insertion counter and push parser CE reaction element queue
-    let prev_dmi_doc = (vm.heap.get_own_prop(doc_oid, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
-    vm.heap.set_prop(doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_doc + 1.0))
+    let prev_dmi_doc = dom_parser_bump_dmi_counter(mut vm, doc_oid)
     let diff_owner = owner_doc_oid.raw != doc_oid.raw
-    let prev_dmi_owner = if diff_owner {
-        let pv = (vm.heap.get_own_prop(owner_doc_oid, "\0throw_dmi_counter") ?? .Number(0.0)).to_number(vm.heap)
-        vm.heap.set_prop(owner_doc_oid, "\0throw_dmi_counter", .Number(pv + 1.0))
-        pv
-    } else {
-        0.0
-    }
+    let prev_dmi_owner = if diff_owner { dom_parser_bump_dmi_counter(mut vm, owner_doc_oid) } else { 0.0 }
     let _ = ce_rq_push_element_queue(mut vm, mut web)
 
     // Only pre-allocate a node for customized built-ins; autonomous CEs allocate their own
@@ -538,10 +640,7 @@ priv fn dom_parser_create_element_for_token(
         .Ok(fnid) => fnid
         .Err(e) => {
             let _ = ce_rq_pop_element_queue(mut vm, mut web)
-            vm.heap.set_prop(doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_doc))
-            if diff_owner {
-                vm.heap.set_prop(owner_doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_owner))
-            }
+            dom_parser_restore_dmi_counters(mut vm, doc_oid, owner_doc_oid, diff_owner, prev_dmi_doc, prev_dmi_owner)
             fail e
         }
     }
@@ -560,42 +659,15 @@ priv fn dom_parser_create_element_for_token(
     let attr_res = try dom_parser_append_token_attrs(mut vm, mut web, mut dom, final_nid, req.attrs, true)
     if attr_res is .Err(e) {
         let _ = ce_rq_pop_element_queue(mut vm, mut web)
-        vm.heap.set_prop(doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_doc))
-        if diff_owner {
-            vm.heap.set_prop(owner_doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_owner))
-        }
+        dom_parser_restore_dmi_counters(mut vm, doc_oid, owner_doc_oid, diff_owner, prev_dmi_doc, prev_dmi_owner)
         fail e
     }
 
-    // Parser form-associated custom element association via parser's `form_pointer`
-    let final_state = ce_el_state(dom, final_nid)
-    if final_state == 2 && s12_ei_is_form_associated(vm, web, dom, final_nid) {
-        if req.form_pointer is .Some(form_nid)
-            && !req.parsing_template_contents
-            && !req.fragment_context_present
-            && dom.get_element_attr(final_nid, "form").is_none()
-        {
-            let parent_root = dom_get_root_node(vm, web, dom, req.intended_parent, false)
-            let form_root = dom_get_root_node(vm, web, dom, form_nid, false)
-            if parent_root == form_root {
-                let fep = ce_ensure_extra_props(mut vm, mut web, final_nid)
-                vm.heap.set_prop(fep, "\0ce_form_owner", .Number(form_nid.raw.to_f64()))
-                vm.heap.set_prop(fep, "\0ce_parser_inserted", .Bool(true))
-                if ce_saved_or_current_def(vm, web, dom, final_nid) is .Some(fdef) {
-                    if ce_lookup_cb_on_def(vm, web, fdef, "formAssociatedCallback") is .Some(fac_v) {
-                        ce_rq_enqueue_cb(mut vm, mut web, final_nid, fac_v, [dom_node_value(form_nid)], true, .None)
-                    }
-                }
-            }
-        }
-    }
+    dom_parser_associate_form_pointer(mut vm, mut web, dom, final_nid, req)
 
     // Pop & invoke parser CE reaction queue BEFORE decrementing throw-on-DMI counter!
     let pop_res = try ce_rq_pop_and_invoke(mut vm, mut web, mut dom)
-    vm.heap.set_prop(doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_doc))
-    if diff_owner {
-        vm.heap.set_prop(owner_doc_oid, "\0throw_dmi_counter", .Number(prev_dmi_owner))
-    }
+    dom_parser_restore_dmi_counters(mut vm, doc_oid, owner_doc_oid, diff_owner, prev_dmi_doc, prev_dmi_owner)
     if pop_res is .Err(e) {
         fail e
     }
@@ -665,6 +737,18 @@ priv fn dom_parser_script_source_name(el: web_html.ElementData) -> str {
     }
 }
 
+priv fn dom_parser_script_skip_and_src(raw_type: str, el: web_html.ElementData) -> (bool, bool) {
+    let trimmed_type = raw_type.trim()
+    let base_type = match (try trimmed_type.find(";")).ok() {
+        .Some(si) => { let v: view str = trimmed_type[0..si]; v.to_owned().trim() }
+        .None => trimmed_type
+    }
+    let is_module = std.text.ascii_lower_str(base_type) == "module"
+    let has_src = el.attr("src") is .Some(s) && !s.trim().is_empty()
+    let skip = is_module || (has_src && (el.attr("defer").is_some() || el.attr("async").is_some()))
+    (skip, has_src)
+}
+
 priv fn dom_parser_run_script(
     mut vm: web_js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -696,16 +780,8 @@ priv fn dom_parser_run_script(
     if (vm.heap.get_own_prop(ep, "\0script_already_started") ?? .Bool(false)).is_truthy(vm.heap) {
         return
     }
-    let trimmed_type = raw_type.trim()
-    let base_type = match (try trimmed_type.find(";")).ok() {
-        .Some(si) => { let v: view str = trimmed_type[0..si]; v.to_owned().trim() }
-        .None => trimmed_type
-    }
-    let is_module = std.text.ascii_lower_str(base_type) == "module"
-    let has_src = el.attr("src") is .Some(s) && !s.trim().is_empty()
-    let has_defer = el.attr("defer").is_some()
-    let has_async = el.attr("async").is_some()
-    if is_module || (has_src && (has_defer || has_async)) {
+    let (skip_script, has_src) = dom_parser_script_skip_and_src(raw_type, el)
+    if skip_script {
         return
     }
 
@@ -733,14 +809,6 @@ priv fn dom_parser_run_script(
         return
     }
 
-    let (_, exec_env, exec_realm) = dom_parser_doc_window_and_env(vm, web, owner_doc)
-    let in_shadow = dom_is_shadow_root_in(vm, web, dom, dom_get_root_node(vm, web, dom, script_nid, false))
-    let prev_cs = vm.heap.get_own_prop(owner_doc, "currentScript") ?? .Null
-    vm.heap.set_prop(owner_doc, "currentScript", if in_shadow { .Null } else { dom_node_value(script_nid) })
-    let prev_realm = vm.current_realm_global
-    if exec_realm.is_some() {
-        vm.current_realm_global = exec_realm
-    }
     let prev_idw = if has_src {
         let pv = (vm.heap.get_own_prop(owner_doc, "\0ignore_destructive_writes") ?? .Number(0.0)).to_number(vm.heap)
         vm.heap.set_prop(owner_doc, "\0ignore_destructive_writes", .Number(pv + 1.0))
@@ -748,6 +816,18 @@ priv fn dom_parser_run_script(
     } else {
         0.0
     }
+    let (_, exec_env, exec_realm) = dom_parser_doc_window_and_env(vm, web, owner_doc)
+    let prev_realm = vm.current_realm_global
+    if exec_realm.is_some() {
+        vm.current_realm_global = exec_realm
+    }
+    let prev_cs = vm.heap.get_own_prop(owner_doc, "currentScript") ?? .Null
+    let cs_val = if dom_is_shadow_root_in(vm, web, dom, dom_get_root_node(vm, web, dom, script_nid, false)) {
+        web_js.Value.Null
+    } else {
+        dom_node_value(script_nid)
+    }
+    vm.heap.set_prop(owner_doc, "currentScript", cs_val)
 
     let script_name = dom_parser_script_source_name(el)
     let comp_res = try web_js.compile_source_named(code, script_name, mut vm.ast, mut vm.chunks, mut vm.heap)
