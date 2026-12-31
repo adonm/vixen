@@ -1,0 +1,249 @@
+namespace browser
+
+priv fn drain_live_idb_ticks(
+    mut s: State,
+    start_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    for step in 0..40u64 {
+        if !s.active_tab_has_pending_work() { break }
+        let _ = s.tick_active_tab_live(start_ms + (step + 1u64) * 10u64)
+    }
+}
+
+priv fn drain_offline_idb_ticks(mut s: State, start_ms: u64) {
+    for step in 0..40u64 {
+        if !s.active_tab_has_pending_work() { break }
+        let _ = s.tick_active_tab(start_ms + (step + 1u64) * 10u64)
+    }
+}
+
+priv fn bytes_lex_lt(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+test "w4 idb key binary codec preserves IndexedDB type and value ordering" {
+    let keys: Vec<web_runtime.IdbKey> = [
+        .Number(-100.5),
+        .Number(-1.0),
+        .Number(0.0),
+        .Number(1.0),
+        .Number(42.25),
+        .Date(1000.0),
+        .Date(2000.0),
+        .Str(""),
+        .Str("alpha"),
+        .Str("alpha\0beta"),
+        .Str("beta"),
+        .Binary([0x00u8, 0x01u8]),
+        .Binary([0x00u8, 0xFFu8]),
+        .Array([.Number(1.0), .Str("a")]),
+        .Array([.Number(1.0), .Str("b")]),
+    ]
+    let encoded: Vec<Vec<u8>> = []
+    for k in keys {
+        let blob = encode_idb_key(k)
+        let decoded = decode_idb_key(blob.view_of())
+        assert decoded.is_some()
+        if decoded is .Some(dk) {
+            assert encode_idb_key(dk) == blob
+        }
+        encoded.push(move blob)
+    }
+    for i in 0..(encoded.len() - 1u64) {
+        assert bytes_lex_lt(encoded[i].view_of(), encoded[i + 1u64].view_of())
+    }
+    // Legacy 8-byte auto-increment keys from IdbStore decode cleanly as numeric keys
+    let auto_blob = web_storage.IdbStore.encode_auto_key(77u64)
+    if decode_idb_key(auto_blob.view_of()) is .Some(.Number(n)) {
+        assert n == 77.0
+    } else {
+        assert false
+    }
+}
+
+test "w4 Browser IndexedDB persists across reload and fresh Browser instance with strict origin isolation" {
+    provide { std.sys.Host, web_cap.Net.Offline } {
+        let td = std.r#test.TempDir.with_prefix("vixen-browser-idb-w4")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let idb_path = std.path.join(td.path(), "profile.idb.sqlite")
+
+        let origin_a_write = web_cap.Url.parse("https://notes.example.test/write")?
+        let origin_a_read = web_cap.Url.parse("https://notes.example.test/read")?
+        let origin_b_probe = web_cap.Url.parse("https://other.example.test/probe")?
+
+        let write_html = """
+            <!doctype html>
+            <html><body><div id="out">pending</div><script>
+            const req = indexedDB.open("notes_db", 1);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                const st = db.createObjectStore("notes", { keyPath: "id", autoIncrement: true });
+                st.createIndex("by_title", "title", { unique: true });
+                st.createIndex("by_tag", "tags", { multiEntry: true });
+                st.add({ title: "Alpha", body: "first", tags: ["work", "urgent"] });
+                st.add({ title: "Beta", body: "second", tags: ["home"] });
+            };
+            req.onsuccess = (e) => {
+                document.getElementById("out").textContent = "written:" + e.target.result.version;
+            };
+            </script></body></html>
+        """
+
+        // Session 1: write IndexedDB data and auto-flush to on-disk IdbStore
+        let s1 = State.new_headless(860.0, true)
+        s1.set_idb_store_path(idb_path)
+        s1.policy.set(origin_a_write.origin(), .Scripting, .Allow)
+        s1.policy.set(origin_a_write.origin(), .LocalStorage, .Allow)
+        s1.commit_page_live(origin_a_write, write_html.clone(), true, 100u64)
+        drain_live_idb_ticks(mut s1, 100u64)
+        assert s1.tabs[0].doc.dump_text().contains("written:1")
+        assert s1.flush_all_idb_to_disk()
+
+        // Session 2: completely fresh Browser instance backed by the same IdbStore path
+        let read_html = """
+            <!doctype html>
+            <html><body><div id="out">pending</div><script>
+            let upgraded = false;
+            const req = indexedDB.open("notes_db", 1);
+            req.onupgradeneeded = () => { upgraded = true; };
+            req.onsuccess = (e) => {
+                const db = e.target.result;
+                const tx = db.transaction("notes", "readwrite");
+                const st = tx.objectStore("notes");
+                const byTitle = st.index("by_title").get("Alpha");
+                const byTag = st.index("by_tag").getAll("work");
+                const addReq = st.add({ title: "Gamma", body: "third", tags: ["work"] });
+                tx.oncomplete = () => {
+                    const t = byTitle.result ? byTitle.result.body : "missing";
+                    const tagCount = byTag.result ? byTag.result.length : -1;
+                    const newKey = addReq.result;
+                    document.getElementById("out").textContent =
+                        "u=" + upgraded + "|alpha=" + t + "|tag=" + tagCount + "|next=" + newKey;
+                };
+            };
+            </script></body></html>
+        """
+        let s2 = State.new_headless(860.0, true)
+        s2.set_idb_store_path(idb_path)
+        s2.policy.set(origin_a_read.origin(), .Scripting, .Allow)
+        s2.policy.set(origin_a_read.origin(), .LocalStorage, .Allow)
+        s2.commit_page_live(origin_a_read, read_html.clone(), true, 200u64)
+        drain_live_idb_ticks(mut s2, 200u64)
+        let s2_text = s2.tabs[0].doc.dump_text()
+        assert s2_text.contains("u=false|alpha=first|tag=1|next=3")
+
+        // Session 3: different origin MUST NOT see notes.example.test's database or stores
+        let probe_html = """
+            <!doctype html>
+            <html><body><div id="out">pending</div><script>
+            let upgraded = false;
+            const req = indexedDB.open("notes_db", 1);
+            req.onupgradeneeded = (e) => {
+                upgraded = true;
+                const db = e.target.result;
+                const st = db.createObjectStore("notes", { keyPath: "id", autoIncrement: true });
+                st.add({ title: "OtherOriginOnly", body: "isolated" });
+            };
+            req.onsuccess = (e) => {
+                const db = e.target.result;
+                const tx = db.transaction("notes", "readonly");
+                const allReq = tx.objectStore("notes").getAll();
+                tx.oncomplete = () => {
+                    const titles = allReq.result.map((r) => r.title).join(",");
+                    document.getElementById("out").textContent =
+                        "u=" + upgraded + "|titles=" + titles;
+                };
+            };
+            </script></body></html>
+        """
+        let s3 = State.new_headless(860.0, true)
+        s3.set_idb_store_path(idb_path)
+        s3.policy.set(origin_b_probe.origin(), .Scripting, .Allow)
+        s3.policy.set(origin_b_probe.origin(), .LocalStorage, .Allow)
+        s3.commit_page_live(origin_b_probe, probe_html.clone(), true, 300u64)
+        drain_live_idb_ticks(mut s3, 300u64)
+        let s3_text = s3.tabs[0].doc.dump_text()
+        assert s3_text.contains("u=true|titles=OtherOriginOnly")
+
+        // Verify origin A still has its 3 records untouched after origin B wrote its own DB
+        let verify_a_html = """
+            <!doctype html>
+            <html><body><div id="out">pending</div><script>
+            const req = indexedDB.open("notes_db", 1);
+            req.onsuccess = (e) => {
+                const tx = e.target.result.transaction("notes", "readonly");
+                const allReq = tx.objectStore("notes").getAll();
+                tx.oncomplete = () => {
+                    const titles = allReq.result.map((r) => r.title).join(",");
+                    document.getElementById("out").textContent = "a=" + titles;
+                };
+            };
+            </script></body></html>
+        """
+        let s4 = State.new_headless(860.0, true)
+        s4.set_idb_store_path(idb_path)
+        s4.policy.set(origin_a_read.origin(), .Scripting, .Allow)
+        s4.policy.set(origin_a_read.origin(), .LocalStorage, .Allow)
+        s4.commit_page_live(origin_a_read, verify_a_html, true, 400u64)
+        drain_live_idb_ticks(mut s4, 400u64)
+        assert s4.tabs[0].doc.dump_text().contains("a=Alpha,Beta,Gamma")
+    }
+}
+
+test "w4 Browser IndexedDB headless in-memory fallback and explicit IdbStore sync" {
+    provide { std.sys.Host } {
+        let u1 = web_cap.Url.parse("https://mem.example.test/page1")?
+        let u2 = web_cap.Url.parse("https://mem.example.test/page2")?
+        let s = State.new_headless(800.0, true)
+        // Headless/in-memory default: disk helpers gracefully return false
+        assert s.idb_store_path.is_none()
+        assert !s.flush_all_idb_to_disk()
+        assert !s.hydrate_origin_idb_from_disk(u1.origin())
+
+        s.policy.set(u1.origin(), .Scripting, .Allow)
+        s.policy.set(u1.origin(), .LocalStorage, .Allow)
+        let html1 = """
+            <!doctype html>
+            <html><body><div id="out">x</div><script>
+            const r = indexedDB.open("kv", 1);
+            r.onupgradeneeded = (e) => {
+                const st = e.target.result.createObjectStore("items");
+                st.put("hello-idb", "greeting");
+            };
+            r.onsuccess = () => { document.getElementById("out").textContent = "ok"; };
+            </script></body></html>
+        """
+        s.commit_page(u1, html1, true, 10u64)
+        drain_offline_idb_ticks(mut s, 10u64)
+        assert s.tabs[0].doc.dump_text().contains("ok")
+
+        // Flush to an in-memory IdbStore and hydrate a fresh State from it
+        let mem_store = web_storage.IdbStore.open_memory()?
+        defer web_storage.IdbStore.close(move mem_store)
+        s.flush_all_idb_to_store(mut mem_store)?
+
+        let fresh = State.new_headless(800.0, true)
+        fresh.policy.set(u2.origin(), .Scripting, .Allow)
+        fresh.policy.set(u2.origin(), .LocalStorage, .Allow)
+        fresh.hydrate_origin_idb_from_store(mut mem_store, u2.origin())?
+
+        let html2 = """
+            <!doctype html>
+            <html><body><div id="out">x</div><script>
+            const r = indexedDB.open("kv", 1);
+            r.onsuccess = (e) => {
+                const tx = e.target.result.transaction("items", "readonly");
+                const g = tx.objectStore("items").get("greeting");
+                tx.oncomplete = () => { document.getElementById("out").textContent = "got:" + g.result; };
+            };
+            </script></body></html>
+        """
+        fresh.commit_page(u2, html2, true, 20u64)
+        drain_offline_idb_ticks(mut fresh, 20u64)
+        assert fresh.tabs[0].doc.dump_text().contains("got:hello-idb")
+    }
+}

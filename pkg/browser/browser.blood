@@ -25,6 +25,7 @@ pub struct PageMetrics {
     pub js_logs: Vec<str> = []
     pub js_errors: Vec<str> = []
     pub load_ms: u64 = 0
+    pub http_protocol: str = ""
 }
 
 /// Resolved CSS `@font-face` rule with an absolute fetchable URL (`http://`, `https://`, or `file://`).
@@ -356,6 +357,8 @@ pub struct State {
     pub policy: web_cap.PermissionPolicy
     pub cookies: web_storage.CookieJar = web_storage.CookieJar.new()
     pub origin_storage: Map<str, Map<str, str>> = Map.new()
+    pub origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
+    pub idb_store_path: Option<str> = .None
     pub process_table: browser_ipc.ProcessTable = browser_ipc.ProcessTable.new()
     pub find_query: str = ""
     pub find_open: bool = false
@@ -480,6 +483,7 @@ pub fn State.new_static_page_mode(
     settings.dark_mode = dark_mode
     settings.default_scripting = policy.default_scripting
     let origin_storage: Map<str, Map<str, str>> = Map.new()
+    let origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
     let eff_ua = if user_agent.trim().is_empty() {
         DEFAULT_USER_AGENT
     } else {
@@ -495,6 +499,7 @@ pub fn State.new_static_page_mode(
         layout.FontMetricsSpec {},
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         0,
         "UTC",
         0,
@@ -515,6 +520,7 @@ pub fn State.new_static_page_mode(
         user_agent: move eff_ua
         policy
         origin_storage
+        origin_idb
         settings
         headless_no_paint: paint_mode == .HeadlessNoPaint
         paint_mode
@@ -555,6 +561,7 @@ pub fn State.new_with_page_mode(
     settings.dark_mode = dark_mode
     settings.default_scripting = policy.default_scripting
     let origin_storage: Map<str, Map<str, str>> = Map.new()
+    let origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
     let eff_ua = if user_agent.trim().is_empty() {
         DEFAULT_USER_AGENT
     } else {
@@ -577,6 +584,7 @@ pub fn State.new_with_page_mode(
         layout.FontMetricsSpec {},
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         0,
         "UTC",
         0,
@@ -597,6 +605,7 @@ pub fn State.new_with_page_mode(
         user_agent: move eff_ua
         policy
         origin_storage
+        origin_idb
         settings
         headless_no_paint: paint_mode == .HeadlessNoPaint
         paint_mode
@@ -732,6 +741,7 @@ pub fn State.new_tab_with_page(
         s.font_metrics,
         mut s.policy,
         mut s.origin_storage,
+        mut s.origin_idb,
         0,
         s.tz_name,
         s.tz_offset_minutes,
@@ -768,6 +778,7 @@ pub fn State.new_tab_static(
         s.font_metrics,
         mut s.policy,
         mut s.origin_storage,
+        mut s.origin_idb,
         0,
         s.tz_name,
         s.tz_offset_minutes,
@@ -793,6 +804,7 @@ pub fn State.new_tab(mut s: State) -> TabId {
 
 pub fn State.close_tab(mut s: State, index: u64) {
     if s.tabs.len() <= 1 || index >= s.tabs.len() { return }
+    let _ = s.sync_tab_idb_to_memory(index)
     let old_tabs = std.mem.replace(mut s.tabs, [])
     let next: Vec<TabState> = Vec.with_capacity(old_tabs.len() - 1)
     let i: u64 = 0
@@ -2231,6 +2243,7 @@ pub fn State.reparse_active_with(
     resolve_internal: (web_cap.Url) -> Option<str>,
 ) {
     let .Some(prep) = s.prepare_reparse_active(resolve_internal) else { return }
+    let _ = s.sync_tab_idb_to_memory(prep.idx)
     ensure_state_js_snapshot(mut s)
     let built = run_pipeline_with_resources_tz_mode(
         prep.url,
@@ -2242,6 +2255,7 @@ pub fn State.reparse_active_with(
         s.font_metrics,
         mut s.policy,
         mut s.origin_storage,
+        mut s.origin_idb,
         prep.load_ms,
         s.tz_name,
         s.tz_offset_minutes,
@@ -2261,28 +2275,32 @@ pub fn State.reparse_active_with_live(
     resolve_internal: (web_cap.Url) -> Option<str>,
 ) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
     let .Some(prep) = s.prepare_reparse_active(resolve_internal) else { return }
+    let origin = prep.url.origin()
+    if s.sync_tab_idb_to_memory(prep.idx) {
+        let _ = s.flush_origin_idb_to_disk(origin)
+    }
+    let _ = s.hydrate_origin_idb_from_disk(origin)
     ensure_state_js_snapshot(mut s)
+    let env = PipelineEnv {
+        viewport_width: s.viewport_width, dark_mode: s.dark_mode, font_metrics: s.font_metrics,
+        load_ms: prep.load_ms, tz_name: s.tz_name.clone(), tz_offset_minutes: s.tz_offset_minutes,
+        user_agent: s.user_agent.clone(), paint_mode: prep.eff_mode, sandbox_config: s.sandbox_config,
+    }
     let built = run_pipeline_live_tz_mode(
         prep.url,
         prep.html,
         prep.sheets,
         prep.scripts,
-        s.viewport_width,
-        s.dark_mode,
-        s.font_metrics,
+        env,
         mut s.policy,
         mut s.origin_storage,
-        prep.load_ms,
-        s.tz_name,
-        s.tz_offset_minutes,
-        s.user_agent,
-        prep.eff_mode,
+        mut s.origin_idb,
         s.js_startup_snapshot.view_of(),
-        s.sandbox_config,
         mut s.style_cache,
         mut s.telemetry,
     )
     s.apply_reparsed_at(prep.idx, move prep.html, move built)
+    let _ = s.flush_origin_idb_to_disk(origin)
 }
 
 pub fn State.reparse_active(mut s: State) {
@@ -2424,6 +2442,8 @@ priv fn state_run_vm_dom_event(
     let origin = s.tabs[idx].url.origin()
     let ts = s.tabs[idx].last_tick_ms
     sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, ts)
+    let allow_idb = s.policy.check(origin, .LocalStorage, ts) == .Allow
+    let _ = sync_origin_idb_map(mut s.origin_idb, origin, mut vm, allow_idb)
     s.tabs[idx].metrics.js_instructions = vm.vm.instructions
     s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
     for err in report.errors {
@@ -2476,9 +2496,14 @@ pub fn State.dispatch_dom_event_live(
     if idx >= s.tabs.len() { return false }
     let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
     let policy_snapshot = s.policy.clone()
-    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+    let origin = s.tabs[idx].url.origin()
+    let changed = provide { BrowserJsFetch(base_url, policy_snapshot) } {
         s.dispatch_dom_event_core(dom_id, event_type, key, value)
     }
+    if s.idb_store_path.is_some() {
+        let _ = s.flush_origin_idb_to_disk(origin)
+    }
+    changed
 }
 
 pub fn State.dispatch_dom_click_at(mut s: State, x: f32, y: f32) -> bool {
@@ -2508,6 +2533,8 @@ priv fn State.run_vm_tick(
     let tick = vm.tick_with_fetch(mut dom, now_ms)
     let origin = s.tabs[idx].url.origin()
     sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, now_ms)
+    let allow_idb = s.policy.check(origin, .LocalStorage, now_ms) == .Allow
+    let _ = sync_origin_idb_map(mut s.origin_idb, origin, mut vm, allow_idb)
     s.tabs[idx].last_tick_ms = now_ms
     s.tabs[idx].metrics.js_instructions = vm.vm.instructions
     s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
@@ -2548,9 +2575,14 @@ pub fn State.tick_active_tab_live(
     let idx = s.active_tab
     let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
     let policy_snapshot = s.policy.clone()
-    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+    let origin = s.tabs[idx].url.origin()
+    let changed = provide { BrowserJsFetch(base_url, policy_snapshot) } {
         s.tick_active_tab_core(now_ms)
     }
+    if s.idb_store_path.is_some() {
+        let _ = s.flush_origin_idb_to_disk(origin)
+    }
+    changed
 }
 
 priv fn State.tick_incremental_core(
@@ -2671,9 +2703,14 @@ pub fn State.tick_incremental_live(
     let idx = s.active_tab
     let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
     let policy_snapshot = s.policy.clone()
-    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+    let origin = s.tabs[idx].url.origin()
+    let changed = provide { BrowserJsFetch(base_url, policy_snapshot) } {
         s.tick_incremental_core(now_ms)
     }
+    if s.idb_store_path.is_some() {
+        let _ = s.flush_origin_idb_to_disk(origin)
+    }
+    changed
 }
 
 pub fn State.find_tab_index(s: State, tab_id: TabId) -> Option<u64> {
@@ -2773,6 +2810,7 @@ priv fn State.commit_page_at(
     } else {
         effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
     }
+    let _ = s.sync_tab_idb_to_memory(idx)
     ensure_state_js_snapshot(mut s)
     let built = run_pipeline_with_resources_tz_mode(
         url,
@@ -2784,6 +2822,7 @@ priv fn State.commit_page_at(
         s.font_metrics,
         mut s.policy,
         mut s.origin_storage,
+        mut s.origin_idb,
         load_ms,
         s.tz_name,
         s.tz_offset_minutes,
@@ -2803,6 +2842,33 @@ priv fn State.commit_page_at(
         move built,
         push_history,
     )
+}
+
+priv fn State.prepare_live_commit_idb(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+) -> (paint.Mode, str) needs { std.sys.Fs } {
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    if idx < s.tabs.len() {
+        let prev_origin = s.tabs[idx].url.origin()
+        if s.sync_tab_idb_to_memory(idx) {
+            let _ = s.flush_origin_idb_to_disk(prev_origin)
+        }
+    }
+    let next_origin = url.origin()
+    let _ = s.hydrate_origin_idb_from_disk(next_origin)
+    ensure_state_js_snapshot(mut s)
+    (eff_mode, move next_origin)
 }
 
 priv fn State.commit_page_at_live(
@@ -2815,34 +2881,22 @@ priv fn State.commit_page_at_live(
     push_history: bool,
     load_ms: u64,
 ) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
-    let eff_mode = if idx < s.tabs.len() {
-        effective_paint_mode(
-            s.headless_no_paint,
-            s.paint_mode,
-            s.tabs[idx].headless_no_paint,
-            s.tabs[idx].paint_mode,
-        )
-    } else {
-        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    let (eff_mode, next_origin) = s.prepare_live_commit_idb(idx, url)
+    let env = PipelineEnv {
+        viewport_width: s.viewport_width, dark_mode: s.dark_mode, font_metrics: s.font_metrics,
+        load_ms, tz_name: s.tz_name.clone(), tz_offset_minutes: s.tz_offset_minutes,
+        user_agent: s.user_agent.clone(), paint_mode: eff_mode, sandbox_config: s.sandbox_config,
     }
-    ensure_state_js_snapshot(mut s)
     let built = run_pipeline_live_tz_mode(
         url,
         html,
         external_sheets,
         external_scripts,
-        s.viewport_width,
-        s.dark_mode,
-        s.font_metrics,
+        env,
         mut s.policy,
         mut s.origin_storage,
-        load_ms,
-        s.tz_name,
-        s.tz_offset_minutes,
-        s.user_agent,
-        eff_mode,
+        mut s.origin_idb,
         s.js_startup_snapshot.view_of(),
-        s.sandbox_config,
         mut s.style_cache,
         mut s.telemetry,
     )
@@ -2855,6 +2909,9 @@ priv fn State.commit_page_at_live(
         move built,
         push_history,
     )
+    if s.idb_store_path.is_some() {
+        let _ = s.flush_origin_idb_to_disk(next_origin)
+    }
 }
 
 priv fn State.commit_page_at_live_parallel(
@@ -2867,34 +2924,28 @@ priv fn State.commit_page_at_live_parallel(
     push_history: bool,
     load_ms: u64,
 ) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let eff_mode = if idx < s.tabs.len() {
-        effective_paint_mode(
-            s.headless_no_paint,
-            s.paint_mode,
-            s.tabs[idx].headless_no_paint,
-            s.tabs[idx].paint_mode,
-        )
-    } else {
-        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    let (eff_mode, next_origin) = s.prepare_live_commit_idb(idx, url)
+    let env = PipelineEnv {
+        viewport_width: s.viewport_width
+        dark_mode: s.dark_mode
+        font_metrics: s.font_metrics
+        load_ms
+        tz_name: s.tz_name.clone()
+        tz_offset_minutes: s.tz_offset_minutes
+        user_agent: s.user_agent.clone()
+        paint_mode: eff_mode
+        sandbox_config: s.sandbox_config
     }
-    ensure_state_js_snapshot(mut s)
     let built = run_pipeline_live_parallel_tz_mode(
         url,
         html,
         external_sheets,
         external_scripts,
-        s.viewport_width,
-        s.dark_mode,
-        s.font_metrics,
+        env,
         mut s.policy,
         mut s.origin_storage,
-        load_ms,
-        s.tz_name,
-        s.tz_offset_minutes,
-        s.user_agent,
-        eff_mode,
+        mut s.origin_idb,
         s.js_startup_snapshot.view_of(),
-        s.sandbox_config,
     )
     s.apply_built_page_at(
         idx,
@@ -2905,6 +2956,9 @@ priv fn State.commit_page_at_live_parallel(
         move built,
         push_history,
     )
+    if s.idb_store_path.is_some() {
+        let _ = s.flush_origin_idb_to_disk(next_origin)
+    }
 }
 
 /// Commit a page into the active tab using live `BrowserJsFetch` AND parallel CSS cascade
@@ -2952,24 +3006,29 @@ pub fn State.commit_page_parallel(
     } else {
         effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
     }
+    let _ = s.sync_tab_idb_to_memory(idx)
     ensure_state_js_snapshot(mut s)
+    let env = PipelineEnv {
+        viewport_width: s.viewport_width
+        dark_mode: s.dark_mode
+        font_metrics: s.font_metrics
+        load_ms
+        tz_name: s.tz_name.clone()
+        tz_offset_minutes: s.tz_offset_minutes
+        user_agent: s.user_agent.clone()
+        paint_mode: eff_mode
+        sandbox_config: s.sandbox_config
+    }
     let built = render_page_parallel_tz(
         url,
         html,
         external_sheets,
         external_scripts,
-        s.viewport_width,
-        s.dark_mode,
-        s.font_metrics,
+        env,
         mut s.policy,
         mut s.origin_storage,
-        load_ms,
-        s.tz_name,
-        s.tz_offset_minutes,
-        s.user_agent,
-        eff_mode,
+        mut s.origin_idb,
         s.js_startup_snapshot.view_of(),
-        s.sandbox_config,
     )
     s.apply_built_page_at(
         idx,
@@ -3148,6 +3207,7 @@ priv fn State.commit_static_page_at(
         s.font_metrics,
         mut s.policy,
         mut s.origin_storage,
+        mut s.origin_idb,
         0,
         s.tz_name,
         s.tz_offset_minutes,
@@ -3801,6 +3861,7 @@ priv fn init_page_vm(
     user_agent: str,
     allow_storage: bool,
     origin_storage: Map<str, Map<str, str>>,
+    origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     startup_snapshot: [u8],
     sandbox_config: web_js.SandboxConfig,
 ) -> web_runtime.WebRuntime {
@@ -3812,6 +3873,9 @@ priv fn init_page_vm(
     if allow_storage {
         if origin_storage.lookup(origin) is .Some(saved) {
             vm.web.storage = move saved
+        }
+        if origin_idb.lookup(origin) is .Some(idb_snap) {
+            hydrate_vm_idb_snapshot(mut vm, idb_snap)
         }
     }
     vm
@@ -3839,6 +3903,7 @@ priv fn run_streaming_scripts_phase(
     palette: css.Palette,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     load_ms: u64,
     tz_name: str,
     tz_offset_minutes: i32,
@@ -3868,6 +3933,7 @@ priv fn run_streaming_scripts_phase(
         user_agent,
         allow_storage,
         origin_storage,
+        origin_idb,
         startup_snapshot,
         sandbox_config,
     )
@@ -3890,6 +3956,7 @@ priv fn run_streaming_scripts_phase(
     execute_planned_scripts(mut vm, mut dom, plan, base_url, external_scripts, mut js_errors)
     let gc_stats = vm.collect_garbage()
     sync_origin_storage(mut origin_storage, origin, vm, allow_storage)
+    let _ = sync_origin_idb_map(mut origin_idb, origin, mut vm, allow_storage)
     let canvas_cmds = convert_canvas_cmds(vm.web.canvas_cmds, palette)
     let js_instructions = vm.vm.instructions
     let js_logs = vm.vm.console_logs.clone()
@@ -3913,6 +3980,7 @@ priv fn run_pipeline_scripts_phase(
     dark_mode: bool,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     load_ms: u64,
     tz_name: str,
     tz_offset_minutes: i32,
@@ -3931,6 +3999,7 @@ priv fn run_pipeline_scripts_phase(
             palette,
             mut policy,
             mut origin_storage,
+            mut origin_idb,
             load_ms,
             tz_name,
             tz_offset_minutes,
@@ -3947,6 +4016,7 @@ priv fn run_pipeline_scripts_phase(
         palette,
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         load_ms,
         tz_name,
         tz_offset_minutes,
@@ -3965,6 +4035,7 @@ priv fn run_no_script_phase(
     palette: css.Palette,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     load_ms: u64,
     tz_name: str,
     tz_offset_minutes: i32,
@@ -3998,10 +4069,12 @@ priv fn run_no_script_phase(
         user_agent,
         allow_storage,
         origin_storage,
+        origin_idb,
         startup_snapshot,
         sandbox_config,
     )
     sync_origin_storage(mut origin_storage, origin, vm, allow_storage)
+    let _ = sync_origin_idb_map(mut origin_idb, origin, mut vm, allow_storage)
     let canvas_cmds = convert_canvas_cmds(vm.web.canvas_cmds, palette)
     let js_instructions = vm.vm.instructions
     let js_logs = vm.vm.console_logs.clone()
@@ -4147,6 +4220,7 @@ priv fn run_pipeline_core(
     env: PipelineEnv,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     startup_snapshot: [u8],
     mut style_cache: StyleSheetCache,
     mut telemetry: EngineTelemetry,
@@ -4158,6 +4232,7 @@ priv fn run_pipeline_core(
         env.dark_mode,
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         env.load_ms,
         env.tz_name,
         env.tz_offset_minutes,
@@ -4257,6 +4332,7 @@ priv fn build_static_page_pipeline(
     font_metrics: layout.FontMetricsSpec,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     load_ms: u64,
     tz_name: str,
     tz_offset_minutes: i32,
@@ -4275,6 +4351,7 @@ priv fn build_static_page_pipeline(
         palette,
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         load_ms,
         tz_name,
         tz_offset_minutes,
@@ -4387,36 +4464,30 @@ priv fn render_page_parallel_core(
     markup: str,
     external_sheets: Vec<str>,
     external_scripts: Map<str, str>,
-    viewport_width: f32,
-    dark_mode: bool,
-    font_metrics: layout.FontMetricsSpec,
+    env: PipelineEnv,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
-    load_ms: u64,
-    tz_name: str,
-    tz_offset_minutes: i32,
-    user_agent: str,
-    paint_mode: paint.Mode,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     startup_snapshot: [u8],
-    sandbox_config: web_js.SandboxConfig,
 ) -> PipelineResult needs { web_runtime.Fetch, std.tasks.Tasks } {
     let sp = run_pipeline_scripts_phase(
         url,
         markup,
         external_scripts,
-        dark_mode,
+        env.dark_mode,
         mut policy,
         mut origin_storage,
-        load_ms,
-        tz_name,
-        tz_offset_minutes,
-        user_agent,
+        mut origin_idb,
+        env.load_ms,
+        env.tz_name,
+        env.tz_offset_minutes,
+        env.user_agent,
         startup_snapshot,
-        sandbox_config,
+        env.sandbox_config,
     )
     let dom = move sp.dom
-    let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
-    let media = css.MediaContext { viewport_width, dark_mode }
+    let palette = if env.dark_mode { css.Palette.dark() } else { css.Palette.light() }
+    let media = css.MediaContext { viewport_width: env.viewport_width, dark_mode: env.dark_mode }
     let final_base = effective_base_url(url, dom)
     resolve_responsive_images(mut dom, media, 1.0)
 
@@ -4442,9 +4513,9 @@ priv fn render_page_parallel_core(
         final_base,
         external_sheets.len(),
         external_scripts.len(),
-        viewport_width,
-        dark_mode,
-        font_metrics,
+        env.viewport_width,
+        env.dark_mode,
+        env.font_metrics,
         move sp.canvas_cmds,
         move sp.meta_refresh,
         sp.js_instructions,
@@ -4452,8 +4523,8 @@ priv fn render_page_parallel_core(
         sp.js_reclaimed_objects,
         move sp.js_logs,
         move sp.js_errors,
-        load_ms,
-        paint_mode,
+        env.load_ms,
+        env.paint_mode,
     )
 }
 
@@ -4467,6 +4538,7 @@ priv fn run_pipeline_with_resources_tz_mode(
     font_metrics: layout.FontMetricsSpec,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     load_ms: u64,
     tz_name: str,
     tz_offset_minutes: i32,
@@ -4490,6 +4562,7 @@ priv fn run_pipeline_with_resources_tz_mode(
             env,
             mut policy,
             mut origin_storage,
+            mut origin_idb,
             startup_snapshot,
             mut style_cache,
             mut telemetry,
@@ -4514,6 +4587,7 @@ priv fn run_pipeline_with_resources_tz(
 ) -> PipelineResult {
     let sc = StyleSheetCache.new(16u64)
     let tel = EngineTelemetry {}
+    let origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
     run_pipeline_with_resources_tz_mode(
         url,
         html,
@@ -4524,6 +4598,7 @@ priv fn run_pipeline_with_resources_tz(
         font_metrics,
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         load_ms,
         tz_name,
         tz_offset_minutes,
@@ -4541,18 +4616,11 @@ priv fn run_pipeline_live_tz_mode(
     markup: str,
     external_sheets: Vec<str>,
     external_scripts: Map<str, str>,
-    viewport_width: f32,
-    dark_mode: bool,
-    font_metrics: layout.FontMetricsSpec,
+    env: PipelineEnv,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
-    load_ms: u64,
-    tz_name: str,
-    tz_offset_minutes: i32,
-    user_agent: str,
-    paint_mode: paint.Mode,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     startup_snapshot: [u8],
-    sandbox_config: web_js.SandboxConfig,
     mut style_cache: StyleSheetCache,
     mut telemetry: EngineTelemetry,
 ) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
@@ -4561,10 +4629,6 @@ priv fn run_pipeline_live_tz_mode(
         effective_base_url(url, web_html.parse_html(markup))
     } else {
         url.clone()
-    }
-    let env = PipelineEnv {
-        viewport_width, dark_mode, font_metrics, load_ms,
-        tz_name: tz_name.clone(), tz_offset_minutes, user_agent: user_agent.clone(), paint_mode, sandbox_config,
     }
     provide { BrowserJsFetch(fetch_base, policy_snapshot) } {
         run_pipeline_core(
@@ -4575,6 +4639,7 @@ priv fn run_pipeline_live_tz_mode(
             env,
             mut policy,
             mut origin_storage,
+            mut origin_idb,
             startup_snapshot,
             mut style_cache,
             mut telemetry,
@@ -4599,23 +4664,22 @@ priv fn run_pipeline_live_tz(
 ) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
     let sc = StyleSheetCache.new(16u64)
     let tel = EngineTelemetry {}
+    let origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
+    let env = PipelineEnv {
+        viewport_width, dark_mode, font_metrics, load_ms,
+        tz_name: tz_name.clone(), tz_offset_minutes, user_agent: user_agent.clone(),
+        paint_mode: .Full, sandbox_config: web_runtime.default_tab_sandbox_config(),
+    }
     run_pipeline_live_tz_mode(
         url,
         markup,
         external_sheets,
         external_scripts,
-        viewport_width,
-        dark_mode,
-        font_metrics,
+        env,
         mut policy,
         mut origin_storage,
-        load_ms,
-        tz_name,
-        tz_offset_minutes,
-        user_agent,
-        .Full,
+        mut origin_idb,
         [],
-        web_runtime.default_tab_sandbox_config(),
         mut sc,
         mut tel,
     )
@@ -4626,18 +4690,11 @@ priv fn render_page_parallel_tz(
     html: str,
     external_sheets: Vec<str>,
     external_scripts: Map<str, str>,
-    viewport_width: f32,
-    dark_mode: bool,
-    font_metrics: layout.FontMetricsSpec,
+    env: PipelineEnv,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
-    load_ms: u64,
-    tz_name: str,
-    tz_offset_minutes: i32,
-    user_agent: str,
-    paint_mode: paint.Mode,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     startup_snapshot: [u8],
-    sandbox_config: web_js.SandboxConfig,
 ) -> PipelineResult needs { std.tasks.Tasks } {
     provide { web_runtime.Fetch.Offline } {
         render_page_parallel_core(
@@ -4645,18 +4702,11 @@ priv fn render_page_parallel_tz(
             html,
             external_sheets,
             external_scripts,
-            viewport_width,
-            dark_mode,
-            font_metrics,
+            env,
             mut policy,
             mut origin_storage,
-            load_ms,
-            tz_name,
-            tz_offset_minutes,
-            user_agent,
-            paint_mode,
+            mut origin_idb,
             startup_snapshot,
-            sandbox_config,
         )
     }
 }
@@ -4666,18 +4716,11 @@ priv fn run_pipeline_live_parallel_tz_mode(
     markup: str,
     external_sheets: Vec<str>,
     external_scripts: Map<str, str>,
-    viewport_width: f32,
-    dark_mode: bool,
-    font_metrics: layout.FontMetricsSpec,
+    env: PipelineEnv,
     mut policy: web_cap.PermissionPolicy,
     mut origin_storage: Map<str, Map<str, str>>,
-    load_ms: u64,
-    tz_name: str,
-    tz_offset_minutes: i32,
-    user_agent: str,
-    paint_mode: paint.Mode,
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
     startup_snapshot: [u8],
-    sandbox_config: web_js.SandboxConfig,
 ) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let policy_snapshot = policy.clone()
     let fetch_base = if markup.contains("<base") || markup.contains("<BASE") {
@@ -4691,18 +4734,11 @@ priv fn run_pipeline_live_parallel_tz_mode(
             markup,
             external_sheets,
             external_scripts,
-            viewport_width,
-            dark_mode,
-            font_metrics,
+            env,
             mut policy,
             mut origin_storage,
-            load_ms,
-            tz_name,
-            tz_offset_minutes,
-            user_agent,
-            paint_mode,
+            mut origin_idb,
             startup_snapshot,
-            sandbox_config,
         )
     }
 }
@@ -4722,23 +4758,22 @@ pub fn render_page_parallel(
     load_ms: u64,
     paint_mode: paint.Mode,
 ) -> PipelineResult needs { std.tasks.Tasks } {
+    let origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
+    let env = PipelineEnv {
+        viewport_width, dark_mode, font_metrics, load_ms,
+        tz_name: "UTC", tz_offset_minutes: 0, user_agent: DEFAULT_USER_AGENT,
+        paint_mode, sandbox_config: web_runtime.default_tab_sandbox_config(),
+    }
     render_page_parallel_tz(
         url,
         html,
         external_sheets,
         external_scripts,
-        viewport_width,
-        dark_mode,
-        font_metrics,
+        env,
         mut policy,
         mut origin_storage,
-        load_ms,
-        "UTC",
-        0,
-        DEFAULT_USER_AGENT,
-        paint_mode,
+        mut origin_idb,
         [],
-        web_runtime.default_tab_sandbox_config(),
     )
 }
 
@@ -4756,6 +4791,7 @@ pub fn run_pipeline_with_mode(
 ) -> PipelineResult {
     let sc = StyleSheetCache.new(16u64)
     let tel = EngineTelemetry {}
+    let origin_idb: Map<str, web_storage.IdbOriginSnapshot> = Map.new()
     run_pipeline_with_resources_tz_mode(
         url,
         html,
@@ -4766,6 +4802,7 @@ pub fn run_pipeline_with_mode(
         layout.FontMetricsSpec {},
         mut policy,
         mut origin_storage,
+        mut origin_idb,
         load_ms,
         "UTC",
         0,

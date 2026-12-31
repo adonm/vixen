@@ -645,6 +645,7 @@ pub linear struct ProcessSupervisor {
     pub tab_procs: Vec<TabProcEntry>
     pub table: browser_ipc.ProcessTable
     pub policy: web_cap.PermissionPolicy
+    pub net_telemetry: browser.EngineTelemetry = browser.EngineTelemetry {}
     pub next_req_id: u64 = 1
 }
 
@@ -660,6 +661,7 @@ pub fn ProcessSupervisor.new(net_bin: str, tab_bin: str) -> ProcessSupervisor {
         tab_procs: Vec.new_linear<TabProcEntry>()
         table: browser_ipc.ProcessTable.new()
         policy: web_cap.PermissionPolicy.reading_default()
+        net_telemetry: browser.EngineTelemetry {}
         next_req_id: 1
     }
 }
@@ -726,6 +728,54 @@ pub fn NetProc.close(move np: NetProc) -> bool needs { std.sys.Process } {
 pub fn NetProc.abort(move np: NetProc) needs { std.sys.Process } {
     let NetProc { child, fb: _, pid: _, caps: _, binary_framing: _ } = move np
     std.sys.PipeChild.abort(move child)
+}
+
+/// Exchange one rich `vixen.net_ipc.Request` directly with a live `NetProc`, returning a `WireResponse`.
+pub fn NetProc.exchange_wire(
+    mut np: NetProc,
+    req: vixen.net_ipc.Request,
+) -> vixen.net_ipc.WireResponse needs { std.sys.Process } fails { browser_ipc.Error } {
+    write_frame(mut np.child, req)?
+    read_net_wire_frame(mut np.child, mut np.fb, IPC_NET_TIMEOUT_NS)?
+}
+
+/// Propagate negotiated HTTP protocol metadata (`"h2"` / `"http/1.1"`) from one `vixen.net_ipc.Response`
+/// into `browser.EngineTelemetry`.
+pub fn record_net_response_protocol(
+    mut telemetry: browser.EngineTelemetry,
+    resp: vixen.net_ipc.Response,
+) {
+    match resp {
+        .TextResult { ok: true, protocol, .. } => telemetry.record_http_protocol(protocol)
+        .BytesResult { ok: true, protocol, .. } => telemetry.record_http_protocol(protocol)
+        .BatchResult { results, .. } => {
+            for r in results {
+                record_net_response_protocol(mut telemetry, r)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Propagate negotiated HTTP protocol metadata (`"h2"` / `"http/1.1"`) from one `vixen.net_ipc.WireResponse`
+/// (including zero-base64 `RawBytes` and `RawBatch` frames) into `browser.EngineTelemetry`.
+pub fn record_net_wire_protocol(
+    mut telemetry: browser.EngineTelemetry,
+    wire: vixen.net_ipc.WireResponse,
+) {
+    match wire {
+        .Json(resp) => record_net_response_protocol(mut telemetry, resp)
+        .RawBytes(raw) => {
+            if raw.ok {
+                telemetry.record_http_protocol(raw.protocol)
+            }
+        }
+        .RawBatch { items, .. } => {
+            for item in items {
+                record_net_wire_protocol(mut telemetry, item)
+            }
+        }
+    }
 }
 
 priv fn drop_opt_net_proc(move opt: Option<NetProc>) needs { std.sys.Process } {
@@ -1082,12 +1132,12 @@ pub fn ProcessSupervisor.fetch_wire(
         fail browser_ipc.Error.Disconnected("vixen-net worker unavailable")
     }
     let io_res: Result<vixen.net_ipc.WireResponse, browser_ipc.Error> = try {
-        write_frame(mut np.child, req)?
-        read_net_wire_frame(mut np.child, mut np.fb, IPC_NET_TIMEOUT_NS)?
+        np.exchange_wire(req)?
     }
     match move io_res {
         .Ok(wire) => {
             sup.table.record_request(np.pid)
+            record_net_wire_protocol(mut sup.net_telemetry, wire)
             drop_opt_net_proc(std.mem.replace(mut sup.net_proc, .Some(move np)))
             wire
         }
@@ -1106,6 +1156,133 @@ pub fn ProcessSupervisor.fetch_ipc(
 ) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
     let wire = sup.fetch_wire(req)?
     vixen.net_ipc.wire_to_response(wire)
+}
+
+/// Drain the supervisor's accumulated HTTP protocol telemetry (`"h2"` / `"http/1.1"`)
+/// into a `browser.EngineTelemetry` snapshot without double-counting across polls.
+pub fn ProcessSupervisor.sync_protocol_telemetry(
+    mut sup: ProcessSupervisor,
+    mut telemetry: browser.EngineTelemetry,
+) {
+    if !sup.net_telemetry.http_protocol.is_empty() {
+        telemetry.http_protocol = sup.net_telemetry.http_protocol.clone()
+    }
+    telemetry.h2_requests += sup.net_telemetry.h2_requests
+    telemetry.http11_requests += sup.net_telemetry.http11_requests
+    sup.net_telemetry.h2_requests = 0u64
+    sup.net_telemetry.http11_requests = 0u64
+}
+
+/// Open an RFC 6455 WebSocket via the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.ws_open(
+    mut sup: ProcessSupervisor,
+    url: str,
+    protocols: Vec<str>,
+    headers: Vec<vixen.net_ipc.Header>,
+    origin: str,
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.WsOpen {
+        id: req_id
+        url: url.clone()
+        protocols: protocols.clone()
+        headers: headers.clone()
+        origin: origin.clone()
+    })?
+}
+
+/// Send one RFC 6455 WebSocket frame via the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.ws_send(
+    mut sup: ProcessSupervisor,
+    conn_id: u64,
+    opcode: vixen.net_ipc.WsOpcode,
+    text: str,
+    payload_b64: str,
+    is_binary: bool,
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.WsSend {
+        id: req_id
+        conn_id
+        opcode
+        text: text.clone()
+        payload_b64: payload_b64.clone()
+        is_binary
+    })?
+}
+
+/// Poll inbound RFC 6455 WebSocket frames from the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.ws_poll(
+    mut sup: ProcessSupervisor,
+    conn_id: u64,
+    max_frames: u32 = 32u32,
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.WsPoll {
+        id: req_id
+        conn_id
+        max_frames
+    })?
+}
+
+/// Close an active RFC 6455 WebSocket connection in the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.ws_close(
+    mut sup: ProcessSupervisor,
+    conn_id: u64,
+    code: u16 = 1000u16,
+    reason: str = "",
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.WsClose {
+        id: req_id
+        conn_id
+        code
+        reason: reason.clone()
+    })?
+}
+
+/// Open a WHATWG Server-Sent Events stream via the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.sse_open(
+    mut sup: ProcessSupervisor,
+    url: str,
+    last_event_id: str = "",
+    headers: Vec<vixen.net_ipc.Header> = [],
+    origin: str = "",
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.SseOpen {
+        id: req_id
+        url: url.clone()
+        last_event_id: last_event_id.clone()
+        headers: headers.clone()
+        origin: origin.clone()
+    })?
+}
+
+/// Poll queued WHATWG Server-Sent Events from the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.sse_poll(
+    mut sup: ProcessSupervisor,
+    stream_id: u64,
+    max_events: u32 = 32u32,
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.SsePoll {
+        id: req_id
+        stream_id
+        max_events
+    })?
+}
+
+/// Close an active WHATWG Server-Sent Events stream in the supervised `vixen-net` worker.
+pub fn ProcessSupervisor.sse_close(
+    mut sup: ProcessSupervisor,
+    stream_id: u64,
+) -> vixen.net_ipc.Response needs { std.sys.Process } fails { browser_ipc.Error } {
+    let req_id = sup.alloc_req_id()
+    sup.fetch_ipc(vixen.net_ipc.Request.SseClose {
+        id: req_id
+        stream_id
+    })?
 }
 
 priv fn unpack_batch_wire_response(
@@ -1441,6 +1618,7 @@ pub fn ProcessSupervisor.shutdown(move sup: ProcessSupervisor) needs { std.sys.P
         tab_procs,
         table: _,
         policy: _,
+        net_telemetry: _,
         next_req_id: _,
     } = move sup
     for entry in move tab_procs {

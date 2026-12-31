@@ -1,0 +1,673 @@
+namespace browser
+
+// ============================================================================
+// Origin-Scoped Persistent IndexedDB Adapter (pkg/web_storage.IdbStore <->
+// pkg/web_runtime.IdbState). Pure Blood, zero unsafe, zero FFI.
+// ============================================================================
+
+priv const IDB_KEY_TAG_NUMBER: u8 = 0x10u8
+priv const IDB_KEY_TAG_DATE: u8 = 0x20u8
+priv const IDB_KEY_TAG_STR: u8 = 0x30u8
+priv const IDB_KEY_TAG_BINARY: u8 = 0x40u8
+priv const IDB_KEY_TAG_ARRAY: u8 = 0x50u8
+priv const IDB_KEY_MAX_DEPTH: u32 = 32u32
+priv const IDB_KEYPATH_SEQ_SEP: str = "\x1f"
+
+priv fn encode_f64_ordered(mut out: std.bytes.Bytes, x: f64) {
+    let norm = if x == 0.0 { 0.0 } else { x }
+    let bits = norm.to_bits()
+    let ordered = if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        bits ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        bits ^ 0x8000_0000_0000_0000u64
+    }
+    out.push_u64_be(ordered)
+}
+
+priv fn decode_f64_ordered(blob: [u8], pos: u64) -> Option<(f64, u64)> {
+    if pos + 8u64 > blob.len() { return .None }
+    let ordered: u64 = 0u64
+    for i in 0..8u64 {
+        ordered = (ordered << 8u64) | blob[pos + i].to_u64()
+    }
+    let bits = if (ordered & 0x8000_0000_0000_0000u64) != 0u64 {
+        ordered ^ 0x8000_0000_0000_0000u64
+    } else {
+        ordered ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    .Some((std.f64.from_bits(bits), pos + 8u64))
+}
+
+priv fn encode_escaped_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == 0x00u8 {
+            out.push_byte(0x00u8)
+            out.push_byte(0xFFu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+}
+
+priv fn decode_escaped_bytes(blob: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let out: Vec<u8> = []
+    let i = pos
+    while i < blob.len() {
+        let b = blob[i]
+        if b != 0x00u8 {
+            out.push(b)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= blob.len() { return .None }
+        let next = blob[i + 1u64]
+        if next == 0x00u8 {
+            return .Some((move out, i + 2u64))
+        }
+        if next == 0xFFu8 {
+            out.push(0x00u8)
+            i += 2u64
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn encode_idb_key_into(mut out: std.bytes.Bytes, key: web_runtime.IdbKey, depth: u32) {
+    if depth >= IDB_KEY_MAX_DEPTH { return }
+    match key {
+        .Number(n) => {
+            out.push_byte(IDB_KEY_TAG_NUMBER)
+            encode_f64_ordered(mut out, n)
+        }
+        .Date(ms) => {
+            out.push_byte(IDB_KEY_TAG_DATE)
+            encode_f64_ordered(mut out, ms)
+        }
+        .Str(s) => {
+            out.push_byte(IDB_KEY_TAG_STR)
+            let bs = std.bytes.of_str(s)
+            encode_escaped_bytes(mut out, bs.view_of())
+        }
+        .Binary(bs) => {
+            out.push_byte(IDB_KEY_TAG_BINARY)
+            encode_escaped_bytes(mut out, bs.view_of())
+        }
+        .Array(items) => {
+            out.push_byte(IDB_KEY_TAG_ARRAY)
+            for item in items {
+                encode_idb_key_into(mut out, item, depth + 1u32)
+            }
+            out.push_byte(0x00u8)
+        }
+    }
+}
+
+/// Encode a `web_runtime.IdbKey` into an order-preserving binary key blob for `web_storage.IdbStore`.
+pub fn encode_idb_key(key: web_runtime.IdbKey) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    encode_idb_key_into(mut out, key, 0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_idb_key_at(blob: [u8], pos: u64, depth: u32) -> Option<(web_runtime.IdbKey, u64)> {
+    if depth >= IDB_KEY_MAX_DEPTH || pos >= blob.len() { return .None }
+    let tag = blob[pos]
+    let cur = pos + 1u64
+    if tag == IDB_KEY_TAG_NUMBER {
+        let .Some((n, next)) = decode_f64_ordered(blob, cur) else { return .None }
+        return .Some((.Number(n), next))
+    }
+    if tag == IDB_KEY_TAG_DATE {
+        let .Some((ms, next)) = decode_f64_ordered(blob, cur) else { return .None }
+        return .Some((.Date(ms), next))
+    }
+    if tag == IDB_KEY_TAG_STR {
+        let .Some((bytes, next)) = decode_escaped_bytes(blob, cur) else { return .None }
+        let s = (try std.text.from_utf8(bytes)).ok() ?? ""
+        return .Some((.Str(move s), next))
+    }
+    if tag == IDB_KEY_TAG_BINARY {
+        let .Some((bytes, next)) = decode_escaped_bytes(blob, cur) else { return .None }
+        return .Some((.Binary(move bytes), next))
+    }
+    if tag == IDB_KEY_TAG_ARRAY {
+        let items: Vec<web_runtime.IdbKey> = []
+        let i = cur
+        while i < blob.len() && blob[i] != 0x00u8 {
+            let .Some((item, next)) = decode_idb_key_at(blob, i, depth + 1u32) else { return .None }
+            items.push(move item)
+            i = next
+        }
+        if i >= blob.len() { return .None }
+        return .Some((.Array(move items), i + 1u64))
+    }
+    .None
+}
+
+/// Decode a persisted binary key blob back into a `web_runtime.IdbKey`.
+/// Supports both order-preserving tagged keys and legacy 8-byte `IdbStore.encode_auto_key` blobs.
+pub fn decode_idb_key(blob: [u8]) -> Option<web_runtime.IdbKey> {
+    if blob.is_empty() { return .None }
+    if decode_idb_key_at(blob, 0u64, 0u32) is .Some((key, end_pos)) && end_pos == blob.len() {
+        return .Some(move key)
+    }
+    if web_storage.IdbStore.decode_auto_key(blob) is .Some(auto_n) {
+        return .Some(.Number(auto_n.to_f64()))
+    }
+    if (try std.text.from_utf8_slice(blob)).ok() is .Some(text_key) {
+        return .Some(.Str(move text_key))
+    }
+    let raw: Vec<u8> = Vec.with_capacity(blob.len())
+    for i in 0..blob.len() { raw.push(blob[i]) }
+    .Some(.Binary(move raw))
+}
+
+priv fn encode_idb_key_path(kp: web_runtime.IdbKeyPath) -> str {
+    match kp {
+        .None => ""
+        .Single(path) => path.clone()
+        .Sequence(parts) => {
+            let out: str = IDB_KEYPATH_SEQ_SEP.clone()
+            out.push(std.text.join(parts, IDB_KEYPATH_SEQ_SEP))
+            out
+        }
+    }
+}
+
+priv fn decode_idb_key_path(raw: str) -> web_runtime.IdbKeyPath {
+    if raw.is_empty() { return .None }
+    if raw.starts_with(IDB_KEYPATH_SEQ_SEP) {
+        let rest_v: view str = raw[1..]
+        let parts = rest_v.to_owned().split(IDB_KEYPATH_SEQ_SEP)
+        return .Sequence(move parts)
+    }
+    .Single(raw.clone())
+}
+
+priv fn encode_idb_js_value(v: web_js.Value, mut heap: web_js.Heap) -> str {
+    if v is .Undefined { return "null" }
+    let out: str = ""
+    let seen_objs: Vec<web_js.ObjId> = []
+    let seen_arrs: Vec<web_js.ArrId> = []
+    let ok = try {
+        web_js.json_stringify_val(v, mut heap, mut out, mut seen_objs, mut seen_arrs)?
+        true
+    } catch {
+        web_js.ExecError.JsThrow(_) | web_js.ExecError.VmError(_) => false
+    }
+    if ok && !out.is_empty() { out } else { "null" }
+}
+
+priv fn decode_idb_js_value(raw: str, mut heap: web_js.Heap) -> web_js.Value {
+    if raw.is_empty() { return .Null }
+    (try web_js.json_parse(raw, mut heap)).ok() ?? .Null
+}
+
+priv fn idb_key_type_rank(k: web_runtime.IdbKey) -> u8 {
+    match k {
+        .Number(_) => 0u8
+        .Date(_) => 1u8
+        .Str(_) => 2u8
+        .Binary(_) => 3u8
+        .Array(_) => 4u8
+    }
+}
+
+priv fn cmp_idb_f64(a: f64, b: f64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_idb_key(a: web_runtime.IdbKey, b: web_runtime.IdbKey) -> i32 {
+    let ra = idb_key_type_rank(a)
+    let rb = idb_key_type_rank(b)
+    if ra != rb { return if ra < rb { -1i32 } else { 1i32 } }
+    match (a, b) {
+        (.Number(x), .Number(y)) | (.Date(x), .Date(y)) => cmp_idb_f64(x, y)
+        (.Str(x), .Str(y)) => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+        (.Binary(x), .Binary(y)) => {
+            let i: u64 = 0u64
+            while i < x.len() && i < y.len() {
+                if x[i] != y[i] { return if x[i] < y[i] { -1i32 } else { 1i32 } }
+                i += 1u64
+            }
+            if x.len() == y.len() { 0i32 } else if x.len() < y.len() { -1i32 } else { 1i32 }
+        }
+        (.Array(xs), .Array(ys)) => {
+            let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            for i in 0..n {
+                let c = cmp_idb_key(xs[i], ys[i])
+                if c != 0i32 { return c }
+            }
+            if xs.len() < ys.len() { -1i32 } else if xs.len() > ys.len() { 1i32 } else { 0i32 }
+        }
+        _ => 0i32
+    }
+}
+
+priv fn js_value_to_idb_key(heap: web_js.Heap, val: web_js.Value, depth: u32) -> Option<web_runtime.IdbKey> {
+    if depth >= IDB_KEY_MAX_DEPTH { return .None }
+    match val {
+        .Number(n) => if std.f64.is_nan(n) { .None } else { .Some(.Number(n)) }
+        .Str(sid) => .Some(.Str(heap.get_str(sid)))
+        .Array(aid) => {
+            let len = heap.array_len(aid)
+            let out: Vec<web_runtime.IdbKey> = Vec.with_capacity(len)
+            for i in 0..len {
+                let item = heap.array_get(aid, i)
+                let .Some(k) = js_value_to_idb_key(heap, item, depth + 1u32) else { return .None }
+                out.push(move k)
+            }
+            .Some(.Array(move out))
+        }
+        _ => .None
+    }
+}
+
+priv fn resolve_js_dotted_path(heap: web_js.Heap, root: web_js.Value, path: str) -> Option<web_js.Value> {
+    if path.is_empty() { return .Some(root) }
+    let segs = path.split(".")
+    let cur = root
+    for seg in segs {
+        match cur {
+            .Object(oid) => {
+                let .Some(next) = heap.get_own_prop(oid, seg) else { return .None }
+                cur = next
+            }
+            .Array(aid) => {
+                if seg == "length" {
+                    cur = .Number(heap.array_len(aid).to_f64())
+                } else {
+                    return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn extract_index_keys_for_record(
+    heap: web_js.Heap,
+    val: web_js.Value,
+    kp: web_runtime.IdbKeyPath,
+    multi_entry: bool,
+) -> Vec<web_runtime.IdbKey> {
+    match kp {
+        .None => []
+        .Single(path) => {
+            let .Some(v) = resolve_js_dotted_path(heap, val, path) else { return [] }
+            if multi_entry && v is .Array(aid) {
+                let out: Vec<web_runtime.IdbKey> = []
+                let len = heap.array_len(aid)
+                for i in 0..len {
+                    if js_value_to_idb_key(heap, heap.array_get(aid, i), 0u32) is .Some(k) {
+                        out.push(move k)
+                    }
+                }
+                return out
+            }
+            match js_value_to_idb_key(heap, v, 0u32) {
+                .Some(k) => [move k]
+                .None => []
+            }
+        }
+        .Sequence(paths) => {
+            let parts: Vec<web_runtime.IdbKey> = Vec.with_capacity(paths.len())
+            for p in paths {
+                let .Some(v) = resolve_js_dotted_path(heap, val, p) else { return [] }
+                let .Some(k) = js_value_to_idb_key(heap, v, 0u32) else { return [] }
+                parts.push(move k)
+            }
+            [.Array(move parts)]
+        }
+    }
+}
+
+priv fn insert_index_entry_sorted(
+    mut entries: Vec<web_runtime.IdbIndexEntry>,
+    move entry: web_runtime.IdbIndexEntry,
+) {
+    let pos = entries.len()
+    for i in 0..entries.len() {
+        let kc = cmp_idb_key(entry.index_key, entries[i].index_key)
+        let c = if kc != 0i32 { kc } else { cmp_idb_key(entry.primary_key, entries[i].primary_key) }
+        if c < 0i32 {
+            pos = i
+            break
+        }
+    }
+    entries.push(move entry)
+    let j = entries.len() - 1u64
+    while j > pos {
+        entries.swap(j - 1u64, j)
+        j -= 1u64
+    }
+}
+
+priv fn rebuild_index_entries(
+    heap: web_js.Heap,
+    records: Vec<web_runtime.IdbRecord>,
+    kp: web_runtime.IdbKeyPath,
+    multi_entry: bool,
+) -> Vec<web_runtime.IdbIndexEntry> {
+    let entries: Vec<web_runtime.IdbIndexEntry> = []
+    for rec in records {
+        let keys = extract_index_keys_for_record(heap, rec.value, kp, multi_entry)
+        for k in keys {
+            insert_index_entry_sorted(mut entries, web_runtime.IdbIndexEntry {
+                index_key: k.clone()
+                primary_key: rec.key.clone()
+            })
+        }
+    }
+    entries
+}
+
+/// Export all committed IndexedDB databases, stores, indexes, and records from `vm`
+/// into an origin-scoped `web_storage.IdbOriginSnapshot`.
+pub fn export_vm_idb_snapshot(
+    mut vm: web_runtime.WebRuntime,
+    origin: str,
+) -> web_storage.IdbOriginSnapshot {
+    let out_dbs: Vec<web_storage.IdbDatabaseSnapshot> = Vec.with_capacity(vm.web.r3_idb.databases.len())
+    for db in vm.web.r3_idb.databases {
+        let out_stores: Vec<web_storage.IdbStoreSnapshot> = Vec.with_capacity(db.stores.len())
+        for st in db.stores {
+            let out_idxs: Vec<web_storage.IdbIndexSnapshot> = Vec.with_capacity(st.indexes.len())
+            for idx in st.indexes {
+                out_idxs.push(web_storage.IdbIndexSnapshot {
+                    name: idx.name.clone()
+                    key_path: encode_idb_key_path(idx.key_path)
+                    unique_flag: idx.unique
+                    multi_entry: idx.multi_entry
+                })
+            }
+            let out_recs: Vec<web_storage.IdbRecord> = Vec.with_capacity(st.records.len())
+            for rec in st.records {
+                let key_blob = encode_idb_key(rec.key)
+                let value_json = encode_idb_js_value(rec.value, mut vm.vm.heap)
+                out_recs.push(web_storage.IdbRecord {
+                    key_blob: move key_blob
+                    value_json: move value_json
+                })
+            }
+            let next_key = if st.key_generator < 1i64 { 1u64 } else { st.key_generator.to_u64() }
+            out_stores.push(web_storage.IdbStoreSnapshot {
+                name: st.name.clone()
+                key_path: encode_idb_key_path(st.key_path)
+                auto_increment: st.auto_increment
+                next_key
+                indexes: move out_idxs
+                records: move out_recs
+            })
+        }
+        out_dbs.push(web_storage.IdbDatabaseSnapshot {
+            name: db.name.clone()
+            version: if db.version == 0u64 { 1u64 } else { db.version }
+            stores: move out_stores
+        })
+    }
+    web_storage.IdbOriginSnapshot {
+        origin: origin.clone()
+        databases: move out_dbs
+    }
+}
+
+/// Hydrate an origin-scoped `web_storage.IdbOriginSnapshot` into `vm.web.r3_idb`,
+/// decoding binary keys, reconstructing JS values on `vm.vm.heap`, and rebuilding secondary indexes.
+pub fn hydrate_vm_idb_snapshot(
+    mut vm: web_runtime.WebRuntime,
+    snap: web_storage.IdbOriginSnapshot,
+) {
+    let out_dbs: Vec<web_runtime.IdbDatabaseData> = Vec.with_capacity(snap.databases.len())
+    for db_snap in snap.databases {
+        let out_stores: Vec<web_runtime.IdbStoreData> = Vec.with_capacity(db_snap.stores.len())
+        for st_snap in db_snap.stores {
+            let records: Vec<web_runtime.IdbRecord> = Vec.with_capacity(st_snap.records.len())
+            for rec in st_snap.records {
+                if decode_idb_key(rec.key_blob.view_of()) is .Some(key) {
+                    let val = decode_idb_js_value(rec.value_json, mut vm.vm.heap)
+                    records.push(web_runtime.IdbRecord { key: move key, value: val })
+                }
+            }
+            let indexes: Vec<web_runtime.IdbIndexData> = Vec.with_capacity(st_snap.indexes.len())
+            for idx_snap in st_snap.indexes {
+                let kp = decode_idb_key_path(idx_snap.key_path)
+                let entries = rebuild_index_entries(vm.vm.heap, records, kp, idx_snap.multi_entry)
+                indexes.push(web_runtime.IdbIndexData {
+                    name: idx_snap.name.clone()
+                    key_path: move kp
+                    unique: idx_snap.unique_flag
+                    multi_entry: idx_snap.multi_entry
+                    entries: move entries
+                })
+            }
+            let key_gen = if st_snap.next_key == 0u64 { 1i64 } else { st_snap.next_key.to_i64() }
+            out_stores.push(web_runtime.IdbStoreData {
+                name: st_snap.name.clone()
+                key_path: decode_idb_key_path(st_snap.key_path)
+                auto_increment: st_snap.auto_increment
+                key_generator: key_gen
+                records: move records
+                indexes: move indexes
+            })
+        }
+        out_dbs.push(web_runtime.IdbDatabaseData {
+            name: db_snap.name.clone()
+            version: db_snap.version
+            stores: move out_stores
+        })
+    }
+    vm.web.r3_idb.databases = move out_dbs
+}
+
+priv fn sync_origin_idb_map(
+    mut origin_idb: Map<str, web_storage.IdbOriginSnapshot>,
+    origin: str,
+    mut vm: web_runtime.WebRuntime,
+    allow_storage: bool,
+) -> bool {
+    if !allow_storage { return false }
+    if vm.web.r3_idb.databases.is_empty() {
+        return origin_idb.remove(origin).is_some()
+    }
+    let snap = export_vm_idb_snapshot(mut vm, origin)
+    let unchanged = match origin_idb.get_view(origin) {
+        .Some(existing) => existing == snap
+        .None => false
+    }
+    if unchanged { return false }
+    origin_idb.insert(origin.clone(), move snap)
+    true
+}
+
+priv fn is_persistent_idb_path(path: str) -> bool {
+    let trimmed = path.trim()
+    !trimmed.is_empty() && trimmed != ":memory:"
+}
+
+/// Load an origin's persisted IndexedDB snapshot from an on-disk `IdbStore` file.
+/// Returns `.None` gracefully in headless/in-memory mode or if the file cannot be opened.
+pub fn load_origin_idb_from_path(
+    path: str,
+    origin: str,
+) -> Option<web_storage.IdbOriginSnapshot> needs { std.sys.Fs } {
+    if !is_persistent_idb_path(path) || origin.is_empty() { return .None }
+    let .Ok(store) = try web_storage.IdbStore.open_file(path) else { return .None }
+    defer web_storage.IdbStore.close(move store)
+    (try store.export_origin_snapshot(origin)).ok()
+}
+
+/// Persist an origin's IndexedDB snapshot into an on-disk `IdbStore` file.
+/// Returns `false` gracefully in headless/in-memory mode or on I/O error.
+pub fn save_origin_idb_to_path(
+    path: str,
+    snap: web_storage.IdbOriginSnapshot,
+) -> bool needs { std.sys.Fs } {
+    if !is_persistent_idb_path(path) || snap.origin.is_empty() { return false }
+    let .Ok(store) = try web_storage.IdbStore.open_file(path) else { return false }
+    defer web_storage.IdbStore.close(move store)
+    (try store.import_origin_snapshot(snap)).is_ok()
+}
+
+/// Configure a persistent on-disk `IdbStore` path for origin-scoped IndexedDB persistence.
+pub fn State.set_idb_store_path(mut s: State, path: str) {
+    let trimmed = path.trim()
+    if is_persistent_idb_path(trimmed) {
+        s.idb_store_path = .Some(trimmed.clone())
+    } else {
+        s.idb_store_path = .None
+    }
+}
+
+/// Disable on-disk IndexedDB persistence (reverting to in-memory per-origin snapshots).
+pub fn State.clear_idb_store_path(mut s: State) {
+    s.idb_store_path = .None
+}
+
+/// Capture the indexed tab's live `WebRuntime` IndexedDB state into `s.origin_idb`.
+pub fn State.sync_tab_idb_to_memory(mut s: State, idx: u64) -> bool {
+    if idx >= s.tabs.len() { return false }
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    let origin = s.tabs[idx].url.origin()
+    let ts = s.tabs[idx].last_tick_ms
+    let allow = s.policy.check(origin, .LocalStorage, ts) == .Allow
+    let changed = sync_origin_idb_map(mut s.origin_idb, origin, mut vm, allow)
+    s.tabs[idx].vm = .Some(move vm)
+    changed
+}
+
+/// Hydrate `origin`'s IndexedDB snapshot from an already-open `web_storage.IdbStore`
+/// into `s.origin_idb` (without leaking any other origin's databases).
+pub fn State.hydrate_origin_idb_from_store(
+    mut s: State,
+    mut store: web_storage.IdbStore,
+    origin: str,
+) needs { std.sys.Fs } fails { web_storage.Error } {
+    if origin.is_empty() { return }
+    let snap = store.export_origin_snapshot(origin)?
+    if snap.databases.is_empty() {
+        let _ = s.origin_idb.remove(origin)
+    } else {
+        s.origin_idb.insert(origin.clone(), move snap)
+    }
+}
+
+/// Flush `origin`'s IndexedDB state (capturing any live tab on `origin` first) into `store`.
+pub fn State.flush_origin_idb_to_store(
+    mut s: State,
+    mut store: web_storage.IdbStore,
+    origin: str,
+) needs { std.sys.Fs } fails { web_storage.Error } {
+    if origin.is_empty() { return }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].url.origin() == origin {
+            let _ = s.sync_tab_idb_to_memory(i)
+        }
+    }
+    let snap = match s.origin_idb.lookup(origin) {
+        .Some(existing) => move existing
+        .None => web_storage.IdbOriginSnapshot { origin: origin.clone(), databases: [] }
+    }
+    store.import_origin_snapshot(snap)?
+}
+
+/// Flush every origin's IndexedDB state (capturing all live tabs first) into `store`.
+pub fn State.flush_all_idb_to_store(
+    mut s: State,
+    mut store: web_storage.IdbStore,
+) needs { std.sys.Fs } fails { web_storage.Error } {
+    for i in 0..s.tabs.len() {
+        let _ = s.sync_tab_idb_to_memory(i)
+    }
+    let origins = s.origin_idb.keys_view()
+    for origin in origins {
+        if s.origin_idb.lookup(origin) is .Some(snap) {
+            store.import_origin_snapshot(snap)?
+        }
+    }
+}
+
+/// Hydrate `origin`'s IndexedDB snapshot from `s.idb_store_path` into `s.origin_idb`.
+pub fn State.hydrate_origin_idb_from_disk(
+    mut s: State,
+    origin: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(path) = s.idb_store_path else { return false }
+    if s.policy.check(origin, .LocalStorage, 0u64) != .Allow { return false }
+    let .Some(snap) = load_origin_idb_from_path(path, origin) else { return false }
+    if snap.databases.is_empty() {
+        let _ = s.origin_idb.remove(origin)
+    } else {
+        s.origin_idb.insert(origin.clone(), move snap)
+    }
+    true
+}
+
+/// Flush `origin`'s IndexedDB state to `s.idb_store_path` when configured.
+pub fn State.flush_origin_idb_to_disk(
+    mut s: State,
+    origin: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(path) = s.idb_store_path else { return false }
+    if origin.is_empty() { return false }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].url.origin() == origin {
+            let _ = s.sync_tab_idb_to_memory(i)
+        }
+    }
+    let snap = match s.origin_idb.lookup(origin) {
+        .Some(existing) => move existing
+        .None => web_storage.IdbOriginSnapshot { origin: origin.clone(), databases: [] }
+    }
+    save_origin_idb_to_path(path, snap)
+}
+
+/// Flush all origins' IndexedDB state (including all open tabs) to `s.idb_store_path`.
+pub fn State.flush_all_idb_to_disk(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some(path) = s.idb_store_path else { return false }
+    if !is_persistent_idb_path(path) { return false }
+    for i in 0..s.tabs.len() {
+        let _ = s.sync_tab_idb_to_memory(i)
+    }
+    let .Ok(store) = try web_storage.IdbStore.open_file(path) else { return false }
+    defer web_storage.IdbStore.close(move store)
+    let origins = s.origin_idb.keys_view()
+    for origin in origins {
+        if s.origin_idb.lookup(origin) is .Some(snap) {
+            if (try store.import_origin_snapshot(snap)).is_err() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Flush `origin`'s already-captured in-memory IndexedDB snapshot to `s.idb_store_path`.
+pub fn State.save_origin_idb_snapshot(s: State, origin: str) -> bool needs { std.sys.Fs } {
+    let .Some(path) = s.idb_store_path else { return false }
+    let .Some(snap) = s.origin_idb.lookup(origin) else { return false }
+    save_origin_idb_to_path(path, snap)
+}
+
+/// Flush all already-captured in-memory IndexedDB snapshots on `s` to `s.idb_store_path`.
+pub fn State.save_all_idb_snapshots(s: State) -> bool needs { std.sys.Fs } {
+    let .Some(path) = s.idb_store_path else { return false }
+    if !is_persistent_idb_path(path) || s.origin_idb.is_empty() { return false }
+    let .Ok(store) = try web_storage.IdbStore.open_file(path) else { return false }
+    defer web_storage.IdbStore.close(move store)
+    let origins = s.origin_idb.keys_view()
+    for origin in origins {
+        if s.origin_idb.lookup(origin) is .Some(snap) {
+            if (try store.import_origin_snapshot(snap)).is_err() {
+                return false
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,304 @@
+namespace paint
+
+priv fn make_solid_tile_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity(n)
+    for _i in 0..(w.to_u64() * h.to_u64()) {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+    }
+    out
+}
+
+priv fn create_test_target(w: u32, h: u32) -> gpu.Texture needs { gpu.Gpu } fails { gpu.Error } {
+    gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: w
+        height: h
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DevicePrivate
+    })?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_zero_alloc_hot_paths(
+    mut atlas: GpuTileAtlas,
+    key: gpu.CacheKey,
+    pixels: [u8],
+    meta: [u8],
+    mut dst: [u8],
+) -> bool {
+    let k2 = tile_content_key(pixels, meta)
+    let .Some(layout) = tile_upload_layout(5u32, 3u32, .Rgba8Unorm) else { return false }
+    let packed = pack_tile_rows_aligned(layout, mut dst, pixels)
+    let peek_ok = atlas.lookup_tile(key).is_some()
+    let touch_ok = atlas.touch_tile(key).is_some()
+    let _ = atlas.live_tile_count()
+    let _ = atlas.used_vram_bytes()
+    let _ = atlas.in_flight_count()
+    k2 == key && packed && peek_ok && touch_ok
+}
+
+test "w4 gpu tile upload alignment, row packing, BLAKE3 cache hits, and zero-alloc hot lookup" {
+    provide { gpu.Gpu.Sim } {
+        let atlas = GpuTileAtlas.new(GpuTileAtlasConfig {
+            entry_cap: 8u32
+            vram_byte_budget: 65536u64
+            ring_slots: 3u32
+            staging_slot_bytes: 8192u64
+        })?
+        defer GpuTileAtlas.destroy(move atlas)
+
+        let target = create_test_target(64u32, 64u32)?
+        defer gpu.Gpu.destroy_texture(move target)
+
+        // 5x3 RGBA8 tile => tight_bpr = 20, aligned_bpr = WEBGPU_ROW_ALIGN (256), total_bytes = 768
+        let pixels = make_solid_tile_rgba(5u32, 3u32, 0xCCu8, 0x44u8, 0x22u8, 0xFFu8)
+        let meta = std.bytes.of_str("tile:5x3:v1")
+        let key = tile_content_key(pixels.view_of(), meta.view_of())
+
+        atlas.begin_frame()?
+        let up1 = atlas.upload_tile(key, 5u32, 3u32, pixels.view_of())?
+        assert !up1.cache_hit
+        assert up1.aligned_bpr == gpu.WEBGPU_ROW_ALIGN.to_u64()
+        assert up1.aligned_bytes == 256u64 * 3u64
+        assert up1.evicted_count == 0u32
+
+        // Same key in same frame => cache hit (no extra GPU texture created)
+        let up2 = atlas.upload_tile(key, 5u32, 3u32, pixels.view_of())?
+        assert up2.cache_hit
+        assert up2.slot == up1.slot
+
+        // Verify @budget(max_heap_allocs: 0) hot lookup + key hash + row pack path
+        let scratch = Vec.filled(768u64, 0u8)
+        assert verify_zero_alloc_hot_paths(
+            mut atlas,
+            key,
+            pixels.view_of(),
+            meta.view_of(),
+            mut scratch.slice_mut(0u64, 768u64),
+        )
+        // Row 0 byte 0..3 matches pixel, row 1 starts at byte 256
+        assert scratch[0] == 0xCCu8 && scratch[1] == 0x44u8 && scratch[2] == 0x22u8 && scratch[3] == 0xFFu8
+        assert scratch[256] == 0xCCu8 && scratch[512] == 0xCCu8
+
+        let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, 64u32, 64u32) else {
+            assert false
+            return
+        }
+        let f1 = atlas.encode_composite_pass(
+            target,
+            [TileCompositeDraw { slot: up1.slot, scissor }],
+        )?
+        assert gpu.Gpu.poll_fence(f1)
+        let _ = atlas.retire_completed_fence(f1)
+
+        let st = atlas.stats()
+        assert st.live_tiles == 1u32
+        assert st.cache_hits == 1u64
+        assert st.cache_misses == 1u64
+        assert st.total_uploads == 1u64
+        assert st.in_flight_frames == 0u64
+    }
+    // Zero GPU resource leaks after provide scope teardown
+}
+
+test "w4 gpu tile atlas defers LRU texture destruction until out-of-order fences complete" {
+    provide { gpu.Gpu.Sim } {
+        gpu.SimGpuTape.set_auto_complete(false)
+
+        // Budget fits EXACTLY 2 tiles of 4x4 RGBA8 (256 * 4 = 1024 bytes each => 2048 bytes budget)
+        let atlas = GpuTileAtlas.new(GpuTileAtlasConfig {
+            entry_cap: 4u32
+            vram_byte_budget: 2048u64
+            ring_slots: 3u32
+            staging_slot_bytes: 8192u64
+        })?
+        defer GpuTileAtlas.destroy(move atlas)
+
+        let target = create_test_target(64u32, 64u32)?
+        defer gpu.Gpu.destroy_texture(move target)
+        let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, 64u32, 64u32) else {
+            assert false
+            return
+        }
+
+        let px1 = make_solid_tile_rgba(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+        let px2 = make_solid_tile_rgba(4u32, 4u32, 40u8, 50u8, 60u8, 255u8)
+        let px3 = make_solid_tile_rgba(4u32, 4u32, 70u8, 80u8, 90u8, 255u8)
+        let k1 = tile_content_key(px1.view_of(), std.bytes.of_str("t1").view_of())
+        let k2 = tile_content_key(px2.view_of(), std.bytes.of_str("t2").view_of())
+        let k3 = tile_content_key(px3.view_of(), std.bytes.of_str("t3").view_of())
+
+        // Frame 1: upload and draw Tile 1 (fence f1 stays PENDING)
+        atlas.begin_frame()?
+        let u1 = atlas.upload_tile(k1, 4u32, 4u32, px1.view_of())?
+        let f1 = atlas.encode_composite_pass(target, [TileCompositeDraw { slot: u1.slot, scissor }])?
+        assert !gpu.Gpu.poll_fence(f1)
+
+        // Frame 2: upload and draw Tile 2 (fence f2 stays PENDING)
+        atlas.begin_frame()?
+        let u2 = atlas.upload_tile(k2, 4u32, 4u32, px2.view_of())?
+        let f2 = atlas.encode_composite_pass(target, [TileCompositeDraw { slot: u2.slot, scissor }])?
+        assert !gpu.Gpu.poll_fence(f2)
+        assert atlas.live_tile_count() == 2u32
+        assert atlas.used_vram_bytes() == 2048u64
+
+        // Frame 3: upload Tile 3 -> forces LRU eviction of Tile 1!
+        // Because f1 is STILL in-flight, Tile 1's texture MUST remain alive (deferred retirement)!
+        atlas.begin_frame()?
+        let u3 = atlas.upload_tile(k3, 4u32, 4u32, px3.view_of())?
+        assert u3.evicted_count == 1u32
+        assert atlas.lookup_tile(k1).is_none()
+        assert atlas.lookup_tile(k2).is_some()
+        assert atlas.lookup_tile(k3).is_some()
+        assert atlas.stats().pending_retire_textures == 1u64
+        // Live textures in Gpu.Sim = 1 target + 2 active tiles + 1 deferred-retired tile = 4
+        assert gpu.SimGpuTape.live_textures() == 4u64
+        let f3 = atlas.encode_composite_pass(target, [TileCompositeDraw { slot: u3.slot, scissor }])?
+
+        // Complete fences OUT OF ORDER: f3 first, then f2, then f1!
+        assert gpu.SimGpuTape.complete_fence(f3)
+        assert atlas.retire_completed_fence(f3) == 0u64
+        // Tile 1 STILL must NOT be destroyed because f1 has not completed yet!
+        assert atlas.stats().pending_retire_textures == 1u64
+        assert gpu.SimGpuTape.live_textures() == 4u64
+
+        assert gpu.SimGpuTape.complete_fence(f2)
+        assert atlas.retire_completed_fence(f2) == 0u64
+        assert atlas.stats().pending_retire_textures == 1u64
+        assert gpu.SimGpuTape.live_textures() == 4u64
+
+        // Now complete f1 -> Tile 1's lease drops to zero and its GPU texture is destroyed!
+        assert gpu.SimGpuTape.complete_fence(f1)
+        let reclaimed = atlas.retire_completed_fence(f1)
+        assert reclaimed == 1u64
+        assert atlas.stats().pending_retire_textures == 0u64
+        assert atlas.stats().total_reclaimed == 1u64
+        assert gpu.SimGpuTape.live_textures() == 3u64
+        assert atlas.in_flight_count() == 0u64
+    }
+}
+
+test "w4 gpu tile atlas recovers cleanly from GPU device loss with zero resource leaks" {
+    provide { gpu.Gpu.Sim } {
+        let atlas = GpuTileAtlas.new(GpuTileAtlasConfig {
+            entry_cap: 4u32
+            vram_byte_budget: 8192u64
+            ring_slots: 2u32
+            staging_slot_bytes: 4096u64
+        })?
+        defer GpuTileAtlas.destroy(move atlas)
+
+        let px = make_solid_tile_rgba(4u32, 4u32, 200u8, 100u8, 50u8, 255u8)
+        let key = tile_content_key(px.view_of(), std.bytes.of_str("devloss").view_of())
+        let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, 32u32, 32u32) else {
+            assert false
+            return
+        }
+        let gen_before = atlas.stats().device_gen
+        {
+            let target1 = create_test_target(32u32, 32u32)?
+            defer gpu.Gpu.destroy_texture(move target1)
+            atlas.begin_frame()?
+            let u1 = atlas.upload_tile(key, 4u32, 4u32, px.view_of())?
+            let f1 = atlas.encode_composite_pass(target1, [TileCompositeDraw { slot: u1.slot, scissor }])?
+            let _ = atlas.retire_completed_fence(f1)
+            // Trigger GPU device loss and recovery -> device_gen increments
+            gpu.SimGpuTape.trigger_device_loss()
+            assert gpu.SimGpuTape.recover_device()
+        }
+
+        // begin_frame detects stale device_gen and fails closed with DeviceLost
+        let stale_err = try { atlas.begin_frame()?; false } catch { e => e is .DeviceLost }
+        assert stale_err
+
+        // Recover atlas -> destroys all old-gen handles, bumps lease_epoch, rebuilds pipeline/ring
+        atlas.recover_device_loss()?
+        let st_after = atlas.stats()
+        assert st_after.device_gen > gen_before
+        assert st_after.device_recoveries == 1u64
+        assert st_after.live_tiles == 0u32
+        assert st_after.pending_retire_textures == 0u64
+
+        // Fresh uploads & composite pass succeed on the recovered device generation
+        let target2 = create_test_target(32u32, 32u32)?
+        defer gpu.Gpu.destroy_texture(move target2)
+        atlas.begin_frame()?
+        let u2 = atlas.upload_tile(key, 4u32, 4u32, px.view_of())?
+        assert !u2.cache_hit
+        let f2 = atlas.encode_composite_pass(target2, [TileCompositeDraw { slot: u2.slot, scissor }])?
+        let _ = atlas.retire_completed_fence(f2)
+        assert atlas.live_tile_count() == 1u32
+    }
+    // Verify zero leaks across device loss + recovery
+    provide { gpu.Gpu.Sim } {
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_textures() == 0u64
+    }
+}
+
+test "w4 tile composite shader validates WGSL subset, emits MSL 3.x, and matches CPU reference math" {
+    let sh = TileCompositeShader.compile()?
+    assert sh.compiled.runs() == .Anywhere
+    assert sh.compiled.wgsl().contains("fn shade(")
+    assert sh.compiled.wgsl().contains("shaderIterationBudget")
+    assert sh.msl_source.contains("shader_vs")
+    assert sh.msl_source.contains("shader_fs")
+    assert sh.msl_source.contains("shader_fs_pm")
+
+    // Verify packed WGSL uniform size is 16-byte aligned and non-empty
+    let blend = TileBlendParams {
+        tile_r: 0.5f32
+        tile_g: 0.0f32
+        tile_b: 0.0f32
+        tile_a: 0.5f32
+        bg_r: 0.0f32
+        bg_g: 0.0f32
+        bg_b: 1.0f32
+        bg_a: 1.0f32
+        clip_radius: 0.25f32
+        opacity: 1.0f32
+        premul_input: true
+    }
+    let packed = sh.pack_params(blend)
+    assert packed.len() > 0u64 && (packed.len() % 16u64) == 0u64
+
+    // Render 16x16 on CPU reference interpreter:
+    // - Corner pixel (0, 0) is OUTSIDE rounded rect (radius 0.25) -> pure backdrop blue (0, 0, 255, 255)
+    // - Center pixel (8, 8) is INSIDE rounded rect -> premul red (0.5, 0, 0, 0.5) over blue (0, 0, 1, 1)
+    //   = (0.5, 0, 0.5, 1.0) => RGBA8 ~(128, 0, 128, 255)
+    let rgba: Vec<u8> = []
+    sh.render_cpu(blend, 16u64, 16u64, mut rgba)?
+    assert rgba.len() == 16u64 * 16u64 * 4u64
+
+    // Corner (0, 0) clipped to backdrop
+    assert rgba[0] <= 2u8
+    assert rgba[1] <= 2u8
+    assert rgba[2] >= 253u8
+    assert rgba[3] == 255u8
+
+    // Center (8, 8) premultiplied source-over blended
+    let c_off = (8u64 * 16u64 + 8u64) * 4u64
+    let cr = rgba[c_off]
+    let cg = rgba[c_off + 1u64]
+    let cb = rgba[c_off + 2u64]
+    let ca = rgba[c_off + 3u64]
+    assert cr >= 124u8 && cr <= 132u8
+    assert cg <= 2u8
+    assert cb >= 124u8 && cb <= 132u8
+    assert ca == 255u8
+
+    // Opacity 0.0 -> center must fall back to pure backdrop blue
+    let zero_op = TileBlendParams {
+        tile_r: 1.0f32, tile_g: 0.0f32, tile_b: 0.0f32, tile_a: 1.0f32,
+        bg_r: 0.0f32, bg_g: 1.0f32, bg_b: 0.0f32, bg_a: 1.0f32,
+        clip_radius: 0.0f32, opacity: 0.0f32, premul_input: true,
+    }
+    let rgba2: Vec<u8> = []
+    sh.render_cpu(zero_op, 8u64, 8u64, mut rgba2)?
+    let m_off = (4u64 * 8u64 + 4u64) * 4u64
+    assert rgba2[m_off] <= 2u8 && rgba2[m_off + 1u64] >= 253u8 && rgba2[m_off + 2u64] <= 2u8
+}
