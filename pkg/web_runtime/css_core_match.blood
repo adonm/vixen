@@ -1,0 +1,966 @@
+namespace web_runtime
+
+// Decomposed cascade matching, DOM animations, shadow rule merging, VM selectors, and cascaded map assembly.
+
+priv fn css_core_anim_parse_shorthand_item(
+    item: str,
+    mut names: Vec<str>,
+    mut durs: Vec<str>,
+    mut dels: Vec<str>,
+    mut easings: Vec<str>,
+    mut fills: Vec<str>,
+    mut plays: Vec<str>,
+) {
+    let nm = ""
+    let du = "0s"
+    let dl = "0s"
+    let ea = "ease"
+    let fl = "none"
+    let pl = "running"
+    let got_du = false
+    for tk in css.css_split_ws_top_level(item.trim()) {
+        let lw = std.text.ascii_lower_str(tk)
+        match lw {
+            "none" if nm.is_empty() => { nm = "none" }
+            "paused" | "running" => { pl = lw }
+            "forwards" | "backwards" | "both" => { fl = lw }
+            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end" => { ea = lw }
+            "normal" | "reverse" | "alternate" | "alternate-reverse" | "infinite" => {}
+            _ => {
+                if lw.starts_with("cubic-bezier(") || lw.starts_with("steps(") {
+                    ea = lw
+                } else if (lw.ends_with("ms") || lw.ends_with("s")) && !lw.ends_with("ps") {
+                    if !got_du { du = tk.clone(); got_du = true } else { dl = tk.clone() }
+                } else if (try std.num.parse_f64(lw)).ok().is_none() {
+                    nm = tk.clone()
+                }
+            }
+        }
+    }
+    if !nm.is_empty() {
+        names.push(nm)
+        durs.push(du)
+        dels.push(dl)
+        easings.push(ea)
+        fills.push(fl)
+        plays.push(pl)
+    }
+}
+
+priv fn css_core_anim_override_list(amap: Map<str, str>, prop: str, lower: bool, mut dst: Vec<str>) {
+    let .Some(raw) = amap.lookup(prop) else { return }
+    dst.clear()
+    for s in css.css_split_top_level(raw, ',') {
+        let t = s.trim()
+        dst.push(if lower { std.text.ascii_lower_str(t) } else { t })
+    }
+}
+
+priv fn css_core_anim_active_t(dur_ms: f64, delay_ms: f64, ct_opt: Option<f64>, fl_s: str, pl_s: str) -> Option<f64> {
+    let eff_time_ms = match ct_opt {
+        .Some(ct) => ct - delay_ms
+        .None => -delay_ms
+    }
+    let is_finished = dur_ms > 0.0 && eff_time_ms >= dur_ms && (ct_opt.is_some() || -delay_ms >= dur_ms)
+    if is_finished {
+        if fl_s == "forwards" || fl_s == "both" { return .Some(1.0) }
+        return .None
+    }
+    if eff_time_ms < 0.0 {
+        if fl_s == "backwards" || fl_s == "both" { return .Some(0.0) }
+        return .None
+    }
+    if dur_ms > 0.0 {
+        return .Some(css.css_clamp_finite(eff_time_ms / dur_ms, 0.0, 1.0))
+    }
+    if pl_s == "paused" || fl_s == "both" || fl_s == "forwards" || fl_s == "backwards" {
+        return .Some(if fl_s == "forwards" || fl_s == "both" { 1.0 } else { 0.0 })
+    }
+    .None
+}
+
+priv fn css_core_anim_find_bounds(stops: Vec<CssKeyframeStop>, pk: str, p_pct: f64) -> (f64, Option<str>, f64, Option<str>) {
+    let lo_pct: f64 = -1.0
+    let lo_val: Option<str> = .None
+    let hi_pct: f64 = 101.0
+    let hi_val: Option<str> = .None
+    for st in stops {
+        for (dk, dv) in st.decls {
+            if dk != pk { continue }
+            if st.pct <= p_pct + 1e-9 && st.pct >= lo_pct {
+                lo_pct = st.pct
+                lo_val = .Some(dv.clone())
+            }
+            if st.pct >= p_pct - 1e-9 && st.pct <= hi_pct {
+                hi_pct = st.pct
+                hi_val = .Some(dv.clone())
+            }
+        }
+    }
+    (lo_pct, lo_val, hi_pct, hi_val)
+}
+
+priv fn css_core_anim_apply_stops(stops: Vec<CssKeyframeStop>, p: f64, ctx: CssMathCtx, mut amap: Map<str, str>) {
+    let prop_set: Set<str> = Set.new()
+    for st in stops {
+        for (pk, _) in st.decls {
+            let _ = prop_set.insert(pk.clone())
+        }
+    }
+    let p_pct = p * 100.0
+    for pk in prop_set.items_view() {
+        let (lo_pct, lo_val, hi_pct, hi_val) = css_core_anim_find_bounds(stops, pk, p_pct)
+        let v0 = lo_val ?? (amap.lookup(pk) ?? "")
+        let v1 = hi_val ?? (amap.lookup(pk) ?? "")
+        if v0.is_empty() && v1.is_empty() { continue }
+        let eff_v = if v0 == v1 || lo_pct < 0.0 || hi_pct > 100.0 || hi_pct <= lo_pct + 1e-9 {
+            if p < 0.5 && !v0.is_empty() { v0 } else if !v1.is_empty() { v1 } else { v0 }
+        } else {
+            let seg_t = css.css_clamp_finite((p_pct - lo_pct) / (hi_pct - lo_pct), 0.0, 1.0)
+            css_interpolate_values(pk, .None, v0, v1, seg_t, ctx, false) ?? (if seg_t < 0.5 { v0 } else { v1 })
+        }
+        if !eff_v.is_empty() {
+            amap.insert(pk.clone(), eff_v)
+        }
+    }
+}
+
+priv fn css_core_anim_pick(v: Vec<str>, i: u64, def: str) -> str {
+    if !v.is_empty() { v[i % v.len()].clone() } else { def.clone() }
+}
+
+priv fn css_core_apply_dom_animations_to_map(
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    nid: web_html.NodeId,
+    mut amap: Map<str, str>,
+) {
+    let kfs = css_collect_keyframes_for_root(dom, root)
+    if kfs.is_empty() { return }
+    let names: Vec<str> = []
+    let durs: Vec<str> = []
+    let dels: Vec<str> = []
+    let easings: Vec<str> = []
+    let fills: Vec<str> = []
+    let plays: Vec<str> = []
+    if amap.lookup("animation") is .Some(sh) {
+        for item in css.css_split_top_level(sh, ',') {
+            css_core_anim_parse_shorthand_item(item, mut names, mut durs, mut dels, mut easings, mut fills, mut plays)
+        }
+    }
+    css_core_anim_override_list(amap, "animation-name", false, mut names)
+    css_core_anim_override_list(amap, "animation-duration", false, mut durs)
+    css_core_anim_override_list(amap, "animation-delay", false, mut dels)
+    css_core_anim_override_list(amap, "animation-timing-function", true, mut easings)
+    css_core_anim_override_list(amap, "animation-fill-mode", true, mut fills)
+    css_core_anim_override_list(amap, "animation-play-state", true, mut plays)
+    let empty_vars: Map<str, str> = Map.new()
+    let ctx = CssMathCtx {}
+    for i in 0..names.len() {
+        let nm = names[i].trim()
+        if nm.is_empty() || std.text.ascii_lower_str(nm) == "none" { continue }
+        let key = "${nid.raw}_$i"
+        if dom.anim_cancelled.contains(key) { continue }
+        let .Some(stops) = kfs.lookup(nm) else { continue }
+        let dur_ms = css_parse_time_ms(css_core_anim_pick(durs, i, "0s"), empty_vars, dom, nid)
+        let delay_ms = css_parse_time_ms(css_core_anim_pick(dels, i, "0s"), empty_vars, dom, nid)
+        let ea_s = css_core_anim_pick(easings, i, "ease")
+        let fl_s = css_core_anim_pick(fills, i, "none")
+        let pl_s = css_core_anim_pick(plays, i, "running")
+        let .Some(raw_t) = css_core_anim_active_t(dur_ms, delay_ms, dom.anim_ct_overrides.lookup(key), fl_s, pl_s) else { continue }
+        let p = css.css_eval_easing(ea_s, raw_t)
+        css_core_anim_apply_stops(stops, p, ctx, mut amap)
+    }
+}
+
+priv fn css_core_push_shadow_rule(mut merged: Vec<CssRawRule>, mut next_ord: u64, sr: CssRawRule, tree_level: u8) {
+    merged.push(CssRawRule {
+        selector: "*"
+        decls: sr.decls.clone()
+        order: next_ord
+        layer_order: sr.layer_order
+        container_cond: .None
+        tree_level: tree_level
+    })
+    next_ord += 1
+}
+
+priv fn css_core_parse_func_pseudo_sel(sel: str, marker: str) -> Option<(str, str)> {
+    let .Some(pos) = (try sel.find(marker)).ok() else { return .None }
+    let before = { let bv: view str = sel[0..pos]; bv.to_owned().trim() }
+    let rest = { let rv: view str = sel[(pos + marker.len())..sel.len()]; rv.to_owned() }
+    let .Some(pe) = (try rest.find(")")).ok() else { return .None }
+    let after = { let av: view str = rest[(pe + 1)..rest.len()]; av.to_owned().trim() }
+    if !after.is_empty() { return .None }
+    let inner = { let iv: view str = rest[0..pe]; iv.to_owned().trim() }
+    .Some((before, inner))
+}
+
+priv fn css_core_shadow_root_of_el(dom: web_html.Arena, el: web_html.NodeId) -> Option<web_html.NodeId> {
+    match dom.shadow_root(el) {
+        .Some(sr) => .Some(sr)
+        .None => if el.index() < dom.nodes.len() { dom.nodes[el.index()].shadow_root } else { .None }
+    }
+}
+
+priv fn css_core_merge_own_host_rules(
+    dom: web_html.Arena,
+    el: web_html.NodeId,
+    nid_root: web_html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+    mut merged: Vec<CssRawRule>,
+    mut next_ord: u64,
+) {
+    let .Some(sr_nid) = css_core_shadow_root_of_el(dom, el) else { return }
+    let sr_rules = css_get_cached_root_rules_dom(dom, sr_nid, nid_root, base_rules, mut root_cache)
+    for sr in sr_rules {
+        let (st_base, st_pseudo) = css_split_selector_pseudo(sr.selector.trim())
+        if st_pseudo.is_empty() && css_is_host_selector(st_base) && css_matches_host_selector(dom, el, st_base) {
+            css_core_push_shadow_rule(mut merged, mut next_ord, sr, 0u8)
+        }
+    }
+}
+
+priv fn css_core_merge_slotted_rules(
+    dom: web_html.Arena,
+    el: web_html.NodeId,
+    nid_root: web_html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+    mut merged: Vec<CssRawRule>,
+    mut next_ord: u64,
+) {
+    if el.index() >= dom.nodes.len() { return }
+    let .Some(p_nid) = dom.nodes[el.index()].parent else { return }
+    let .Some(sr_nid) = css_core_shadow_root_of_el(dom, p_nid) else { return }
+    let sr_rules = css_get_cached_root_rules_dom(dom, sr_nid, nid_root, base_rules, mut root_cache)
+    for sr in sr_rules {
+        let .Some((_, inner_sel)) = css_core_parse_func_pseudo_sel(sr.selector.trim(), "::slotted(") else { continue }
+        let ok = inner_sel == "*" || inner_sel.is_empty() || (css.matches_selector(dom, el, inner_sel).ok() ?? false)
+        if ok {
+            css_core_push_shadow_rule(mut merged, mut next_ord, sr, 0u8)
+        }
+    }
+}
+
+priv fn css_core_merge_part_rules(
+    dom: web_html.Arena,
+    el: web_html.NodeId,
+    el_root: web_html.NodeId,
+    el_rules: Vec<CssRawRule>,
+    nid_root: web_html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+    mut merged: Vec<CssRawRule>,
+    mut next_ord: u64,
+) {
+    let .Some(part_attr) = dom.get_element_attr(el, "part") else { return }
+    let cur_parts = css.css_split_ws_top_level(part_attr)
+    for sr in el_rules {
+        let .Some((host_sel, pname)) = css_core_parse_func_pseudo_sel(sr.selector, "::part(") else { continue }
+        if !css_is_host_selector(host_sel) || !cur_parts.contains(pname) { continue }
+        if dom.shadow_host(el_root) is .Some(hnid) && css_matches_host_selector(dom, hnid, host_sel) {
+            css_core_push_shadow_rule(mut merged, mut next_ord, sr, 2u8)
+        }
+    }
+    let cur_root = el_root
+    let hops: u32 = 0
+    while hops < 16 && !cur_parts.is_empty() && dom.is_shadow_root(cur_root) {
+        let .Some(hnid) = dom.shadow_host(cur_root) else { break }
+        let outer_root = css_dom_root_of(dom, hnid)
+        let outer_rules = css_get_cached_root_rules_dom(dom, outer_root, nid_root, base_rules, mut root_cache)
+        for orule in outer_rules {
+            let .Some((host_sel, pname)) = css_core_parse_func_pseudo_sel(orule.selector, "::part(") else { continue }
+            if !cur_parts.contains(pname) { continue }
+            let host_ok = if host_sel.is_empty() {
+                true
+            } else if css_is_host_selector(host_sel) {
+                css_matches_host_selector(dom, hnid, host_sel)
+            } else {
+                css.matches_selector(dom, hnid, host_sel).ok() ?? false
+            }
+            if host_ok {
+                css_core_push_shadow_rule(mut merged, mut next_ord, orule, 2u8)
+            }
+        }
+        if !dom.is_shadow_root(outer_root) { break }
+        let .Some(exp_raw) = dom.get_element_attr(hnid, "exportparts") else { break }
+        cur_parts = css_map_exportparts(exp_raw, cur_parts)
+        cur_root = outer_root
+        hops += 1
+    }
+}
+
+priv fn css_core_merge_shadow_rules_for_el_dom(
+    dom: web_html.Arena,
+    el: web_html.NodeId,
+    el_root: web_html.NodeId,
+    el_rules: Vec<CssRawRule>,
+    nid_root: web_html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+) -> Vec<CssRawRule> {
+    let has_own_sr = css_core_shadow_root_of_el(dom, el).is_some()
+    let has_par_sr = el.index() < dom.nodes.len() && match dom.nodes[el.index()].parent {
+        .Some(p) => css_core_shadow_root_of_el(dom, p).is_some()
+        .None => false
+    }
+    let has_part = dom.is_shadow_root(el_root)
+        && dom.get_element_attr(el, "part") is .Some(pa) && !pa.trim().is_empty()
+    if !has_own_sr && !has_par_sr && !has_part {
+        return el_rules.clone()
+    }
+    let merged = el_rules.clone()
+    let next_ord = merged.len() + 1000
+    css_core_merge_own_host_rules(dom, el, nid_root, base_rules, mut root_cache, mut merged, mut next_ord)
+    css_core_merge_slotted_rules(dom, el, nid_root, base_rules, mut root_cache, mut merged, mut next_ord)
+    if has_part {
+        css_core_merge_part_rules(dom, el, el_root, el_rules, nid_root, base_rules, mut root_cache, mut merged, mut next_ord)
+    }
+    merged
+}
+
+priv fn css_core_is_vm_pseudo_name(pname: str) -> bool {
+    match pname {
+        "valid" | "invalid" | "enabled" | "disabled" | "default" | "focus" | "focus-within" => true
+        _ => false
+    }
+}
+
+priv fn css_core_scan_pseudo_ident(comp: str, start: u64) -> (u64, str) {
+    let j = start
+    while j < comp.len() {
+        let cj = comp.byte(j)
+        if !((cj >= 'a' && cj <= 'z') || (cj >= 'A' && cj <= 'Z') || (cj >= '0' && cj <= '9') || cj == '-') { break }
+        j += 1
+    }
+    (j, std.text.ascii_lower_str({ let v: view str = comp[start..j]; v.to_owned() }))
+}
+
+priv fn css_core_scan_balanced_paren(comp: str, open_pos: u64) -> (u64, str) {
+    let pdepth: i32 = 1
+    let k = open_pos + 1
+    while k < comp.len() && pdepth > 0 {
+        if comp.byte(k) == '(' { pdepth += 1 }
+        else if comp.byte(k) == ')' { pdepth -= 1 }
+        k += 1
+    }
+    (k, { let v: view str = comp[(open_pos + 1)..(k - 1)]; v.to_owned().trim() })
+}
+
+priv fn css_core_split_vm_compound(comp: str) -> (str, Vec<str>, Vec<str>) {
+    let has_args: Vec<str> = []
+    let vm_pseudos: Vec<str> = []
+    let rest = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = comp.len()
+    let bdepth: i32 = 0
+    while i < n {
+        let ch = comp.byte(i)
+        if ch == '[' { bdepth += 1; rest.push_byte(ch); i += 1; continue }
+        if ch == ']' { if bdepth > 0 { bdepth -= 1 }; rest.push_byte(ch); i += 1; continue }
+        if bdepth == 0 && ch == ':' && (i + 1) < n && comp.byte(i + 1) != ':' {
+            let (j, pname) = css_core_scan_pseudo_ident(comp, i + 1)
+            if pname == "has" && j < n && comp.byte(j) == '(' {
+                let (k, inner) = css_core_scan_balanced_paren(comp, j)
+                has_args.push(inner)
+                i = k
+                continue
+            }
+            if css_core_is_vm_pseudo_name(pname) {
+                vm_pseudos.push(pname)
+                i = j
+                continue
+            }
+        }
+        rest.push_byte(ch)
+        i += 1
+    }
+    ((rest.to_str() ?? "").trim(), vm_pseudos, has_args)
+}
+
+priv fn css_core_match_disabled_enabled(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, want_dis: bool) -> bool {
+    let .Element(el) = dom.nodes[nid.index()].kind else { return false }
+    let t = std.text.ascii_lower_str(el.tag)
+    let is_builtin = match t {
+        "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option" => true
+        _ => false
+    }
+    if !is_builtin && !((ce_el_state(dom, nid) == 2 || ce_el_state(dom, nid) == 3) && s12_ei_is_form_associated(vm, web, dom, nid)) {
+        return false
+    }
+    let is_dis = match t {
+        "optgroup" => el.attr("disabled").is_some()
+        "option" => {
+            let par_dis = match dom.nodes[nid.index()].parent {
+                .Some(p) if dom.tag_of(p) == .Some("optgroup") => dom.get_element_attr(p, "disabled").is_some()
+                _ => false
+            }
+            el.attr("disabled").is_some() || par_dis
+        }
+        _ => s13_is_disabled_form_control(dom, nid)
+    }
+    is_dis == want_dis
+}
+
+priv fn css_core_match_vm_pseudo(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, vp: str) -> bool {
+    match vp {
+        "valid" => dom_element_is_invalid_for_selector(vm, web, dom, nid) == .Some(false)
+        "invalid" => dom_element_is_invalid_for_selector(vm, web, dom, nid) == .Some(true)
+        "disabled" => css_core_match_disabled_enabled(vm, web, dom, nid, true)
+        "enabled" => css_core_match_disabled_enabled(vm, web, dom, nid, false)
+        "default" => s20_matches_default_pseudo(vm, web, dom, nid)
+        "focus" => s14_matches_focus_pseudo(vm, web, dom, nid)
+        "focus-within" => s14_matches_focus_within_pseudo(vm, web, dom, nid)
+        _ => false
+    }
+}
+
+priv fn css_core_compound_matches_with_vm(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    comp: str,
+    scope_root: Option<web_html.NodeId>,
+    depth: u32,
+) -> bool {
+    if depth > 12 || nid.index() >= dom.nodes.len() { return false }
+    if !(dom.nodes[nid.index()].kind is .Element(_)) { return false }
+    let (rest_s, vm_pseudos, has_args) = css_core_split_vm_compound(comp)
+    if !rest_s.is_empty() && rest_s != "*" && !css_matches_with_scope(dom, nid, rest_s, scope_root) {
+        return false
+    }
+    for vp in vm_pseudos {
+        if !css_core_match_vm_pseudo(vm, web, dom, nid, vp) { return false }
+    }
+    for ha in has_args {
+        if !s20_eval_has_with_vm(vm, web, dom, nid, ha, depth + 1) { return false }
+    }
+    true
+}
+
+priv fn css_core_collect_desc_elements(dom: web_html.Arena, from_nid: web_html.NodeId) -> Vec<web_html.NodeId> {
+    let cands: Vec<web_html.NodeId> = []
+    let stack: Vec<web_html.NodeId> = []
+    for k in dom.children_ids(from_nid) { stack.push(k) }
+    let g: u32 = 0
+    while !stack.is_empty() && g < 4096 {
+        g += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.nodes[cur.index()].kind is .Element(_) { cands.push(cur) }
+        for k in dom.children_ids(cur) { stack.push(k) }
+    }
+    cands
+}
+
+priv fn css_core_collect_next_sib_elements(dom: web_html.Arena, from_nid: web_html.NodeId, only_first: bool) -> Vec<web_html.NodeId> {
+    let cands: Vec<web_html.NodeId> = []
+    let ns = dom.nodes[from_nid.index()].next_sibling
+    let g: u32 = 0
+    while ns is .Some(sn) && g < 1024 {
+        g += 1
+        if sn.index() < dom.nodes.len() && dom.nodes[sn.index()].kind is .Element(_) {
+            cands.push(sn)
+            if only_first { break }
+        }
+        ns = if sn.index() < dom.nodes.len() { dom.nodes[sn.index()].next_sibling } else { .None }
+    }
+    cands
+}
+
+priv fn css_core_collect_has_cands(dom: web_html.Arena, from_nid: web_html.NodeId, comb: u8) -> Vec<web_html.NodeId> {
+    if comb == '>' {
+        let cands: Vec<web_html.NodeId> = []
+        for k in dom.children_ids(from_nid) {
+            if k.index() < dom.nodes.len() && dom.nodes[k.index()].kind is .Element(_) { cands.push(k) }
+        }
+        return cands
+    }
+    if comb == ' ' { return css_core_collect_desc_elements(dom, from_nid) }
+    if comb == '+' || comb == '~' { return css_core_collect_next_sib_elements(dom, from_nid, comb == '+') }
+    []
+}
+
+priv fn css_core_eval_has_chain(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    from_nid: web_html.NodeId,
+    comb: u8,
+    comps: Vec<str>,
+    combs: Vec<u8>,
+    idx: u64,
+    depth: u32,
+) -> bool {
+    if idx >= comps.len() { return true }
+    let cands = css_core_collect_has_cands(dom, from_nid, comb)
+    for cand in cands {
+        if !s20_compound_matches_with_vm(vm, web, dom, cand, comps[idx], .None, depth + 1) { continue }
+        if idx + 1 >= comps.len() { return true }
+        if s20_eval_has_chain(vm, web, dom, cand, combs[idx], comps, combs, idx + 1, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn css_core_collect_prev_comb_targets(dom: web_html.Arena, nid: web_html.NodeId, comb: u8) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    if comb == ' ' {
+        let cur = dom.nodes[nid.index()].parent
+        let g: u32 = 0
+        while cur is .Some(p) && g < 256 {
+            g += 1
+            if p.index() < dom.nodes.len() && dom.nodes[p.index()].kind is .Element(_) { out.push(p) }
+            cur = if p.index() < dom.nodes.len() { dom.nodes[p.index()].parent } else { .None }
+        }
+    } else if comb == '+' || comb == '~' {
+        let ps = dom.nodes[nid.index()].prev_sibling
+        let g: u32 = 0
+        while ps is .Some(sn) && g < 1024 {
+            g += 1
+            if sn.index() < dom.nodes.len() && dom.nodes[sn.index()].kind is .Element(_) {
+                out.push(sn)
+                if comb == '+' { break }
+            }
+            ps = if sn.index() < dom.nodes.len() { dom.nodes[sn.index()].prev_sibling } else { .None }
+        }
+    }
+    out
+}
+
+priv fn css_core_complex_matches_with_vm(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    comps: Vec<str>,
+    combs: Vec<u8>,
+    idx: u64,
+    scope_root: Option<web_html.NodeId>,
+    depth: u32,
+) -> bool {
+    if !s20_compound_matches_with_vm(vm, web, dom, nid, comps[idx], scope_root, depth + 1) { return false }
+    if idx == 0 { return true }
+    let comb = combs[idx - 1]
+    if comb == '>' {
+        let .Some(p) = dom.nodes[nid.index()].parent else { return false }
+        return s20_complex_matches_with_vm(vm, web, dom, p, comps, combs, idx - 1, scope_root, depth + 1)
+    }
+    let targets = css_core_collect_prev_comb_targets(dom, nid, comb)
+    for t in targets {
+        if s20_complex_matches_with_vm(vm, web, dom, t, comps, combs, idx - 1, scope_root, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn css_core_apply_svg_pres_hints(el: web_html.ElementData, mut best_prio: Map<str, u64>, mut props: Map<str, str>) {
+    let svg_attrs: Vec<str> = [
+        "stroke-width", "fill", "stroke", "width", "height", "x", "y", "cx", "cy", "r", "rx", "ry",
+        "opacity", "fill-opacity", "stroke-opacity", "font-size", "color", "display", "visibility",
+        "stop-color", "stop-opacity", "flood-color", "flood-opacity", "lighting-color", "stroke-dasharray",
+        "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "transform",
+        "clip", "clip-rule", "alignment-baseline", "baseline-shift", "dominant-baseline", "fill-rule",
+        "filter", "font-family", "font-size-adjust", "font-stretch", "font-style", "font-weight",
+        "glyph-orientation-vertical", "kerning", "letter-spacing", "overflow", "pointer-events",
+        "text-anchor", "text-decoration-line", "text-decoration-style", "word-spacing", "writing-mode",
+    ]
+    for sa in svg_attrs {
+        if el.attr(sa) is .Some(av) {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, sa, av, 1)
+        }
+    }
+}
+
+priv fn css_core_set_side_border(mut best_prio: Map<str, u64>, mut props: Map<str, str>, side: str, style: str, prio: u64) {
+    css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-$side-style", style, prio)
+    css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-$side-width", "1px", prio)
+}
+
+priv fn css_core_apply_table_frame(
+    frame_a: str,
+    has_rules: bool,
+    mut best_prio: Map<str, u64>,
+    mut props: Map<str, str>,
+) {
+    match frame_a {
+        "void" => { css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3) }
+        "above" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3)
+            css_core_set_side_border(mut best_prio, mut props, "top", "outset", 4)
+        }
+        "below" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3)
+            css_core_set_side_border(mut best_prio, mut props, "bottom", "outset", 4)
+        }
+        "hsides" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3)
+            css_core_set_side_border(mut best_prio, mut props, "top", "outset", 4)
+            css_core_set_side_border(mut best_prio, mut props, "bottom", "outset", 4)
+        }
+        "vsides" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3)
+            css_core_set_side_border(mut best_prio, mut props, "left", "outset", 4)
+            css_core_set_side_border(mut best_prio, mut props, "right", "outset", 4)
+        }
+        "lhs" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3)
+            css_core_set_side_border(mut best_prio, mut props, "left", "outset", 4)
+        }
+        "rhs" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 3)
+            css_core_set_side_border(mut best_prio, mut props, "right", "outset", 4)
+        }
+        "box" | "border" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "outset", 4)
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-width", "1px", 4)
+            if has_rules {
+                css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-color", "black", 3)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn css_core_apply_table_el_hints(el: web_html.ElementData, mut best_prio: Map<str, u64>, mut props: Map<str, str>) {
+    css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-color", "gray", 1)
+    let rules_a = std.text.ascii_lower_str((el.attr("rules") ?? "").trim())
+    let has_rules = match rules_a { "none" | "groups" | "rows" | "cols" | "all" => true, _ => false }
+    if has_rules {
+        css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "hidden", 2)
+    }
+    let frame_a = std.text.ascii_lower_str((el.attr("frame") ?? "").trim())
+    css_core_apply_table_frame(frame_a, has_rules, mut best_prio, mut props)
+    if el.attr("border") is .Some(ba) {
+        let bt = ba.trim()
+        if bt != "0" {
+            let bw: f64 = match (try std.num.parse_f64(bt)).ok() {
+                .Some(n) if n > 0.0 => n
+                _ => 1.0
+            }
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-width", "${css_format_f64(bw)}px", 5)
+            if frame_a.is_empty() {
+                css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "outset", 5)
+            }
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-color", "gray", 5)
+        }
+    }
+}
+
+priv fn css_core_find_enclosing_table(dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    let cur_p = dom.nodes[nid.index()].parent
+    let tg: u32 = 0
+    while cur_p is .Some(pn) && tg < 8 {
+        tg += 1
+        if pn.index() < dom.nodes.len() && dom.nodes[pn.index()].kind is .Element(pel) {
+            let pt = std.text.ascii_lower_str(pel.tag)
+            if pt == "table" { return .Some(pn) }
+            if pt != "tr" && pt != "tbody" && pt != "thead" && pt != "tfoot" { return .None }
+        }
+        cur_p = dom.nodes[pn.index()].parent
+    }
+    .None
+}
+
+priv fn css_core_apply_td_hints(dom: web_html.Arena, nid: web_html.NodeId, mut best_prio: Map<str, u64>, mut props: Map<str, str>) {
+    let .Some(tid) = css_core_find_enclosing_table(dom, nid) else { return }
+    let .Element(tel) = dom.nodes[tid.index()].kind else { return }
+    let rules_a = std.text.ascii_lower_str((tel.attr("rules") ?? "").trim())
+    if tel.attr("border") is .Some(ba) && ba.trim() != "0" {
+        css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-width", "1px", 2)
+        css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "inset", 2)
+        css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-color", "gray", 2)
+    }
+    match rules_a {
+        "all" => {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-width", "1px", 4)
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-style", "solid", 4)
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, "border-color", "gray", 4)
+        }
+        "rows" => {
+            css_core_set_side_border(mut best_prio, mut props, "top", "solid", 4)
+            css_core_set_side_border(mut best_prio, mut props, "bottom", "solid", 4)
+        }
+        "cols" => {
+            css_core_set_side_border(mut best_prio, mut props, "left", "solid", 4)
+            css_core_set_side_border(mut best_prio, mut props, "right", "solid", 4)
+        }
+        _ => {}
+    }
+}
+
+priv fn css_core_apply_pres_hints(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    want_pseudo: str,
+    mut best_prio: Map<str, u64>,
+    mut props: Map<str, str>,
+) {
+    if !want_pseudo.is_empty() || nid.index() >= dom.nodes.len() { return }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return }
+    if el.r#namespace == "http://www.w3.org/2000/svg" {
+        css_core_apply_svg_pres_hints(el, mut best_prio, mut props)
+        return
+    }
+    let tag_lw = std.text.ascii_lower_str(el.tag)
+    if tag_lw == "table" {
+        css_core_apply_table_el_hints(el, mut best_prio, mut props)
+    } else if tag_lw == "td" || tag_lw == "th" {
+        css_core_apply_td_hints(dom, nid, mut best_prio, mut props)
+    }
+}
+
+priv fn css_core_backtrack_single_scope(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    sf: css.CssScopeFrame,
+    sel_base: str,
+) -> Option<u32> {
+    let cur_sc: Option<web_html.NodeId> = .Some(nid)
+    let dist_sc: u32 = 0u32
+    let path_sc: Vec<web_html.NodeId> = []
+    let g_sc: u32 = 0
+    while cur_sc is .Some(cand) && g_sc < 256 {
+        g_sc += 1
+        let is_m = match sf.start_sel {
+            .Some(ssel) => css_matches_with_scope(dom, cand, ssel, .None)
+            .None => match sf.implicit_root {
+                .Some(ir) => cand == ir
+                .None => true
+            }
+        }
+        if is_m {
+            let excluded = match sf.end_sel {
+                .Some(esel) => {
+                    let ex_hit = for pnode in path_sc {
+                        if css_matches_with_scope(dom, pnode, esel, .Some(cand)) { break true }
+                    } else { false }
+                    let esel_lw = std.text.ascii_lower_str(esel)
+                    if !ex_hit && (esel_lw.contains(":scope") || esel.contains("&")) && css_matches_with_scope(dom, cand, esel, .Some(cand)) {
+                        true
+                    } else { ex_hit }
+                }
+                .None => false
+            }
+            if !excluded && css_matches_with_scope(dom, nid, sel_base, .Some(cand)) {
+                return .Some(dist_sc)
+            }
+        }
+        path_sc.push(cand)
+        cur_sc = if cand.index() < dom.nodes.len() { dom.nodes[cand.index()].parent } else { .None }
+        dist_sc += 1u32
+    }
+    .None
+}
+
+priv fn css_core_match_rule_scoped(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    r: CssRawRule,
+    sel_base: str,
+) -> Option<u32> {
+    let sel_lw_sc = std.text.ascii_lower_str(sel_base)
+    let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
+    if r.scopes.len() == 1 && !sel_base.is_empty() && mentions_scope {
+        return css_core_backtrack_single_scope(dom, nid, r.scopes[0], sel_base)
+    }
+    let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { return .None }
+    if sel_base.is_empty() || css_matches_with_scope(dom, nid, sel_base, .Some(sr)) {
+        return .Some(sd)
+    }
+    .None
+}
+
+priv fn css_core_apply_rule_decls(
+    r: CssRawRule,
+    sel_base: str,
+    is_scoped: bool,
+    scope_dist: u32,
+    compact_all: bool,
+    mut best_prio: Map<str, u64>,
+    mut props: Map<str, str>,
+    mut all_prio: u64,
+    mut all_val: str,
+) {
+    let (spec, is_visited_sel) = css_rule_spec_and_visited(r, sel_base)
+    for (k, v, is_imp) in r.decls {
+        let prio = css_pack_cascade_prio_tree(is_imp, r.tree_level, r.layer_order, spec, is_scoped, scope_dist, r.order)
+        if compact_all && k == "all" {
+            let clw = std.text.ascii_lower_str(v.trim())
+            if css_is_wide_keyword(clw) && prio >= all_prio {
+                all_prio = prio
+                all_val = clw
+            }
+            css_cascade_set_one(mut best_prio, mut props, k, v, prio)
+        } else {
+            css_cascade_insert_with_shorthand(mut best_prio, mut props, k, v, prio)
+        }
+        if is_imp && !is_visited_sel {
+            props.insert("\0imp:$k", "1")
+        }
+    }
+}
+
+priv fn css_core_norm_inline_decl_val(is_custom: bool, v_raw: str, v_no_imp: str, is_imp: bool) -> str {
+    if !is_custom { return v_no_imp.clone() }
+    if v_no_imp.is_empty() && v_raw.contains(" ") && !is_imp { return " " }
+    if v_no_imp.starts_with(" ") && v_no_imp.len() > 1 {
+        let sv: view str = v_no_imp[1..v_no_imp.len()]
+        return sv.to_owned()
+    }
+    v_no_imp.clone()
+}
+
+priv fn css_core_apply_inline_decl(
+    rd: str,
+    compact_all: bool,
+    mut ord_idx: u64,
+    mut inline_prios: Map<str, u64>,
+    mut inline_vals: Map<str, str>,
+    mut props: Map<str, str>,
+) {
+    let .Some(cidx) = (try rd.find(":")).ok() else { return }
+    let k_raw = { let v: view str = rd[0..cidx]; v.to_owned().trim() }
+    let v_raw = { let v: view str = rd[(cidx + 1)..rd.len()]; v.to_owned() }
+    if k_raw.is_empty() { return }
+    let is_custom = k_raw.starts_with("--")
+    let k = if is_custom { k_raw } else { std.text.ascii_lower_str(k_raw) }
+    let (v_no_imp, is_imp) = css.strip_css_important(v_raw)
+    if !is_custom && k == "touch-action" {
+        let v_lw = std.text.ascii_lower_str(v_no_imp.trim())
+        if !css_is_wide_keyword(v_lw) && !css_contains_var(v_no_imp) && css_validate_touch_action(v_no_imp).is_none() {
+            return
+        }
+    }
+    let final_v = css_core_norm_inline_decl_val(is_custom, v_raw, v_no_imp, is_imp)
+    let prio = (if is_imp { 7u64 << 60 } else { 3u64 << 60 }) + ord_idx
+    ord_idx += 1
+    if std.text.ascii_lower_str(final_v.trim()) == "revert-rule" {
+        let _ = inline_vals.remove(k)
+        let _ = inline_prios.remove(k)
+        return
+    }
+    if compact_all && k == "all" {
+        let clw = std.text.ascii_lower_str(final_v.trim())
+        if css_is_wide_keyword(clw) {
+            css_cascade_set_one(mut inline_prios, mut inline_vals, "\0inline_all", clw, prio)
+        }
+        css_cascade_set_one(mut inline_prios, mut inline_vals, k, final_v, prio)
+    } else {
+        css_cascade_insert_with_shorthand(mut inline_prios, mut inline_vals, k, final_v, prio)
+    }
+    if is_imp { props.insert("\0imp:$k", "1") }
+}
+
+priv fn css_core_apply_inline_style(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    compact_all: bool,
+    mut best_prio: Map<str, u64>,
+    mut props: Map<str, str>,
+    mut all_prio: u64,
+    mut all_val: str,
+) {
+    let .Some(raw_style) = dom.get_element_attr(nid, "style") else { return }
+    let inline_vals: Map<str, str> = Map.new()
+    let inline_prios: Map<str, u64> = Map.new()
+    let ord_idx: u64 = 0
+    for rd in css.split_css_decls_top_level(raw_style) {
+        css_core_apply_inline_decl(rd, compact_all, mut ord_idx, mut inline_prios, mut inline_vals, mut props)
+    }
+    if compact_all && inline_vals.lookup("\0inline_all") is .Some(iav) {
+        let iap = inline_prios.lookup("\0inline_all") ?? (3u64 << 60)
+        if iap >= all_prio {
+            all_prio = iap
+            all_val = iav
+        }
+        let _ = inline_vals.remove("\0inline_all")
+    }
+    for ik in inline_vals.keys_view() {
+        let .Some(iv) = inline_vals.lookup(ik) else { continue }
+        let ip = inline_prios.lookup(ik) ?? (3u64 << 60)
+        let prev_p = best_prio.lookup(ik) ?? 0u64
+        if ip >= prev_p {
+            best_prio.insert(ik.clone(), ip)
+            props.insert(ik.clone(), iv)
+        }
+    }
+}
+
+priv fn css_core_apply_compact_all(all_prio: u64, all_val: str, best_prio: Map<str, u64>, mut props: Map<str, str>) {
+    let ov_keys: Vec<str> = []
+    for pk in props.keys_view() {
+        if pk.starts_with("--") || pk.starts_with("\0") || pk == "direction" || pk == "unicode-bidi" || pk == "all" {
+            continue
+        }
+        let pp = best_prio.lookup(pk) ?? 0u64
+        if pp < all_prio { ov_keys.push(pk.clone()) }
+    }
+    for ok in ov_keys {
+        props.insert(ok.clone(), all_val.clone())
+    }
+    props.insert("\0all_fallback", all_val.clone())
+}
+
+priv fn css_core_match_rule_for_el(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    r: CssRawRule,
+    sel_base: str,
+    el_info: CssElFastInfo,
+    mut anc_ids_ready: bool,
+    mut anc_ids: Vec<str>,
+) -> Option<u32> {
+    if r.meta_ready && r.simple_kind != 0u8 {
+        return if css_rule_simple_tag_ok(r, sel_base, el_info) { .Some(0u32) } else { .None }
+    }
+    let lead_id_opt = if r.meta_ready { r.leading_id.clone() } else { s14_selector_leading_id(r.selector) }
+    if lead_id_opt is .Some(req_id) {
+        if !anc_ids_ready { anc_ids = s14_collect_ancestor_ids(dom, nid); anc_ids_ready = true }
+        if !anc_ids.contains(req_id) { return .None }
+    }
+    if !r.scopes.is_empty() {
+        return css_core_match_rule_scoped(dom, nid, r, sel_base)
+    }
+    if css_rule_match_unscoped(dom, nid, r, sel_base) { .Some(0u32) } else { .None }
+}
+
+priv fn css_core_collect_element_cascaded_map_depth(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    cq_depth: u32,
+    mut cq_memo: CssCqMemo,
+    compact_all: bool,
+    skip_cq: bool,
+) -> Map<str, str> {
+    let best_prio: Map<str, u64> = Map.new()
+    let props: Map<str, str> = Map.new()
+    let all_prio: u64 = 0
+    let all_val = ""
+    let want_pseudo = match pseudo_opt { .Some(p) => css_normalize_pseudo(p), .None => "" }
+    let is_closed_backdrop = want_pseudo == "::backdrop" && nid.index() < dom.nodes.len()
+        && match dom.nodes[nid.index()].kind {
+            .Element(el) => el.tag == "dialog" && el.attr("open").is_none()
+            _ => false
+        }
+    css_core_apply_pres_hints(dom, nid, want_pseudo, mut best_prio, mut props)
+    let el_info = css_build_el_fast_info(dom, nid)
+    let anc_ids_ready = false
+    let anc_ids: Vec<str> = []
+    for r in rules {
+        let .Some(sel_base) = css_rule_prefilter_for_el(r, want_pseudo, is_closed_backdrop, el_info, skip_cq) else { continue }
+        let is_scoped = !r.scopes.is_empty()
+        let .Some(scope_dist) = css_core_match_rule_for_el(dom, nid, r, sel_base, el_info, mut anc_ids_ready, mut anc_ids) else { continue }
+        if !css_rule_all_cqs_match_depth(dom, nid, r, rules, !want_pseudo.is_empty(), cq_depth, mut cq_memo) { continue }
+        css_core_apply_rule_decls(r, sel_base, is_scoped, scope_dist, compact_all, mut best_prio, mut props, mut all_prio, mut all_val)
+    }
+    if want_pseudo.is_empty() {
+        css_core_apply_inline_style(dom, nid, compact_all, mut best_prio, mut props, mut all_prio, mut all_val)
+    }
+    if compact_all && all_prio > 0u64 {
+        css_core_apply_compact_all(all_prio, all_val, best_prio, mut props)
+    }
+    props
+}
