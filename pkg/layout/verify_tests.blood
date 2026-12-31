@@ -1,0 +1,714 @@
+namespace layout
+
+// ============================================================================
+// Wave 3 B2/B3: `@derive(std.SoA)` `FragmentBounds`, `@budget` Gates, and
+// `pkg/verify` Property + Exhaustive Protocol + Mutation-Gate Suite
+// Pure safe Blood (`caps: []`, zero `unsafe`, zero FFI).
+// ============================================================================
+
+priv fn verify_f32_bit_exact(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+priv fn verify_assert_soa_matches_aos(tree: FragmentTree) {
+    assert tree.bounds.len() == tree.fragments.len()
+    if tree.has_pending_shifts {
+        return
+    }
+    let cols = tree.bounds.view_of()
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        assert verify_f32_bit_exact(cols.x[i], f.rect.x)
+        assert verify_f32_bit_exact(cols.y[i], f.rect.y)
+        assert verify_f32_bit_exact(cols.width[i], f.rect.width)
+        assert verify_f32_bit_exact(cols.height[i], f.rect.height)
+        assert cols.box_id[i] == f.block_id.raw
+        assert cols.dom_id[i] == f.dom_id.raw
+        let want_flags = frag_flags_of(f.valid, f.visibility_hidden, f.overflow_clips, f.position == .Fixed)
+        assert cols.flags[i] == want_flags
+    }
+}
+
+priv fn verify_check_soa_queries_match_aos(tree: FragmentTree, vp_w: f32, vp_h: f32) -> bool {
+    if tree.bounds.len() != tree.fragments.len() { return false }
+    let culled_frags: Vec<FragId> = Vec.with_capacity(tree.fragments.len())
+    let culled_boxes: Vec<BlockId> = Vec.with_capacity(tree.fragments.len())
+
+    // Compare SoA rect queries against brute-force AoS scan on full viewport and half viewport
+    let q_rects: Vec<(f32, f32, f32, f32)> = [
+        (0.0, 0.0, vp_w, vp_h),
+        (0.0, vp_h * 0.25, vp_w * 0.75, vp_h * 0.5),
+    ]
+    for qr in q_rects {
+        let (rx, ry, rw, rh) = qr
+        tree.query_fragments_in_rect(rx, ry, rw, rh, mut culled_frags)
+        tree.query_dirty_boxes_in_rect(rx, ry, rw, rh, mut culled_boxes)
+        if culled_frags.len() != culled_boxes.len() { return false }
+        let expected: u64 = 0
+        for i in 0..tree.fragments.len() {
+            let f = tree.fragments[i]
+            if !f.valid { continue }
+            let eff = tree.fragment_rect(f.id)
+            if bounds_overlaps_rect(eff.x, eff.y, eff.width, eff.height, rx, ry, rw, rh) {
+                if expected >= culled_frags.len() { return false }
+                if culled_frags[expected] != f.id { return false }
+                if culled_boxes[expected] != f.block_id { return false }
+                expected += 1
+            }
+        }
+        if culled_frags.len() != expected { return false }
+    }
+
+    // Compare SoA hit-test against AoS DFS hit-test on sample grid points
+    for gy in 0..4 {
+        for gx in 0..4 {
+            let px = (gx.to_f32() + 0.5) * (vp_w * 0.25)
+            let py = (gy.to_f32() + 0.5) * (vp_h * 0.25)
+            if tree.hit_test_point_soa(px, py) != tree.hit_test(px, py) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 1. Track B2: `@derive(std.SoA)` `FragmentBounds` Parity & Zero-Alloc `@budget`
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_soa_fragment_queries(
+    tree: FragmentTree,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    px: f32,
+    py: f32,
+    sample_node: web_html.NodeId,
+    mut out_frags: Vec<FragId>,
+    mut out_boxes: Vec<BlockId>,
+) -> u64 {
+    tree.query_fragments_in_rect(rx, ry, rw, rh, mut out_frags)
+    tree.query_dirty_boxes_in_rect(rx, ry, rw, rh, mut out_boxes)
+    let hit = tree.hit_test_point_soa(px, py)
+    let bbox = tree.bounding_box(sample_node)
+    let extra: u64 = (if hit.is_some() { 1u64 } else { 0u64 }) + (if bbox.is_some() { 1u64 } else { 0u64 })
+    out_frags.len() + out_boxes.len() + extra
+}
+
+test "FragmentBounds.SoA columns match AoS FragmentTree and SoA queries match brute-force and hit_test" {
+    let sb = std.bytes.Bytes.with_capacity(2048)
+    sb.push_str("<!doctype html><html><head><style>")
+    sb.push_str("body { margin: 0; padding: 8px; font-size: 16px; line-height: 1.5; }")
+    sb.push_str(".card { height: 40px; padding: 6px; margin-bottom: 6px; border: 1px solid #333; }")
+    sb.push_str(".clip { overflow: hidden; height: 32px; }")
+    sb.push_str(".ghost { visibility: hidden; height: 28px; }")
+    sb.push_str("</style></head><body>")
+    sb.push_str("<div class=\"clip\" id=\"clipbox\"><div class=\"card\" id=\"overflowed\" style=\"height: 120px;\">Clipped child</div></div>")
+    sb.push_str("<div class=\"ghost\" id=\"hiddenbox\">Hidden box</div>")
+    for i in 0..24 {
+        sb.push_str("<div class=\"card\" id=\"c$i\"><p id=\"p$i\">Card $i</p></div>")
+    }
+    sb.push_str("</body></html>")
+    let markup = sb.to_str() ?? ""
+
+    let dom = web_html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let vp = Viewport { width: 640.0, height: 480.0 }
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+
+    let tree = st.fragment_tree()
+    verify_assert_soa_matches_aos(tree)
+    assert verify_check_soa_queries_match_aos(tree, vp.width, vp.height)
+
+    // Verify visibility: hidden is skipped by both AoS and SoA hit-testing
+    let .Some(hid) = dom.get_element_by_id("hiddenbox") else {
+        assert false
+        return
+    }
+    let .Some(hrect) = tree.bounding_box(hid) else {
+        assert false
+        return
+    }
+    assert tree.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) != .Some(hid)
+    assert tree.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) == tree.hit_test(hrect.x + 8.0, hrect.y + 8.0)
+
+    // Mutate a mid-page card height + toggle visibility on another card to exercise lazy shifts + paint-only sync
+    let .Some(c5) = dom.get_element_by_id("c5") else {
+        assert false
+        return
+    }
+    styles.styles[c5.index()].height = .Some(96.0)
+    styles.styles[hid.index()].visibility_hidden = false
+    let _ = st.relayout_dirty_subtrees(dom, styles, vp, [c5, hid])
+
+    let inc_tree = st.fragment_tree()
+    assert verify_check_soa_queries_match_aos(inc_tree, vp.width, vp.height)
+    assert inc_tree.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) == .Some(hid)
+    assert st.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) == .Some(hid)
+
+    let st_frags: Vec<FragId> = Vec.with_capacity(inc_tree.fragments.len())
+    let st_boxes: Vec<BlockId> = Vec.with_capacity(inc_tree.fragments.len())
+    st.query_fragments_in_rect(0.0, 0.0, vp.width, vp.height, mut st_frags)
+    st.query_dirty_boxes_in_rect(0.0, 0.0, vp.width, vp.height, mut st_boxes)
+    assert !st_frags.is_empty()
+    assert st_frags.len() == st_boxes.len()
+    assert inc_tree.fragment_at(st_frags[0]).block_id == st_boxes[0]
+}
+
+test "FragmentBounds.SoA viewport culling, dirty-box query, hit_test_point_soa, and bounding_box execute with zero heap allocations" {
+    let sb = std.bytes.Bytes.with_capacity(2048)
+    sb.push_str("<!doctype html><html><head><style>")
+    sb.push_str("body { margin: 0; padding: 8px; }")
+    sb.push_str(".row { display: flex; gap: 8px; margin-bottom: 8px; }")
+    sb.push_str(".cell { flex: 1; height: 32px; border: 1px solid #444; }")
+    sb.push_str("</style></head><body>")
+    for i in 0..30 {
+        sb.push_str("<div class=\"row\" id=\"r$i\"><div class=\"cell\" id=\"a$i\">A$i</div><div class=\"cell\" id=\"b$i\">B$i</div></div>")
+    }
+    sb.push_str("</body></html>")
+    let markup = sb.to_str() ?? ""
+
+    let dom = web_html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let vp = Viewport { width: 800.0, height: 600.0 }
+    let tree = layout_to_fragments(dom, styles, vp)
+    verify_assert_soa_matches_aos(tree)
+
+    let .Some(sample_node) = dom.get_element_by_id("a10") else {
+        assert false
+        return
+    }
+    let out_frags: Vec<FragId> = Vec.with_capacity(tree.fragments.len() + 8)
+    let out_boxes: Vec<BlockId> = Vec.with_capacity(tree.fragments.len() + 8)
+    let total = budget_soa_fragment_queries(
+        tree,
+        0.0, 100.0, 800.0, 300.0,
+        120.0, 160.0,
+        sample_node,
+        mut out_frags,
+        mut out_boxes,
+    )
+    assert total > 0
+    assert out_frags.len() == out_boxes.len()
+    assert out_frags.len() > 0
+}
+
+// ----------------------------------------------------------------------------
+// 2. Track B3: `pkg/verify` PBT (Box Geometry, Monotonicity, Incremental Parity)
+// ----------------------------------------------------------------------------
+
+priv fn check_box_geometry_invariants(tree: FragmentTree, vp_w: f32, vp_h: f32) -> bool {
+    if !std.f32.is_finite(tree.content_height) || tree.content_height < 0.0 {
+        return false
+    }
+    if tree.bounds.len() != tree.fragments.len() {
+        return false
+    }
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if !f.valid { continue }
+        let r = tree.fragment_rect(f.id)
+        if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y)
+            || !std.f32.is_finite(r.width) || !std.f32.is_finite(r.height)
+        {
+            return false
+        }
+        if r.width < 0.0 || r.height < 0.0 {
+            return false
+        }
+        let cr = f.content_rect
+        if !std.f32.is_finite(cr.x) || !std.f32.is_finite(cr.y)
+            || !std.f32.is_finite(cr.width) || !std.f32.is_finite(cr.height)
+        {
+            return false
+        }
+        if cr.width < 0.0 || cr.height < 0.0 {
+            return false
+        }
+        // Content box must sit inside border box (within 0.01px f32 tolerance)
+        if cr.x + 0.01 < f.rect.x || cr.y + 0.01 < f.rect.y {
+            return false
+        }
+        if cr.x + cr.width > f.rect.x + f.rect.width + 0.02 {
+            return false
+        }
+        if cr.y + cr.height > f.rect.y + f.rect.height + 0.02 {
+            return false
+        }
+    }
+    verify_check_soa_queries_match_aos(tree, vp_w, vp_h)
+}
+
+test "verify.property: box geometry, content-rect containment, SoA parity, and pixel rounding invariants" {
+    verify.property(
+        .{ name: "layout-box-geometry-invariants", seed: 0xB3_1001u64, trials: 24u64, shrink_replays: 64u64 },
+        |mut t| {
+            let vp_w = t.uint_span(280, 960).to_f32()
+            let vp_h = t.uint_span(200, 720).to_f32()
+            let num_sections = t.uint_span(2, 5)
+
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>")
+            sb.push_str("body { margin: 0; padding: 8px; font-size: 16px; }")
+            sb.push_str(".flx { display: flex; gap: 6px; flex-wrap: wrap; }")
+            sb.push_str(".grd { display: grid; grid-template-columns: 1fr 2fr; gap: 6px; }")
+            sb.push_str("</style></head><body>")
+            for s in 0..num_sections {
+                let mode = t.pick(3)
+                let pad = t.uint_span(0, 14)
+                let brd = t.uint_span(0, 4)
+                let bb = if t.bool() { "border-box" } else { "content-box" }
+                let cls = match mode {
+                    0 => "flx"
+                    1 => "grd"
+                    _ => ""
+                }
+                sb.push_str("<div class=\"$cls\" id=\"s$s\" style=\"box-sizing: $bb; padding: ${pad}px; border: ${brd}px solid #222; margin-bottom: 8px;\">")
+                let kids = t.uint_span(1, 3)
+                for k in 0..kids {
+                    let w = t.uint_span(40, 220)
+                    let h = t.uint_span(16, 72)
+                    let kp = t.uint_span(0, 10)
+                    sb.push_str("<div id=\"k${s}_${k}\" style=\"box-sizing: $bb; width: ${w}px; height: ${h}px; padding: ${kp}px;\">Item ${s}-${k}</div>")
+                }
+                sb.push_str("</div>")
+            }
+            sb.push_str("</body></html>")
+
+            let markup = sb.to_str() ?? ""
+            let dom = web_html.parse_html(markup)
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let tree = layout_to_fragments(dom, styles, Viewport { width: vp_w, height: vp_h })
+            if !check_box_geometry_invariants(tree, vp_w, vp_h) {
+                return false
+            }
+
+            // Verify cumulative pixel-grid rounding preserves non-negative dimensions & exact quantization
+            let url = std.url.Url { text: "about:blank", scheme: "about", userinfo: "", host: "", port: .None, path: "blank", query: .None, fragment: .None }
+            let doc = build_display_doc(dom, styles, url, vp_w)
+            round_display_doc_scaled(mut doc, 1.0)
+            for b in doc.blocks {
+                if !std.f32.is_finite(b.rect.x) || !std.f32.is_finite(b.rect.y)
+                    || b.rect.width < 0.0 || b.rect.height < 0.0
+                {
+                    return false
+                }
+                if std.f32.round(b.rect.x) != b.rect.x || std.f32.round(b.rect.y) != b.rect.y {
+                    return false
+                }
+            }
+            true
+        },
+    )
+}
+
+test "verify.property: CSS Grid and Flex track sizing monotonicity and Arena-backed flex-wrap balance invariants" {
+    verify.property(
+        .{ name: "layout-grid-flex-monotonicity", seed: 0xB3_2002u64, trials: 24u64, shrink_replays: 64u64 },
+        |mut t| {
+            let w1 = t.uint_span(300, 600).to_f32()
+            let dw = t.uint_span(20, 320).to_f32()
+            let w2 = w1 + dw
+
+            let fr_a = t.uint_span(1, 3)
+            let fr_b = t.uint_span(1, 3)
+            let min_c = t.uint_span(40, 90)
+            let max_c = min_c + t.uint_span(20, 80)
+            let gap = t.uint_span(0, 16)
+            let flex_items = t.uint_span(4, 9)
+
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>")
+            sb.push_str("body { margin: 0; }")
+            sb.push_str("#grid { display: grid; grid-template-columns: ${fr_a}fr ${fr_b}fr minmax(${min_c}px, ${max_c}px); gap: ${gap}px; }")
+            sb.push_str("#grid > div { height: 28px; }")
+            sb.push_str("#flexrow { display: flex; gap: ${gap}px; }")
+            sb.push_str("#flexrow > div { flex: 1; height: 24px; }")
+            sb.push_str("#bal { display: flex; flex-wrap: balance; gap: ${gap}px; }")
+            sb.push_str("#bal > div { height: 22px; }")
+            sb.push_str("</style></head><body>")
+            sb.push_str("<div id=\"grid\"><div id=\"g0\">A</div><div id=\"g1\">B</div><div id=\"g2\">C</div></div>")
+            sb.push_str("<div id=\"flexrow\"><div id=\"f0\">F0</div><div id=\"f1\">F1</div><div id=\"f2\">F2</div></div>")
+            sb.push_str("<div id=\"bal\">")
+            for i in 0..flex_items {
+                let iw = t.uint_span(48, 120)
+                sb.push_str("<div id=\"b$i\" style=\"width: ${iw}px;\">B$i</div>")
+            }
+            sb.push_str("</div></body></html>")
+
+            let markup = sb.to_str() ?? ""
+            let dom = web_html.parse_html(markup)
+            let styles = css.resolve_styles(dom, css.Palette.light())
+
+            let t1 = layout_to_fragments(dom, styles, Viewport { width: w1, height: 600.0 })
+            let t2 = layout_to_fragments(dom, styles, Viewport { width: w2, height: 600.0 })
+
+            // Grid cells g0, g1, g2 must be non-negative and monotonically non-decreasing as viewport widens
+            let g_ids: Vec<str> = ["g0", "g1", "g2"]
+            let sum_w2: f32 = 0.0
+            for gid in g_ids {
+                let .Some(nid) = dom.get_element_by_id(gid) else { return false }
+                let .Some(r1) = t1.bounding_box(nid) else { return false }
+                let .Some(r2) = t2.bounding_box(nid) else { return false }
+                if r1.width < 0.0 || r2.width < 0.0 { return false }
+                if r2.width + 0.05 < r1.width { return false }
+                sum_w2 += r2.width
+            }
+            // Total grid tracks + 2 gaps must fill w2 when sum(fr) >= 2
+            let expected_total = sum_w2 + 2.0 * gap.to_f32()
+            let diff = expected_total - w2
+            if diff > 1.0 || diff < -1.0 { return false }
+
+            // Flex row items f0, f1, f2 must widen monotonically when w2 > w1
+            let f_ids: Vec<str> = ["f0", "f1", "f2"]
+            for fid in f_ids {
+                let .Some(nid) = dom.get_element_by_id(fid) else { return false }
+                let .Some(r1) = t1.bounding_box(nid) else { return false }
+                let .Some(r2) = t2.bounding_box(nid) else { return false }
+                if r2.width + 0.05 < r1.width { return false }
+            }
+
+            // Balanced flex-wrap items (exercising Arena-backed DP) must all have finite non-negative rects
+            for i in 0..flex_items {
+                let .Some(nid) = dom.get_element_by_id("b$i") else { return false }
+                let .Some(r) = t1.bounding_box(nid) else { return false }
+                if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y) || r.width <= 0.0 || r.height <= 0.0 {
+                    return false
+                }
+            }
+            true
+        },
+    )
+}
+
+priv fn trees_bit_exact(a: FragmentTree, b: FragmentTree) -> bool {
+    if !verify_f32_bit_exact(a.content_height, b.content_height) { return false }
+    if a.fragments.len() != b.fragments.len() { return false }
+    for i in 0..a.fragments.len() {
+        let fid = FragId { raw: i.to_u32() }
+        if a.fragments[i].dom_id != b.fragments[i].dom_id { return false }
+        let ra = a.fragment_rect(fid)
+        let rb = b.fragment_rect(fid)
+        if !verify_f32_bit_exact(ra.x, rb.x)
+            || !verify_f32_bit_exact(ra.y, rb.y)
+            || !verify_f32_bit_exact(ra.width, rb.width)
+            || !verify_f32_bit_exact(ra.height, rb.height)
+        {
+            return false
+        }
+    }
+    true
+}
+
+test "verify.property: incremental relayout_dirty_subtrees 0-ULP equivalence with full layout and SoA queries" {
+    verify.property(
+        .{ name: "layout-incremental-equivalence", seed: 0xB3_3003u64, trials: 20u64, shrink_replays: 48u64 },
+        |mut t| {
+            let vp_w = t.uint_span(360, 900).to_f32()
+            let vp_h = t.uint_span(240, 640).to_f32()
+            let vp = Viewport { width: vp_w, height: vp_h }
+            let n_sec = t.uint_span(3, 6)
+
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>")
+            sb.push_str("body { margin: 0; padding: 8px; font-size: 16px; line-height: 1.5; }")
+            sb.push_str(".blk { padding: 6px; margin-bottom: 8px; border: 1px solid #333; }")
+            sb.push_str(".flx { display: flex; gap: 6px; margin-bottom: 8px; }")
+            sb.push_str(".flx > div { flex: 1; padding: 4px; }")
+            sb.push_str("</style></head><body>")
+            for i in 0..n_sec {
+                if t.bool() {
+                    sb.push_str("<div class=\"flx\" id=\"s$i\"><div id=\"c$i\"><p id=\"p$i\">Flex $i</p></div><div>Right $i</div></div>")
+                } else {
+                    sb.push_str("<div class=\"blk\" id=\"s$i\"><p id=\"p$i\">Block $i initial text</p></div>")
+                }
+            }
+            sb.push_str("</body></html>")
+
+            let markup = sb.to_str() ?? ""
+            let dom = web_html.parse_html(markup)
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let prev = layout_to_fragments(dom, styles, vp)
+            let st = IncrementalLayoutState.new()
+            let _ = st.layout(dom, styles, vp)
+
+            let pick_i = t.pick(n_sec)
+            let .Some(sec_nid) = dom.get_element_by_id("s$pick_i") else { return false }
+            let dirty_nid = sec_nid
+            let kind = t.pick(3)
+            if kind == 0 {
+                styles.styles[sec_nid.index()].padding.top = t.uint_span(2, 24).to_f32()
+                styles.styles[sec_nid.index()].margin.bottom = t.uint_span(0, 28).to_f32()
+            } else if kind == 1 {
+                styles.styles[sec_nid.index()].visibility_hidden = !styles.styles[sec_nid.index()].visibility_hidden
+            } else {
+                if dom.get_element_by_id("p$pick_i") is .Some(p_nid) {
+                    if dom.nodes[p_nid.index()].first_child is .Some(txt_nid) {
+                        dom.nodes[txt_nid.index()].kind = .Text("Mutated multi-line paragraph content to trigger height reflow")
+                        dirty_nid = txt_nid
+                    }
+                }
+            }
+
+            let inc = relayout_dirty_subtrees(prev, dom, styles, vp, [dirty_nid])
+            let _ = st.relayout_dirty_subtrees(dom, styles, vp, [dirty_nid])
+            let full = layout_to_fragments(dom, styles, vp)
+
+            let eq1 = trees_bit_exact(inc, full)
+            let eq2 = trees_bit_exact(st.fragment_tree(), full)
+            let soa1 = verify_check_soa_queries_match_aos(inc, vp_w, vp_h)
+            let soa2 = verify_check_soa_queries_match_aos(st.fragment_tree(), vp_w, vp_h)
+            if t.tracing {
+                t.show("eq1", eq1)
+                t.show("eq2", eq2)
+                t.show("soa1", soa1)
+                t.show("soa2", soa2)
+                t.show("inc_pending", inc.has_pending_shifts)
+                t.show("inc_h", inc.content_height)
+                t.show("full_h", full.content_height)
+                for fi in 0..inc.fragments.len() {
+                    let fid = FragId { raw: fi.to_u32() }
+                    let ra = inc.fragment_rect(fid)
+                    let rb = full.fragment_rect(fid)
+                    if !verify_f32_bit_exact(ra.y, rb.y) || !verify_f32_bit_exact(ra.height, rb.height) {
+                        t.show("diff_fi", fi)
+                        t.show("ra_y", ra.y)
+                        t.show("rb_y", rb.y)
+                        t.show("ra_h", ra.height)
+                        t.show("rb_h", rb.height)
+                        break
+                    }
+                }
+            }
+            eq1 && eq2 && soa1 && soa2
+        },
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 3. Track B3: Exhaustive BFS Protocol Model + `verify.breaks` Mutation Gate
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+priv enum FragSyncBug {
+    None,
+    SkipSoaSyncOnRelayout,
+    SkipSoaSyncOnShiftFlush,
+    DropAncestorDamagePropagation,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FragSyncAct {
+    MarkLeafStyleDirty,
+    MarkLeafPaintOnly,
+    RelayoutIncremental,
+    FlushPendingShifts,
+}
+
+/// Abstract state of a 2-child FragmentTree (`root -> [child0, child1]`) tracking
+/// damage propagation, lazy translation shifts, and `@derive(std.SoA)` `FragmentBounds` parity.
+@derive(Eq, Ord, Hash, Copy)
+priv struct FragSyncState {
+    /// Ground-truth desired y of child1 (0, 1, or 2)
+    priv truth_y: u8
+    /// Ground-truth visibility_hidden of child0
+    priv truth_hidden: bool
+    /// Stored AoS y of child1
+    priv aos_y: u8
+    /// Stored AoS hidden flag of child0
+    priv aos_hidden: bool
+    /// Stored SoA y of child1
+    priv soa_y: u8
+    /// Stored SoA hidden flag of child0
+    priv soa_hidden: bool
+    /// Pending lazy dy shift on child1 (not yet materialized into aos_y/soa_y)
+    priv pending_dy: u8
+    /// Damage flags
+    priv root_damaged: bool
+    priv child0_style_dirty: bool
+    priv child0_paint_dirty: bool
+}
+
+@derive(Copy)
+priv struct FragSyncModel {
+    priv bug: FragSyncBug
+}
+
+impl verify.Model<FragSyncState, FragSyncAct> for FragSyncModel {
+    fn init(_m: Self, mut out: Vec<FragSyncState>) {
+        out.push(FragSyncState {
+            truth_y: 0u8
+            truth_hidden: false
+            aos_y: 0u8
+            aos_hidden: false
+            soa_y: 0u8
+            soa_hidden: false
+            pending_dy: 0u8
+            root_damaged: false
+            child0_style_dirty: false
+            child0_paint_dirty: false
+        })
+    }
+
+    fn actions(_m: Self, s: FragSyncState, mut out: Vec<FragSyncAct>) {
+        if s.truth_y < 2u8 && !s.child0_style_dirty {
+            out.push(.MarkLeafStyleDirty)
+        }
+        if !s.child0_paint_dirty {
+            out.push(.MarkLeafPaintOnly)
+        }
+        if s.child0_style_dirty || s.child0_paint_dirty || s.root_damaged {
+            out.push(.RelayoutIncremental)
+        }
+        if s.pending_dy > 0u8 {
+            out.push(.FlushPendingShifts)
+        }
+    }
+
+    fn step(m: Self, s: FragSyncState, a: FragSyncAct) -> Option<FragSyncState> {
+        let n = s
+        match a {
+            .MarkLeafStyleDirty => {
+                if s.truth_y >= 2u8 || s.child0_style_dirty { return .None }
+                n.truth_y = s.truth_y + 1u8
+                n.child0_style_dirty = true
+                if !(m.bug is .DropAncestorDamagePropagation) {
+                    n.root_damaged = true
+                }
+                .Some(n)
+            }
+            .MarkLeafPaintOnly => {
+                if s.child0_paint_dirty { return .None }
+                n.truth_hidden = !s.truth_hidden
+                n.child0_paint_dirty = true
+                if !(m.bug is .DropAncestorDamagePropagation) {
+                    n.root_damaged = true
+                }
+                .Some(n)
+            }
+            .RelayoutIncremental => {
+                if !s.child0_style_dirty && !s.child0_paint_dirty && !s.root_damaged {
+                    return .None
+                }
+                if s.root_damaged {
+                    if s.child0_style_dirty {
+                        // Relayout updates child1 via lazy pending shift
+                        let delta = s.truth_y - (s.aos_y + s.pending_dy)
+                        n.pending_dy = s.pending_dy + delta
+                        n.child0_style_dirty = false
+                    }
+                    if s.child0_paint_dirty {
+                        n.aos_hidden = s.truth_hidden
+                        if !(m.bug is .SkipSoaSyncOnRelayout) {
+                            n.soa_hidden = s.truth_hidden
+                        }
+                        n.child0_paint_dirty = false
+                    }
+                    n.root_damaged = false
+                } else {
+                    // Ancestor was never marked damaged: relayout exits as a false no-op!
+                    n.child0_style_dirty = false
+                    n.child0_paint_dirty = false
+                }
+                .Some(n)
+            }
+            .FlushPendingShifts => {
+                if s.pending_dy == 0u8 { return .None }
+                n.aos_y = s.aos_y + s.pending_dy
+                if !(m.bug is .SkipSoaSyncOnShiftFlush) {
+                    n.soa_y = n.aos_y
+                }
+                n.pending_dy = 0u8
+                .Some(n)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: FragSyncState, mut broken: Vec<verify.FailureId>) {
+        // When no dirty work is pending, effective geometry & visibility must equal ground truth
+        if !s.child0_style_dirty && !s.root_damaged {
+            if s.aos_y + s.pending_dy != s.truth_y {
+                broken.push(verify.FailureId.invariant("damage", verify.FailureKind.Custom("missed-dirty-relayout")))
+            }
+        }
+        if !s.child0_paint_dirty && !s.root_damaged {
+            if s.aos_hidden != s.truth_hidden {
+                broken.push(verify.FailureId.invariant("damage", verify.FailureKind.Custom("missed-paint-only")))
+            }
+            if s.soa_hidden != s.aos_hidden {
+                broken.push(verify.FailureId.invariant("soa", verify.FailureKind.Custom("stale-soa-flags")))
+            }
+        }
+        // Whenever pending shifts are flushed (steady state), SoA y MUST match AoS y
+        if s.pending_dy == 0u8 && s.soa_y != s.aos_y {
+            broken.push(verify.FailureId.invariant("soa", verify.FailureKind.Custom("stale-soa-bounds")))
+        }
+    }
+}
+
+impl verify.Named<FragSyncAct> for FragSyncModel {
+    fn action_name(_m: Self, a: FragSyncAct) -> str {
+        match a {
+            .MarkLeafStyleDirty => "mark_style_dirty"
+            .MarkLeafPaintOnly => "mark_paint_only"
+            .RelayoutIncremental => "relayout_incremental"
+            .FlushPendingShifts => "flush_pending_shifts"
+        }
+    }
+}
+
+priv fn run_frag_sync_model(bug: FragSyncBug) -> verify.Proof<FragSyncAct> {
+    verify.spec<FragSyncModel, FragSyncState, FragSyncAct>(FragSyncModel { bug })
+        .try_explore(.{ name: "layout-frag-soa-sync", max_states: .Some(4_000), deadlock: false })
+        .verdict
+}
+
+test "verify.spec + verify.breaks: FragmentTree damage propagation, lazy shift, and SoA sync protocol + mutation gate" {
+    let sound = run_frag_sync_model(.None)
+    assert sound is verify.Proof.Proved { .. }
+
+    // Fail-first mutation gate: every injected protocol bug must be caught by its exact invariant
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "skip_soa_sync_on_relayout",
+            run_frag_sync_model(.SkipSoaSyncOnRelayout),
+            .{ op: .Some("soa"), kind: .Some(verify.FailureKind.Custom("stale-soa-flags")) },
+        ),
+        verify.breaks(
+            "skip_soa_sync_on_shift_flush",
+            run_frag_sync_model(.SkipSoaSyncOnShiftFlush),
+            .{ op: .Some("soa"), kind: .Some(verify.FailureKind.Custom("stale-soa-bounds")) },
+        ),
+        verify.breaks(
+            "drop_ancestor_damage_propagation",
+            run_frag_sync_model(.DropAncestorDamagePropagation),
+            .{ op: .Some("damage"), kind: .Some(verify.FailureKind.Custom("missed-dirty-relayout")) },
+        ),
+    ]
+    match verify.all_break(checks) {
+        .Ok(n) => assert n == 3u64
+        .Err(why) => {
+            let _ = why
+            assert false
+        }
+    }
+
+    // Fail-first PBT mutation check: verify that `verify.check` catches a mutated width-inversion oracle
+    let pbt_mutant = verify.check(
+        .{ name: "layout-mutant-width-check", seed: 0xB3_9999u64, trials: 16u64, shrink_replays: 32u64 },
+        |mut t| {
+            let w = t.uint_span(200, 600).to_f32()
+            let dom = web_html.parse_html("<!doctype html><html><body style=\"margin:0\"><div id=\"b\" style=\"width:120px;height:40px\">X</div></body></html>")
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let tree = layout_to_fragments(dom, styles, Viewport { width: w, height: 300.0 })
+            let .Some(nid) = dom.get_element_by_id("b") else { return false }
+            let .Some(r) = tree.bounding_box(nid) else { return false }
+            // Deliberate mutant oracle: falsely requires width < 100px when actual width is 120px
+            r.width < 100.0
+        },
+    )
+    assert verify.breaks("pbt_width_mutant", pbt_mutant, .{}) is verify.BreakVerdict.Caught { .. }
+}
