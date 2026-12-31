@@ -1,0 +1,1482 @@
+namespace web_runtime
+
+// Decomposed computed-style helpers: font-size, line-height, container axes, slots/bidi,
+// intrinsic sizing, calc-size(), viewport/scrollbar gutter, bg-url tainting, and UA revert values.
+
+priv fn css_core_push_children_rev(dom: web_html.Arena, parent: web_html.NodeId, mut stack: Vec<web_html.NodeId>) {
+    let kids = dom.children_ids(parent)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(kids[i])
+    }
+}
+
+priv fn css_core_fs_eval_kf_anim(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    cmap: Map<str, str>,
+    parent_fs: f64,
+    tr_fctx: CssMathCtx,
+) -> Option<f64> {
+    if (cmap.lookup("animation").is_none() && cmap.lookup("animation-name").is_none())
+        || !web.css_rules_cache_fp.contains("@keyframes")
+    { return .None }
+    let fs_kfs = css_collect_keyframes_for_root(dom, dom_get_root_node(vm, web, dom, nid, true))
+    let fs_empty_vars: Map<str, str> = Map.new()
+    let fs_anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
+    for anim in css_parse_all_css_animations(vm, nid, cmap, fs_empty_vars, dom, fs_anim_done) {
+        if !anim.active { continue }
+        let .Some(stops) = fs_kfs.lookup(anim.name) else { continue }
+        let (s_pct, s_val, has_0, has_100) = css_core_fs_collect_kf_stops(stops)
+        if s_pct.is_empty() { continue }
+        let base_fs_s = cmap.lookup("font-size") ?? "${css_format_f64(parent_fs)}px"
+        if !has_0 { s_pct.push(0.0); s_val.push(base_fs_s.clone()) }
+        if !has_100 { s_pct.push(100.0); s_val.push(base_fs_s.clone()) }
+        let p_pct = anim.progress * 100.0
+        let (lo_i, hi_i, lo_p, hi_p, _) = css_find_keyframe_bracket(s_pct, p_pct)
+        if lo_p >= 0.0 && hi_p <= 100.0 {
+            let seg_p = if hi_p > lo_p + 1e-9 { (p_pct - lo_p) / (hi_p - lo_p) } else { 1.0 }
+            if css_interpolate_values("font-size", .None, s_val[lo_i], s_val[hi_i], seg_p, tr_fctx, true) is .Some(iv) {
+                if css_eval_math_sum(iv, tr_fctx, 0) is .Some(amv) && amv.unit == .Px { return .Some(amv.val) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn css_core_fs_collect_kf_stops(stops: Vec<CssKeyframeStop>) -> (Vec<f64>, Vec<str>, bool, bool) {
+    let s_pct: Vec<f64> = []
+    let s_val: Vec<str> = []
+    let has_0 = false
+    let has_100 = false
+    for st in stops {
+        for (dk, dv) in st.decls {
+            if dk != "font-size" { continue }
+            if std.f64.abs(st.pct) < 1e-6 { has_0 = true }
+            if std.f64.abs(st.pct - 100.0) < 1e-6 { has_100 = true }
+            s_pct.push(st.pct)
+            s_val.push(dv.clone())
+        }
+    }
+    (s_pct, s_val, has_0, has_100)
+}
+
+priv fn css_core_fs_eval_active_anims(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    cmap: Map<str, str>,
+    parent_fs: f64,
+) -> Option<f64> {
+    let tr_fctx = CssMathCtx { font_size: parent_fs, root_font_size: 16.0, ..CssMathCtx {} }
+    if css_eval_active_transition(vm, nid, "font-size", .None, tr_fctx) is .Some((tr_v, _)) {
+        if css_eval_math_sum(tr_v, tr_fctx, 0) is .Some(tmv) && tmv.unit == .Px { return .Some(tmv.val) }
+    }
+    if css_core_fs_eval_kf_anim(vm, web, dom, nid, cmap, parent_fs, tr_fctx) is .Some(kv) { return .Some(kv) }
+    if vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true))
+    {
+        let base_fs_s = cmap.lookup("font-size") ?? "${css_format_f64(parent_fs)}px"
+        if css_eval_wa_anims_for_prop(vm, nid, "font-size", .None, css_wa_base_vals_uniform(base_fs_s), tr_fctx) is .Some(wv) {
+            if css_eval_math_sum(wv, tr_fctx, 0) is .Some(wmv) && wmv.unit == .Px { return .Some(wmv.val) }
+        }
+    }
+    .None
+}
+
+priv fn css_core_fs_has_reg_font_cycle(
+    fs_attr_pre: str,
+    cmap: Map<str, str>,
+    vars: Map<str, str>,
+    reg_props: Map<str, CssRegPropDef>,
+) -> bool {
+    if !css_contains_var(fs_attr_pre) { return false }
+    for vn in css_extract_active_var_refs(fs_attr_pre, vars) {
+        if !reg_props.contains(vn) { continue }
+        let .Some(raw_cv) = cmap.lookup(vn) else { continue }
+        let rlw = std.text.ascii_lower_str(raw_cv)
+        let has_rel = rlw.contains("em") || rlw.contains("ex") || rlw.contains("ch")
+            || rlw.contains("cap") || rlw.contains("ic") || rlw.contains("lh")
+        let has_root_rel = rlw.contains("rem") || rlw.contains("rex") || rlw.contains("rch")
+            || rlw.contains("rcap") || rlw.contains("ric") || rlw.contains("rlh")
+        if has_rel && !has_root_rel { return true }
+    }
+    false
+}
+
+priv fn css_core_fs_eval_keyword(lw: str, parent_fs: f64) -> Option<f64> {
+    match lw {
+        "inherit" | "unset" => .Some(parent_fs)
+        "initial" | "medium" => .Some(16.0)
+        "xx-small" => .Some(9.0)
+        "x-small" => .Some(10.0)
+        "small" => .Some(13.0)
+        "large" => .Some(18.0)
+        "x-large" => .Some(24.0)
+        "xx-large" => .Some(32.0)
+        "smaller" => .Some(parent_fs / 1.2)
+        "larger" => .Some(parent_fs * 1.2)
+        _ => .None
+    }
+}
+
+priv fn css_core_fs_eval_raw(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    cmap: Map<str, str>,
+    raw_fs: str,
+    raw_fs_lw: str,
+    parent_fs: f64,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    use_cache: bool,
+) -> f64 {
+    let needs_vars = raw_fs_lw.contains("var(") || raw_fs_lw.contains("--") || raw_fs_lw.contains("attr(") || raw_fs_lw.contains("random(")
+    let reg_props: Map<str, CssRegPropDef> = if needs_vars { css_collect_registered_props(vm, web, dom) } else { Map.new() }
+    let vars: Map<str, str> = if needs_vars {
+        let keyframes = css_collect_keyframes_for_root(dom, dom_get_root_node(vm, web, dom, nid, true))
+        css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache).values
+    } else { Map.new() }
+    let (fs_si, fs_sc) = if raw_fs_lw.contains("sibling-") || needs_vars { css_element_sibling_pos(dom, nid) } else { (1u64, 1u64) }
+    let (fs_vw, fs_vh) = css_effective_viewport(vm, web, dom, nid)
+    let fs_vert = css.css_is_vertical_wm(std.text.ascii_lower_str((cmap.lookup("writing-mode") ?? "horizontal-tb").trim()))
+    let (fs_cqw, fs_cqh, fs_cqi, fs_cqb) = css_font_size_container_axes(vm, web, dom, nid, pseudo_opt, rules, raw_fs_lw, needs_vars, fs_vw, fs_vh, fs_vert)
+    let fs_root = if depth == 0 && raw_fs_lw.contains("r") {
+        match dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") {
+            .Some(hn) if hn != nid => css_compute_font_size_px(vm, web, dom, hn, .None, rules, depth + 1, use_cache && web.cascaded_map_cache_root == web_html.ROOT_NODE.raw)
+            _ => 16.0
+        }
+    } else { 16.0 }
+    let ctx = CssMathCtx {
+        font_size: parent_fs, root_font_size: fs_root, vw: fs_vw, vh: fs_vh,
+        cqw: fs_cqw, cqh: fs_cqh, cqi: fs_cqi, cqb: fs_cqb,
+        is_vertical_wm: fs_vert, sibling_index: fs_si, sibling_count: fs_sc, pct_base: .Some(parent_fs),
+    }
+    let fs_attr_pre = css_subst_attr(raw_fs, dom, nid, ctx, 0) ?? raw_fs.clone()
+    if css_core_fs_has_reg_font_cycle(fs_attr_pre, cmap, vars, reg_props) { return parent_fs }
+    let .Ok(s0) = css_subst_vars_res(raw_fs, vars, dom, nid, 0, []) else { return parent_fs }
+    let .Some(s1) = css_subst_attr(s0, dom, nid, ctx, 0) else { return parent_fs }
+    let .Ok(subst) = css_subst_vars_res(s1, vars, dom, nid, 0, []) else { return parent_fs }
+    if css_core_fs_eval_keyword(std.text.ascii_lower_str(subst.trim()), parent_fs) is .Some(kw_px) { return kw_px }
+    if css_eval_math_sum(subst, ctx, 0) is .Some(mv) {
+        if mv.unit == .Px && mv.val >= 0.0 { return mv.val }
+        if mv.unit == .Percent && mv.val >= 0.0 { return mv.val * parent_fs / 100.0 }
+    }
+    parent_fs
+}
+
+priv fn css_core_compute_font_size_px(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    use_cache: bool,
+) -> f64 {
+    if depth > 64 { return 16.0 }
+    if css_cached_font_size_px_opt(vm, web, dom, nid, pseudo_opt, use_cache) is .Some(cached_nv) { return cached_nv }
+    let cmap = css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
+    if css_fast_literal_px_font_size(vm, web, nid, pseudo_opt, cmap, depth) is .Some(lit_px) { return lit_px }
+    let parent_fs = if pseudo_opt.is_some() {
+        css_compute_font_size_px(vm, web, dom, nid, .None, rules, depth + 1, use_cache)
+    } else {
+        match dom.nodes[nid.index()].parent {
+            .Some(p) if dom.nodes[p.index()].kind is .Element(_) => css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1, use_cache)
+            _ => 16.0
+        }
+    }
+    if depth < 8 && pseudo_opt.is_none() && css_el_has_fs_anim_state(vm, web, nid, cmap) {
+        if css_core_fs_eval_active_anims(vm, web, dom, nid, cmap, parent_fs) is .Some(av) { return av }
+    }
+    let .Some(raw_fs) = s16_cmap_lookup(cmap, "font-size") else { return parent_fs }
+    let raw_fs_lw = std.text.ascii_lower_str(raw_fs.trim())
+    if raw_fs_lw == "revert-layer" || raw_fs_lw == "revert-rule" {
+        if css_find_winning_origin(dom, nid, pseudo_opt, "font-size", rules) is .Some((wl, wr)) {
+            return css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, css_filter_rules_for_revert(rules, wl, wr, raw_fs_lw == "revert-layer"), depth + 1)
+        }
+        return parent_fs
+    }
+    if raw_fs_lw == "revert" { return parent_fs }
+    css_core_fs_eval_raw(vm, web, dom, nid, pseudo_opt, cmap, raw_fs, raw_fs_lw, parent_fs, rules, depth, use_cache)
+}
+
+priv fn css_core_next_flat_parent(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    match dom_assigned_slot_for(vm, web, dom, nid) {
+        .Some(sl) => .Some(sl)
+        .None => css_flat_tree_parent_dom(dom, nid)
+    }
+}
+
+priv fn css_core_try_container_anc_axes(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    anc: web_html.NodeId,
+    nid_root: web_html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    eff_vw: f64,
+    eff_vh: f64,
+    cq_depth: u32,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+    mut got_w: bool,
+    mut got_h: bool,
+    mut cqw: f64,
+    mut cqh: f64,
+) {
+    let anc_root = css_dom_root_of(dom, anc)
+    let anc_base = css_get_cached_root_rules_dom(dom, anc_root, nid_root, base_rules, mut root_cache)
+    let anc_rules = css_merge_shadow_rules_for_el_dom(dom, anc, anc_root, anc_base, nid_root, base_rules, mut root_cache)
+    let cmap = css_collect_element_cascaded_map(dom, anc, .None, anc_rules)
+    let (_, ct) = css_el_container_names_and_type(cmap)
+    let (has_inline, has_block, _) = css_core_cq_ctype_flags(ct)
+    if !has_inline && !has_block { return }
+    let disp = cmap.lookup("display") ?? css.initial_value(dom, anc, "display")
+    if css_is_ineligible_size_container_display(disp) { return }
+    let w_str = std.text.ascii_lower_str(cmap.lookup("width") ?? cmap.lookup("inline-size") ?? "")
+    let h_str = std.text.ascii_lower_str(cmap.lookup("height") ?? cmap.lookup("block-size") ?? "")
+    let (ocqw, ocqh) = if w_str.contains("cq") || h_str.contains("cq") {
+        let (ow, oh, _, _) = css_compute_container_axes_depth(vm, web, dom, anc, anc_rules, false, false, cq_depth + 1)
+        (ow, oh)
+    } else { (eff_vw, eff_vh) }
+    let dummy_cq_memo = CssCqMemo {}
+    let (aw, ah, anc_vert) = css_measure_el_content_box_rec_ctx(dom, anc, cmap, anc_rules, has_block, eff_vw, eff_vh, ocqw, ocqh, CssMathCtx {}, 0, false, false, web_html.ROOT_NODE, 0, mut dummy_cq_memo)
+    if !got_w && (has_block || !anc_vert) { cqw = aw; got_w = true }
+    if !got_h && (has_block || anc_vert) { cqh = ah; got_h = true }
+}
+
+priv fn css_core_compute_container_axes_depth(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+    self_is_vert: bool,
+    include_self: bool,
+    cq_depth: u32,
+) -> (f64, f64, f64, f64) {
+    let (eff_vw, eff_vh) = css_effective_viewport(vm, web, dom, nid)
+    let (cqw, cqh) = (eff_vw, eff_vh)
+    if cq_depth >= 64 {
+        return (cqw, cqh, if self_is_vert { cqh } else { cqw }, if self_is_vert { cqw } else { cqh })
+    }
+    let (got_w, got_h) = (false, false)
+    let base_rules = css_filter_non_cq_rules_opt(rules) ?? rules
+    let nid_root = css_dom_root_of(dom, nid)
+    let root_cache: Map<u32, Vec<CssRawRule>> = Map.new()
+    let cur: Option<web_html.NodeId> = if include_self { .Some(nid) } else { css_core_next_flat_parent(vm, web, dom, nid) }
+    let guard: u32 = 0
+    while cur is .Some(anc) && guard < 64 && !(got_w && got_h) {
+        guard += 1
+        if anc.index() < dom.nodes.len() && dom.nodes[anc.index()].kind is .Element(_) {
+            css_core_try_container_anc_axes(vm, web, dom, anc, nid_root, base_rules, eff_vw, eff_vh, cq_depth, mut root_cache, mut got_w, mut got_h, mut cqw, mut cqh)
+        }
+        cur = css_core_next_flat_parent(vm, web, dom, anc)
+    }
+    (cqw, cqh, if self_is_vert { cqh } else { cqw }, if self_is_vert { cqw } else { cqh })
+}
+
+priv fn css_core_sr_is_manual(vm: web_js.Vm, dom: web_html.Arena, sr: web_html.NodeId) -> bool {
+    (sr.index() < dom.nodes.len() && dom.nodes[sr.index()].shadow_slot_manual)
+        || vm.heap.get_own_prop(vm.global_obj, "\0sr_manual_${sr.raw}") == .Some(.Bool(true))
+}
+
+priv fn css_core_is_first_named_slot(vm: web_js.Vm, web: WebState, dom: web_html.Arena, sr: web_html.NodeId, slot_nid: web_html.NodeId, slot_name: str) -> bool {
+    let stack: Vec<web_html.NodeId> = []
+    css_core_push_children_rev(dom, sr, mut stack)
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cid = stack[last]
+        stack.truncate(last)
+        if cid.index() >= dom.nodes.len() { continue }
+        let .Element(el) = dom.nodes[cid.index()].kind else { continue }
+        if std.text.ascii_lower_str(el.tag) == "slot" && hc_element_is_html(dom, cid)
+            && (s14_get_null_ns_attr(vm, web, dom, cid, "name") ?? "") == slot_name
+        {
+            return cid == slot_nid
+        }
+        css_core_push_children_rev(dom, cid, mut stack)
+    }
+    true
+}
+
+priv fn css_core_dom_slot_assigned_nodes(vm: web_js.Vm, web: WebState, dom: web_html.Arena, slot_nid: web_html.NodeId) -> Vec<web_html.NodeId> {
+    let .Some(sr) = dom_find_shadow_root_of(vm, web, dom, slot_nid) else { return [] }
+    let .Some(host) = dom_shadow_host_of(vm, web, dom, sr) else { return [] }
+    let out: Vec<web_html.NodeId> = []
+    if css_core_sr_is_manual(vm, dom, sr) {
+        if vm.heap.get_own_prop(vm.global_obj, "\0slot_manual_${slot_nid.raw}") is .Some(.Array(aid)) {
+            for i in 0..vm.heap.array_len(aid) {
+                if vm.heap.array_get(aid, i) is .Number(nf) {
+                    let cn = web_html.NodeId { raw: nf.to_u32() }
+                    if cn.index() < dom.nodes.len() && dom.nodes[cn.index()].parent == .Some(host) { out.push(cn) }
+                }
+            }
+        }
+        return out
+    }
+    let slot_name = s14_get_null_ns_attr(vm, web, dom, slot_nid, "name") ?? ""
+    if !css_core_is_first_named_slot(vm, web, dom, sr, slot_nid, slot_name) { return [] }
+    for cid in dom.children_ids(host) {
+        if cid.index() >= dom.nodes.len() { continue }
+        match dom.nodes[cid.index()].kind {
+            .Element(_) => { if (s14_get_null_ns_attr(vm, web, dom, cid, "slot") ?? "") == slot_name { out.push(cid) } }
+            .Text(_) => { if slot_name.is_empty() { out.push(cid) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn css_core_dom_assigned_slot_for(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    let .Some(parent) = dom.nodes[nid.index()].parent else { return .None }
+    let .Some(sr) = dom_shadow_root_of_host(vm, web, dom, parent) else { return .None }
+    let is_manual = css_core_sr_is_manual(vm, dom, sr)
+    let want_name = match dom.nodes[nid.index()].kind {
+        .Element(_) => s14_get_null_ns_attr(vm, web, dom, nid, "slot") ?? ""
+        .Text(_) => ""
+        _ => return .None
+    }
+    let stack: Vec<web_html.NodeId> = []
+    css_core_push_children_rev(dom, sr, mut stack)
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cid = stack[last]
+        stack.truncate(last)
+        if cid.index() >= dom.nodes.len() { continue }
+        let .Element(el) = dom.nodes[cid.index()].kind else { continue }
+        if std.text.ascii_lower_str(el.tag) == "slot" && hc_element_is_html(dom, cid) {
+            if is_manual {
+                for m in dom_slot_assigned_nodes(vm, web, dom, cid) { if m == nid { return .Some(cid) } }
+            } else if (el.attr("name") ?? "") == want_name {
+                return .Some(cid)
+            }
+        }
+        css_core_push_children_rev(dom, cid, mut stack)
+    }
+    .None
+}
+
+priv fn css_core_bidi_skip_el(dom: web_html.Arena, cid: web_html.NodeId, el: web_html.ElementData) -> bool {
+    let tag = std.text.ascii_lower_str(el.tag)
+    if hc_element_is_html(dom, cid) {
+        match tag { "bdi" | "script" | "style" | "textarea" | "input" => return true, _ => {} }
+    }
+    match std.text.ascii_lower_str(el.attr("dir") ?? "") { "ltr" | "rtl" | "auto" => true, _ => false }
+}
+
+priv fn css_core_bidi_slot_host_dir(vm: web_js.Vm, web: WebState, dom: web_html.Arena, cid: web_html.NodeId) -> Option<str> {
+    let .Some(sr) = dom_find_shadow_root_of(vm, web, dom, cid) else { return .None }
+    let .Some(host) = dom_shadow_host_of(vm, web, dom, sr) else { return .None }
+    .Some(dom_compute_directionality(vm, web, dom, host, false))
+}
+
+priv fn css_core_bidi_scan_slot(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, depth: u32) -> Option<str> {
+    let assigned = dom_slot_assigned_nodes(vm, web, dom, nid)
+    let using_fallback = assigned.is_empty()
+    let nodes_to_scan = if !using_fallback { assigned } else { dom.children_ids(nid) }
+    for anode in nodes_to_scan {
+        if anode.index() >= dom.nodes.len() { continue }
+        match dom.nodes[anode.index()].kind {
+            .Text(txt) => { if dom_str_first_strong_bidi_dir(txt) is .Some(d) { return .Some(d) } }
+            .Element(ael) => {
+                if css_core_bidi_skip_el(dom, anode, ael) { continue }
+                if hc_element_is_html(dom, anode) && std.text.ascii_lower_str(ael.tag) == "slot" {
+                    if !using_fallback && css_core_bidi_slot_host_dir(vm, web, dom, anode) is .Some(d) { return .Some(d) }
+                    continue
+                }
+                if dom_first_strong_bidi_dir_vm(vm, web, dom, anode, depth + 1) is .Some(d) { return .Some(d) }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn css_core_bidi_is_text_input(itype: str) -> bool {
+    match itype {
+        "" | "text" | "search" | "tel" | "url" | "email" | "password" | "hidden" | "submit" | "reset" | "button" => true
+        _ => false
+    }
+}
+
+priv fn css_core_dom_first_strong_bidi_dir_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, depth: u32) -> Option<str> {
+    if depth > 16 || nid.index() >= dom.nodes.len() { return .None }
+    if depth == 0 && dom.nodes[nid.index()].kind is .Element(el) && hc_element_is_html(dom, nid) {
+        let tag = std.text.ascii_lower_str(el.tag)
+        if tag == "textarea" { return dom_str_first_strong_bidi_dir(el.attr("value") ?? dom.text_content(nid)) }
+        if tag == "input" {
+            if !css_core_bidi_is_text_input(std.text.ascii_lower_str(el.attr("type") ?? "text")) { return .None }
+            return dom_str_first_strong_bidi_dir(el.attr("value") ?? "")
+        }
+        if tag == "slot" { return css_core_bidi_scan_slot(vm, web, dom, nid, depth) }
+    }
+    let stack: Vec<web_html.NodeId> = []
+    css_core_push_children_rev(dom, nid, mut stack)
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cid = stack[last]
+        stack.truncate(last)
+        if cid.index() >= dom.nodes.len() { continue }
+        match dom.nodes[cid.index()].kind {
+            .Text(txt) => { if dom_str_first_strong_bidi_dir(txt) is .Some(d) { return .Some(d) } }
+            .Element(el) => {
+                if css_core_bidi_skip_el(dom, cid, el) { continue }
+                if hc_element_is_html(dom, cid) && std.text.ascii_lower_str(el.tag) == "slot" {
+                    if css_core_bidi_slot_host_dir(vm, web, dom, cid) is .Some(d) { return .Some(d) }
+                    continue
+                }
+                css_core_push_children_rev(dom, cid, mut stack)
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn css_core_el_explicit_dir(vm: web_js.Vm, web: WebState, dom: web_html.Arena, cn: web_html.NodeId) -> Option<str> {
+    let .Element(el) = dom.nodes[cn.index()].kind else { return .None }
+    if !hc_element_is_html(dom, cn) { return .None }
+    if el.attr("dir") is .Some(raw_dir) {
+        match std.text.ascii_lower_str(raw_dir) {
+            "rtl" => return .Some("rtl")
+            "ltr" => return .Some("ltr")
+            "auto" => return .Some(dom_first_strong_bidi_dir_vm(vm, web, dom, cn, 0) ?? "ltr")
+            _ => {}
+        }
+    }
+    if std.text.ascii_lower_str(el.tag) == "bdi" { return .Some(dom_first_strong_bidi_dir_vm(vm, web, dom, cn, 0) ?? "ltr") }
+    .None
+}
+
+priv fn css_core_dom_compute_directionality(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, flat_tree: bool) -> str {
+    let cur: Option<web_html.NodeId> = .Some(nid)
+    let steps: u32 = 0
+    while cur is .Some(cn) && steps < 256 {
+        steps += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if css_core_el_explicit_dir(vm, web, dom, cn) is .Some(d) { return d }
+        if flat_tree && dom_assigned_slot_for(vm, web, dom, cn) is .Some(sl) { cur = .Some(sl); continue }
+        cur = match dom.nodes[cn.index()].parent {
+            .Some(p) => .Some(p)
+            .None => dom_shadow_host_of(vm, web, dom, cn)
+        }
+    }
+    "ltr"
+}
+
+priv fn css_core_lh_inherit(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    fs_px: f64,
+    default_mult: f64,
+    check_unitless_parent: bool,
+    depth: u32,
+    use_cache: bool,
+) -> f64 {
+    if pseudo_opt.is_some() {
+        return css_compute_line_height_px(vm, web, dom, nid, .None, rules, fs_px, depth + 1, use_cache)
+    }
+    if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+        let pfs = css_compute_font_size_px(vm, web, dom, p, .None, rules, depth + 1, use_cache)
+        if check_unitless_parent {
+            let pm = css_lookup_or_collect_cmap(vm, web, dom, p, .None, rules, use_cache)
+            if pm.lookup("line-height") is .Some(plh) && css.css_parse_number_and_unit(plh.trim()) is .Some((nv, "")) {
+                return nv * fs_px
+            }
+            if default_mult != 1.2 { return fs_px * default_mult }
+        }
+        return css_compute_line_height_px(vm, web, dom, p, .None, rules, pfs, depth + 1, use_cache)
+    }
+    fs_px * default_mult
+}
+
+priv fn css_core_compute_line_height_px(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+    fs_px: f64,
+    depth: u32,
+    use_cache: bool,
+) -> f64 {
+    let cmap = css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
+    let default_mult = if s16_cmap_lookup(cmap, "font-family") is .Some(ff) && dom_has_loaded_font_family(vm, ff) { 1.5 } else { 1.2 }
+    if depth > 16 || nid.index() >= dom.nodes.len() { return fs_px * default_mult }
+    let .Some(raw_lh) = s16_cmap_lookup(cmap, "line-height") else {
+        return css_core_lh_inherit(vm, web, dom, nid, pseudo_opt, rules, fs_px, default_mult, true, depth, use_cache)
+    }
+    let reg_props = css_collect_registered_props(vm, web, dom)
+    let keyframes = css_collect_keyframes_for_root(dom, dom_get_root_node(vm, web, dom, nid, true))
+    let vars = css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true, use_cache).values
+    let subst = css_subst_vars(raw_lh, vars, 0, []) ?? raw_lh
+    let lw = std.text.ascii_lower_str(subst.trim())
+    if lw == "normal" || lw == "initial" { return fs_px * default_mult }
+    if lw == "inherit" || lw == "unset" {
+        return css_core_lh_inherit(vm, web, dom, nid, .None, rules, fs_px, 1.2, false, depth, use_cache)
+    }
+    if css.css_parse_number_and_unit(lw) is .Some((nv, nu)) {
+        if nu.is_empty() { return std.f64.max(0.0, nv * fs_px) }
+        if nu == "%" { return std.f64.max(0.0, nv * fs_px / 100.0) }
+    }
+    let bctx = CssMathCtx { font_size: fs_px, root_font_size: 16.0, vw: web.viewport_width, vh: web.viewport_height }
+    if css_eval_math_sum(subst, bctx, 0) is .Some(mv) {
+        if mv.unit == .Px { return std.f64.max(0.0, mv.val) }
+        if mv.unit == .Number { return std.f64.max(0.0, mv.val * fs_px) }
+        if mv.unit == .Percent { return std.f64.max(0.0, mv.val * fs_px / 100.0) }
+    }
+    fs_px * 1.2
+}
+
+priv fn css_core_acc_axis(is_height: bool, acc: f64, val: f64) -> f64 {
+    if is_height { acc + val } else { std.f64.max(acc, val) }
+}
+
+priv fn css_core_element_intrinsic_size_px(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    is_height: bool,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> f64 {
+    if depth > 16 || nid.index() >= dom.nodes.len() { return 0.0 }
+    let size_prop = if is_height { "height" } else { "width" }
+    let acc: f64 = 0.0
+    let pseudos: Vec<str> = ["::before", "::after"]
+    for ps in pseudos {
+        let pcmap = css_collect_element_cascaded_map(dom, nid, .Some(ps.clone()), rules)
+        if pcmap.lookup("content") is .Some(pc) && std.text.ascii_lower_str(pc.trim()) != "none" {
+            let pcs = compute_element_css_prop_inner(vm, web, dom, nid, .Some(ps.clone()), size_prop, rules, depth + 1)
+            if css.css_parse_number_and_unit(pcs) is .Some((nv, "px")) && nv > 0.0 { acc = css_core_acc_axis(is_height, acc, nv) }
+        }
+    }
+    for cid in dom.children_ids(nid) {
+        if cid.index() >= dom.nodes.len() || !(dom.nodes[cid.index()].kind is .Element(_)) { continue }
+        let cs = compute_element_css_prop_inner(vm, web, dom, cid, .None, size_prop, rules, depth + 1)
+        let c_is_bb = compute_element_css_prop_inner(vm, web, dom, cid, .None, "box-sizing", rules, depth + 1) == "border-box"
+        let c_ex = css_element_box_extras_px(vm, web, dom, cid, is_height, rules, depth + 1)
+        let c_m = css_element_margin_extras_px(vm, web, dom, cid, is_height, rules, depth + 1)
+        let cpx = if css.css_parse_number_and_unit(cs) is .Some((nv, "px")) {
+            (if c_is_bb { nv } else { nv + c_ex }) + c_m
+        } else {
+            css_core_element_intrinsic_size_px(vm, web, dom, cid, is_height, rules, depth + 1) + c_ex + c_m
+        }
+        acc = css_core_acc_axis(is_height, acc, cpx)
+    }
+    acc
+}
+
+priv fn css_core_eval_calc_size_basis(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    is_height: bool,
+    basis: str,
+    intrinsic_plus_ex: f64,
+    ctx: CssMathCtx,
+    parent_pct_base: Option<f64>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> Option<f64> {
+    let blw = std.text.ascii_lower_str(basis)
+    match blw {
+        "any" => return .Some(0.0)
+        "auto" | "min-content" | "max-content" | "fit-content" | "stretch" | "content" => return .Some(intrinsic_plus_ex)
+        _ => {}
+    }
+    if css.css_split_func_call(basis) is .Some((bfn, _)) && bfn == "calc-size" {
+        return css_eval_calc_size_px(vm, web, dom, nid, is_height, basis, ctx, parent_pct_base, rules, depth + 1)
+    }
+    if parent_pct_base.is_none() && basis.contains("%") { return .Some(intrinsic_plus_ex) }
+    let bctx = CssMathCtx { pct_base: parent_pct_base, ..ctx.clone() }
+    match css_eval_math_sum(basis, bctx, 0) {
+        .Some(mv) if mv.unit == .Px => .Some(mv.val)
+        .Some(mv) if mv.unit == .Percent => .Some(match parent_pct_base { .Some(pb) => mv.val * pb / 100.0, .None => intrinsic_plus_ex })
+        _ => .None
+    }
+}
+
+priv fn css_core_eval_calc_size_px(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    is_height: bool,
+    raw_val: str,
+    ctx: CssMathCtx,
+    parent_pct_base: Option<f64>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> Option<f64> {
+    if depth > 16 { return .None }
+    let .Some((fname, inner)) = css.css_split_func_call(raw_val.trim()) else { return .None }
+    if fname != "calc-size" { return .None }
+    let parts = css.css_split_top_level(inner, ',')
+    if parts.len() != 1 && parts.len() != 2 { return .None }
+    let intrinsic = css_element_intrinsic_size_px(vm, web, dom, nid, is_height, rules, depth + 1)
+    let is_bb = compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-sizing", rules, depth + 1) == "border-box"
+    let box_ex = if is_bb { css_element_box_extras_px(vm, web, dom, nid, is_height, rules, depth + 1) } else { 0.0 }
+    let basis_px = css_core_eval_calc_size_basis(vm, web, dom, nid, is_height, parts[0].trim(), intrinsic + box_ex, ctx, parent_pct_base, rules, depth)?
+    if parts.len() == 1 { return .Some(std.f64.max(0.0, basis_px)) }
+    let expr_subst = css_subst_size_ident(parts[1].trim(), "${css_format_f64(basis_px)}px")
+    let ectx = CssMathCtx { pct_base: .Some(parent_pct_base ?? 0.0), ..ctx.clone() }
+    match css_eval_math_sum(expr_subst, ectx, 0) {
+        .Some(mv) if mv.unit == .Px => .Some(if std.f64.is_nan(mv.val) || mv.val < 0.0 { 0.0 } else { mv.val })
+        .Some(mv) if mv.unit == .Percent => {
+            let v = mv.val * (parent_pct_base ?? 0.0) / 100.0
+            .Some(if std.f64.is_nan(v) || v < 0.0 { 0.0 } else { v })
+        }
+        _ => .None
+    }
+}
+
+priv fn css_core_root_may_scroll(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    html_nid: web_html.NodeId,
+    body_opt: Option<web_html.NodeId>,
+    cache_hit: bool,
+) -> bool {
+    let h_st = dom.get_element_attr(html_nid, "style") ?? ""
+    let b_st = match body_opt { .Some(bn) => dom.get_element_attr(bn, "style") ?? "", .None => "" }
+    if h_st.contains("scroll") || h_st.contains("SCROLL") || b_st.contains("scroll") || b_st.contains("SCROLL") { return true }
+    if cache_hit { return web.css_rules_cache_fp.contains("scroll") || web.css_rules_cache_fp.contains("SCROLL") }
+    for snid in dom_collect_style_elements_from(dom, root) {
+        let stxt = s14_css_style_text_for_el(vm, web, dom, snid)
+        if stxt.contains("scroll") || stxt.contains("SCROLL") { return true }
+    }
+    if root.raw == web_html.ROOT_NODE.raw {
+        for acss in dom_collect_adopted_css(vm, web) {
+            if acss.contains("scroll") || acss.contains("SCROLL") { return true }
+        }
+    }
+    false
+}
+
+priv fn css_core_apply_root_scrollbar_gutter(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    base_vw: f64,
+    base_vh: f64,
+) -> (f64, f64) {
+    let .Some(html_nid) = dom_find_first_tag_in(dom, root, "html") else { return (base_vw, base_vh) }
+    let body_opt = dom_find_first_tag_in(dom, root, "body")
+    let cache_hit = web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch && web.css_rules_cache_root == root.raw
+    if !css_core_root_may_scroll(vm, web, dom, root, html_nid, body_opt, cache_hit) { return (base_vw, base_vh) }
+    let rules_r = if cache_hit { web.css_rules_cache.clone() } else { collect_document_css_rules_for_root(vm, web, dom, root) }
+    let hmap = css_collect_element_cascaded_map(dom, html_nid, .None, rules_r)
+    let ov = std.text.ascii_lower_str((hmap.lookup("overflow") ?? "").trim())
+    let ovx = std.text.ascii_lower_str((hmap.lookup("overflow-x") ?? "").trim())
+    let ovy = std.text.ascii_lower_str((hmap.lookup("overflow-y") ?? "").trim())
+    let sg = std.text.ascii_lower_str((hmap.lookup("scrollbar-gutter") ?? "").trim())
+    let sw = std.text.ascii_lower_str((hmap.lookup("scrollbar-width") ?? "").trim())
+    let html_vis = (ov == "" || ov == "visible") && (ovx == "" || ovx == "visible") && (ovy == "" || ovy == "visible")
+    if html_vis && body_opt is .Some(body_nid) {
+        let bmap = css_collect_element_cascaded_map(dom, body_nid, .None, rules_r)
+        ov = std.text.ascii_lower_str((bmap.lookup("overflow") ?? "").trim())
+        ovx = std.text.ascii_lower_str((bmap.lookup("overflow-x") ?? "").trim())
+        ovy = std.text.ascii_lower_str((bmap.lookup("overflow-y") ?? "").trim())
+    }
+    let (vw_v, vh_v) = (base_vw, base_vh)
+    if !sg.contains("stable") && sw != "none" {
+        let sb = css_scrollbar_thickness_px(sw)
+        if ov == "scroll" || ovy == "scroll" { vw_v = std.f64.max(0.0, vw_v - sb) }
+        if ov == "scroll" || ovx == "scroll" { vh_v = std.f64.max(0.0, vh_v - sb) }
+    }
+    (vw_v, vh_v)
+}
+
+priv fn css_core_parse_vp_iframe_dim(css_val: str, attr_opt: Option<str>, def_px: f64) -> f64 {
+    if css.css_parse_number_and_unit(css_val) is .Some((nv, "px")) { return nv }
+    let .Some(av) = attr_opt else { return def_px }
+    let at = av.trim()
+    if (try std.num.parse_f64(at)).ok() is .Some(nv) && nv >= 0.0 { return nv }
+    if css.css_parse_number_and_unit(at) is .Some((nv, "px")) { return nv }
+    def_px
+}
+
+priv fn css_core_effective_viewport(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> (f64, f64) {
+    let root = dom_get_root_node(vm, web, dom, nid, true)
+    if root.raw != web_html.ROOT_NODE.raw && web.sub_documents.lookup(root.raw) is .Some(doc_oid) {
+        for if_raw in web.iframe_docs.keys_view() {
+            if web.iframe_docs.lookup(if_raw) is .Some(id_oid) && id_oid.raw == doc_oid.raw {
+                let if_nid = web_html.NodeId { raw: if_raw }
+                let outer_rules = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+                let ws = compute_element_css_prop_inner(vm, web, dom, if_nid, .None, "width", outer_rules, 0)
+                let hs = compute_element_css_prop_inner(vm, web, dom, if_nid, .None, "height", outer_rules, 0)
+                let vw_v = css_core_parse_vp_iframe_dim(ws, dom.get_element_attr(if_nid, "width"), 300.0)
+                let vh_v = css_core_parse_vp_iframe_dim(hs, dom.get_element_attr(if_nid, "height"), 150.0)
+                return css_apply_root_scrollbar_gutter(vm, web, dom, root, vw_v, vh_v)
+            }
+        }
+    }
+    css_apply_root_scrollbar_gutter(vm, web, dom, web_html.ROOT_NODE, web.viewport_width, web.viewport_height)
+}
+
+priv fn css_core_is_gradient_prefix(lw: str) -> bool {
+    lw.starts_with("linear-gradient(") || lw.starts_with("radial-gradient(")
+        || lw.starts_with("conic-gradient(") || lw.starts_with("repeating-")
+}
+
+priv fn css_core_bg_taint_if(
+    inner: str,
+    vars: Map<str, str>,
+    parent_vars: Map<str, str>,
+    reg_props: Map<str, CssRegPropDef>,
+    ctx: CssMathCtx,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    depth: u32,
+) -> bool {
+    for cl in css.css_split_top_level(inner, ';') {
+        let cl_t = cl.trim()
+        if cl_t.is_empty() { continue }
+        let .Some(cp) = css.css_find_top_level_char(cl_t, ':') else { continue }
+        let cond = { let v: view str = cl_t[0..cp]; v.to_owned().trim() }
+        let val_s = { let v: view str = cl_t[(cp + 1)..cl_t.len()]; v.to_owned().trim() }
+        let cond_lw = std.text.ascii_lower_str(cond)
+        if cond_lw == "else" {
+            return css_is_bg_url_tainted_expr(val_s, vars, parent_vars, reg_props, ctx, dom, nid, depth + 1)
+        }
+        if cond_lw.contains("attr(") { return true }
+        for k in vars.keys_view() {
+            if cond.contains(k) && vars.lookup(k) is .Some(vv) && css_is_attr_tainted(vv, vars, 0) { return true }
+        }
+        if css_eval_if_cond(cond, vars, parent_vars, reg_props, ctx, dom, nid, "", 0) == .Some(true) {
+            return css_is_bg_url_tainted_expr(val_s, vars, parent_vars, reg_props, ctx, dom, nid, depth + 1)
+        }
+    }
+    false
+}
+
+priv fn css_core_bg_taint_image_set(
+    inner: str,
+    vars: Map<str, str>,
+    parent_vars: Map<str, str>,
+    reg_props: Map<str, CssRegPropDef>,
+    ctx: CssMathCtx,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    depth: u32,
+) -> bool {
+    for it in css.css_split_top_level(inner, ',') {
+        let toks = css.css_split_ws_top_level(it)
+        for ti in 0..toks.len() {
+            let tk = toks[ti].clone()
+            if ti == 0 {
+                if css_core_is_gradient_prefix(std.text.ascii_lower_str(tk)) { continue }
+                if css_is_bg_url_tainted_expr(tk, vars, parent_vars, reg_props, ctx, dom, nid, depth + 1) { return true }
+            } else if css.css_split_func_call(tk) is .Some((mfn, _)) && mfn == "if" {
+                if css_is_bg_url_tainted_expr(tk, vars, parent_vars, reg_props, ctx, dom, nid, depth + 1) { return true }
+            } else if css_is_attr_tainted(tk, vars, 0) || css_is_attr_tainted(tk, parent_vars, 0) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn css_core_is_bg_url_tainted_expr(
+    raw: str,
+    vars: Map<str, str>,
+    parent_vars: Map<str, str>,
+    reg_props: Map<str, CssRegPropDef>,
+    ctx: CssMathCtx,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    depth: u32,
+) -> bool {
+    if depth > 12 { return false }
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let layers = css.css_split_top_level(t, ',')
+    if layers.len() > 1 {
+        for ly in layers {
+            if css_core_is_bg_url_tainted_expr(ly, vars, parent_vars, reg_props, ctx, dom, nid, depth + 1) { return true }
+        }
+        return false
+    }
+    if css.css_split_func_call(t) is .Some((fn_n, inner)) {
+        if fn_n == "if" { return css_core_bg_taint_if(inner, vars, parent_vars, reg_props, ctx, dom, nid, depth) }
+        if fn_n == "image-set" || fn_n == "-webkit-image-set" {
+            return css_core_bg_taint_image_set(inner, vars, parent_vars, reg_props, ctx, dom, nid, depth)
+        }
+    }
+    if !(css_is_attr_tainted(t, vars, 0) || css_is_attr_tainted(t, parent_vars, 0)) { return false }
+    if css.css_split_func_call(t) is .Some((afn, _)) && afn == "attr" {
+        if css_subst_attr_with_vars(t, dom, nid, ctx, 0, "", vars) is .Some(sub_a) {
+            let slw = std.text.ascii_lower_str(sub_a.trim())
+            if !slw.contains("url(") && !slw.contains("image-set(") && !slw.contains("src(") && !slw.contains("image(")
+                && css_core_is_gradient_prefix(slw)
+            { return false }
+        }
+    }
+    true
+}
+
+priv fn css_core_has_ancestor_cascaded_prop(dom: web_html.Arena, nid: web_html.NodeId, prop: str, rules: Vec<CssRawRule>) -> bool {
+    let pcur = dom.nodes[nid.index()].parent
+    while pcur is .Some(pa) {
+        if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(_) {
+            if css_collect_element_cascaded_map(dom, pa, .None, rules).lookup(prop).is_some() { return true }
+        }
+        pcur = if pa.index() < dom.nodes.len() { dom.nodes[pa.index()].parent } else { .None }
+    }
+    false
+}
+
+priv fn css_core_ua_revert_el_special(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+) -> Option<str> {
+    if nid.index() >= dom.nodes.len() { return .None }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return .None }
+    let tg = el.tag.clone()
+    if prop == "font-style" {
+        match tg { "em" | "i" | "cite" | "var" | "dfn" | "address" => return .Some("italic"), _ => {} }
+    }
+    if (prop == "margin-top" || prop == "margin-bottom") && tg == "h1" {
+        let fs = css_compute_font_size_px(vm, web, dom, nid, pseudo_opt, rules, 0)
+        return .Some("${css_format_f64(fs * 0.67)}px")
+    }
+    if tg == "table" && (prop == "border-top-color" || prop == "border-right-color" || prop == "border-bottom-color" || prop == "border-left-color") {
+        return .Some("rgb(128, 128, 128)")
+    }
+    let is_svg_basic = el.r#namespace == "http://www.w3.org/2000/svg" || tg == "rect" || tg == "svg"
+    if prop == "stroke" && is_svg_basic && !css_core_has_ancestor_cascaded_prop(dom, nid, "stroke", rules) {
+        return .Some("")
+    }
+    let is_svg_ext = is_svg_basic || tg == "circle" || tg == "path" || tg == "g" || tg == "symbol"
+    if (prop == "writing-mode" || prop == "pointer-events") && is_svg_ext && !css_core_has_ancestor_cascaded_prop(dom, nid, prop, rules) {
+        return .Some(if prop == "writing-mode" { "lr-tb" } else { "visiblePainted" })
+    }
+    .None
+}
+
+priv fn css_core_ua_revert_value(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> str {
+    if prop == "overlay" {
+        return if dom.open_popovers.contains(nid.raw) || dom.modal_dialogs.contains(nid.raw) { "auto" } else { "none" }
+    }
+    if pseudo_opt is .Some(ps_bd) && css_normalize_pseudo(ps_bd) == "::backdrop" {
+        if prop == "position" { return "fixed" }
+        if prop == "top" || prop == "right" || prop == "bottom" || prop == "left" { return "0px" }
+    }
+    if css_core_ua_revert_el_special(vm, web, dom, nid, pseudo_opt, prop, rules) is .Some(sp) { return sp }
+    if css.is_inherited_css_property(prop) {
+        if pseudo_opt.is_some() { return compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, depth + 1) }
+        if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+            return compute_element_css_prop_inner(vm, web, dom, p, .None, prop, rules, depth + 1)
+        }
+    }
+    if prop == "min-width" || prop == "min-height" {
+        return if s16_preserves_min_size_auto(vm, web, dom, nid, rules, depth + 1) { "auto" } else { "0px" }
+    }
+    let iv = css_initial_value_for(dom, nid, pseudo_opt, prop)
+    if prop == "display" { return css_blockify_display_if_needed(vm, web, dom, nid, pseudo_opt, Map.new(), rules, depth, iv) }
+    if iv == "currentcolor" && prop != "color" { return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "color", rules, depth + 1) }
+    iv
+}
+// --- Batch 3B-2: Display blockification, compute_element_css_prop, WebAPI natives, origin/reverts, abspos insets ---
+
+priv fn css_core_blockify_target(disp: str) -> Option<str> {
+    match disp {
+        "inline-table" => .Some("table")
+        "inline-flex" => .Some("flex")
+        "inline-grid" => .Some("grid")
+        "inline-grid-lanes" | "inline grid-lanes" => .Some("grid-lanes")
+        "inline" | "inline-block" | "run-in" | "table-row-group" | "table-column" | "table-column-group"
+        | "table-header-group" | "table-footer-group" | "table-row" | "table-cell" | "table-caption"
+        | "ruby-base" | "ruby-text" | "ruby-base-container" | "ruby-text-container" => .Some("block")
+        _ => .None
+    }
+}
+
+priv fn css_core_is_flex_or_grid_disp(pd: str) -> bool {
+    match pd {
+        "flex" | "inline-flex" | "grid" | "inline-grid" | "grid-lanes" | "inline-grid-lanes" | "inline grid-lanes" => true
+        _ => false
+    }
+}
+
+priv fn css_core_blockify_display_if_needed(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    cmap: Map<str, str>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+    disp: str,
+    use_cache: bool,
+) -> str {
+    let .Some(target) = css_core_blockify_target(disp) else { return disp.clone() }
+    let pos = std.text.ascii_lower_str((cmap.lookup("position") ?? "").trim())
+    let flt = std.text.ascii_lower_str((cmap.lookup("float") ?? "").trim())
+    if pos == "absolute" || pos == "fixed" || (!flt.is_empty() && flt != "none") { return target }
+    if depth >= 8 { return disp.clone() }
+    let cur_p: Option<web_html.NodeId> = if pseudo_opt.is_some() { .Some(nid) }
+        else if nid.index() < dom.nodes.len() { dom.nodes[nid.index()].parent }
+        else { .None }
+    let hops: u64 = 0
+    while cur_p is .Some(pn) && hops < 8 {
+        if pn.index() >= dom.nodes.len() || !(dom.nodes[pn.index()].kind is .Element(_)) { break }
+        let pd = compute_element_css_prop_inner(vm, web, dom, pn, .None, "display", rules, depth + 1, .None, use_cache)
+        if pd == "contents" { cur_p = dom.nodes[pn.index()].parent; hops += 1; continue }
+        if css_core_is_flex_or_grid_disp(pd) { return target }
+        break
+    }
+    disp.clone()
+}
+
+priv fn css_core_parse_func_pseudo_any_tail(sel: str, marker: str) -> Option<(str, str, str)> {
+    let .Some(pos) = (try sel.find(marker)).ok() else { return .None }
+    let before = { let bv: view str = sel[0..pos]; bv.to_owned().trim() }
+    let rest = { let rv: view str = sel[(pos + marker.len())..sel.len()]; rv.to_owned() }
+    let .Some(pe) = (try rest.find(")")).ok() else { return .None }
+    let inner = { let iv: view str = rest[0..pe]; iv.to_owned().trim() }
+    let after = { let av: view str = rest[(pe + 1)..rest.len()]; av.to_owned().trim() }
+    .Some((before, inner, after))
+}
+
+priv fn css_core_resolve_shadow_scopes(
+    dom: web_html.Arena,
+    tree_root: web_html.NodeId,
+    hnid_sc: web_html.NodeId,
+    rules: Vec<CssRawRule>,
+) -> Vec<CssRawRule> {
+    let resolved: Vec<CssRawRule> = Vec.with_capacity(rules.len())
+    for r in rules {
+        if r.scopes.is_empty() { resolved.push(r.clone()); continue }
+        let keep = true
+        let new_scopes: Vec<css.CssScopeFrame> = []
+        for sf in r.scopes {
+            if sf.start_sel is .Some(ssel) && css_is_host_selector(ssel) {
+                if css_matches_host_selector(dom, hnid_sc, ssel) {
+                    new_scopes.push(css.CssScopeFrame { start_sel: .None, end_sel: sf.end_sel.clone(), implicit_root: .Some(tree_root) })
+                } else { keep = false; break }
+            } else { new_scopes.push(sf.clone()) }
+        }
+        if keep { let nr = r.clone(); nr.scopes = new_scopes; resolved.push(nr) }
+    }
+    resolved
+}
+
+priv fn css_core_append_part_rule_from_outer(
+    dom: web_html.Arena,
+    hnid: web_html.NodeId,
+    orule: CssRawRule,
+    cur_parts: Vec<str>,
+    host_ctx: CssMathCtx,
+    mut rules: Vec<CssRawRule>,
+    mut next_ord: u64,
+) {
+    let .Some((host_sel, pname, after_part)) = css_core_parse_func_pseudo_any_tail(orule.selector, "::part(") else { return }
+    if !cur_parts.contains(pname) { return }
+    let host_ok = host_sel.is_empty()
+        || (if css_is_host_selector(host_sel) { css_matches_host_selector(dom, hnid, host_sel) } else { css.matches_selector(dom, hnid, host_sel).ok() ?? false })
+    if !host_ok { return }
+    let part_decls: Vec<(str, str, bool)> = []
+    for (dk, dv, dimp) in orule.decls {
+        let dv0 = dv.replace("sibling-index()", "1").replace("sibling-count()", "1")
+        let dv1 = if std.text.ascii_lower_str(dv0).contains("attr(") { css_subst_attr(dv0, dom, hnid, host_ctx, 0) ?? dv0 } else { dv0 }
+        part_decls.push((dk.clone(), dv1, dimp))
+    }
+    rules.push(CssRawRule {
+        selector: if after_part.is_empty() { "*" } else { "*$after_part" },
+        decls: part_decls, order: next_ord, layer_order: orule.layer_order,
+        container_cond: orule.container_cond.clone(), extra_container_conds: orule.extra_container_conds.clone(),
+        tree_level: 2u8, spec_override: .Some(css_approx_specificity(host_sel) + 1u64),
+    })
+    next_ord += 1
+}
+
+priv fn css_core_merge_shadow_parts_for_prop(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    tree_root: web_html.NodeId,
+    mut rules: Vec<CssRawRule>,
+) {
+    let .Some(part_attr) = dom.get_element_attr(nid, "part") else { return }
+    if part_attr.trim().is_empty() { return }
+    let cur_parts = css.css_split_ws_top_level(part_attr)
+    let cur_root = tree_root
+    let next_ord = rules.len() + 1000
+    if dom_shadow_host_of(vm, web, dom, cur_root) is .Some(own_host) {
+        let own_snap = rules.clone()
+        for srule in own_snap {
+            let .Some((host_sel, pname, after_part)) = css_core_parse_func_pseudo_any_tail(srule.selector, "::part(") else { continue }
+            if !css_is_host_selector(host_sel) || !css_matches_host_selector(dom, own_host, host_sel) || !cur_parts.contains(pname) { continue }
+            rules.push(CssRawRule {
+                selector: if after_part.is_empty() { "*" } else { "*$after_part" },
+                decls: srule.decls.clone(), order: next_ord, layer_order: srule.layer_order,
+                container_cond: srule.container_cond.clone(), extra_container_conds: srule.extra_container_conds.clone(),
+                tree_level: 2u8, spec_override: .Some(css_approx_specificity(host_sel) + 1u64),
+            })
+            next_ord += 1
+        }
+    }
+    let hops: u32 = 0
+    while hops < 16 && !cur_parts.is_empty() && dom_is_shadow_root_in(vm, web, dom, cur_root) {
+        let .Some(hnid) = dom_shadow_host_of(vm, web, dom, cur_root) else { break }
+        let outer_root = dom_get_root_node(vm, web, dom, hnid, false)
+        let outer_rules = collect_document_css_rules_for_root(vm, web, dom, outer_root)
+        let host_fs = css_compute_font_size_px(vm, web, dom, hnid, .None, outer_rules, 1)
+        let (hvw, hvh) = css_effective_viewport(vm, web, dom, hnid)
+        let (hsi, hsc) = css_element_sibling_pos(dom, hnid)
+        let host_ctx = CssMathCtx { font_size: host_fs, root_font_size: 16.0, vw: hvw, vh: hvh, sibling_index: hsi, sibling_count: hsc }
+        for orule in outer_rules {
+            css_core_append_part_rule_from_outer(dom, hnid, orule, cur_parts, host_ctx, mut rules, mut next_ord)
+        }
+        if !dom_is_shadow_root_in(vm, web, dom, outer_root) { break }
+        let .Some(exp_raw) = dom.get_element_attr(hnid, "exportparts") else { break }
+        cur_parts = css_map_exportparts(exp_raw, cur_parts)
+        cur_root = outer_root
+        hops += 1
+    }
+}
+
+priv fn css_core_sr_rule_matches_host(dom: web_html.Arena, nid: web_html.NodeId, sr_nid: web_html.NodeId, sr: CssRawRule, st_base: str) -> bool {
+    if sr.scopes.is_empty() {
+        return css_is_host_selector(st_base) && css_matches_host_selector(dom, nid, st_base)
+    }
+    for sf in sr.scopes {
+        let ok = match sf.start_sel {
+            .Some(ssel) => css_is_host_selector(ssel) && css_matches_host_selector(dom, nid, ssel)
+            .None => sf.implicit_root == .Some(sr_nid)
+        }
+        if !ok { return false }
+    }
+    if css_is_host_selector(st_base) { return css_matches_host_selector(dom, nid, st_base) }
+    let st_lw = std.text.ascii_lower_str(st_base)
+    (st_lw.contains(":scope") || st_base.contains("&")) && css_matches_with_scope(dom, nid, st_base, .Some(nid))
+}
+
+priv fn css_core_merge_host_and_slotted_for_prop(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    mut rules: Vec<CssRawRule>,
+) {
+    if dom_shadow_root_of_host(vm, web, dom, nid) is .Some(sr_nid) {
+        let next_ord = rules.len() + 1000
+        for sr in collect_document_css_rules_for_root(vm, web, dom, sr_nid) {
+            let (st_base, st_pseudo) = css_split_selector_pseudo(sr.selector.trim())
+            if !css_core_sr_rule_matches_host(dom, nid, sr_nid, sr, st_base) { continue }
+            rules.push(CssRawRule {
+                selector: if st_pseudo.is_empty() { "*" } else { "*$st_pseudo" },
+                decls: sr.decls.clone(), order: next_ord, layer_order: sr.layer_order,
+                container_cond: sr.container_cond.clone(), extra_container_conds: sr.extra_container_conds.clone(),
+                tree_level: 0u8,
+            })
+            next_ord += 1
+        }
+    }
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(p_nid) {
+        if dom_shadow_root_of_host(vm, web, dom, p_nid) is .Some(sr_nid) {
+            let next_ord = rules.len() + 2000
+            for sr in collect_document_css_rules_for_root(vm, web, dom, sr_nid) {
+                let .Some((_, inner_sel, after_paren)) = css_core_parse_func_pseudo_any_tail(sr.selector.trim(), "::slotted(") else { continue }
+                let ok = inner_sel == "*" || inner_sel.is_empty() || (css.matches_selector(dom, nid, inner_sel).ok() ?? false)
+                if !ok { continue }
+                rules.push(CssRawRule {
+                    selector: if after_paren.is_empty() { "*" } else { "*$after_paren" },
+                    decls: sr.decls.clone(), order: next_ord, layer_order: sr.layer_order,
+                    container_cond: sr.container_cond.clone(), tree_level: 0u8,
+                })
+                next_ord += 1
+            }
+        }
+    }
+}
+
+priv fn css_core_compute_element_css_prop(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop_raw: str,
+) -> str {
+    if !s16_is_in_rendered_flat_tree(vm, web, dom, nid) { return "" }
+    let prop = dom_style_alias_key(css.css_prop_name(prop_raw))
+    let tree_root = dom_get_root_node(vm, web, dom, nid, false)
+    let is_shadow = dom_is_shadow_root_in(vm, web, dom, tree_root)
+    let has_shadow_assoc = is_shadow
+        || dom_shadow_root_of_host(vm, web, dom, nid).is_some()
+        || (nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(par_n) && dom_shadow_root_of_host(vm, web, dom, par_n).is_some())
+    let (eff_vw_c, eff_vh_c) = css_effective_viewport(vm, web, dom, tree_root)
+    if !has_shadow_assoc && css_rules_cache_matches_root_wh(web, tree_root.raw, eff_vw_c, eff_vh_c) {
+        return compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, prop, web.css_rules_cache, 0, .None, true)
+    }
+    let rules = collect_document_css_rules_for_root(vm, web, dom, tree_root)
+    if is_shadow {
+        if dom_shadow_host_of(vm, web, dom, tree_root) is .Some(hnid_sc) {
+            rules = css_core_resolve_shadow_scopes(dom, tree_root, hnid_sc, rules)
+        }
+        css_core_merge_shadow_parts_for_prop(vm, web, dom, nid, tree_root, mut rules)
+    }
+    css_core_merge_host_and_slotted_for_prop(vm, web, dom, nid, mut rules)
+    compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, prop, rules, 0)
+}
+
+priv fn css_core_native_get_computed_style(
+    mut vm: web_js.Vm, mut web: WebState,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "getComputedStyle requires at least 1 argument"))
+    }
+    let .Some(nid) = js_value_to_dom_node(vm, web, args[0]) else {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Element'"))
+    }
+    if has_dom && (nid.index() >= dom.nodes.len() || dom_node_type(vm, web, dom, nid) != 1) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Element'"))
+    }
+    if has_dom {
+        let cs_root = dom_get_root_node(vm, web, dom, nid, true)
+        s16_preload_css_imports_for_root(mut vm, mut web, dom, cs_root)
+        s13_ensure_rules_cache(mut vm, mut web, dom, cs_root)
+        css_sync_transitions_all(mut vm, mut web, dom)
+        s13_sync_css_animations_lifecycle(mut vm, mut web, dom)
+        if vm.heap.get_own_prop(vm.global_obj, "\0style_bg_base_${nid.raw}").is_none()
+            && !dom_style_get(dom, nid, "background-image").is_empty()
+        {
+            let b_uri = s13_doc_base_uri(vm, web, dom, dom_owner_doc_oid(vm, web, nid))
+            vm.heap.set_prop(vm.global_obj, "\0style_bg_base_${nid.raw}", .Str(vm.heap.alloc_str(b_uri)))
+        }
+    }
+    let def_proto = web.computed_style_proto ?? web.css_style_proto
+    let cs_proto: Option<web_js.ObjId> = match receiver {
+        .Object(roid) => match vm.heap.get_own_prop(roid, "\0realm_css_style_proto") {
+            .Some(.Object(rp)) => .Some(rp)
+            _ => .Some(def_proto)
+        }
+        _ => .Some(def_proto)
+    }
+    let cs_oid = vm.heap.alloc_object_with_proto(cs_proto)
+    vm.heap.objects[cs_oid.raw.to_u64()].is_exotic = true
+    vm.heap.set_prop(cs_oid, "\0cs_nid", .Number(nid.raw.to_f64()))
+    if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
+        let ps = dom_to_string_vm(mut vm, mut web, mut dom, args[1])?
+        if ps.starts_with(":") {
+            let stored_ps = s16_parse_gcs_pseudo_arg(ps) ?? "\0invalid"
+            vm.heap.set_prop(cs_oid, "\0cs_pseudo", .Str(vm.heap.alloc_str(stored_ps)))
+        }
+    }
+    .Object(cs_oid)
+}
+
+priv fn css_core_style_get_priority(vm: web_js.Vm, dom: web_html.Arena, has_dom: bool, receiver: web_js.Value, args: Vec<web_js.Value>) -> str {
+    if !has_dom || args.is_empty() { return "" }
+    let .Host(kind, h_nid) = receiver else { return "" }
+    if kind != HOST_KIND_STYLE { return "" }
+    let key = dom_style_alias_key(css.css_prop_name(args[0].to_display(vm.heap)))
+    let decls = dom_style_expand_decls(dom.get_element_attr(host_to_node(h_nid), "style") ?? "")
+    for d in decls {
+        if d.name == key {
+            let (_, is_imp) = css.strip_css_important(d.value)
+            return if is_imp { "important" } else { "" }
+        }
+    }
+    s16_get_shorthand_priority(decls, key) ?? ""
+}
+
+priv fn css_core_call_css_webapi_native(
+    mut vm: web_js.Vm, mut web: WebState,
+    native_id: u32,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+    mut dom: web_html.Arena,
+    has_dom: bool,
+) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_GET_COMPUTED_STYLE {
+        return .Some(css_core_native_get_computed_style(mut vm, mut web, receiver, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_CSS_ESCAPE {
+        if args.is_empty() { fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "CSS.escape requires 1 argument")) }
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        return .Some(.Str(vm.heap.alloc_str(css_escape_impl(s))))
+    }
+    if native_id == NAT_CSS_SUPPORTS {
+        if args.is_empty() { fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "CSS.supports requires at least 1 argument")) }
+        if args.len() >= 2 {
+            let prop = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+            let val = dom_to_string_vm(mut vm, mut web, mut dom, args[1])?
+            return .Some(.Bool(css_validate_and_canonicalize(prop, val).is_some()))
+        }
+        let cond = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        return .Some(.Bool(css_supports_eval_cond(cond, 0)))
+    }
+    if native_id == NAT_CSS_STYLE_ITEM {
+        if !has_dom || args.is_empty() { return .Some(.Str(vm.heap.alloc_str(""))) }
+        let idx = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64()
+        if receiver is .Host(kind, h_nid) && kind == HOST_KIND_STYLE {
+            let names = s14_dom_style_indexed_names(dom.get_element_attr(host_to_node(h_nid), "style") ?? "")
+            if idx < names.len() { return .Some(.Str(vm.heap.alloc_str(names[idx].clone()))) }
+        }
+        return .Some(.Str(vm.heap.alloc_str("")))
+    }
+    if native_id == NAT_CSS_STYLE_GET_PRIORITY {
+        return .Some(.Str(vm.heap.alloc_str(css_core_style_get_priority(vm, dom, has_dom, receiver, args))))
+    }
+    .None
+}
+
+priv fn css_core_find_winning_origin_ex(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+) -> Option<(u32, u64, bool)> {
+    let want_pseudo = match pseudo_opt { .Some(p) => css_normalize_pseudo(p), .None => "" }
+    let best_p: u64 = 0
+    let best_origin: Option<(u32, u64, bool)> = .None
+    for r in rules {
+        let (sel_base, rule_pseudo) = css_split_selector_pseudo(r.selector)
+        if rule_pseudo != want_pseudo { continue }
+        let is_scoped = !r.scopes.is_empty()
+        let scope_dist: u32 = if is_scoped {
+            let .Some(sd) = css_core_match_rule_scoped(dom, nid, r, sel_base) else { continue }
+            sd
+        } else {
+            if !sel_base.is_empty() && !css_matches_with_scope(dom, nid, sel_base, .None) { continue }
+            0u32
+        }
+        if !css_rule_all_cqs_match(dom, nid, r, rules, !want_pseudo.is_empty()) { continue }
+        let spec = r.spec_override ?? css_approx_specificity(sel_base)
+        for (k, _, is_imp) in r.decls {
+            if !css_prop_matches_shorthand_for_origin(k, prop) { continue }
+            let prio = css_pack_cascade_prio_tree(is_imp, r.tree_level, r.layer_order, spec, is_scoped, scope_dist, r.order)
+            if prio >= best_p {
+                best_p = prio
+                best_origin = .Some((r.layer_order, r.order, is_imp))
+            }
+        }
+    }
+    best_origin
+}
+
+priv fn css_core_detect_revert_kw(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    prop: str,
+    eff: str,
+    cur_vars: Map<str, str>,
+    parent_vars: Map<str, str>,
+) -> Option<str> {
+    let vlw = std.text.ascii_lower_str(eff.trim())
+    if vlw == "revert-layer" || vlw == "revert-rule" { return .Some(vlw) }
+    let lw_raw = std.text.ascii_lower_str(eff)
+    if !lw_raw.contains("revert-layer") && !lw_raw.contains("revert-rule") { return .None }
+    let merged = parent_vars.clone()
+    for ck in cur_vars.keys_view() { if cur_vars.lookup(ck) is .Some(cv) { merged.insert(ck.clone(), cv) } }
+    let .Ok(s1) = css_subst_vars_res(eff, merged, dom, nid, 0, [prop.clone()]) else { return .None }
+    let .Some(s2) = css_subst_if(s1, merged, dom, nid, 0) else { return .None }
+    let .Some(sub) = css_subst_attr(s2, dom, nid, CssMathCtx {}, 0) else { return .None }
+    let slw = std.text.ascii_lower_str(sub.trim())
+    if slw == "revert-layer" || slw == "revert-rule" { .Some(slw) } else { .None }
+}
+
+priv fn css_core_resolve_custom_prop_reverts(
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    raw_v: str,
+    rules: Vec<CssRawRule>,
+    cur_vars: Map<str, str>,
+    parent_vars: Map<str, str>,
+    depth: u32,
+) -> Option<str> {
+    if depth > 12 { return .None }
+    let .Some(vlw) = css_core_detect_revert_kw(dom, nid, prop, raw_v, cur_vars, parent_vars) else { return .Some(raw_v.clone()) }
+    let .Some((win_layer, win_rule, win_imp)) = css_find_winning_origin_ex(dom, nid, pseudo_opt, prop, rules) else { return .None }
+    if vlw == "revert-rule" && win_imp && css_is_revert_rule_layer_cycle(dom, nid, pseudo_opt, prop, rules, win_layer, win_rule) {
+        return .None
+    }
+    let filtered = css_filter_rules_for_revert(rules, win_layer, win_rule, vlw == "revert-layer")
+    if filtered.len() >= rules.len() { return .None }
+    let .Some(nv) = css_collect_element_cascaded_map(dom, nid, pseudo_opt, filtered).lookup(prop) else { return .None }
+    css_core_resolve_custom_prop_reverts(dom, nid, pseudo_opt, prop, nv, filtered, cur_vars, parent_vars, depth + 1)
+}
+
+priv fn css_core_abs_self_outer(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    is_vert: bool,
+    cmap: Map<str, str>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> Option<f64> {
+    let dim_prop = if is_vert { "height" } else { "width" }
+    let self_raw = std.text.ascii_lower_str((cmap.lookup(dim_prop) ?? "auto").trim())
+    let pad_b = s20_px_val_of(vm, web, dom, nid, if is_vert { "padding-top" } else { "padding-left" }, rules, depth + 1)
+        + s20_px_val_of(vm, web, dom, nid, if is_vert { "padding-bottom" } else { "padding-right" }, rules, depth + 1)
+        + s20_px_val_of(vm, web, dom, nid, if is_vert { "border-top-width" } else { "border-left-width" }, rules, depth + 1)
+        + s20_px_val_of(vm, web, dom, nid, if is_vert { "border-bottom-width" } else { "border-right-width" }, rules, depth + 1)
+    let marg = s20_px_val_of(vm, web, dom, nid, if is_vert { "margin-top" } else { "margin-left" }, rules, depth + 1)
+        + s20_px_val_of(vm, web, dom, nid, if is_vert { "margin-bottom" } else { "margin-right" }, rules, depth + 1)
+    if self_raw != "auto" && !self_raw.is_empty() {
+        let s_px = s20_px_val_of(vm, web, dom, nid, dim_prop, rules, depth + 1)
+        let is_bb = compute_element_css_prop_inner(vm, web, dom, nid, .None, "box-sizing", rules, depth + 1) == "border-box"
+        return .Some(s_px + (if is_bb { 0.0 } else { pad_b }) + marg)
+    }
+    if dom.children_ids(nid).is_empty() { return .Some(pad_b + marg) }
+    .None
+}
+
+priv fn css_core_cb_start_sides(cb_wm: str, cb_dir: str) -> (str, str) {
+    let block_start = match cb_wm {
+        "vertical-lr" | "sideways-lr" => "left"
+        "vertical-rl" | "sideways-rl" => "right"
+        _ => "top"
+    }
+    let inline_start = match cb_wm {
+        "vertical-lr" | "vertical-rl" | "sideways-rl" => if cb_dir == "rtl" { "bottom" } else { "top" }
+        "sideways-lr" => if cb_dir == "rtl" { "top" } else { "bottom" }
+        _ => if cb_dir == "rtl" { "right" } else { "left" }
+    }
+    (block_start, inline_start)
+}
+
+priv fn css_core_abs_auto_inset_px(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    prop: str,
+    pos_str: str,
+    cmap: Map<str, str>,
+    eff_vw: f64,
+    eff_vh: f64,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> Option<f64> {
+    if s16_element_has_no_box(vm, web, dom, nid, rules, depth + 1) { return .None }
+    let is_vert = prop == "top" || prop == "bottom"
+    let cb_opt = s20_find_pos_containing_block(vm, web, dom, nid, pos_str, rules, depth + 1)
+    let cb_dim = s20_cb_padding_box_size(vm, web, dom, cb_opt, is_vert, eff_vw, eff_vh, rules, depth + 1)?
+    let self_outer = css_core_abs_self_outer(vm, web, dom, nid, is_vert, cmap, rules, depth)?
+    let opp_in = match prop { "left" => "right", "right" => "left", "top" => "bottom", _ => "top" }
+    let opp_raw = std.text.ascii_lower_str((cmap.lookup(opp_in) ?? "auto").trim())
+    if opp_raw != "auto" && !opp_raw.is_empty() {
+        let opp_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, opp_in, rules, depth + 1)
+        return match css.css_parse_number_and_unit(opp_v) { .Some((ov, "px")) => .Some(cb_dim - ov - self_outer), _ => .None }
+    }
+    let cb = cb_opt?
+    let cb_wm = compute_element_css_prop_inner(vm, web, dom, cb, .None, "writing-mode", rules, depth + 1)
+    let cb_dir = compute_element_css_prop_inner(vm, web, dom, cb, .None, "direction", rules, depth + 1)
+    let (block_start, inline_start) = css_core_cb_start_sides(cb_wm, cb_dir)
+    let is_start_side = prop == block_start || prop == inline_start
+    let start_side = if is_start_side { prop.clone() } else { opp_in }
+    let off = 0.0
+    let cur = dom.nodes[nid.index()].parent
+    let g: u32 = 0
+    while cur is .Some(anc) && g < 64 {
+        g += 1
+        if anc.index() >= dom.nodes.len() { break }
+        if anc == cb { off += s20_px_val_of(vm, web, dom, anc, "padding-$start_side", rules, depth + 1); break }
+        if dom.nodes[anc.index()].kind is .Element(_) {
+            off += s20_px_val_of(vm, web, dom, anc, "padding-$start_side", rules, depth + 1)
+                + s20_px_val_of(vm, web, dom, anc, "border-$start_side-width", rules, depth + 1)
+                + s20_px_val_of(vm, web, dom, anc, "margin-$start_side", rules, depth + 1)
+        }
+        cur = dom.nodes[anc.index()].parent
+    }
+    .Some(if is_start_side { off } else { cb_dim - off - self_outer })
+}
+
+priv fn css_core_parse_px_tracks(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for tk in css.css_split_ws_top_level(s) {
+        if css.css_parse_number_and_unit(tk) is .Some((nv, "px")) { out.push(nv) }
+    }
+    out
+}
+
+priv fn css_core_sum_grid_track_span(trks: Vec<f64>, start_s: str, end_s: str) -> f64 {
+    let sum: f64 = 0.0
+    if s16_parse_grid_line_num(start_s) is .Some(cs) && cs >= 1 {
+        let s0 = (cs - 1).to_u64()
+        let e0 = match s16_parse_grid_line_num(end_s) { .Some(ce) if ce > cs => (ce - 1).to_u64(), _ => s0 + 1 }
+        for idx in s0..e0 { if idx < trks.len() { sum += trks[idx] } }
+        return sum
+    }
+    for v in trks { sum += v }
+    sum
+}
+
+priv fn css_core_resolve_abspos_grid_inset(
+    vm: web_js.Vm, web: WebState,
+    dom: web_html.Arena,
+    nid: web_html.NodeId,
+    prop: str,
+    cmap: Map<str, str>,
+    rules: Vec<CssRawRule>,
+    depth: u32,
+) -> Option<str> {
+    if depth >= 8 || nid.index() >= dom.nodes.len() { return .None }
+    let p = dom.nodes[nid.index()].parent?
+    if p.index() >= dom.nodes.len() || !(dom.nodes[p.index()].kind is .Element(_)) { return .None }
+    let p_disp = compute_element_css_prop_inner(vm, web, dom, p, .None, "display", rules, depth + 1)
+    if p_disp != "grid" && p_disp != "inline-grid" { return .None }
+    let col_trks = css_core_parse_px_tracks(compute_element_css_prop_inner(vm, web, dom, p, .None, "grid-template-columns", rules, depth + 1))
+    let row_trks = css_core_parse_px_tracks(compute_element_css_prop_inner(vm, web, dom, p, .None, "grid-template-rows", rules, depth + 1))
+    if col_trks.is_empty() && row_trks.is_empty() { return .None }
+    let col_sz = css_core_sum_grid_track_span(
+        col_trks,
+        compute_element_css_prop_inner(vm, web, dom, nid, .None, "grid-column-start", rules, depth + 1),
+        compute_element_css_prop_inner(vm, web, dom, nid, .None, "grid-column-end", rules, depth + 1),
+    )
+    let row_sz = css_core_sum_grid_track_span(
+        row_trks,
+        compute_element_css_prop_inner(vm, web, dom, nid, .None, "grid-row-start", rules, depth + 1),
+        compute_element_css_prop_inner(vm, web, dom, nid, .None, "grid-row-end", rules, depth + 1),
+    )
+    let wm = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, p, .None, "writing-mode", rules, depth + 1).trim())
+    let dir = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, web, dom, p, .None, "direction", rules, depth + 1).trim())
+    let is_vert = css.css_is_vertical_wm(wm)
+    let (cb_w, cb_h) = if is_vert { (row_sz, col_sz) } else { (col_sz, row_sz) }
+    let item_w = match css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, nid, .None, "width", rules, depth + 1)) { .Some((nv, "px")) => nv, _ => 0.0 }
+    let item_h = match css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, nid, .None, "height", rules, depth + 1)) { .Some((nv, "px")) => nv, _ => 0.0 }
+    let is_h_prop = prop == "left" || prop == "right"
+    let opp = match prop { "left" => "right", "right" => "left", "top" => "bottom", _ => "top" }
+    if std.text.ascii_lower_str((cmap.lookup(opp) ?? "auto").trim()) != "auto" {
+        if css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, nid, .None, opp, rules, depth + 1)) is .Some((ov, "px")) {
+            return .Some("${css_format_f64((if is_h_prop { cb_w } else { cb_h }) - (if is_h_prop { item_w } else { item_h }) - ov)}px")
+        }
+    }
+    if is_h_prop {
+        let start_is_right = (!is_vert && dir == "rtl") || wm == "vertical-rl" || wm == "sideways-rl"
+        let val = if (prop == "left") == start_is_right { cb_w - item_w } else { 0.0 }
+        return .Some("${css_format_f64(val)}px")
+    }
+    let start_is_bottom = (wm == "sideways-lr" && dir != "rtl") || ((wm == "vertical-lr" || wm == "vertical-rl" || wm == "sideways-rl") && dir == "rtl")
+    let val = if (prop == "top") == start_is_bottom { cb_h - item_h } else { 0.0 }
+    .Some("${css_format_f64(val)}px")
+}
