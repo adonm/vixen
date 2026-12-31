@@ -510,72 +510,108 @@ priv fn ParseSession.take_yield_step(mut s: ParseSession) -> Option<ParseStep> {
     .None
 }
 
-priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> ParseStep {
-    if s.aborted { return .Aborted }
-    if s.finished { return .Done }
-    if s.paused { return .NeedMoreInput }
-    if s.awaiting_element is .Some(req) {
-        return .NeedElement(req.clone())
-    }
-
-    if s.pending_fragment_ctx is .Some(ctx) {
+priv fn ParseSession.resume_pending_work(mut s: ParseSession) -> Option<ParseStep> {
+    if s.pending_fragment_ctx.is_some() {
         let taken = std.mem.replace(mut s.pending_fragment_ctx, .None)
         if taken is .Some(fctx) {
             parser_init_fragment_in_arena(mut s.parser, fctx)
         }
     }
-
-    // Resume a token that paused on `NeedElement` once `resolve_element` has been called.
-    if s.parser.pending_token.is_some() {
-        let ptok_opt = std.mem.replace(mut s.parser.pending_token, .None)
-        if ptok_opt is .Some(ptok) {
-            let foreign = parser_in_foreign(s.parser)
-            let done = parser_ingest_token(mut s.parser, move ptok, foreign)
-            if s.take_yield_step() is .Some(step) { return step }
-            if done {
-                s.finished = true
-                return .Done
-            }
+    if !s.parser.pending_token.is_some() { return .None }
+    let ptok_opt = std.mem.replace(mut s.parser.pending_token, .None)
+    if ptok_opt is .Some(ptok) {
+        let foreign = parser_in_foreign(s.parser)
+        let done = parser_ingest_token(mut s.parser, move ptok, foreign)
+        if s.take_yield_step() is .Some(step) { return .Some(step) }
+        if done {
+            s.finished = true
+            return .Some(.Done)
         }
     }
+    .None
+}
+
+priv fn ParseSession.step_empty_frame(
+    mut s: ParseSession,
+    top_idx: u64,
+    is_ins: bool,
+    inserted_only: bool,
+    frame_eof: bool,
+) -> Option<ParseStep> {
+    s.frames[top_idx].maybe_compact()
+    if is_ins {
+        if inserted_only || !s.active_scripts.is_empty() {
+            return .Some(.NeedMoreInput)
+        }
+        s.pop_and_merge_top_frame()
+        return .None
+    }
+    if !frame_eof { return .Some(.NeedMoreInput) }
+    if !s.frames[0].utf8_pending.is_empty() {
+        s.frames[0].utf8_pending.clear()
+        s.frames[0].buf.push_str("\u{FFFD}")
+        s.frames[0].invalidate_text()
+        return .None
+    }
+    s.parser.in_inserted_input = false
+    let foreign = parser_in_foreign(s.parser)
+    let _ = parser_ingest_token(mut s.parser, .Eof, foreign)
+    if s.take_yield_step() is .Some(step) { return .Some(step) }
+    s.finished = true
+    .Some(.Done)
+}
+
+priv fn ParseSession.step_frame_tokens(
+    mut s: ParseSession,
+    input: str,
+    b: [u8],
+    is_ins: bool,
+    frame_eof: bool,
+    mut steps: u64,
+) -> (Option<ParseStep>, bool) {
+    while s.parser.tok.pos < b.len {
+        let tok_start = s.parser.tok.pos
+        let foreign = parser_in_foreign(s.parser)
+        let .Ready(tok) = next_token_stream(mut s.parser.tok, input, b, foreign, frame_eof) else {
+            return (.None, true)
+        }
+        let tok_end = s.parser.tok.pos
+        if !is_ins && tok_end > tok_start {
+            s.parser.source_line += count_newlines_simd_range(b, tok_start, tok_end)
+        }
+        let done = parser_ingest_token(mut s.parser, move tok, foreign)
+        if s.take_yield_step() is .Some(step) { return (.Some(step), false) }
+        if done {
+            s.finished = true
+            return (.Some(.Done), false)
+        }
+        steps += 1
+        if s.max_steps > 0 && steps >= s.max_steps {
+            return (.Some(.StepBudgetReached), false)
+        }
+    }
+    (.None, false)
+}
+
+priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> ParseStep {
+    if s.aborted { return .Aborted }
+    if s.finished { return .Done }
+    if s.paused { return .NeedMoreInput }
+    if s.awaiting_element is .Some(req) { return .NeedElement(req.clone()) }
+    if s.resume_pending_work() is .Some(step) { return step }
 
     let steps: u64 = 0
     while true {
         let top_idx = s.frames.len() - 1
         let is_ins = s.frames[top_idx].is_inserted
-        if inserted_only && !is_ins {
-            return .NeedMoreInput
-        }
+        if inserted_only && !is_ins { return .NeedMoreInput }
         let frame_eof = !is_ins && s.frames[top_idx].eof
 
         if s.frames[top_idx].is_empty_remaining() {
-            s.frames[top_idx].maybe_compact()
-            if is_ins {
-                if inserted_only || !s.active_scripts.is_empty() {
-                    return .NeedMoreInput
-                }
-                s.pop_and_merge_top_frame()
-                continue
+            if s.step_empty_frame(top_idx, is_ins, inserted_only, frame_eof) is .Some(step) {
+                return step
             }
-            if !frame_eof {
-                return .NeedMoreInput
-            }
-            if !s.frames[0].utf8_pending.is_empty() {
-                s.frames[0].utf8_pending.clear()
-                s.frames[0].buf.push_str("\u{FFFD}")
-                s.frames[0].invalidate_text()
-                continue
-            }
-            s.parser.in_inserted_input = false
-            let foreign = parser_in_foreign(s.parser)
-            let done = parser_ingest_token(mut s.parser, .Eof, foreign)
-            if s.take_yield_step() is .Some(step) { return step }
-            if done {
-                s.finished = true
-                return .Done
-            }
-            s.finished = true
-            return .Done
+            continue
         }
 
         s.frames[top_idx].ensure_text()
@@ -584,39 +620,7 @@ priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> Par
         s.parser.tok.pos = s.frames[top_idx].cursor
         s.parser.in_inserted_input = is_ins
 
-        let step_out: Option<ParseStep> = .None
-        let hit_need_more = false
-        while s.parser.tok.pos < b.len {
-            let tok_start = s.parser.tok.pos
-            let foreign = parser_in_foreign(s.parser)
-            match next_token_stream(mut s.parser.tok, input, b, foreign, frame_eof) {
-                .NeedMore => {
-                    hit_need_more = true
-                    break
-                }
-                .Ready(tok) => {
-                    let tok_end = s.parser.tok.pos
-                    if !is_ins && tok_end > tok_start {
-                        s.parser.source_line += count_newlines_simd_range(b, tok_start, tok_end)
-                    }
-                    let done = parser_ingest_token(mut s.parser, move tok, foreign)
-                    if s.take_yield_step() is .Some(step) {
-                        step_out = .Some(step)
-                        break
-                    }
-                    if done {
-                        s.finished = true
-                        step_out = .Some(.Done)
-                        break
-                    }
-                    steps += 1
-                    if s.max_steps > 0 && steps >= s.max_steps {
-                        step_out = .Some(.StepBudgetReached)
-                        break
-                    }
-                }
-            }
-        }
+        let (step_out, hit_need_more) = s.step_frame_tokens(input, b, is_ins, frame_eof, mut steps)
 
         let final_pos = s.parser.tok.pos
         s.parser.tok.pos = 0
@@ -624,14 +628,9 @@ priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> Par
         s.frames[top_idx].text_cache = move input
         s.frames[top_idx].maybe_compact()
 
-        if step_out is .Some(ret) {
-            return ret
-        }
+        if step_out is .Some(ret) { return ret }
         if hit_need_more {
-            if is_ins {
-                if inserted_only || !s.active_scripts.is_empty() {
-                    return .NeedMoreInput
-                }
+            if is_ins && !inserted_only && s.active_scripts.is_empty() {
                 s.pop_and_merge_top_frame()
                 continue
             }
