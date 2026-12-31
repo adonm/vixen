@@ -715,6 +715,10 @@ pub struct NavRequest {
     pub push_history: bool
     pub allow_scripting: bool
     pub post_submission: Option<web_storage.FormSubmission> = .None
+    pub viewport_width: f64 = 900.0
+    pub dark_mode: bool = true
+    pub font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
+    pub isolate_in_tab_proc: bool = false
 }
 
 /// Outcome of an off-thread background page fetch.
@@ -732,6 +736,8 @@ pub struct NavResult {
     pub image_info: Map<str, str> = Map.new()
     pub decoded_textures: Vec<PendingTexture> = []
     pub decoded_fonts: Vec<PendingFontFace> = []
+    pub isolated_render: Option<Result<GuiTabRenderOk, GuiTabCrashInfo>> = .None
+    pub process_table_snapshot: Option<browser_ipc.ProcessTable> = .None
 }
 
 /// Opaque monotonic ticket identifying an in-flight asynchronous navigation.
@@ -1216,8 +1222,33 @@ pub fn submit_http_post(
 }
 
 /// Execute a single `NavRequest` (GET or POST page + concurrent external CSS/JS + decoded `<img>` RGBA textures + `@font-face` webfonts).
-pub fn execute_nav_request(
+priv fn font_metrics_to_wire(spec: layout.FontMetricsSpec) -> browser_ipc.FontMetricsWire {
+    let base_lh = spec.ascent_ratio + spec.descent_ratio + spec.leading_ratio
+    let lh_ratio = if base_lh > 0.0 { (base_lh / 1.15) * 1.55 } else { 1.55 }
+    browser_ipc.FontMetricsWire {
+        char_width: (spec.char_width_ratio * 16.0).to_f64()
+        line_height: (lh_ratio * 16.0).to_f64()
+        heading_scale: 1.0
+    }
+}
+
+priv fn external_scripts_to_kv(scripts: Map<str, str>) -> Vec<browser_ipc.KeyValue> {
+    let out: Vec<browser_ipc.KeyValue> = []
+    let keys = scripts.keys_view()
+    for k in keys {
+        if scripts.lookup(k) is .Some(v) {
+            out.push(browser_ipc.KeyValue { key: k.clone(), value: v })
+        }
+    }
+    out
+}
+
+/// Execute one background navigation request, optionally routing untrusted web/file origins
+/// to an origin-isolated sandboxed `vixen-tab` process via `tab_ch`.
+pub fn execute_nav_request_with_tabs(
     req: NavRequest,
+    tab_ch: std.sync.Channel<IpcTabMsg>,
+    use_isolated_tabs: bool,
 ) -> NavResult needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let policy = web_cap.PermissionPolicy.reading_default()
     policy.default_scripting = req.allow_scripting
@@ -1234,6 +1265,31 @@ pub fn execute_nav_request(
             fetch_and_decode_images(img_urls, mut image_info, mut decoded_textures)
             let font_faces = extract_html_font_faces(page.final_url, page.html, page.external_sheets)
             fetch_and_parse_webfonts_parallel(font_faces, mut decoded_fonts)
+
+            let isolated_render: Option<Result<GuiTabRenderOk, GuiTabCrashInfo>> = .None
+            let process_table_snapshot: Option<browser_ipc.ProcessTable> = .None
+            if use_isolated_tabs && req.isolate_in_tab_proc && is_isolatable_tab_url(page.final_url) {
+                let render_req = GuiTabRenderReq {
+                    tab_id: req.tab_id.raw.to_u64()
+                    url: page.final_url.clone()
+                    html: page.html.clone()
+                    external_sheets: page.external_sheets.clone()
+                    external_scripts: external_scripts_to_kv(page.external_scripts)
+                    opts: IsolatedRenderOptions {
+                        viewport_width: req.viewport_width
+                        dark_mode: req.dark_mode
+                        allow_js: req.allow_scripting
+                        allow_storage: true
+                        font_metrics: font_metrics_to_wire(req.font_metrics)
+                        include_debug_dumps: false
+                    }
+                }
+                isolated_render = .Some(ipc_tab_render_sync(tab_ch, render_req))
+                process_table_snapshot = ipc_tab_snapshot_table_sync(tab_ch)
+            } else if use_isolated_tabs && page.final_url.scheme == "vixen" && page.final_url.host == "processes" {
+                process_table_snapshot = ipc_tab_snapshot_table_sync(tab_ch)
+            }
+
             NavResult {
                 ticket_raw: req.ticket_raw
                 tab_id: req.tab_id
@@ -1242,6 +1298,8 @@ pub fn execute_nav_request(
                 image_info
                 decoded_textures
                 decoded_fonts
+                isolated_render
+                process_table_snapshot
             }
         }
         .Err(e) => {
@@ -1256,6 +1314,33 @@ pub fn execute_nav_request(
                 push_history: req.push_history
                 outcome: .Failed { url: fallback_url, error: e.message() }
             }
+        }
+    }
+}
+
+pub fn execute_nav_request(
+    req: NavRequest,
+) -> NavResult needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let closed_tab_ch = std.sync.Channel.unbounded<IpcTabMsg>()
+    closed_tab_ch.close()
+    let res = execute_nav_request_with_tabs(req, closed_tab_ch, false)
+    std.sync.Channel.close_drain(move closed_tab_ch, drop_ipc_tab_msg)
+    res
+}
+
+/// Persistent off-UI-thread navigation worker routing untrusted web origins to `tab_ch`.
+pub fn run_nav_worker_with_tabs(
+    req_ch: std.sync.Channel<NavRequest>,
+    res_ch: std.sync.Channel<NavResult>,
+    tab_ch: std.sync.Channel<IpcTabMsg>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    provide { LiveNet, LiveAssetNet } {
+        loop {
+            let req = try { req_ch.recv()? } catch {
+                std.sync.ChannelClosed {} => break
+            }
+            let res = execute_nav_request_with_tabs(req, tab_ch, true)
+            let _ = res_ch.send(move res)
         }
     }
 }

@@ -146,6 +146,191 @@ pub fn resolve_worker_bin(env_var: str, sibling_name: str) -> str needs { std.sy
     local_candidate
 }
 
+/// Filename of the Linux OS kernel sandbox `LD_PRELOAD` constructor library.
+pub const SANDBOX_PRELOAD_SO_NAME: str = "libvixen_sandbox.so"
+
+/// Live OS kernel confinement telemetry probed from `/proc/<pid>/status` for a `vixen-tab` worker.
+@derive(Copy, Eq, Show, std.Json)
+pub struct KernelSandboxStatus {
+    pub preloaded: bool = false
+    pub no_new_privs: u32 = 0u32
+    pub seccomp_mode: u32 = 0u32
+    pub seccomp_filters: u32 = 0u32
+    pub landlock_active: bool = false
+}
+
+/// Return true when Linux `NoNewPrivs=1`, `Seccomp=2` (filter mode), and `Seccomp_filters >= 1` are active.
+pub fn KernelSandboxStatus.is_enforced(st: KernelSandboxStatus) -> bool {
+    st.no_new_privs == 1u32 && st.seccomp_mode == 2u32 && st.seccomp_filters >= 1u32
+}
+
+/// Format a concise live kernel sandbox summary for `vixen --processes` telemetry and GUI status.
+pub fn KernelSandboxStatus.format_summary(st: KernelSandboxStatus) -> str {
+    let ll = if st.landlock_active { "deny-all" } else { "inactive" }
+    "NoNewPrivs=${st.no_new_privs} Seccomp=${st.seccomp_mode} Seccomp_filters=${st.seccomp_filters} Landlock=$ll"
+}
+
+priv fn resolve_abs_existing_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !(std.sys.Fs.exists(trimmed) ?? false) {
+        return .None
+    }
+    let resolved = (try std.sys.Fs.resolve(trimmed)).ok() ?? trimmed
+    if std.sys.Fs.exists(resolved) ?? false {
+        return .Some(move resolved)
+    }
+    .None
+}
+
+priv fn discover_sandbox_so_fs(tab_bin: str) -> Option<str> needs { std.sys.Fs } {
+    if !std.os.linux() {
+        return .None
+    }
+    if find_sibling_following_links(tab_bin, SANDBOX_PRELOAD_SO_NAME) is .Some(sib) {
+        if resolve_abs_existing_file(sib) is .Some(abs_p) {
+            return .Some(move abs_p)
+        }
+    }
+    if (try std.sys.Fs.read_link("/proc/self/exe")).ok() is .Some(exe_path) {
+        if find_sibling_bin(exe_path, SANDBOX_PRELOAD_SO_NAME) is .Some(sib) {
+            if resolve_abs_existing_file(sib) is .Some(abs_p) {
+                return .Some(move abs_p)
+            }
+        }
+    }
+    let tmp_so = std.path.join(".tmp", SANDBOX_PRELOAD_SO_NAME)
+    if resolve_abs_existing_file(tmp_so) is .Some(abs_p) {
+        return .Some(move abs_p)
+    }
+    resolve_abs_existing_file(std.path.join(".", SANDBOX_PRELOAD_SO_NAME))
+}
+
+/// Resolve the absolute path to `libvixen_sandbox.so` on Linux:
+/// 1. `VIXEN_SANDBOX_SO` environment override.
+/// 2. Sibling next to `tab_bin` or `/proc/self/exe`.
+/// 3. `.tmp/libvixen_sandbox.so` or `./libvixen_sandbox.so`.
+pub fn resolve_sandbox_preload_so(tab_bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !std.os.linux() {
+        return .None
+    }
+    if std.sys.Env.var("VIXEN_SANDBOX_SO") is .Some(raw) {
+        if resolve_abs_existing_file(raw) is .Some(abs_p) {
+            return .Some(move abs_p)
+        }
+    }
+    discover_sandbox_so_fs(tab_bin)
+}
+
+priv fn parse_dec_u32_strict(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let raw: [u8] = t
+    let acc: u64 = 0u64
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_proc_u32_line(line: str, prefix: str) -> Option<u32> {
+    if !line.starts_with(prefix) {
+        return .None
+    }
+    let rest: view str = line[prefix.len()..line.len()]
+    parse_dec_u32_strict(rest.to_owned())
+}
+
+/// Parse `NoNewPrivs`, `Seccomp`, and `Seccomp_filters` fields from `/proc/<pid>/status` text.
+pub fn parse_proc_status_sandbox(status_text: str) -> KernelSandboxStatus {
+    let out = KernelSandboxStatus {}
+    for line in status_text.lines() {
+        if parse_proc_u32_line(line, "NoNewPrivs:") is .Some(v) {
+            out.no_new_privs = v
+        } else if parse_proc_u32_line(line, "Seccomp:") is .Some(v) {
+            out.seccomp_mode = v
+        } else if parse_proc_u32_line(line, "Seccomp_filters:") is .Some(v) {
+            out.seccomp_filters = v
+        }
+    }
+    out
+}
+
+/// Probe live Linux kernel sandbox enforcement counters for `pid` from `/proc/<pid>/status`.
+pub fn probe_proc_sandbox_status(pid: u32) -> KernelSandboxStatus needs { std.sys.Fs } {
+    if !std.os.linux() || pid == 0u32 {
+        return KernelSandboxStatus {}
+    }
+    let path = "/proc/$pid/status"
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return KernelSandboxStatus {}
+    parse_proc_status_sandbox(text)
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn bytes_to_hex_lower(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    for i in 0..data.len {
+        let b = data[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_digit_lower(b & 0x0Fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn site_key_hash_hex(site_key: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(site_key).view_of())
+    let raw: [u8] = digest
+    bytes_to_hex_lower(raw)
+}
+
+/// Construct, seal (`SandboxGuard`), and encode a fail-closed Linux kernel sandbox environment
+/// (`LD_PRELOAD`, `LD_BIND_NOW=1`, Landlock ABI masks, RLIMIT_NOFILE, and seccomp-BPF bytecode hex)
+/// for spawning an isolated `vixen-tab` worker process.
+pub fn build_sandbox_preload_env(
+    site_key: str,
+    epoch: u64,
+    arch: browser_ipc.SandboxArch,
+    so_path: str,
+) -> Vec<str> fails { browser_ipc.Error } {
+    let plan = browser_ipc.SandboxPlan.for_tab(site_key, epoch, arch)
+    let guard = try { browser_ipc.SandboxGuard.seal(plan)? } catch {
+        e => fail browser_ipc.Error.InvalidJson("SandboxGuard.seal failed: ${e.message()}")
+    }
+    let _att = try { browser_ipc.SandboxGuard.verify_and_consume(move guard, site_key, epoch)? } catch {
+        e => fail browser_ipc.Error.InvalidJson("SandboxGuard.verify_and_consume failed: ${e.message()}")
+    }
+    let prog = try { plan.build_seccomp_bpf()? } catch {
+        e => fail browser_ipc.Error.InvalidJson("build_seccomp_bpf failed: ${e.message()}")
+    }
+    let bpf_bytes = std.bytes.Bytes.with_capacity(prog.len() * 8u64)
+    browser_ipc.encode_seccomp_bpf_into(prog.view_of(), mut bpf_bytes)
+    let bpf_hex = bytes_to_hex_lower(bpf_bytes.view_of())
+    let ll = plan.landlock_ruleset
+    let site_hash = site_key_hash_hex(site_key)
+    [
+        "LD_PRELOAD=$so_path",
+        "LD_BIND_NOW=1",
+        "VIXEN_SANDBOX_BPF=$bpf_hex",
+        "VIXEN_SANDBOX_LL_FS=${ll.handled_access_fs}",
+        "VIXEN_SANDBOX_LL_NET=${ll.handled_access_net}",
+        "VIXEN_SANDBOX_LL_SCOPED=${ll.scoped}",
+        "VIXEN_SANDBOX_NOFILE=${plan.max_fds}",
+        "VIXEN_SANDBOX_REQUIRED=1",
+        "VIXEN_SITE_HASH=$site_hash",
+    ]
+}
+
 /// Inject top-level JS VM telemetry (`js_instructions`, `js_logs`, `js_errors`) into a
 /// `DisplayDoc.dump_json()` object while preserving every existing field unchanged.
 pub fn inject_js_telemetry_json(
@@ -430,6 +615,7 @@ pub struct TabProc {
     pub site_key: str
     pub caps: str
     pub binary_framing: bool = false
+    pub kernel_sandbox: KernelSandboxStatus = KernelSandboxStatus {}
 }
 
 /// Entry binding a canonical origin `site_key` to its live `vixen-tab` worker process.
@@ -445,6 +631,9 @@ pub struct TabProcEntry {
 pub struct ProcessSupervisor {
     pub net_bin: str
     pub tab_bin: str
+    pub sandbox_so: Option<str> = .None
+    pub sandbox_disabled: bool = false
+    pub sandbox_epoch: u64 = 1u64
     pub net_proc: Option<NetProc>
     pub tab_procs: Vec<TabProcEntry>
     pub table: browser_ipc.ProcessTable
@@ -457,6 +646,9 @@ pub fn ProcessSupervisor.new(net_bin: str, tab_bin: str) -> ProcessSupervisor {
     ProcessSupervisor {
         net_bin: net_bin.clone()
         tab_bin: tab_bin.clone()
+        sandbox_so: .None
+        sandbox_disabled: false
+        sandbox_epoch: 1u64
         net_proc: .None
         tab_procs: Vec.new_linear<TabProcEntry>()
         table: browser_ipc.ProcessTable.new()
@@ -465,11 +657,34 @@ pub fn ProcessSupervisor.new(net_bin: str, tab_bin: str) -> ProcessSupervisor {
     }
 }
 
-/// Create a `ProcessSupervisor` discovering `vixen-net` and `vixen-tab` from env/workspace paths.
+/// Return true when OS kernel sandbox enforcement is explicitly disabled via environment
+/// (`VIXEN_NO_SANDBOX=1` or `VIXEN_DISABLE_KERNEL_SANDBOX=1`).
+pub fn sandbox_disabled_from_env() -> bool needs { std.sys.Env } {
+    let a = (std.sys.Env.var("VIXEN_NO_SANDBOX") ?? "").trim()
+    let b = (std.sys.Env.var("VIXEN_DISABLE_KERNEL_SANDBOX") ?? "").trim()
+    a == "1" || a == "true" || b == "1" || b == "true"
+}
+
+/// Return true when GUI multi-process tab isolation is explicitly disabled via `VIXEN_SINGLE_PROCESS=1`.
+pub fn ipc_tab_disabled_from_env() -> bool needs { std.sys.Env } {
+    let v = (std.sys.Env.var("VIXEN_SINGLE_PROCESS") ?? "").trim()
+    v == "1" || v == "true"
+}
+
+/// Return true when `url` represents untrusted content that should execute inside an origin-isolated
+/// sandboxed `vixen-tab` process rather than the `vixen-ui` coordinator.
+pub fn is_isolatable_tab_url(url: web_cap.Url) -> bool {
+    url.scheme == "http" || url.scheme == "https" || url.scheme == "file" || url.scheme == "data"
+}
+
+/// Create a `ProcessSupervisor` discovering `vixen-net`, `vixen-tab`, and `libvixen_sandbox.so` from env/workspace paths.
 pub fn ProcessSupervisor.from_env() -> ProcessSupervisor needs { std.sys.Env, std.sys.Fs } {
     let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
     let tab_bin = resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab")
-    ProcessSupervisor.new(net_bin, tab_bin)
+    let sup = ProcessSupervisor.new(net_bin, tab_bin)
+    sup.sandbox_so = resolve_sandbox_preload_so(sup.tab_bin)
+    sup.sandbox_disabled = sandbox_disabled_from_env()
+    sup
 }
 
 /// Register the running `vixen-ui` coordinator PID in `sup.table`.
@@ -510,7 +725,7 @@ priv fn drop_opt_net_proc(move opt: Option<NetProc>) needs { std.sys.Process } {
 }
 
 priv fn shutdown_tab_proc(move tp: TabProc) -> bool needs { std.sys.Process } {
-    let TabProc { child, fb: _, pid: _, site_key: _, caps: _, binary_framing: _ } = move tp
+    let TabProc { child, fb: _, pid: _, site_key: _, caps: _, binary_framing: _, kernel_sandbox: _ } = move tp
     if (try write_frame(mut child, browser_ipc.TabReq.Shutdown)).is_ok() {
         return (try std.sys.PipeChild.close_exit(move child)).is_ok()
     }
@@ -519,7 +734,7 @@ priv fn shutdown_tab_proc(move tp: TabProc) -> bool needs { std.sys.Process } {
 }
 
 priv fn abort_tab_proc(move tp: TabProc) needs { std.sys.Process } {
-    let TabProc { child, fb: _, pid: _, site_key: _, caps: _, binary_framing: _ } = move tp
+    let TabProc { child, fb: _, pid: _, site_key: _, caps: _, binary_framing: _, kernel_sandbox: _ } = move tp
     std.sys.PipeChild.abort(move child)
 }
 
@@ -564,23 +779,62 @@ pub fn ProcessSupervisor.tab_binary_framing_for_site(sup: ProcessSupervisor, sit
     false
 }
 
+/// Return the probed live Linux kernel sandbox status of the active `vixen-tab` for `site_key`.
+pub fn ProcessSupervisor.tab_kernel_sandbox_for_site(
+    sup: ProcessSupervisor,
+    site_key: str,
+) -> Option<KernelSandboxStatus> {
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    for i in 0..entries.len() {
+        if entries[i].site_key == site_key {
+            return .Some(entries[i].proc.kernel_sandbox)
+        }
+    }
+    .None
+}
+
+priv fn take_tab_proc_for_site(
+    mut sup: ProcessSupervisor,
+    site_key: str,
+) -> Option<TabProc> {
+    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
+    let found_idx: Option<u64> = for i in 0..entries.len() {
+        if entries[i].site_key == site_key {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(idx) = found_idx else { return .None }
+    let .Some(entry) = Vec.try_remove<TabProcEntry>(mut sup.tab_procs, idx) else { return .None }
+    let TabProcEntry { site_key: _, proc } = move entry
+    .Some(move proc)
+}
+
+/// Gracefully shut down and reap the `vixen-tab` OS process for `site_key` without recording a crash.
+pub fn ProcessSupervisor.close_tab_for_site(
+    mut sup: ProcessSupervisor,
+    site_key: str,
+) -> Option<u32> needs { std.sys.Process } {
+    let .Some(proc) = take_tab_proc_for_site(mut sup, site_key) else { return .None }
+    let pid = proc.pid
+    let _ = shutdown_tab_proc(move proc)
+    for i in 0..sup.table.records.len() {
+        if sup.table.records[i].pid == pid && sup.table.records[i].alive {
+            sup.table.records[i].alive = false
+            break
+        }
+    }
+    .Some(pid)
+}
+
 /// Force-kill and cleanly reap the `vixen-tab` OS process for `site_key`, recording its crash in
 /// `sup.table` while leaving all other origins' live workers untouched.
 pub fn ProcessSupervisor.kill_tab_for_site(
     mut sup: ProcessSupervisor,
     site_key: str,
 ) -> Option<u32> needs { std.sys.Process } {
-    let found_idx: Option<u64> = .None
-    let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
-    for i in 0..entries.len() {
-        if entries[i].site_key == site_key {
-            found_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(idx) = found_idx else { return .None }
-    let .Some(entry) = Vec.try_remove<TabProcEntry>(mut sup.tab_procs, idx) else { return .None }
-    let TabProcEntry { site_key: _, proc } = move entry
+    let .Some(proc) = take_tab_proc_for_site(mut sup, site_key) else { return .None }
     let pid = proc.pid
     abort_tab_proc(move proc)
     sup.table.mark_crashed(pid)
@@ -686,13 +940,35 @@ priv fn negotiate_tab_binary_framing(
     }
 }
 
+priv fn prepare_tab_spawn_cmd(
+    mut sup: ProcessSupervisor,
+    site_key: str,
+) -> (std.sys.Command, bool) needs { std.sys.Fs } fails { browser_ipc.Error } {
+    let cmd = std.sys.command(sup.tab_bin)
+    let effective_so: Option<str> = if sup.sandbox_disabled || !std.os.linux() {
+        .None
+    } else if sup.sandbox_so is .Some(p) {
+        .Some(p.clone())
+    } else {
+        discover_sandbox_so_fs(sup.tab_bin)
+    }
+    if effective_so is .Some(so_path) {
+        let epoch = sup.sandbox_epoch
+        sup.sandbox_epoch += 1u64
+        let sb_env = build_sandbox_preload_env(site_key, epoch, .X86_64, so_path)?
+        cmd.env = .Some(move sb_env)
+        return (move cmd, true)
+    }
+    (move cmd, false)
+}
+
 /// Return the index of the live `vixen-tab` process for `site_key` (same-origin reuse), or spawn
-/// a brand-new sandboxed `vixen-tab` OS process (`caps: [.Stdio]`), ping it, negotiate `VTB\x01`
-/// binary framing, and register it.
+/// a brand-new OS-kernel-sandboxed `vixen-tab` OS process (`caps: [.Stdio]`), ping it, negotiate
+/// `VTB\x01` binary framing, probe `/proc/<pid>/status`, and register it.
 pub fn ProcessSupervisor.ensure_tab_for_site(
     mut sup: ProcessSupervisor,
     site_key: str,
-) -> u64 needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let existing_len = Vec.len_linear<TabProcEntry>(sup.tab_procs)
     let found_pid: Option<(u64, u32)> = .None
     let entries = Vec.view_linear<TabProcEntry>(sup.tab_procs)
@@ -710,7 +986,7 @@ pub fn ProcessSupervisor.ensure_tab_for_site(
     }
 
     std.sys.Process.ignore_sigpipe()
-    let cmd = std.sys.command(sup.tab_bin)
+    let (cmd, sandbox_applied) = prepare_tab_spawn_cmd(mut sup, site_key)?
     let child = try { std.sys.spawn_stdin(cmd)? } catch {
         e => fail browser_ipc.Error.Disconnected("failed to spawn vixen-tab (${sup.tab_bin}): ${format_ipc_io_error(e)}")
     }
@@ -733,6 +1009,9 @@ pub fn ProcessSupervisor.ensure_tab_for_site(
                     fail e
                 }
             }
+            let ks = probe_proc_sandbox_status(pid)
+            ks.preloaded = sandbox_applied
+            ks.landlock_active = sandbox_applied && ks.is_enforced()
             sup.table.register(pid, "vixen-tab", site_key, caps)
             let idx = Vec.len_linear<TabProcEntry>(sup.tab_procs)
             Vec.push_linear<TabProcEntry>(
@@ -746,6 +1025,7 @@ pub fn ProcessSupervisor.ensure_tab_for_site(
                         site_key: site_key.clone()
                         caps
                         binary_framing
+                        kernel_sandbox: ks
                     }
                 },
             )
@@ -959,7 +1239,7 @@ priv fn ProcessSupervisor.exchange_tab_req_once(
     url: web_cap.Url,
     req: browser_ipc.TabReq,
     op_name: str,
-) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let site_key = browser_ipc.site_key_for_url(url)
     let idx = sup.ensure_tab_for_site(site_key)?
     let .Some(entry) = Vec.try_remove<TabProcEntry>(mut sup.tab_procs, idx) else {
@@ -1022,7 +1302,7 @@ priv fn ProcessSupervisor.exchange_tab_req(
     req: browser_ipc.TabReq,
     op_name: str,
     allow_respawn_retry: bool,
-) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let site_key = browser_ipc.site_key_for_url(url)
     let had_existing = sup.tab_pid_for_site(site_key).is_some()
     let first = try sup.exchange_tab_req_once(url, req, op_name)
@@ -1047,7 +1327,7 @@ pub fn ProcessSupervisor.render_isolated(
     external_sheets: Vec<str>,
     external_scripts: Vec<browser_ipc.KeyValue>,
     opts: IsolatedRenderOptions,
-) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let req_id = sup.alloc_req_id()
     let req = browser_ipc.TabReq.RenderPage {
         id: req_id
@@ -1071,7 +1351,7 @@ pub fn ProcessSupervisor.eval_js_isolated(
     mut sup: ProcessSupervisor,
     url: web_cap.Url,
     source: str,
-) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let req_id = sup.alloc_req_id()
     let req = browser_ipc.TabReq.EvalJs {
         id: req_id
@@ -1091,7 +1371,7 @@ pub fn ProcessSupervisor.dispatch_event(
     key: str,
     value: str,
     include_debug_dumps: bool,
-) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let req_id = sup.alloc_req_id()
     let req = browser_ipc.TabReq.DispatchEvent {
         id: req_id
@@ -1112,7 +1392,7 @@ pub fn ProcessSupervisor.tick_tab(
     url: web_cap.Url,
     now_ms: u64,
     include_debug_dumps: bool,
-) -> browser_ipc.TabResp needs { std.sys.Process } fails { browser_ipc.Error } {
+) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
     let req_id = sup.alloc_req_id()
     let req = browser_ipc.TabReq.Tick {
         id: req_id
@@ -1127,6 +1407,9 @@ pub fn ProcessSupervisor.shutdown(move sup: ProcessSupervisor) needs { std.sys.P
     let ProcessSupervisor {
         net_bin: _,
         tab_bin: _,
+        sandbox_so: _,
+        sandbox_disabled: _,
+        sandbox_epoch: _,
         net_proc,
         tab_procs,
         table: _,
@@ -1517,6 +1800,7 @@ priv fn verify_sandbox_and_shm_ipc(
 /// processes, verifies same-origin PID reuse, cross-origin PID separation, and `[.Stdio]` sandboxing.
 pub fn run_processes_cli(
     format: str,
+    no_sandbox: bool,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if format != "text" && format != "json" {
         std.sys.Stdio.eprintln("vixen: unknown --processes format `$format` (expected `text` or `json`)")
@@ -1524,6 +1808,9 @@ pub fn run_processes_cli(
     }
 
     let sup = ProcessSupervisor.from_env()
+    if no_sandbox {
+        sup.sandbox_disabled = true
+    }
     defer ProcessSupervisor.shutdown(move sup)
     sup.seed_coordinator()
 
@@ -1690,9 +1977,19 @@ pub fn run_processes_cli(
             other => fail browser_ipc.Error.InvalidJson("origin A2 EvalJs verification failed: ${std.text.show(other)}")
         }
 
-        // 5. Verify kernel SandboxPlan (Landlock ABI + seccomp-BPF) and authenticated ShmRing + BlobRef framing
+        // 5. Verify kernel SandboxPlan (Landlock ABI + seccomp-BPF), live /proc/<pid>/status enforcement,
+        //    and authenticated ShmRing + BlobRef framing
         let att_summary = verify_sandbox_and_shm_ipc(site_a, pid_a1, sample_dl_a)?
-        sup.table.set_sandbox_attestation(att_summary)
+        let ks_a = sup.tab_kernel_sandbox_for_site(site_a) ?? KernelSandboxStatus {}
+        let ks_b = sup.tab_kernel_sandbox_for_site(site_b) ?? KernelSandboxStatus {}
+        if std.os.linux() && !sup.sandbox_disabled && sup.sandbox_so.is_some() {
+            if !ks_a.is_enforced() || !ks_b.is_enforced() {
+                fail browser_ipc.Error.InvalidJson(
+                    "live OS kernel sandbox not enforced (site_a=${ks_a.format_summary()}, site_b=${ks_b.format_summary()})",
+                )
+            }
+        }
+        sup.table.set_sandbox_attestation("$att_summary kernel_sandbox: ${ks_a.format_summary()}")
         if sup.table.total_crashes() != 0u64 || sup.table.crash_count_for_site(site_a) != 0u64 {
             fail browser_ipc.Error.InvalidJson("unexpected worker crashes during --processes self-check")
         }
@@ -1719,6 +2016,7 @@ pub fn run_processes_cli(
 pub fn run_isolated_cli(
     format: str,
     target: str,
+    no_sandbox: bool,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, web_cap.Net, std.sys.Clock } {
     if format != "text" && format != "json" && format != "paint" {
         std.sys.Stdio.eprintln("vixen: unknown --isolated format `$format` (expected `text`, `json`, or `paint`)")
@@ -1726,6 +2024,9 @@ pub fn run_isolated_cli(
     }
 
     let sup = ProcessSupervisor.from_env()
+    if no_sandbox {
+        sup.sandbox_disabled = true
+    }
     defer ProcessSupervisor.shutdown(move sup)
     sup.seed_coordinator()
 
@@ -1766,6 +2067,411 @@ pub fn run_isolated_cli(
         .Ok(other) => {
             std.sys.Stdio.eprintln("vixen --isolated: unexpected response ${std.text.show(other)}")
             1u8
+        }
+    }
+}
+
+// =========================================================================
+// GUI Multi-Process Tab Isolation Bridge (`IpcTabMsg` + Worker Thread)
+// =========================================================================
+
+/// Request sent from the GUI thread to render a tab's page inside its origin-isolated `vixen-tab`.
+pub struct GuiTabRenderReq {
+    pub tab_id: u64
+    pub url: web_cap.Url
+    pub html: str
+    pub external_sheets: Vec<str>
+    pub external_scripts: Vec<browser_ipc.KeyValue>
+    pub opts: IsolatedRenderOptions
+}
+
+/// Successful isolated render payload returned to the GUI thread for display-list sync.
+pub struct GuiTabRenderOk {
+    pub pid: u32
+    pub site_key: str
+    pub title: str
+    pub display_list_bin: Vec<u8>
+    pub dom_nodes: u64
+    pub layout_blocks: u64
+    pub js_instructions: u64
+    pub js_logs: Vec<str>
+    pub js_errors: Vec<str>
+    pub kernel_sandbox: KernelSandboxStatus
+}
+
+/// Successful isolated JS REPL evaluation payload returned to the GUI thread.
+pub struct GuiTabEvalOk {
+    pub pid: u32
+    pub ok: bool
+    pub value: str
+    pub error: str
+}
+
+/// Successful isolated DOM event frame update returned to the GUI thread.
+pub struct GuiTabFrameOk {
+    pub pid: u32
+    pub dirty: bool
+    pub title: str
+    pub display_list_bin: Vec<u8>
+    pub dom_nodes: u64
+    pub layout_blocks: u64
+    pub js_instructions: u64
+    pub js_logs: Vec<str>
+    pub js_errors: Vec<str>
+}
+
+/// Crash diagnostic returned when a sandboxed `vixen-tab` worker exits or fails IPC mid-request.
+@derive(Eq, Show)
+pub struct GuiTabCrashInfo {
+    pub origin: str
+    pub pid: u32
+    pub reason: str
+}
+
+/// Channel messages processed by `run_ipc_tab_bridge_worker` owning a live `ProcessSupervisor`.
+pub linear enum IpcTabMsg {
+    Render {
+        req: GuiTabRenderReq
+        reply: std.sync.Sink<Result<GuiTabRenderOk, GuiTabCrashInfo>>
+    }
+    EvalJs {
+        url: web_cap.Url
+        source: str
+        reply: std.sync.Sink<Result<GuiTabEvalOk, GuiTabCrashInfo>>
+    }
+    DispatchEvent {
+        url: web_cap.Url
+        dom_id: u32
+        event_type: str
+        key: str
+        value: str
+        reply: std.sync.Sink<Result<GuiTabFrameOk, GuiTabCrashInfo>>
+    }
+    CloseSite {
+        site_key: str
+    }
+    RespawnSite {
+        site_key: str
+    }
+    SnapshotTable {
+        reply: std.sync.Sink<browser_ipc.ProcessTable>
+    }
+}
+
+/// Cleanly release any remaining one-shot reply sinks when draining `IpcTabMsg` channels on shutdown.
+pub fn drop_ipc_tab_msg(move msg: IpcTabMsg) {
+    match move msg {
+        .Render { reply, .. } => std.sync.Sink.release(move reply)
+        .EvalJs { reply, .. } => std.sync.Sink.release(move reply)
+        .DispatchEvent { reply, .. } => std.sync.Sink.release(move reply)
+        .CloseSite { .. } => {}
+        .RespawnSite { .. } => {}
+        .SnapshotTable { reply } => std.sync.Sink.release(move reply)
+    }
+}
+
+priv fn handle_gui_tab_render(
+    mut sup: ProcessSupervisor,
+    req: GuiTabRenderReq,
+) -> Result<GuiTabRenderOk, GuiTabCrashInfo> needs { std.sys.Fs, std.sys.Process } {
+    let site_key = browser_ipc.site_key_for_url(req.url)
+    let prev_pid = sup.tab_pid_for_site(site_key) ?? 0u32
+    let resp = match try sup.render_isolated(
+        req.url,
+        req.html,
+        req.external_sheets,
+        req.external_scripts,
+        req.opts,
+    ) {
+        .Ok(r) => r
+        .Err(e) => {
+            return .Err(GuiTabCrashInfo { origin: site_key, pid: prev_pid, reason: e.message() })
+        }
+    }
+    let pid = sup.tab_pid_for_site(site_key) ?? prev_pid
+    let ks = sup.tab_kernel_sandbox_for_site(site_key) ?? KernelSandboxStatus {}
+    if sup.sandbox_disabled {
+        sup.table.set_sandbox_attestation("kernel_sandbox: disabled (--no-sandbox)")
+    } else if ks.is_enforced() {
+        sup.table.set_sandbox_attestation("vixen-tab kernel_sandbox: ${ks.format_summary()}")
+    }
+    match move resp {
+        .RenderResult {
+            title,
+            display_list_bin,
+            dom_nodes,
+            layout_blocks,
+            js_instructions,
+            js_logs,
+            js_errors,
+            ..
+        } => .Ok(GuiTabRenderOk {
+            pid,
+            site_key,
+            title,
+            display_list_bin,
+            dom_nodes,
+            layout_blocks,
+            js_instructions,
+            js_logs,
+            js_errors,
+            kernel_sandbox: ks,
+        })
+        .Error { message, .. } => .Err(GuiTabCrashInfo { origin: site_key, pid, reason: message })
+        other => .Err(GuiTabCrashInfo {
+            origin: site_key,
+            pid,
+            reason: "unexpected vixen-tab render reply: ${std.text.show(other)}",
+        })
+    }
+}
+
+priv fn handle_gui_tab_eval(
+    mut sup: ProcessSupervisor,
+    url: web_cap.Url,
+    source: str,
+) -> Result<GuiTabEvalOk, GuiTabCrashInfo> needs { std.sys.Fs, std.sys.Process } {
+    let site_key = browser_ipc.site_key_for_url(url)
+    let prev_pid = sup.tab_pid_for_site(site_key) ?? 0u32
+    let resp = match try sup.eval_js_isolated(url, source) {
+        .Ok(r) => r
+        .Err(e) => {
+            return .Err(GuiTabCrashInfo { origin: site_key, pid: prev_pid, reason: e.message() })
+        }
+    }
+    let pid = sup.tab_pid_for_site(site_key) ?? prev_pid
+    match move resp {
+        .EvalJsResult { ok, value, error, .. } => {
+            .Ok(GuiTabEvalOk { pid, ok, value, error })
+        }
+        .Error { message, .. } => .Err(GuiTabCrashInfo { origin: site_key, pid, reason: message })
+        other => .Err(GuiTabCrashInfo {
+            origin: site_key,
+            pid,
+            reason: "unexpected vixen-tab eval reply: ${std.text.show(other)}",
+        })
+    }
+}
+
+priv fn handle_gui_tab_event(
+    mut sup: ProcessSupervisor,
+    url: web_cap.Url,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> Result<GuiTabFrameOk, GuiTabCrashInfo> needs { std.sys.Fs, std.sys.Process } {
+    let site_key = browser_ipc.site_key_for_url(url)
+    let prev_pid = sup.tab_pid_for_site(site_key) ?? 0u32
+    let resp = match try sup.dispatch_event(url, dom_id, event_type, key, value, false) {
+        .Ok(r) => r
+        .Err(e) => {
+            return .Err(GuiTabCrashInfo { origin: site_key, pid: prev_pid, reason: e.message() })
+        }
+    }
+    let pid = sup.tab_pid_for_site(site_key) ?? prev_pid
+    match move resp {
+        .FrameUpdate {
+            dirty,
+            title,
+            display_list_bin,
+            dom_nodes,
+            layout_blocks,
+            js_instructions,
+            js_logs,
+            js_errors,
+            ..
+        } => .Ok(GuiTabFrameOk {
+            pid,
+            dirty,
+            title,
+            display_list_bin,
+            dom_nodes,
+            layout_blocks,
+            js_instructions,
+            js_logs,
+            js_errors,
+        })
+        .Error { message, .. } => .Err(GuiTabCrashInfo { origin: site_key, pid, reason: message })
+        other => .Err(GuiTabCrashInfo {
+            origin: site_key,
+            pid,
+            reason: "unexpected vixen-tab event reply: ${std.text.show(other)}",
+        })
+    }
+}
+
+/// Dedicated GUI background worker holding a `ProcessSupervisor` and serving per-origin
+/// sandboxed `vixen-tab` render, REPL eval, DOM event, and lifecycle messages over `rx`.
+pub fn run_ipc_tab_bridge_worker(
+    net_bin: str,
+    tab_bin: str,
+    sandbox_so: Option<str>,
+    sandbox_disabled: bool,
+    rx: std.sync.Channel<IpcTabMsg>,
+) needs { std.sys.Fs, std.sys.Process } {
+    let sup = ProcessSupervisor.new(net_bin, tab_bin)
+    sup.sandbox_so = sandbox_so.clone()
+    sup.sandbox_disabled = sandbox_disabled
+    sup.seed_coordinator()
+    loop {
+        let msg = try { rx.recv()? } catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match move msg {
+            .Render { req, reply } => {
+                let res = handle_gui_tab_render(mut sup, req)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .EvalJs { url, source, reply } => {
+                let res = handle_gui_tab_eval(mut sup, url, source)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .DispatchEvent { url, dom_id, event_type, key, value, reply } => {
+                let res = handle_gui_tab_event(mut sup, url, dom_id, event_type, key, value)
+                let _ = reply.send(move res)
+                std.sync.Sink.release(move reply)
+            }
+            .CloseSite { site_key } => {
+                let _ = sup.close_tab_for_site(site_key)
+            }
+            .RespawnSite { site_key } => {
+                let _ = sup.kill_tab_for_site(site_key)
+            }
+            .SnapshotTable { reply } => {
+                let _ = reply.send(sup.table.clone())
+                std.sync.Sink.release(move reply)
+            }
+        }
+    }
+    ProcessSupervisor.shutdown(move sup)
+}
+
+/// Synchronously render one tab page via the background `IpcTabMsg` worker channel.
+pub fn ipc_tab_render_sync(
+    tx: std.sync.Channel<IpcTabMsg>,
+    req: GuiTabRenderReq,
+) -> Result<GuiTabRenderOk, GuiTabCrashInfo> {
+    let origin = browser_ipc.site_key_for_url(req.url)
+    let reply_ch = std.sync.Channel.unbounded<Result<GuiTabRenderOk, GuiTabCrashInfo>>()
+    defer std.sync.Channel.release(move reply_ch)
+    let sink = reply_ch.sink()
+    match tx.send(IpcTabMsg.Render { req: req.clone(), reply: move sink }) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_tab_msg(move item)
+            }
+            return .Err(GuiTabCrashInfo { origin, pid: 0u32, reason: "vixen-tab worker channel closed" })
+        }
+    }
+    try { reply_ch.recv()? } catch {
+        std.sync.ChannelClosed {} => .Err(GuiTabCrashInfo {
+            origin,
+            pid: 0u32,
+            reason: "vixen-tab render reply closed",
+        })
+    }
+}
+
+/// Synchronously evaluate JS in the origin's sandboxed `vixen-tab` via `IpcTabMsg`.
+pub fn ipc_tab_eval_js_sync(
+    tx: std.sync.Channel<IpcTabMsg>,
+    url: web_cap.Url,
+    source: str,
+) -> Result<GuiTabEvalOk, GuiTabCrashInfo> {
+    let origin = browser_ipc.site_key_for_url(url)
+    let reply_ch = std.sync.Channel.unbounded<Result<GuiTabEvalOk, GuiTabCrashInfo>>()
+    defer std.sync.Channel.release(move reply_ch)
+    let sink = reply_ch.sink()
+    match tx.send(IpcTabMsg.EvalJs { url: url.clone(), source: source.clone(), reply: move sink }) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_tab_msg(move item)
+            }
+            return .Err(GuiTabCrashInfo { origin, pid: 0u32, reason: "vixen-tab worker channel closed" })
+        }
+    }
+    try { reply_ch.recv()? } catch {
+        std.sync.ChannelClosed {} => .Err(GuiTabCrashInfo {
+            origin,
+            pid: 0u32,
+            reason: "vixen-tab eval reply closed",
+        })
+    }
+}
+
+/// Synchronously dispatch a DOM event (`click`, `input`, etc.) to the origin's `vixen-tab`.
+pub fn ipc_tab_dispatch_event_sync(
+    tx: std.sync.Channel<IpcTabMsg>,
+    url: web_cap.Url,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> Result<GuiTabFrameOk, GuiTabCrashInfo> {
+    let origin = browser_ipc.site_key_for_url(url)
+    let reply_ch = std.sync.Channel.unbounded<Result<GuiTabFrameOk, GuiTabCrashInfo>>()
+    defer std.sync.Channel.release(move reply_ch)
+    let sink = reply_ch.sink()
+    match tx.send(IpcTabMsg.DispatchEvent { url: url.clone(), dom_id, event_type: event_type.clone(), key: key.clone(), value: value.clone(), reply: move sink }) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_tab_msg(move item)
+            }
+            return .Err(GuiTabCrashInfo { origin, pid: 0u32, reason: "vixen-tab worker channel closed" })
+        }
+    }
+    try { reply_ch.recv()? } catch {
+        std.sync.ChannelClosed {} => .Err(GuiTabCrashInfo {
+            origin,
+            pid: 0u32,
+            reason: "vixen-tab event reply closed",
+        })
+    }
+}
+
+/// Snapshot the live `browser_ipc.ProcessTable` from the background `IpcTabMsg` worker.
+pub fn ipc_tab_snapshot_table_sync(tx: std.sync.Channel<IpcTabMsg>) -> Option<browser_ipc.ProcessTable> {
+    let reply_ch = std.sync.Channel.unbounded<browser_ipc.ProcessTable>()
+    defer std.sync.Channel.release(move reply_ch)
+    let sink = reply_ch.sink()
+    match tx.send(IpcTabMsg.SnapshotTable { reply: move sink }) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_tab_msg(move item)
+            }
+            return .None
+        }
+    }
+    (try reply_ch.recv()).ok()
+}
+
+/// Request graceful shutdown of the `vixen-tab` process for `site_key` (e.g. when its last tab closes).
+pub fn ipc_tab_close_site_async(tx: std.sync.Channel<IpcTabMsg>, site_key: str) {
+    match tx.try_send(IpcTabMsg.CloseSite { site_key: site_key.clone() }) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_tab_msg(move item)
+            }
+        }
+    }
+}
+
+/// Request immediate kill + respawn of a crashed or wedged `vixen-tab` for `site_key`.
+pub fn ipc_tab_respawn_site_async(tx: std.sync.Channel<IpcTabMsg>, site_key: str) {
+    match tx.try_send(IpcTabMsg.RespawnSite { site_key: site_key.clone() }) {
+        .Ok(_) => ()
+        .Err(send_err) => {
+            match move send_err {
+                .Full { item } | .Closed { item } => drop_ipc_tab_msg(move item)
+            }
         }
     }
 }
