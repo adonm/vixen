@@ -38,6 +38,7 @@ priv fn init_fetch_v2_apis(
     web_js.bind_builtin_method(mut heap, request_proto, "bytes", NAT_FETCH_BODY_BYTES, 0)
     web_js.bind_builtin_method(mut heap, request_proto, "blob", NAT_FETCH_BODY_BLOB, 0)
     web_js.bind_builtin_method(mut heap, request_proto, "formData", NAT_FETCH_BODY_FORM_DATA, 0)
+    web_js.bind_builtin_method(mut heap, request_proto, "textStream", NAT_R3_FETCH_TEXT_STREAM, 0)
     web_js.bind_builtin_method(mut heap, request_proto, "clone", NAT_FETCH_REQ_CLONE, 0)
 
     // Response.prototype getters & methods
@@ -56,6 +57,7 @@ priv fn init_fetch_v2_apis(
     web_js.bind_builtin_method(mut heap, response_proto, "bytes", NAT_FETCH_BODY_BYTES, 0)
     web_js.bind_builtin_method(mut heap, response_proto, "blob", NAT_FETCH_BODY_BLOB, 0)
     web_js.bind_builtin_method(mut heap, response_proto, "formData", NAT_FETCH_BODY_FORM_DATA, 0)
+    web_js.bind_builtin_method(mut heap, response_proto, "textStream", NAT_R3_FETCH_TEXT_STREAM, 0)
     web_js.bind_builtin_method(mut heap, response_proto, "clone", NAT_FETCH_RES_CLONE, 0)
 
     // Response static methods
@@ -1240,7 +1242,26 @@ priv fn fetch_has_crlf(raw: str, pos: u64) -> bool {
     pos + 2 <= raw.len() && raw.byte(pos) == '\r' && raw.byte(pos + 1) == '\n'
 }
 
-priv fn fetch_parse_multipart_part(part: str) -> Result<(str, str), str> {
+priv struct FetchMultipartEntry {
+    name: str
+    val: str
+    filename: Option<str>
+    mime: str
+}
+
+priv fn fetch_extract_quoted_param(hdrs: str, key: str) -> Option<str> {
+    let lw = std.text.ascii_lower_str(hdrs)
+    let pat = "$key=\""
+    let .Some(np) = (try lw.find(pat)).ok() else { return .None }
+    let start = np + pat.len()
+    let nr_v: view str = hdrs[start..hdrs.len()]
+    let nr = nr_v.to_owned()
+    let .Some(nq) = (try nr.find("\"")).ok() else { return .None }
+    let res_v: view str = nr[0..nq]
+    .Some(res_v.to_owned())
+}
+
+priv fn fetch_parse_multipart_part(part: str) -> Result<FetchMultipartEntry, str> {
     let .Some(sp) = (try part.find("\r\n\r\n")).ok() else {
         return .Err("Missing headers separator in multipart part")
     }
@@ -1248,19 +1269,23 @@ priv fn fetch_parse_multipart_part(part: str) -> Result<(str, str), str> {
     let hdrs = hdrs_v.to_owned()
     let val_v: view str = part[(sp + 4)..part.len()]
     let val = val_v.to_owned()
-    if !std.text.ascii_lower_str(hdrs).contains("content-disposition:") {
+    let lw = std.text.ascii_lower_str(hdrs)
+    if !lw.contains("content-disposition:") {
         return .Err("Missing Content-Disposition in multipart part")
     }
-    let .Some(np) = (try hdrs.find("name=\"")).ok() else {
+    let .Some(name) = fetch_extract_quoted_param(hdrs, "name") else {
         return .Err("Missing name in Content-Disposition")
     }
-    let nr_v: view str = hdrs[(np + 6)..hdrs.len()]
-    let nr = nr_v.to_owned()
-    let .Some(nq) = (try nr.find("\"")).ok() else {
-        return .Err("Unterminated name in Content-Disposition")
+    let filename = fetch_extract_quoted_param(hdrs, "filename")
+    let mime = "text/plain"
+    for line in hdrs.split("\r\n") {
+        let llw = std.text.ascii_lower_str(line)
+        if llw.starts_with("content-type:") {
+            let cv: view str = line[13..line.len()]
+            mime = cv.to_owned().trim()
+        }
     }
-    let name_v: view str = nr[0..nq]
-    .Ok((name_v.to_owned(), move val))
+    .Ok(FetchMultipartEntry { name, val, filename, mime })
 }
 
 priv fn fetch_parse_multipart_form_data(mut vm: web_js.Vm, mut web: WebState, bytes: Vec<u8>, ct_raw: str) -> Result<web_js.Value, web_js.Value> {
@@ -1274,7 +1299,7 @@ priv fn fetch_parse_multipart_form_data(mut vm: web_js.Vm, mut web: WebState, by
         return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Malformed multipart/form-data body"))
     }
     let next_delim = "\r\n--$boundary"
-    let pairs: Vec<(str, str)> = []
+    let parsed_entries: Vec<FetchMultipartEntry> = []
     let pos: u64 = 0
     let saw_close = false
     while pos + delim.len() <= raw.len() {
@@ -1304,7 +1329,7 @@ priv fn fetch_parse_multipart_form_data(mut vm: web_js.Vm, mut web: WebState, by
         let part_end = pos + next_rel
         let part_v: view str = raw[pos..part_end]
         match fetch_parse_multipart_part(part_v.to_owned()) {
-            .Ok(pair) => pairs.push(pair)
+            .Ok(ent) => parsed_entries.push(move ent)
             .Err(msg) => return .Err(web_js.new_js_error(mut vm.heap, "TypeError", msg))
         }
         pos = part_end + 2
@@ -1312,7 +1337,22 @@ priv fn fetch_parse_multipart_form_data(mut vm: web_js.Vm, mut web: WebState, by
     if !saw_close {
         return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Missing multipart/form-data closing delimiter"))
     }
-    .Ok(.Object(alloc_form_data_obj(mut vm, mut web, pairs)))
+    let fd_oid = alloc_form_data_obj(mut vm, mut web, [])
+    if vm.heap.get_own_prop(fd_oid, "\0fd_entries") is .Some(.Array(entries_arr)) {
+        for ent in parsed_entries {
+            let ks = vm.heap.alloc_str(ent.name)
+            let val_js: web_js.Value = match ent.filename {
+                .Some(fname) => {
+                    let foid = make_file_object(mut vm, mut web, std.bytes.of_str(ent.val), fname, ent.mime, 0.0)
+                    .Object(foid)
+                }
+                .None => .Str(vm.heap.alloc_str(ent.val))
+            }
+            let pair_a = vm.heap.alloc_array_with([.Str(ks), val_js])
+            let _ = vm.heap.array_push(entries_arr, .Array(pair_a))
+        }
+    }
+    .Ok(.Object(fd_oid))
 }
 
 priv fn fetch_parse_urlencoded_form_data(mut vm: web_js.Vm, mut web: WebState, bytes: Vec<u8>) -> web_js.Value {
@@ -1713,11 +1753,28 @@ priv fn fetch_handle_req_clone(
     }
     let c_oid = vm.heap.alloc_object_with_proto(.Some(web.request_proto))
     vm.heap.set_prop(c_oid, "\0is_request", .Bool(true))
-    for k in ["\0req_url", "\0req_method", "\0req_dest", "\0req_referrer", "\0req_refpol", "\0req_mode", "\0req_creds", "\0req_cache", "\0req_redirect", "\0req_integrity", "\0req_keepalive", "\0req_duplex", "\0req_signal"] {
+    for k in ["\0req_url", "\0req_method", "\0req_dest", "\0req_referrer", "\0req_refpol", "\0req_mode", "\0req_creds", "\0req_cache", "\0req_redirect", "\0req_integrity", "\0req_keepalive", "\0req_duplex"] {
         if vm.heap.get_own_prop(oid, k) is .Some(v) {
             vm.heap.set_prop(c_oid, k, v)
         }
     }
+    let cloned_sig = vm.heap.alloc_object_with_proto(.Some(web.abort_signal_proto))
+    let orig_aborted = match vm.heap.get_own_prop(oid, "\0req_signal") {
+        .Some(.Object(so)) => (vm.heap.get_own_prop(so, "aborted") ?? .Bool(false)).is_truthy(vm.heap)
+        _ => false
+    }
+    vm.heap.set_prop(cloned_sig, "aborted", .Bool(orig_aborted))
+    if orig_aborted {
+        if vm.heap.get_own_prop(oid, "\0req_signal") is .Some(.Object(so)) {
+            if vm.heap.get_own_prop(so, "reason") is .Some(rv) {
+                vm.heap.set_prop(cloned_sig, "reason", rv)
+            }
+        }
+    } else {
+        vm.heap.set_prop(cloned_sig, "reason", .Undefined)
+    }
+    vm.heap.set_prop(cloned_sig, "onabort", .Null)
+    vm.heap.set_prop(c_oid, "\0req_signal", .Object(cloned_sig))
     vm.heap.set_prop(c_oid, "\0req_headers", .Object(new_hdrs))
     fetch_clone_body_to(mut vm, mut web, oid, c_oid, mut dom, has_dom)?
     .Object(c_oid)
@@ -1998,4 +2055,374 @@ priv fn call_fetch_v2_native(
     }
     let _ = NAT_FETCH_BODY_STREAM_PULL
     .None
+}
+
+
+// =========================================================================
+// Track R3 Shard B: textStream() & Enhanced fetch() (data:, blob:, abort/disturbed)
+// =========================================================================
+
+priv fn fetch_base64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+priv fn fetch_decode_base64_bytes(raw: str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8 { continue }
+        clean.push(b)
+    }
+    let out: Vec<u8> = []
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for b in clean {
+        if b == '=' { break }
+        let v = fetch_base64_val(b)
+        if v < 0 { return .None }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+priv fn fetch_parse_data_url_bytes(url_s: str) -> Option<(str, Vec<u8>)> {
+    if !std.text.ascii_lower_str(url_s).starts_with("data:") { return .None }
+    let after_v: view str = url_s[5..url_s.len()]
+    let after = after_v.to_owned()
+    let no_frag = match (try after.find("#")).ok() {
+        .Some(hi) => { let v: view str = after[0..hi]; v.to_owned() }
+        .None => after
+    }
+    let .Some(comma) = (try no_frag.find(",")).ok() else { return .None }
+    let meta_v: view str = no_frag[0..comma]
+    let meta = meta_v.to_owned()
+    let payload_v: view str = no_frag[(comma + 1)..no_frag.len()]
+    let payload = payload_v.to_owned()
+    let is_b64 = false
+    let mime_raw = meta.trim()
+    let lw_meta = std.text.ascii_lower_str(mime_raw)
+    if lw_meta.ends_with(";base64") {
+        is_b64 = true
+        let mv: view str = mime_raw[0..(mime_raw.len() - 7)]
+        mime_raw = mv.to_owned().trim()
+    }
+    let mime = if mime_raw.is_empty() {
+        "text/plain;charset=US-ASCII"
+    } else if mime_raw.starts_with(";") {
+        "text/plain$mime_raw"
+    } else {
+        mime_raw
+    }
+    let bytes = if is_b64 {
+        let dec_pct = web_cap.percent_decode(payload)
+        let .Some(b) = fetch_decode_base64_bytes(dec_pct) else { return .None }
+        b
+    } else {
+        std.bytes.of_str(web_cap.percent_decode(payload))
+    }
+    .Some((mime, bytes))
+}
+
+priv fn r3_form_data_append_or_set(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    is_set: bool, receiver: web_js.Value, args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Object(oid) = receiver else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on FormData")
+    }
+    let .Some(.Array(eaid)) = vm.heap.get_own_prop(oid, "\0fd_entries") else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on FormData")
+    }
+    if args.len() < 2 {
+        fail webapi_idl_type_error(mut vm, "FormData requires 2 arguments")
+    }
+    let k = webidl.to_usv_string(dom_to_string_vm(mut vm, mut web, mut dom, args[0])?)
+    let val_js: web_js.Value = match args[1] {
+        .Object(boid) if is_blob_obj(vm, web, boid) => {
+            let fname = if args.len() >= 3 && !(args[2] is .Undefined) {
+                webidl.to_usv_string(dom_to_string_vm(mut vm, mut web, mut dom, args[2])?)
+            } else if is_file_obj(vm, web, boid) {
+                (vm.heap.get_own_prop(boid, "\0file_name") ?? .Str(vm.heap.alloc_str("blob"))).to_display(vm.heap)
+            } else {
+                "blob"
+            }
+            let mime = (vm.heap.get_own_prop(boid, "\0blob_type") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+            let bytes = blob_extract_bytes(vm, web, boid)
+            .Object(make_file_object(mut vm, mut web, move bytes, fname, mime, 0.0))
+        }
+        v => {
+            let vs = webidl.to_usv_string(dom_to_string_vm(mut vm, mut web, mut dom, v)?)
+            .Str(vm.heap.alloc_str(vs))
+        }
+    }
+    let ks = vm.heap.alloc_str(k)
+    if !is_set {
+        let pair_a = vm.heap.alloc_array_with([.Str(ks), val_js])
+        let _ = vm.heap.array_push(eaid, .Array(pair_a))
+        return .Undefined
+    }
+    let len = vm.heap.array_len(eaid)
+    let next: Vec<web_js.Value> = []
+    let replaced = false
+    for i in 0..len {
+        if vm.heap.array_get(eaid, i) is .Array(paid) {
+            if vm.heap.array_get(paid, 0).to_display(vm.heap) == k {
+                if !replaced {
+                    next.push(.Array(vm.heap.alloc_array_with([.Str(ks), val_js])))
+                    replaced = true
+                }
+            } else {
+                next.push(.Array(paid))
+            }
+        }
+    }
+    if !replaced {
+        next.push(.Array(vm.heap.alloc_array_with([.Str(ks), val_js])))
+    }
+    let new_arr = vm.heap.alloc_array_with(move next)
+    vm.heap.set_prop(oid, "\0fd_entries", .Array(new_arr))
+    .Undefined
+}
+
+priv fn r3_text_stream_pull_impl(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    fid: web_js.FnId, args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() { return .Undefined }
+    let ctrl = args[0]
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() { return .Undefined }
+    let .Some(.Object(st)) = vm.heap.functions[idx].bound_data else { return .Undefined }
+    if vm.heap.get_own_prop(st, "\0ts_done") is .Some(.Bool(true)) {
+        return .Undefined
+    }
+    if vm.heap.get_own_prop(st, "\0ts_reader") is .Some(reader_v) && !(reader_v is .Null) {
+        let read_fn = dom_get_member(mut vm, mut web, mut dom, reader_v, "read")?
+        let rp = dom_invoke_value(mut vm, mut web, mut dom, read_fn, reader_v, [])?
+        let then_fn = dom_get_member(mut vm, mut web, mut dom, rp, "then")?
+        let step_st = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(step_st, "\0ts_ctrl", ctrl)
+        vm.heap.set_prop(step_st, "\0ts_st", .Object(st))
+        let cb = vm.heap.alloc_bound_native_fn(NAT_R3_TEXT_STREAM_PULL, "", .Some(.Object(step_st)))
+        return dom_invoke_value(mut vm, mut web, mut dom, then_fn, rp, [.Function(cb)])?
+    }
+    if vm.heap.get_own_prop(st, "\0ts_ctrl") is .Some(saved_ctrl) {
+        // Callback from reader.read().then(res => ...)
+        let res_v = args[0]
+        let done = dom_get_member(mut vm, mut web, mut dom, res_v, "done")?.is_truthy(vm.heap)
+        if done {
+            if vm.heap.get_own_prop(st, "\0ts_st") is .Some(.Object(inner_st)) {
+                vm.heap.set_prop(inner_st, "\0ts_done", .Bool(true))
+            }
+            let close_fn = dom_get_member(mut vm, mut web, mut dom, saved_ctrl, "close")?
+            let _ = dom_invoke_value(mut vm, mut web, mut dom, close_fn, saved_ctrl, [])?
+            return .Undefined
+        }
+        let chunk_v = dom_get_member(mut vm, mut web, mut dom, res_v, "value")?
+        let txt = match chunk_v {
+            .Uint8Array(uid) => {
+                let u = vm.heap.uint8_arrays[uid.raw.to_u64()]
+                let ab = vm.heap.array_buffers[u.buffer.raw.to_u64()].bytes
+                let sl: Vec<u8> = []
+                let end = std.num.min(ab.len(), u.byte_offset + u.length)
+                for i in u.byte_offset..end { sl.push(ab[i]) }
+                fetch_decode_utf8_strip_bom(sl)
+            }
+            .Str(sid) => vm.heap.get_str(sid)
+            other => other.to_display(vm.heap)
+        }
+        if !txt.is_empty() {
+            let enq_fn = dom_get_member(mut vm, mut web, mut dom, saved_ctrl, "enqueue")?
+            let _ = dom_invoke_value(mut vm, mut web, mut dom, enq_fn, saved_ctrl, [.Str(vm.heap.alloc_str(txt))])?
+        }
+        return .Undefined
+    }
+    vm.heap.set_prop(st, "\0ts_done", .Bool(true))
+    if vm.heap.get_own_prop(st, "\0ts_text") is .Some(.Str(tsid)) {
+        let s = vm.heap.get_str(tsid)
+        if !s.is_empty() {
+            let enq_fn = dom_get_member(mut vm, mut web, mut dom, ctrl, "enqueue")?
+            let _ = dom_invoke_value(mut vm, mut web, mut dom, enq_fn, ctrl, [.Str(tsid)])?
+        }
+    }
+    let close_fn = dom_get_member(mut vm, mut web, mut dom, ctrl, "close")?
+    let _ = dom_invoke_value(mut vm, mut web, mut dom, close_fn, ctrl, [])?
+    .Undefined
+}
+
+priv fn fetch_handle_text_stream(
+    mut vm: web_js.Vm, mut web: WebState,
+    receiver: web_js.Value,
+    mut dom: web_html.Arena, has_dom: bool,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let _ = has_dom
+    let oid = fetch_require_body_holder_oid(mut vm, web, receiver)?
+    if !fetch_body_is_null(vm, web, oid) && fetch_body_is_unusable(vm, web, oid) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Body has already been consumed or is locked"))
+    }
+    let st = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(st, "\0ts_done", .Bool(false))
+    if fetch_body_is_null(vm, web, oid) {
+        vm.heap.set_prop(st, "\0ts_text", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(st, "\0ts_reader", .Null)
+    } else {
+        vm.heap.set_prop(oid, "\0body_disturbed", .Bool(true))
+        if vm.heap.get_own_prop(oid, "\0body_stream") is .Some(.Object(rs_oid)) {
+            let gr_fn = dom_get_member(mut vm, mut web, mut dom, .Object(rs_oid), "getReader")?
+            let reader_v = dom_invoke_value(mut vm, mut web, mut dom, gr_fn, .Object(rs_oid), [])?
+            vm.heap.set_prop(st, "\0ts_reader", reader_v)
+        } else {
+            let bytes = fetch_get_stored_bytes(vm, web, oid)
+            let decoded = fetch_decode_utf8_strip_bom(bytes)
+            vm.heap.set_prop(st, "\0ts_text", .Str(vm.heap.alloc_str(decoded)))
+            vm.heap.set_prop(st, "\0ts_reader", .Null)
+        }
+    }
+    let pull_fn = vm.heap.alloc_bound_native_fn(NAT_R3_TEXT_STREAM_PULL, "pull", .Some(.Object(st)))
+    let src_obj = vm.heap.alloc_object()
+    vm.heap.set_prop(src_obj, "pull", .Function(pull_fn))
+    if vm.heap.env_get(vm.global_env, "ReadableStream") is .Some(rs_ctor) {
+        return dom_construct_value(mut vm, mut web, mut dom, rs_ctor, [.Object(src_obj)])?
+    }
+    .Undefined
+}
+
+priv fn r3_fetch_make_simple_response(
+    mut vm: web_js.Vm, mut web: WebState,
+    url_s: str, mime: str, move bytes: Vec<u8>,
+) -> web_js.Value {
+    let hdr_pairs: Vec<(str, str)> = if mime.is_empty() { [] } else { [("Content-Type", mime.clone())] }
+    let hdrs = make_headers_from_pairs(mut vm, mut web, hdr_pairs)
+    let roid = make_response_object_v2(mut vm, mut web, "basic", 200u16, "OK", url_s, false, hdrs)
+    fetch_set_body_bytes(mut vm, mut web, roid, move bytes)
+    .Object(roid)
+}
+
+priv fn r3_fetch_data_url_promise(mut vm: web_js.Vm, mut web: WebState, url_s: str, method: str) -> web_js.Value {
+    let pid = vm.heap.alloc_promise()
+    if fetch_parse_data_url_bytes(url_s) is .Some((mime, bytes)) {
+        let body = if method == "HEAD" { [] } else { bytes }
+        let rv = r3_fetch_make_simple_response(mut vm, mut web, url_s, mime, move body)
+        web_js.resolve_promise(mut vm, pid, rv)
+    } else {
+        web_js.reject_promise(mut vm, pid, web_js.new_js_error(mut vm.heap, "TypeError", "Invalid data: URL"))
+    }
+    .Promise(pid)
+}
+
+priv fn r3_fetch_blob_url_promise(mut vm: web_js.Vm, mut web: WebState, url_s: str, method: str) -> web_js.Value {
+    let pid = vm.heap.alloc_promise()
+    if method != "GET" {
+        web_js.reject_promise(mut vm, pid, web_js.new_js_error(mut vm.heap, "TypeError", "blob: URL fetch only supports GET"))
+        return .Promise(pid)
+    }
+    let lookup_u = match (try url_s.find("#")).ok() {
+        .Some(hi) => { let v: view str = url_s[0..hi]; v.to_owned() }
+        .None => url_s.clone()
+    }
+    if vm.heap.get_own_prop(vm.global_obj, "\0blob_urls") is .Some(.Object(store)) {
+        match vm.heap.get_own_prop(store, lookup_u) {
+            .Some(.Object(boid)) if is_blob_obj(vm, web, boid) => {
+                let bytes = blob_extract_bytes(vm, web, boid)
+                let mime = (vm.heap.get_own_prop(boid, "\0blob_type") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+                let rv = r3_fetch_make_simple_response(mut vm, mut web, url_s, mime, move bytes)
+                web_js.resolve_promise(mut vm, pid, rv)
+                return .Promise(pid)
+            }
+            .Some(.Str(bsid)) => {
+                let btext = vm.heap.get_str(bsid)
+                let mime = match vm.heap.get_own_prop(vm.global_obj, "\0blob_url_types") {
+                    .Some(.Object(ts)) => match vm.heap.get_own_prop(ts, lookup_u) {
+                        .Some(.Str(tsid)) => vm.heap.get_str(tsid)
+                        _ => ""
+                    }
+                    _ => ""
+                }
+                let eff_mime = if mime.contains("/") { mime } else { "" }
+                let bbytes = std.bytes.of_str(btext)
+                let clen = "${bbytes.len()}"
+                let hdrs = make_headers_from_pairs(mut vm, mut web, [("Content-Type", eff_mime), ("Content-Length", clen)])
+                let roid = make_response_object_v2(mut vm, mut web, "basic", 200u16, "OK", url_s, false, hdrs)
+                fetch_set_body_bytes(mut vm, mut web, roid, move bbytes)
+                web_js.resolve_promise(mut vm, pid, .Object(roid))
+                return .Promise(pid)
+            }
+            _ => {}
+        }
+    }
+    web_js.reject_promise(mut vm, pid, web_js.new_js_error(mut vm.heap, "TypeError", "Failed to fetch blob: URL"))
+    .Promise(pid)
+}
+
+priv fn r3_fetch_fn_impl(
+    mut vm: web_js.Vm, mut web: WebState,
+    fid: web_js.FnId, receiver: web_js.Value, args: Vec<web_js.Value>,
+    mut dom: web_html.Arena, has_dom: bool,
+) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() {
+        let pid = vm.heap.alloc_promise()
+        web_js.reject_promise(mut vm, pid, web_js.new_js_error(mut vm.heap, "TypeError", "fetch requires 1 argument"))
+        return .Promise(pid)
+    }
+    // Synchronously validate/build Request so TypeError takes priority over AbortError
+    // and non-empty Request bodies are marked disturbed synchronously!
+    let req_res = try construct_request_v2(mut vm, mut web, fid, args, mut dom, has_dom)
+    let req_oid = match req_res {
+        .Ok(.Object(roid)) => roid
+        .Ok(_) => {
+            let pid = vm.heap.alloc_promise()
+            web_js.reject_promise(mut vm, pid, web_js.new_js_error(mut vm.heap, "TypeError", "Invalid Request"))
+            return .Promise(pid)
+        }
+        .Err(.JsThrow(err_v)) => {
+            let pid = vm.heap.alloc_promise()
+            web_js.reject_promise(mut vm, pid, err_v)
+            return .Promise(pid)
+        }
+        .Err(.VmError(ve)) => fail web_js.ExecError.VmError(ve)
+    }
+    // If args[0] was a Request with non-null body, mark original Request disturbed synchronously
+    if args[0] is .Object(orig_req) && is_request_obj(vm, web, orig_req) && !fetch_body_is_null(vm, web, orig_req) {
+        vm.heap.set_prop(orig_req, "\0body_disturbed", .Bool(true))
+    }
+    // Check AbortSignal
+    if vm.heap.get_own_prop(req_oid, "\0req_signal") is .Some(.Object(sig_o)) {
+        if vm.heap.get_own_prop(sig_o, "aborted") is .Some(.Bool(true)) {
+            let pid = vm.heap.alloc_promise()
+            let reason = vm.heap.get_own_prop(sig_o, "reason")
+                ?? make_dom_exception(mut vm, mut web, "AbortError", "The operation was aborted.")
+            web_js.reject_promise(mut vm, pid, reason)
+            return .Promise(pid)
+        }
+    }
+    let url_s = (vm.heap.get_own_prop(req_oid, "\0req_url") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+    let method = (vm.heap.get_own_prop(req_oid, "\0req_method") ?? .Str(vm.heap.alloc_str("GET"))).to_display(vm.heap)
+    let lw_url = std.text.ascii_lower_str(url_s)
+    if lw_url.starts_with("data:") {
+        return r3_fetch_data_url_promise(mut vm, mut web, url_s, method)
+    }
+    if lw_url.starts_with("blob:") {
+        return r3_fetch_blob_url_promise(mut vm, mut web, url_s, method)
+    }
+    let fwd_args: Vec<web_js.Value> = if args[0] is .Object(orig_req) && is_request_obj(vm, web, orig_req) {
+        let init_o = vm.heap.alloc_object()
+        vm.heap.set_prop(init_o, "method", .Str(vm.heap.alloc_str(method)))
+        if vm.heap.get_own_prop(req_oid, "\0body") is .Some(bv) {
+            vm.heap.set_prop(init_o, "body", bv)
+        }
+        [.Str(vm.heap.alloc_str(url_s)), .Object(init_o)]
+    } else {
+        args
+    }
+    call_dom_native(mut vm, mut web, fid, NAT_FETCH, receiver, fwd_args, mut dom, has_dom)? ?? .Undefined
 }
