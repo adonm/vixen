@@ -1,0 +1,206 @@
+namespace web_runtime
+
+// ============================================================================
+// Wave 4 Unit Tests:
+// Workers (Dedicated/Shared), MessageChannel/MessagePort, CacheStorage/Cache,
+// FileReader, Cross-Window WebStorage, IndexedDB, Location & History Realms.
+// ============================================================================
+
+priv fn w4_run_to_idle(mut rt: WebRuntime, mut dom: web_html.Arena) {
+    for _step in 0..60 {
+        if !rt.has_pending_work() { break }
+        let _ = rt.tick(mut dom, 10)
+    }
+}
+
+test "w4_dedicated_worker_and_message_channel_transfer" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    rt.set_location("https://example.test/app/index.html")
+    let script = """
+        var workerOut = [];
+        var chanOut = [];
+        const code = `
+            self.onmessage = (e) => {
+                if (e.ports && e.ports.length > 0) {
+                    const p = e.ports[0];
+                    p.onmessage = (pe) => p.postMessage("port-ack:" + pe.data + ":" + self.location.protocol);
+                    p.start();
+                } else {
+                    self.postMessage("echo:" + e.data + ":" + self.name);
+                }
+            };
+        `;
+        const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+        const w = new Worker(url, { name: "w4-ded" });
+        w.onmessage = (e) => workerOut.push(e.data);
+        w.postMessage("ping");
+
+        const mc = new MessageChannel();
+        mc.port1.onmessage = (e) => chanOut.push(e.data);
+        w.postMessage("handoff", [mc.port2]);
+        mc.port1.postMessage("hello");
+    """
+    let _ = rt.eval(script, mut dom)?
+    w4_run_to_idle(mut rt, mut dom)
+    let res = rt.eval("[workerOut.join('|'), chanOut.join('|')].join('::')", mut dom)?
+    assert res.to_display(rt.vm.heap) == "echo:ping:w4-ded::port-ack:hello:blob:"
+}
+
+test "w4_shared_worker_connect_and_multi_client" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    rt.set_location("https://example.test/app/index.html")
+    let script = """
+        var replies = [];
+        const code = `
+            let count = 0;
+            self.onconnect = (e) => {
+                count += 1;
+                const p = e.ports[0];
+                p.onmessage = (me) => p.postMessage(me.data + "#" + count);
+                p.start();
+            };
+        `;
+        const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+        const s1 = new SharedWorker(url, "shared-a");
+        const s2 = new SharedWorker(url, "shared-a");
+        s1.port.onmessage = (e) => replies.push("1:" + e.data);
+        s2.port.onmessage = (e) => replies.push("2:" + e.data);
+        s1.port.postMessage("hi");
+        s2.port.postMessage("yo");
+    """
+    let _ = rt.eval(script, mut dom)?
+    w4_run_to_idle(mut rt, mut dom)
+    let res = rt.eval("replies.join('|')", mut dom)?
+    assert res.to_display(rt.vm.heap) == "1:hi#2|2:yo#2"
+}
+
+test "w4_cache_storage_and_filereader" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    rt.set_location("https://example.test/index.html")
+    let script = """
+        var cacheResult = "";
+        var readerResult = "";
+        (async () => {
+            const c = await caches.open("v1");
+            await c.put(new Request("https://example.test/a.txt"), new Response("alpha", { status: 200 }));
+            const m = await caches.match("https://example.test/a.txt");
+            const txt = m ? await m.text() : "miss";
+            const hasBefore = await caches.has("v1");
+            const delOk = await caches.delete("v1");
+            const hasAfter = await caches.has("v1");
+            cacheResult = [txt, hasBefore, delOk, hasAfter].join(",");
+        })();
+
+        const fr = new FileReader();
+        fr.onload = () => { readerResult = fr.result; };
+        fr.readAsText(new Blob(["hello-w4"], { type: "text/plain" }));
+    """
+    let _ = rt.eval(script, mut dom)?
+    w4_run_to_idle(mut rt, mut dom)
+    let res = rt.eval("cacheResult + '|' + readerResult", mut dom)?
+    assert res.to_display(rt.vm.heap) == "alpha,true,true,false|hello-w4"
+}
+
+test "w4_idb_surrogate_order_array_keypath_and_closed_store_names" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    let script = """
+        // 1. UTF-16 code-unit order for lone surrogates vs supplementary planes
+        const hi = String.fromCharCode(0xD800);
+        const lo = String.fromCharCode(0xDC00);
+        const supp = String.fromCodePoint(0x10000);
+        const bmpEnd = String.fromCharCode(0xFFFF);
+        const cmpOk =
+            indexedDB.cmp(hi, supp) === -1 &&
+            indexedDB.cmp(supp, lo) === -1 &&
+            indexedDB.cmp(lo, bmpEnd) === -1;
+
+        // 2. Closed connection objectStoreNames snapshot & array keyPath injection
+        var asyncOut = "";
+        const req1 = indexedDB.open("w4_db_snap", 1);
+        req1.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            const s = db.createObjectStore("arrs", { keyPath: "id", autoIncrement: true });
+            const arr = [10, 20];
+            s.put(arr);
+        };
+        req1.onsuccess = (e) => {
+            const db1 = e.target.result;
+            db1.close();
+            const req2 = indexedDB.open("w4_db_snap", 2);
+            req2.onupgradeneeded = (e2) => {
+                const db2 = e2.target.result;
+                db2.createObjectStore("extra");
+                const txNames = Array.from(e2.target.transaction.objectStoreNames).join(",");
+                asyncOut = Array.from(db1.objectStoreNames).join(",") + "|" + txNames;
+            };
+            req2.onsuccess = (e2) => {
+                const db2 = e2.target.result;
+                const tx = db2.transaction("arrs", "readonly");
+                tx.objectStore("arrs").get(1).onsuccess = (ge) => {
+                    const got = ge.target.result;
+                    asyncOut += "|" + (Array.isArray(got) && got[0] === 10 && got.id === 1);
+                };
+            };
+        };
+    """
+    let _ = rt.eval(script, mut dom)?
+    w4_run_to_idle(mut rt, mut dom)
+    let res = rt.eval("cmpOk + '::' + asyncOut", mut dom)?
+    assert res.to_display(rt.vm.heap) == "true::arrs|arrs,extra|true"
+}
+
+test "w4_location_history_origin_and_detached_semantics" {
+    let dom = web_html.parse_html("<html><body><iframe id='f'></iframe></body></html>")
+    let rt = WebRuntime.new()
+    rt.set_location("https://example.test/dir/page.html")
+    let script = """
+        // 1. Non-ASCII scheme in location.protocol throws SyntaxError without trapping
+        let protoErr = "";
+        try { location.protocol = "x" + String.fromCharCode(0x2020); } catch (e) { protoErr = e.name; }
+
+        // 2. valueOf, Symbol.toPrimitive, toString brand check
+        const valOfOk = location.valueOf === Object.prototype.valueOf;
+        const tpDesc = Object.getOwnPropertyDescriptor(location, Symbol.toPrimitive);
+        const tpOk = tpDesc && tpDesc.value === undefined && !tpDesc.writable && !tpDesc.enumerable && !tpDesc.configurable;
+        let tsBrandErr = "";
+        try { location.toString.call({}); } catch (e) { tsBrandErr = e.name; }
+
+        // 3. location.hash = "" keeps trailing '#' after a non-empty hash
+        location.hash = "sec";
+        const h1 = location.hash;
+        location.hash = "";
+        const h2 = location.hash;
+        const hrefEndsHash = location.href.endsWith("#");
+
+        // 4. Document.location own accessor deduplication
+        const d1 = Object.getOwnPropertyDescriptor(new Document(), "location");
+        const d2 = Object.getOwnPropertyDescriptor(new Document(), "location");
+        const docLocOk = !!d1 && d1.get === d2.get && d1.set === d2.set && new Document().location === null;
+
+        // 5. window.origin & iframe origin inheritance + detached Location/History semantics
+        const ifr = document.getElementById("f");
+        const winOrig = window.origin;
+        const ifOrig = ifr.contentWindow.origin;
+        const ancBefore = Array.from(ifr.contentWindow.location.ancestorOrigins).join(",");
+        const cachedLoc = ifr.contentWindow.location;
+        const cachedHist = ifr.contentWindow.history;
+        ifr.remove();
+        cachedLoc.href = "https://other.test/";
+        cachedLoc.assign("https://other.test/");
+        const detachedLocOk = cachedLoc.href === "about:blank" && cachedLoc.ancestorOrigins.length === 0;
+        let histSecErr = "";
+        try { void cachedHist.length; } catch (e) { histSecErr = e.name; }
+
+        [
+            protoErr, valOfOk, tpOk, tsBrandErr,
+            h1, h2, hrefEndsHash, docLocOk,
+            winOrig, ifOrig, ancBefore, detachedLocOk, histSecErr
+        ].join("|");
+    """
+    let res = rt.eval(script, mut dom)?
+    assert res.to_display(rt.vm.heap) == "SyntaxError|true|true|TypeError|#sec||true|true|https://example.test|https://example.test|https://example.test|true|SecurityError"
+}
