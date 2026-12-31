@@ -1,0 +1,778 @@
+namespace automation
+
+// ============================================================================
+// 1. Exhaustive BFS State-Machine Model + Liveness + Mutation Gate (pkg/verify)
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CdpPhase { Init, Open, Closed }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CtxPhase { Init, Open, Disposed }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum BidiPhase { Init, Started, Subscribed, Ended }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RefPhase { Init, FirstAlloc, FirstDeleted, SecondAlloc }
+
+@derive(Eq, Copy)
+priv enum AutoModelBug {
+    None,
+    ReuseRetiredRef,
+    StaleActiveSession,
+    LeakLeaseOnEnd,
+    SkipSubClearOnEnd,
+    LeakContextPage,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AutoAct { CdpStep, CtxStep, BidiStep, RefStep, Idle }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AutoPred { CleanShutdown }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AutoLaw { Cdp, Ctx, Bidi, Ref }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct AutoState {
+    priv cdp: CdpPhase
+    priv ctx: CtxPhase
+    priv bidi: BidiPhase
+    priv refs: RefPhase
+    /// Bit 0 = CDP page, Bit 1 = isolated context page, Bit 2 = BiDi default page
+    priv pages_mask: u8
+    /// Active page slot (0, 1, 2) or 255 for `.None`
+    priv active_slot: u8
+    /// Whether an active linear `CdpSession` lease holds slot 0
+    priv cdp_lease_live: bool
+    /// Whether an isolated context still owns slot 1
+    priv ctx_page_live: bool
+    /// Active BiDi subscription count (0 or 1)
+    priv bidi_subs: u8
+    /// Live `@eN` ref bitmask (bits 0..2)
+    priv refs_alive: u8
+    /// Retired `@eN` ref bitmask (bits 0..2, strictly never reused)
+    priv refs_retired: u8
+    /// Monotonic next ref index (0..3)
+    priv next_ref: u8
+}
+
+@derive(Copy)
+priv struct AutoProtocolModel {
+    priv bug: AutoModelBug
+}
+
+priv fn pick_fallback_active(pages_mask: u8) -> u8 {
+    if (pages_mask & 4u8) != 0u8 { return 2u8 }
+    if (pages_mask & 2u8) != 0u8 { return 1u8 }
+    if (pages_mask & 1u8) != 0u8 { return 0u8 }
+    255u8
+}
+
+priv fn auto_clean_shutdown(s: AutoState) -> bool {
+    s.cdp is .Closed
+        && s.ctx is .Disposed
+        && s.bidi is .Ended
+        && s.refs is .SecondAlloc
+        && s.pages_mask == 0u8
+        && !s.cdp_lease_live
+        && !s.ctx_page_live
+        && s.bidi_subs == 0u8
+}
+
+priv fn step_auto_cdp(m: AutoProtocolModel, s: AutoState) -> Option<AutoState> {
+    let n = s
+    match s.cdp {
+        .Init => {
+            n.cdp = .Open
+            n.pages_mask |= 1u8
+            n.cdp_lease_live = true
+            n.active_slot = 0u8
+            .Some(n)
+        }
+        .Open => {
+            // Wait until ref lifecycle has finished observing the page before closing slot 0
+            if !(s.refs is .SecondAlloc) { return .None }
+            n.cdp = .Closed
+            n.pages_mask &= 6u8
+            if !(m.bug is .LeakLeaseOnEnd) {
+                n.cdp_lease_live = false
+            }
+            if n.active_slot == 0u8 && !(m.bug is .StaleActiveSession) {
+                n.active_slot = pick_fallback_active(n.pages_mask)
+            }
+            .Some(n)
+        }
+        .Closed => .None,
+    }
+}
+
+priv fn step_auto_ctx(m: AutoProtocolModel, s: AutoState) -> Option<AutoState> {
+    let n = s
+    match s.ctx {
+        .Init => {
+            n.ctx = .Open
+            n.pages_mask |= 2u8
+            n.ctx_page_live = true
+            n.active_slot = 1u8
+            .Some(n)
+        }
+        .Open => {
+            n.ctx = .Disposed
+            if !(m.bug is .LeakContextPage) {
+                n.pages_mask &= 5u8
+                n.ctx_page_live = false
+                if n.active_slot == 1u8 {
+                    n.active_slot = pick_fallback_active(n.pages_mask)
+                }
+            }
+            .Some(n)
+        }
+        .Disposed => .None,
+    }
+}
+
+priv fn step_auto_bidi(m: AutoProtocolModel, s: AutoState) -> Option<AutoState> {
+    let n = s
+    match s.bidi {
+        .Init => {
+            n.bidi = .Started
+            n.pages_mask |= 4u8
+            n.active_slot = 2u8
+            .Some(n)
+        }
+        .Started => {
+            n.bidi = .Subscribed
+            n.bidi_subs = 1u8
+            .Some(n)
+        }
+        .Subscribed => {
+            n.bidi = .Ended
+            n.pages_mask &= 3u8
+            if !(m.bug is .SkipSubClearOnEnd) {
+                n.bidi_subs = 0u8
+            }
+            if n.active_slot == 2u8 {
+                n.active_slot = pick_fallback_active(n.pages_mask)
+            }
+            .Some(n)
+        }
+        .Ended => .None,
+    }
+}
+
+priv fn step_auto_ref(m: AutoProtocolModel, s: AutoState) -> Option<AutoState> {
+    if !(s.cdp is .Open) { return .None }
+    let n = s
+    match s.refs {
+        .Init => {
+            n.refs = .FirstAlloc
+            n.refs_alive |= 1u8
+            n.next_ref = 1u8
+            .Some(n)
+        }
+        .FirstAlloc => {
+            n.refs = .FirstDeleted
+            n.refs_alive &= 6u8
+            n.refs_retired |= 1u8
+            .Some(n)
+        }
+        .FirstDeleted => {
+            n.refs = .SecondAlloc
+            if m.bug is .ReuseRetiredRef {
+                n.refs_alive |= 1u8
+            } else {
+                n.refs_alive |= 2u8
+                n.next_ref = 2u8
+            }
+            .Some(n)
+        }
+        .SecondAlloc => .None,
+    }
+}
+
+impl verify.Model<AutoState, AutoAct> for AutoProtocolModel {
+    fn init(_m: Self, mut out: Vec<AutoState>) {
+        out.push(AutoState {
+            cdp: .Init
+            ctx: .Init
+            bidi: .Init
+            refs: .Init
+            pages_mask: 0u8
+            active_slot: 255u8
+            cdp_lease_live: false
+            ctx_page_live: false
+            bidi_subs: 0u8
+            refs_alive: 0u8
+            refs_retired: 0u8
+            next_ref: 0u8
+        })
+    }
+
+    fn actions(m: Self, s: AutoState, mut out: Vec<AutoAct>) {
+        if step_auto_cdp(m, s).is_some() { out.push(.CdpStep) }
+        if step_auto_ctx(m, s).is_some() { out.push(.CtxStep) }
+        if step_auto_bidi(m, s).is_some() { out.push(.BidiStep) }
+        if step_auto_ref(m, s).is_some() { out.push(.RefStep) }
+        if out.is_empty() && auto_clean_shutdown(s) {
+            out.push(.Idle)
+        }
+    }
+
+    fn step(m: Self, s: AutoState, a: AutoAct) -> Option<AutoState> {
+        match a {
+            .CdpStep => step_auto_cdp(m, s)
+            .CtxStep => step_auto_ctx(m, s)
+            .BidiStep => step_auto_bidi(m, s)
+            .RefStep => step_auto_ref(m, s)
+            .Idle => if auto_clean_shutdown(s) { .Some(s) } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: AutoState, mut broken: Vec<verify.FailureId>) {
+        if s.pages_mask == 0u8 {
+            if s.active_slot != 255u8 {
+                broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("stale-active-session")))
+            }
+        } else {
+            let valid_slot = s.active_slot < 3u8 && (s.pages_mask & (1u8 << s.active_slot)) != 0u8
+            if !valid_slot {
+                broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("stale-active-session")))
+            }
+        }
+        if s.cdp_lease_live && (s.pages_mask & 1u8) == 0u8 {
+            broken.push(verify.FailureId.invariant("lease", verify.FailureKind.Custom("dangling-lease")))
+        }
+        if s.ctx is .Disposed && (s.ctx_page_live || (s.pages_mask & 2u8) != 0u8) {
+            broken.push(verify.FailureId.invariant("context", verify.FailureKind.Custom("leaked-context-page")))
+        }
+        if s.bidi is .Ended && s.bidi_subs != 0u8 {
+            broken.push(verify.FailureId.invariant("bidi", verify.FailureKind.Custom("leaked-subscription")))
+        }
+        if (s.refs_alive & s.refs_retired) != 0u8 {
+            broken.push(verify.FailureId.invariant("ref", verify.FailureKind.Custom("retired-ref-reused")))
+        }
+    }
+}
+
+impl verify.Named<AutoAct> for AutoProtocolModel {
+    fn action_name(_m: Self, a: AutoAct) -> str {
+        match a {
+            .CdpStep => "cdp"
+            .CtxStep => "ctx"
+            .BidiStep => "bidi"
+            .RefStep => "ref"
+            .Idle => "idle"
+        }
+    }
+}
+
+impl verify.Temporal<AutoState, AutoAct, AutoPred, AutoLaw> for AutoProtocolModel {
+    fn holds(_m: Self, p: AutoPred, s: AutoState) -> bool {
+        match p {
+            .CleanShutdown => auto_clean_shutdown(s),
+        }
+    }
+
+    fn law(_m: Self, a: AutoAct) -> Option<AutoLaw> {
+        match a {
+            .CdpStep => .Some(.Cdp)
+            .CtxStep => .Some(.Ctx)
+            .BidiStep => .Some(.Bidi)
+            .RefStep => .Some(.Ref)
+            .Idle => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: AutoLaw) -> u8 {
+        match law {
+            .Cdp => 0u8
+            .Ctx => 1u8
+            .Bidi => 2u8
+            .Ref => 3u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<AutoPred>>, mut fair: Vec<verify.Fairness<AutoLaw>>) {
+        props.push(.AlwaysEventually { pred: .CleanShutdown })
+        fair.push(.Weak { law: .Cdp })
+        fair.push(.Weak { law: .Ctx })
+        fair.push(.Weak { law: .Bidi })
+        fair.push(.Weak { law: .Ref })
+    }
+}
+
+priv fn run_auto_model(bug: AutoModelBug) -> verify.Proof<AutoAct> {
+    verify.spec<AutoProtocolModel, AutoState, AutoAct>(AutoProtocolModel { bug })
+        .try_explore(.{ name: "automation-protocol", max_states: .Some(10_000), deadlock: true })
+        .verdict
+}
+
+test "verify proves automation session, lease, context, and monotonic ref protocol safety + liveness" {
+    let spec = verify.spec<AutoProtocolModel, AutoState, AutoAct>(AutoProtocolModel { bug: .None })
+    let explored = spec.try_explore(.{ name: "automation-protocol", max_states: .Some(10_000), deadlock: true })
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } {
+        assert states > 50u64 && edges > states
+    } else {
+        assert false
+    }
+    assert spec.try_liveness(explored.space, .{ name: "automation-protocol" }) is .Proved { .. }
+}
+
+test "verify.breaks catches all 5 automation protocol and ref-monotonicity mutants" {
+    let verdicts: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "reuse_retired_ref",
+            run_auto_model(.ReuseRetiredRef),
+            op: Option.Some("ref"),
+            kind: Option.Some(verify.FailureKind.Custom("retired-ref-reused")),
+        ),
+        verify.breaks(
+            "stale_active_session",
+            run_auto_model(.StaleActiveSession),
+            op: Option.Some("session"),
+            kind: Option.Some(verify.FailureKind.Custom("stale-active-session")),
+        ),
+        verify.breaks(
+            "leak_lease_on_end",
+            run_auto_model(.LeakLeaseOnEnd),
+            op: Option.Some("lease"),
+            kind: Option.Some(verify.FailureKind.Custom("dangling-lease")),
+        ),
+        verify.breaks(
+            "skip_sub_clear_on_end",
+            run_auto_model(.SkipSubClearOnEnd),
+            op: Option.Some("bidi"),
+            kind: Option.Some(verify.FailureKind.Custom("leaked-subscription")),
+        ),
+        verify.breaks(
+            "leak_context_page",
+            run_auto_model(.LeakContextPage),
+            op: Option.Some("context"),
+            kind: Option.Some(verify.FailureKind.Custom("leaked-context-page")),
+        ),
+    ]
+    verify.assert_all_break(verdicts)
+}
+
+// ============================================================================
+// 2. Property-Based Fuzzing of CDP, BiDi, and MCP JSON-RPC Routers (pkg/verify)
+// ============================================================================
+
+priv fn gen_fuzz_rpc_payload(mut t: std.Tape, proto_kind: u64) -> str {
+    let mode = t.pick(5u64)
+    if mode == 0u64 {
+        return t.utf8(96u64)
+    }
+    if mode == 1u64 {
+        let raw = t.bytes(96u64)
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    if mode == 2u64 {
+        let choices = [
+            "",
+            "{}",
+            "[]",
+            "null",
+            "123",
+            "{\"id\":1}",
+            "{\"id\":\"s\",\"method\":42,\"params\":[]}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown.method\",\"params\":null}",
+        ]
+        return choices[t.pick(choices.len())].clone()
+    }
+    let id_val = t.uint_span(0u64, 50u64)
+    let methods = if proto_kind == 0u64 {
+        [
+            "Browser.getVersion",
+            "Target.getTargets",
+            "Target.attachToTarget",
+            "Target.closeTarget",
+            "Network.setExtraHTTPHeaders",
+            "DOM.getDocument",
+            "DOM.querySelector",
+            "DOM.requestNode",
+            "Runtime.releaseObject",
+            "Page.getLayoutMetrics",
+            "Unknown.Method",
+        ]
+    } else if proto_kind == 1u64 {
+        [
+            "session.status",
+            "session.subscribe",
+            "session.unsubscribe",
+            "browser.getUserContexts",
+            "browsingContext.getTree",
+            "browsingContext.locateNodes",
+            "network.setExtraHeaders",
+            "network.addIntercept",
+            "script.callFunction",
+            "browsingContext.close",
+            "unknown.bidiMethod",
+        ]
+    } else {
+        [
+            "initialize",
+            "tools/list",
+            "tools/call",
+            "notifications/initialized",
+            "ping",
+            "resources/list",
+            "prompts/list",
+            "logging/setLevel",
+            "completion/complete",
+            "notifications/cancelled",
+            "unknown/method",
+        ]
+    }
+    let method = methods[t.pick(methods.len())]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if proto_kind == 2u64 {
+        w.field_str("jsonrpc", "2.0")
+    }
+    w.field_u64("id", id_val)
+    w.field_str("method", method)
+    w.key("params")
+    let pmode = t.pick(5u64)
+    if pmode == 0u64 {
+        w.begin_object()
+        w.field_str("targetId", "page-${t.uint_span(0u64, 5u64)}")
+        w.field_str("objectId", "obj-${t.uint_span(0u64, 5u64)}")
+        w.field_str("selector", "#n-${t.uint_span(0u64, 5u64)}")
+        w.end_object()
+    } else if pmode == 1u64 {
+        w.begin_object()
+        w.key("headers")
+        w.begin_object()
+        w.field_str("X-Fuzz-${t.uint_span(0u64, 8u64)}", t.utf8(24u64))
+        w.end_object()
+        w.end_object()
+    } else if pmode == 2u64 {
+        w.begin_object()
+        w.key("headers")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name", "X-BiDi-${t.uint_span(0u64, 8u64)}")
+        w.key("value")
+        w.begin_object()
+        w.field_str("type", "string")
+        w.field_str("value", t.utf8(24u64))
+        w.end_object()
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    } else if pmode == 3u64 {
+        w.begin_object()
+        w.field_str("name", "browser_snapshot")
+        w.key("arguments")
+        w.begin_object()
+        w.field_str("session_id", "page-${t.uint_span(0u64, 4u64)}")
+        w.end_object()
+        w.end_object()
+    } else {
+        w.str(t.utf8(24u64))
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn pool_active_session_valid(pool: SessionPool) -> bool {
+    if pool.pages.is_empty() {
+        return pool.active_session_id is .None
+    }
+    match pool.active_session_id {
+        .Some(sid) => pool.find_page_index(sid).is_some()
+        .None => true,
+    }
+}
+
+test "verify property fuzzes CDP, BiDi, and MCP routers with zero traps and valid JSON envelopes" {
+    verify.property(name: "automation_rpc_fuzz", seed: 3101u64, trials: 120u64) { mut t =>
+        let pool = SessionPool.new()
+        let sid = pool.create_page("about:blank")
+        let _ = pool.load_html(sid, "https://example.test/", "<html><body><button id=\"b1\">Go</button></body></html>")
+        let steps = t.uint_span(1u64, 5u64)
+        for _ in 0..steps {
+            let proto = t.pick(3u64)
+            let payload = gen_fuzz_rpc_payload(mut t, proto)
+            t.show("proto", "${proto}")
+            t.show("payload", payload)
+            let resp = if proto == 0u64 {
+                handle_cdp_json(mut pool, payload)
+            } else if proto == 1u64 {
+                handle_bidi_json(mut pool, payload)
+            } else {
+                handle_mcp_json(mut pool, payload)
+            }
+            if !resp.is_empty() {
+                let parsed = (try std.json.Value.parse(resp)).ok()
+                let .Some(v) = parsed else { return false }
+                if !v.is_object() { return false }
+            }
+            if !pool_active_session_valid(pool) { return false }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 3. Property-Based Monotonic @eN Ref & Diff Snapshot Invariants (pkg/verify)
+// ============================================================================
+
+priv fn render_item_dom(present: Vec<bool>, versions: Vec<u64>) -> str {
+    let html = std.bytes.Bytes.new()
+    html.push_str("<!doctype html><html><body><main>")
+    for i in 0..present.len() {
+        if present[i] {
+            let v = versions[i]
+            html.push_str("<label for=\"inp-$i\">Field $i</label>")
+            html.push_str("<input id=\"inp-$i\" value=\"v$v\" />")
+            html.push_str("<button id=\"btn-$i\">Action $i v$v</button>")
+        }
+    }
+    html.push_str("</main></body></html>")
+    html.to_str() ?? ""
+}
+
+test "verify property proves monotonic never-reused @eN refs and diff_snapshot invariants" {
+    verify.property(name: "automation_monotonic_refs", seed: 3102u64, trials: 40u64) { mut t =>
+        let pool = SessionPool.new()
+        let sid = pool.create_page("about:blank")
+        let present: Vec<bool> = [true, true, false, false]
+        let versions: Vec<u64> = [1u64, 1u64, 0u64, 0u64]
+        let prev_refs: std.SecureMap<str, bool> = new_automation_secure_map()
+        let retired_refs: std.SecureMap<str, bool> = new_automation_secure_map()
+
+        let steps = t.uint_span(2u64, 6u64)
+        for step in 0..steps {
+            let slot = t.pick(4u64)
+            let op = t.pick(3u64)
+            if op == 0u64 {
+                present[slot] = true
+                versions[slot] += 1u64
+            } else if op == 1u64 {
+                present[slot] = false
+            } else if present[slot] {
+                versions[slot] += 1u64
+            }
+
+            let html = render_item_dom(present, versions)
+            if !pool.load_html(sid, "https://example.test/app", html) { return false }
+            let .Some(snap) = pool.extract_a11y_snapshot_obj(sid) else { return false }
+
+            // 1. Bijection: ref_to_node matches snapshot nodes 1-to-1
+            if snap.ref_to_node.len() != snap.nodes.len() { return false }
+            let cur_refs: std.SecureMap<str, bool> = new_automation_secure_map()
+            for n in snap.nodes {
+                if !n.ref_id.starts_with("@e") { return false }
+                if cur_refs.contains_str(n.ref_id) { return false }
+                cur_refs.insert(n.ref_id.clone(), true)
+                if snap.ref_to_node.get_cloned_str(n.ref_id) != .Some(n.node_id) {
+                    return false
+                }
+                // 2. Strictly never reuse a retired ref on a newly appearing element
+                if retired_refs.contains_str(n.ref_id) {
+                    return false
+                }
+            }
+
+            // Mark any ref present in previous snapshot that disappeared as retired
+            let vanished: Vec<str> = []
+            prev_refs.for_each { r, _ =>
+                if !cur_refs.contains_str(r) {
+                    vanished.push(r.clone())
+                }
+            }
+            for vr in move vanished {
+                retired_refs.insert(move vr, true)
+            }
+            prev_refs = move cur_refs
+
+            // 3. diff_snapshot runs cleanly and produces valid output
+            if step == 0u64 {
+                pool.capture_diff_baseline(sid)
+            } else {
+                let .Some(_) = pool.diff_snapshot(sid, false) else { return false }
+            }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 4. Linear CdpSession / BidiSession Handles + SecureMap HashDoS Hardening Tests
+// ============================================================================
+
+priv fn cdp_session_errdefer_helper(
+    mut pool: SessionPool,
+    abort_early: bool,
+) -> str fails { SessionLeaseError } {
+    let sess = CdpSession.open_in_new_context(mut pool, "about:blank")
+    errdefer {
+        let _ = CdpSession.close(move sess, mut pool)
+    }
+    let _ = sess.send(mut pool, "{\"id\":1,\"method\":\"Browser.getVersion\",\"params\":{}}")?
+    if abort_early {
+        fail .ProtocolError("simulated abort")
+    }
+    let sid = sess.session_id()
+    let _ = CdpSession.close(move sess, mut pool)
+    sid
+}
+
+priv fn bidi_session_errdefer_helper(
+    mut pool: SessionPool,
+    abort_early: bool,
+) -> str fails { SessionLeaseError } {
+    let (bidi, _, _) = BidiSession.start(mut pool)?
+    errdefer {
+        let _ = BidiSession.end(move bidi, mut pool)
+    }
+    let _ = bidi.send(
+        mut pool,
+        "{\"id\":2,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"log.entryAdded\"]}}",
+    )
+    if abort_early {
+        fail .ProtocolError("simulated bidi abort")
+    }
+    let bsid = bidi.session_id()
+    let _ = BidiSession.end(move bidi, mut pool)
+    bsid
+}
+
+test "linear CdpSession and BidiSession enforce explicit close/end, detach, defer, and errdefer cleanup" {
+    let pool = SessionPool.new()
+
+    // 1. CdpSession.open / open_with_viewport + send + defer close tears down owned pages
+    {
+        let s0 = CdpSession.open(mut pool, "about:blank")
+        defer {
+            let _ = CdpSession.close(move s0, mut pool)
+        }
+        assert s0.owns_target()
+        assert s0.browser_context_id() is .None
+        assert s0.is_live(pool)
+    }
+    assert pool.page_ids().is_empty()
+
+    {
+        let sess = CdpSession.open_with_viewport(mut pool, "about:blank", 1024.0, 768.0)
+        defer {
+            let _ = CdpSession.close(move sess, mut pool)
+        }
+        assert sess.owns_target()
+        assert sess.is_live(pool)
+        assert pool.page_ids().len() == 1u64
+        let resp = sess.send(mut pool, "{\"id\":1,\"method\":\"Target.getTargets\",\"params\":{}}")?
+        assert resp.contains(sess.session_id())
+    }
+    assert pool.page_ids().is_empty()
+
+    // Also verify SessionLeaseError.message formatting across variants
+    assert SessionLeaseError.TargetNotFound("p1").message().contains("p1")
+    assert SessionLeaseError.SessionClosed("p2").message().contains("p2")
+    assert SessionLeaseError.ProtocolError("bad").message().contains("bad")
+
+    // 2. CdpSession.attach (non-owning) + detach preserves page, and closed target fails closed
+    let kept_id = pool.create_page("about:blank")
+    match try CdpSession.attach(pool, "page-missing") {
+        .Ok(s) => {
+            let _ = CdpSession.detach(move s)
+            assert false
+        }
+        .Err(.TargetNotFound(_)) => ()
+        .Err(_) => assert false,
+    }
+    let attached = CdpSession.attach(pool, kept_id)?
+    assert !attached.owns_target()
+    let detached_id = CdpSession.detach(move attached)
+    assert detached_id == kept_id
+    assert pool.find_page_index(kept_id).is_some()
+
+    let stale = CdpSession.attach(pool, kept_id)?
+    assert pool.close_page(kept_id)
+    assert !stale.is_live(pool)
+    assert (try stale.send(mut pool, "{\"id\":2,\"method\":\"Browser.getVersion\",\"params\":{}}")) is .Err(.SessionClosed(_))
+    let _ = CdpSession.close(move stale, mut pool)
+    assert pool.page_ids().is_empty()
+
+    // 3. CdpSession.open_in_new_context + errdefer cleans up both context and page on error
+    assert (try cdp_session_errdefer_helper(mut pool, true)) is .Err(.ProtocolError(_))
+    assert pool.page_ids().is_empty()
+    assert pool.browser_contexts.is_empty()
+    let ok_sid = cdp_session_errdefer_helper(mut pool, false)?
+    assert !ok_sid.is_empty()
+    assert pool.page_ids().is_empty()
+    assert pool.browser_contexts.is_empty()
+
+    // 4. BidiSession.start + send + errdefer / end tears down contexts and subscriptions
+    assert (try bidi_session_errdefer_helper(mut pool, true)) is .Err(.ProtocolError(_))
+    assert pool.page_ids().is_empty()
+    let ok_bsid = bidi_session_errdefer_helper(mut pool, false)?
+    assert ok_bsid.starts_with("bidi-")
+    assert pool.page_ids().is_empty()
+
+    // 5. BidiSession.into_session_id transfers ownership without ending the pool
+    let (b2, _, _) = BidiSession.start(mut pool)?
+    assert !b2.initial_context().is_empty()
+    let transferred = BidiSession.into_session_id(move b2)
+    assert transferred.starts_with("bidi-")
+    assert !pool.page_ids().is_empty()
+    let _ = handle_bidi_json(mut pool, "{\"id\":9,\"method\":\"session.end\",\"params\":{}}")
+    assert pool.page_ids().is_empty()
+}
+
+test "SecureMap-backed automation headers, refs, remote objects, and labels are deterministic and HashDoS-hardened" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("about:blank")
+
+    // Populate 64 distinct untrusted HTTP headers and verify deterministic sorted output
+    let hdrs: std.SecureMap<str, str> = new_automation_secure_map()
+    for i in 0..64 {
+        hdrs.insert("X-Untrusted-Key-${i}", "val-${i}")
+    }
+    assert pool.set_extra_http_headers(sid, move hdrs)
+    let pairs1 = pool.extra_http_headers_pairs(sid)
+    let pairs2 = pool.extra_http_headers_pairs(sid)
+    assert pairs1.len() == 64u64
+    assert pairs1 == pairs2
+    assert pairs1[0].0 == "X-Untrusted-Key-0"
+
+    // Verify SecureMap-backed labels, sig_to_ref, ref_map, audit_page, and remote_objects
+    let html = std.bytes.Bytes.new()
+    html.push_str("<!doctype html><html><body><form>")
+    for i in 0..32 {
+        html.push_str("<label for=\"f-$i\">Label $i</label><input id=\"f-$i\" value=\"v$i\" />")
+    }
+    html.push_str("</form></body></html>")
+    assert pool.load_html(sid, "https://example.test/form", html.to_str() ?? "")
+
+    let .Some(snap1) = pool.extract_a11y_snapshot_obj(sid) else {
+        assert false
+        return
+    }
+    let .Some(snap2) = pool.extract_a11y_snapshot_obj(sid) else {
+        assert false
+        return
+    }
+    assert snap1.nodes.len() == snap2.nodes.len()
+    assert snap1.ref_to_node.len() == snap1.nodes.len()
+
+    let .Some(nid) = pool.resolve_target(sid, "@e1") else {
+        assert false
+        return
+    }
+    let oid = pool.resolve_remote_node(sid, nid)
+    assert !oid.is_empty()
+    assert pool.release_remote_object(sid, oid)
+    assert !pool.release_remote_object(sid, oid)
+
+    let .Some(rep) = pool.audit_page(sid) else {
+        assert false
+        return
+    }
+    assert !rep.summary.is_empty()
+}
