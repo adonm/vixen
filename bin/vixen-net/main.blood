@@ -251,11 +251,6 @@ pub fn NetService.record_origin_protocol(mut svc: NetService, origin: str, proto
     }
 }
 
-/// Look up the last negotiated wire protocol observed for `origin`.
-pub fn NetService.cached_origin_protocol(svc: NetService, origin: str) -> Option<str> {
-    svc.origin_protocols.get_cloned_str(origin)
-}
-
 /// Reseed `svc.sip_key` from host CSPRNG entropy so production `std.SecureMap` tables use a random key.
 pub fn NetService.reseed_sip_key(mut svc: NetService) needs { std.sys.Random } {
     if (try std.crypto.SipKey.random()).ok() is .Some(key) {
@@ -2169,6 +2164,83 @@ priv fn apply_completed_fetches(
     flush_persisted_cookies(mut svc, cookies_to_persist, now_ms)
 }
 
+priv fn try_h2_multiplexed_batch(
+    pending: Vec<PlannedFetch>,
+    now_ms: u64,
+    mut svc: NetService,
+) -> Option<Vec<Option<CompletedFetch>>> needs { H2Transport } {
+    if !svc.h2_enabled || pending.len() < 2u64 { return .None }
+    let first_origin = pending[0].origin_key
+    let is_https = web_cap.eq_ignore_ascii_case(pending[0].parsed_url.scheme, "https")
+    if !is_https && !svc.h2_prior_knowledge_http { return .None }
+    for p in pending {
+        if p.origin_key != first_origin { return .None }
+    }
+    let batch_items: Vec<H2BatchItem> = Vec.with_capacity(pending.len())
+    let had_cookies: Vec<bool> = Vec.with_capacity(pending.len())
+    for p in pending {
+        let site_for_cookies: Option<web_cap.Url> = if p.origin.trim().is_empty() {
+            .None
+        } else {
+            (try web_cap.Url.parse(p.origin.trim())).ok()
+        }
+        let is_top_safe = (p.method == .Get || p.method == .Head) && site_for_cookies.is_none()
+        let ch = svc.cookies.cookie_header_for_context(p.parsed_url, site_for_cookies, is_top_safe, now_ms)
+        had_cookies.push(ch.is_some())
+        batch_items.push(H2BatchItem {
+            url: p.parsed_url.clone()
+            method: p.method
+            headers: p.req_headers.clone()
+            body: req_body_to_bytes(p.body)
+            accept_text: !p.binary_response
+            cookie_hdr: move ch
+            origin: p.origin.clone()
+        })
+    }
+    let .Some(results) = H2Transport.try_exchange_batch(
+        pending[0].parsed_url.clone(),
+        batch_items,
+        svc.max_response_bytes,
+        svc.h2_prior_knowledge_http,
+    ) else { return .None }
+    if results.len() != pending.len() { return .None }
+    for res in results {
+        match res {
+            .Ok(h2r) => {
+                if vixen.net_ipc.is_redirect(h2r.resp.status) { return .None }
+            }
+            .Err(_) => return .None
+        }
+    }
+    let completed: Vec<Option<CompletedFetch>> = Vec.with_capacity(pending.len())
+    for i in 0..pending.len() {
+        let .Ok(h2r) = results[i] else { return .None }
+        let p = pending[i]
+        let persisted: Vec<web_storage.Cookie> = []
+        let hop_cookies = h2r.resp.headers.get_all("set-cookie")
+        let saw_sc = !hop_cookies.is_empty()
+        for raw_c in hop_cookies {
+            if web_storage.parse_set_cookie(raw_c, p.parsed_url, now_ms) is .Some(c) {
+                persisted.push(c.clone())
+                svc.cookies.set(move c, now_ms)
+            }
+        }
+        completed.push(.Some(CompletedFetch {
+            plan: p.clone()
+            outcome: .Ok(RedirectOutcome {
+                resp: h2r.resp.clone()
+                final_url: p.parsed_url.clone()
+                protocol: h2r.protocol.clone()
+                had_cookie: had_cookies[i]
+                saw_set_cookie: saw_sc
+                persisted_cookies: move persisted
+                redirect_set_cookies: []
+            })
+        }))
+    }
+    .Some(move completed)
+}
+
 priv fn handle_fetch_batch_internal(
     batch_id: u64,
     requests: Vec<vixen.net_ipc.FetchSpec>,
@@ -2208,6 +2280,12 @@ priv fn handle_fetch_batch_internal(
 
     if !pending.is_empty() {
         sort_planned_fetches(mut pending)
+        if try_h2_multiplexed_batch(pending, now_ms, mut svc) is .Some(h2_completed) {
+            for p in pending { stats.dispatch_order.push(p.id) }
+            stats.peak_total_in_flight = pending.len()
+            stats.peak_per_origin_in_flight = pending.len()
+            apply_completed_fetches(h2_completed, now_ms, mut svc, mut adc, mut slots)
+        } else {
         let pending_count = pending.len()
         let max_per = if limits.max_per_origin == 0u64 { MAX_CONCURRENT_PER_ORIGIN } else { limits.max_per_origin }
         let max_tot = if limits.max_total == 0u64 { MAX_CONCURRENT_TOTAL } else { limits.max_total }
@@ -2244,6 +2322,7 @@ priv fn handle_fetch_batch_internal(
         stats.dispatch_order = final_sched.dispatch_order
 
         apply_completed_fetches(completed, now_ms, mut svc, mut adc, mut slots)
+        }
     }
 
     let ordered: Vec<vixen.net_ipc.WireResponse> = Vec.with_capacity(n)
@@ -2438,16 +2517,6 @@ priv fn run_ipc_loop_core(
         }
     }
     0u8
-}
-
-/// Stream length-prefixed JSON `net_ipc.Request` frames from stdin and emit JSON or `VNB\x01`
-/// binary `WireResponse` frames to stdout until `.Shutdown` or EOF (offline/stub-compatible).
-pub fn run_ipc_loop(
-    mut svc: NetService,
-) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    provide { H2Transport.Disabled } {
-        run_ipc_loop_core(mut svc) { _ => .None }
-    }
 }
 
 /// Live IPC loop with an active linear `NetBroker` serving WebSocket (`Ws*`) and SSE (`Sse*`)
