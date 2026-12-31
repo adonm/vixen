@@ -96,6 +96,27 @@ priv fn css_core_compute_grid_template_prop(
         return css.css_compute_non_grid_template_tracks(canon, to_css_math_ctx(ctx))
     }
     let is_col = prop == "grid-template-columns"
+    let canon_lw = std.text.ascii_lower_str(canon.trim())
+    if canon_lw == "subgrid" || canon_lw.starts_with("subgrid ") || canon_lw.starts_with("subgrid[") {
+        let cur_p = dom.nodes[nid.index()].parent
+        let parent_is_grid = false
+        while cur_p is .Some(pnid) {
+            if pnid.index() >= dom.nodes.len() { break }
+            if !(dom.nodes[pnid.index()].kind is .Element(_)) { break }
+            let pdisp = compute_element_css_prop_inner(vm, web, dom, pnid, .None, "display", rules, depth + 1, .None, use_cache)
+            if pdisp == "contents" {
+                cur_p = dom.nodes[pnid.index()].parent
+                continue
+            }
+            parent_is_grid = pdisp == "grid" || pdisp == "inline-grid"
+            break
+        }
+        if !parent_is_grid { return "none" }
+        if dom_lookup_grid_tracks(vm, web, dom, nid, is_col) is .Some(tks) {
+            return css.css_expand_subgrid_line_names(canon, tks.len())
+        }
+        return css.css_expand_subgrid_line_names(canon, 0u64)
+    }
     if canon.starts_with("fit-content(") && canon.contains("%") {
         if css_core_format_layout_grid_tracks(vm, web, dom, nid, is_col, false) is .Some(res) { return res }
     }
@@ -783,12 +804,20 @@ priv fn css_core_resolve_live_anchor_call(
     rules: Vec<CssRawRule>, depth: u32, use_cache: bool,
 ) -> Option<str> {
     let is_vert = prop == "top" || prop == "bottom"
+    let eff_kw = kw.clone()
     if !is_size_fn {
-        let valid_side = match kw {
+        if eff_kw.contains("(") {
+            let (s_idx, s_cnt) = css.css_element_sibling_pos(dom, nid)
+            let mctx = CssMathCtx { vw: eff_vw, vh: eff_vh, sibling_index: s_idx, sibling_count: s_cnt, ..CssMathCtx {} }
+            if css_eval_math_sum(eff_kw, mctx, 0) is .Some(mv) && mv.unit == .Percent {
+                eff_kw = "${css.css_format_f64(mv.val)}%"
+            }
+        }
+        let valid_side = match eff_kw {
             "top" | "bottom" => is_vert
             "left" | "right" => !is_vert
             "start" | "end" | "self-start" | "self-end" | "center" | "inside" | "outside" => true
-            _ => kw.ends_with("%") && css.css_parse_number_and_unit(kw).is_some()
+            _ => eff_kw.ends_with("%") && css.css_parse_number_and_unit(eff_kw).is_some()
         }
         if !valid_side { return .None }
     }
@@ -796,7 +825,7 @@ priv fn css_core_resolve_live_anchor_call(
     let .Some(anc_nid) = css_core_find_acceptable_anchor_node(
         vm, web, dom, nid, pseudo_opt, anc_name, pos_cb, self_pos == "fixed", rules, depth + 1, use_cache,
     ) else { return .None }
-    let anc_m = dom_compute_element_metrics(vm, web, dom, anc_nid)
+    let anc_m = dom_compute_element_metrics(vm, web, dom, anc_nid, false)
     if is_size_fn {
         let is_h_prop = prop == "height" || prop == "min-height" || prop == "max-height" || prop == "top" || prop == "bottom"
         let want_h = match kw {
@@ -815,7 +844,7 @@ priv fn css_core_resolve_live_anchor_call(
         }
         _ => (0.0f64, 0.0f64, eff_vw, eff_vh)
     }
-    match css_core_anchor_inset_px(prop, kw, anc_m, cb_x, cb_y, cb_w, cb_h) {
+    match css_core_anchor_inset_px(prop, eff_kw, anc_m, cb_x, cb_y, cb_w, cb_h) {
         .Some(px) => .Some("${css.css_format_f64(px)}px")
         .None => .None
     }
@@ -881,6 +910,66 @@ priv fn css_core_compute_box_length_prop(
     canon: str, cmap: Map<str, str>, eff_vw: f64, eff_vh: f64, rules: Vec<CssRawRule>, depth: u32, use_cache: bool,
     ctx: CssMathCtx,
 ) -> Option<str> {
+    if pseudo_opt is .Some(ps_raw) && css.css_normalize_pseudo(ps_raw) == "::backdrop" && dom.modal_dialogs.contains(nid.raw) {
+        if cmap.lookup("position-try-fallbacks") is .Some(ptf) && std.text.ascii_lower_str(ptf.trim()) != "none" && cmap.lookup("\0imp:$prop").is_none() {
+            let base_l = css.s23_parse_px_or(cmap.lookup("left") ?? "0px", 0.0)
+            let base_t = css.s23_parse_px_or(cmap.lookup("top") ?? "0px", 0.0)
+            let base_w = css.s23_parse_px_or(cmap.lookup("width") ?? "${eff_vw}px", eff_vw)
+            let base_h = css.s23_parse_px_or(cmap.lookup("height") ?? "${eff_vh}px", eff_vh)
+            let overflows = base_l < -0.5 || base_t < -0.5 || base_l + base_w > eff_vw + 0.5 || base_t + base_h > eff_vh + 0.5
+            if overflows {
+                let pt_rules = s23_collect_position_try_rules(vm, web, dom)
+                for fb in layout.parse_position_try_fallback_list(ptf) {
+                    if fb.try_rule_name is .Some(rname) {
+                        for pr in pt_rules {
+                            if pr.name != rname { continue }
+                            let cl = base_l; let ct = base_t; let cw = base_w; let ch = base_h
+                            let override_v: Option<str> = .None
+                            for d in pr.declarations {
+                                let dk = std.text.ascii_lower_str(d.property.trim())
+                                let dv = d.value.trim()
+                                if dk == "left" { cl = css.s23_parse_px_or(dv, cl) }
+                                else if dk == "top" { ct = css.s23_parse_px_or(dv, ct) }
+                                else if dk == "width" { cw = css.s23_parse_px_or(dv, cw) }
+                                else if dk == "height" { ch = css.s23_parse_px_or(dv, ch) }
+                                if dk == prop { override_v = .Some(dv.clone()) }
+                            }
+                            if cl >= -0.5 && ct >= -0.5 && cl + cw <= eff_vw + 0.5 && ct + ch <= eff_vh + 0.5 {
+                                if override_v is .Some(ov) {
+                                    if css_eval_math_sum(ov, ctx, 0) is .Some(mv) {
+                                        return .Some("${css.css_format_f64(mv.val)}px")
+                                    }
+                                    return .Some(ov)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pseudo_opt.is_none() {
+        if cmap.lookup("position-try-fallbacks") is .Some(ptf) && std.text.ascii_lower_str(ptf.trim()) != "none" {
+            if prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left" {
+                let em = dom_compute_element_metrics(vm, web, dom, nid)
+                let mv = match prop {
+                    "margin-top" => em.margin_top.to_f64()
+                    "margin-right" => em.margin_right.to_f64()
+                    "margin-bottom" => em.margin_bottom.to_f64()
+                    _ => em.margin_left.to_f64()
+                }
+                return .Some("${css.css_format_f64(mv)}px")
+            }
+            if (prop == "left" || prop == "top") && std.text.ascii_lower_str(canon.trim()) != "auto" {
+                let em = dom_compute_element_metrics(vm, web, dom, nid)
+                if em.used_fallback_index >= 0 {
+                    let iv = if prop == "left" { em.offset_left.to_f64() - em.margin_left.to_f64() } else { em.offset_top.to_f64() - em.margin_top.to_f64() }
+                    return .Some("${css.css_format_f64(iv)}px")
+                }
+            }
+        }
+    }
     let eff_canon = canon.clone()
     let eff_lw = std.text.ascii_lower_str(eff_canon)
     if eff_lw.contains("anchor(") || eff_lw.contains("anchor-size(") {
@@ -1253,6 +1342,11 @@ priv fn css_core_compute_shorthand(
         }
         "transition" => .Some(css_core_shorthand_transition(vm, web, dom, nid, pseudo_opt, rules, depth, use_cache))
         "animation" => .Some(css_core_shorthand_animation(vm, web, dom, nid, pseudo_opt, rules, depth, use_cache))
+        "position-try" => {
+            let ord = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "position-try-order", rules, depth + 1, .None, use_cache)
+            let fb = compute_element_css_prop_inner(vm, web, dom, nid, pseudo_opt, "position-try-fallbacks", rules, depth + 1, .None, use_cache)
+            .Some(if ord == "normal" { fb } else { "$ord $fb" })
+        }
         _ => .None
     }
 }
@@ -1345,6 +1439,12 @@ priv fn css_core_apply_kf_anim_to_cmap(
     } else if hi_p > lo_p + 1e-9 { (p_pct - lo_p) / (hi_p - lo_p) } else { 1.0 }
     let v0 = css_core_kf_resolve_endpoint(vm, web, dom, nid, pseudo_opt, prop, s_val[lo_i], s_comp[lo_i], base_v, vars, anim_ctx, rules, depth, use_cache)
     let v1 = css_core_kf_resolve_endpoint(vm, web, dom, nid, pseudo_opt, prop, s_val[hi_i], s_comp[hi_i], base_v, vars, anim_ctx, rules, depth, use_cache)
+    if std.text.ascii_lower_str(v0).contains("anchor") {
+        if css_core_subst_anchor_funcs(vm, web, dom, nid, pseudo_opt, prop, v0, cmap, anim_ctx.vw, anim_ctx.vh, rules, depth + 1, use_cache) is .Some(rv0) { v0 = rv0 }
+    }
+    if std.text.ascii_lower_str(v1).contains("anchor") {
+        if css_core_subst_anchor_funcs(vm, web, dom, nid, pseudo_opt, prop, v1, cmap, anim_ctx.vw, anim_ctx.vh, rules, depth + 1, use_cache) is .Some(rv1) { v1 = rv1 }
+    }
     if css_interpolate_values(prop, .None, v0, v1, seg_p, anim_ctx, true) is .Some(iv) {
         cmap.insert(prop.clone(), iv)
     }
@@ -2070,6 +2170,22 @@ priv fn css_core_undecl_box_or_pos(
     if pseudo_opt is .Some(ps_bd) && css.css_normalize_pseudo(ps_bd) == "::backdrop" {
         if prop == "position" { return .Some("fixed") }
         if prop == "top" || prop == "right" || prop == "bottom" || prop == "left" { return .Some("0px") }
+    }
+    if pseudo_opt.is_none()
+        && (prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left")
+    {
+        if cmap.lookup("position-try-fallbacks") is .Some(ptf) && std.text.ascii_lower_str(ptf.trim()) != "none" {
+            let em = dom_compute_element_metrics(vm, web, dom, nid)
+            if em.used_fallback_index >= 0 {
+                let mv = match prop {
+                    "margin-top" => em.margin_top.to_f64()
+                    "margin-right" => em.margin_right.to_f64()
+                    "margin-bottom" => em.margin_bottom.to_f64()
+                    _ => em.margin_left.to_f64()
+                }
+                return .Some("${css.css_format_f64(mv)}px")
+            }
+        }
     }
     if (prop == "margin-top" || prop == "margin-bottom") && pseudo_opt.is_none()
         && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el_h) && el_h.tag == "h1"

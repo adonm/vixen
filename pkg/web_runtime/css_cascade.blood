@@ -815,6 +815,7 @@ priv struct CssCqMemo {
     cmaps: Map<str, Map<str, str>> = Map.new()
     base_cmaps: Map<str, Map<str, str>> = Map.new()
     conds: Map<str, bool> = Map.new()
+    anchored_fbs: Map<u32, i32> = Map.new()
     root_font_cached: bool = false
     root_fs: f64 = 16.0
     root_lh: f64 = 19.2
@@ -1274,6 +1275,16 @@ priv fn css_collect_element_cascaded_map(
     css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, mut cq_memo, true)
 }
 
+priv fn css_rules_has_anchored_cq(rules: Vec<CssRawRule>) -> bool {
+    for r in rules {
+        if r.container_cond is .Some(cc) && s20_contains_ascii_ci(cc, "anchored(") { return true }
+        for ec in r.extra_container_conds {
+            if s20_contains_ascii_ci(ec, "anchored(") { return true }
+        }
+    }
+    false
+}
+
 priv fn css_collect_element_cascaded_map_vm(
     vm: web_js.Vm, web: WebState,
     dom: web_html.Arena,
@@ -1281,6 +1292,7 @@ priv fn css_collect_element_cascaded_map_vm(
     pseudo_opt: Option<str>,
     rules: Vec<CssRawRule>,
 ) -> Map<str, str> {
+    let has_anc_cq = css_rules_has_anchored_cq(rules)
     if web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch {
         let fp = web.css_rules_cache_fp
         if !fp.contains(":valid")
@@ -1296,7 +1308,8 @@ priv fn css_collect_element_cascaded_map_vm(
             && !fp.contains(":DEFAULT")
             && !fp.contains(":FOCUS")
         {
-            let cq_memo = CssCqMemo {}
+            let anc_fbs = if has_anc_cq { dom_compute_anchored_fbs(vm, web, dom) } else { Map.new() }
+            let cq_memo = CssCqMemo { anchored_fbs: anc_fbs }
             return css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, mut cq_memo, true)
         }
     }
@@ -1306,7 +1319,8 @@ priv fn css_collect_element_cascaded_map_vm(
         }
     } else { false }
     if !any_vm {
-        let cq_memo = CssCqMemo {}
+        let anc_fbs = if has_anc_cq { dom_compute_anchored_fbs(vm, web, dom) } else { Map.new() }
+        let cq_memo = CssCqMemo { anchored_fbs: anc_fbs }
         return css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, mut cq_memo, true)
     }
     let want_pseudo = match pseudo_opt {
@@ -1317,7 +1331,7 @@ priv fn css_collect_element_cascaded_map_vm(
     for r in rules {
         if !r.selector.starts_with("\0") && r.scopes.is_empty() && css.s20_selector_needs_vm(r.selector) {
             let (sel_base, rule_pseudo) = css.css_split_selector_pseudo(r.selector)
-            if rule_pseudo != want_pseudo { continue }
+            if !css.css_pseudo_matches(rule_pseudo, want_pseudo) { continue }
             if sel_base.is_empty() || s20_selector_matches_with_vm(vm, web, dom, nid, sel_base, .None) {
                 let mut_r = r.clone()
                 if mut_r.spec_override.is_none() {
@@ -1331,7 +1345,8 @@ priv fn css_collect_element_cascaded_map_vm(
             eff_rules.push(r.clone())
         }
     }
-    let cq_memo = CssCqMemo {}
+    let anc_fbs = if has_anc_cq { dom_compute_anchored_fbs(vm, web, dom) } else { Map.new() }
+    let cq_memo = CssCqMemo { anchored_fbs: anc_fbs }
     css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, eff_rules, 0, mut cq_memo, true)
 }
 
@@ -1400,7 +1415,7 @@ priv fn css_rule_prefilter_for_el(
         let sp = css.css_split_selector_pseudo(r.selector)
         (sp.1, sp.0)
     }
-    if rule_pseudo != want_pseudo { return .None }
+    if !css.css_pseudo_matches(rule_pseudo, want_pseudo) { return .None }
     if r.meta_ready && r.scopes.is_empty() && css_rule_fast_reject(r, el_info) { return .None }
     if r.ns_uri is .Some(req_ns) {
         if !el_info.is_el || el_info.ns != req_ns { return .None }
@@ -1490,9 +1505,17 @@ priv struct CssRegPropDef {
     initial_value: Option<str>
 }
 
+priv fn dom_style_el_media_matches(vm: web_js.Vm, web: WebState, dom: web_html.Arena, snid: web_html.NodeId) -> bool {
+    let mq = (dom.get_element_attr(snid, "media") ?? "").trim()
+    if mq.is_empty() { return true }
+    let (evw, evh) = css_effective_viewport(vm, web, dom, web_html.ROOT_NODE)
+    css.css_eval_media_query(mq, evw, evh, 0)
+}
+
 priv fn dom_collect_style_texts_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena) -> Vec<str> {
     let out: Vec<str> = []
     for snid in dom_collect_style_elements(dom) {
+        if !dom_style_el_media_matches(vm, web, dom, snid) { continue }
         let txt_ov: Option<str> = .None
         if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(sh_o)) {
             if vm.heap.get_own_prop(sh_o, "\0sheet_disabled") == .Some(.Bool(true)) { continue }
@@ -2269,6 +2292,7 @@ priv fn css_core_read_import_cache(vm: web_js.Vm) -> Map<str, str> {
 }
 
 priv fn css_core_resolve_style_el_css(vm: web_js.Vm, web: WebState, dom: web_html.Arena, snid: web_html.NodeId) -> Option<str> {
+    if !dom_style_el_media_matches(vm, web, dom, snid) { return .None }
     let is_link = s13_is_stylesheet_link(dom, snid)
     if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(sh_o)) {
         if vm.heap.get_own_prop(sh_o, "\0sheet_disabled") == .Some(.Bool(true)) { return .None }
@@ -2881,7 +2905,7 @@ priv fn css_collect_element_cascaded_map_depth(
         let .Some(sel_base) = css_rule_prefilter_for_el(r, want_pseudo, is_closed_backdrop, el_info, skip_cq) else { continue }
         let is_scoped = !r.scopes.is_empty()
         let .Some(scope_dist) = css_core_match_rule_for_el(dom, nid, r, sel_base, el_info, mut anc_ids_ready, mut anc_ids) else { continue }
-        if !css_rule_all_cqs_match_depth(dom, nid, r, rules, !want_pseudo.is_empty(), cq_depth, mut cq_memo) { continue }
+        if !css_rule_all_cqs_match_depth(dom, nid, r, rules, !want_pseudo.is_empty() && want_pseudo != "::scroll-marker-group", cq_depth, mut cq_memo) { continue }
         css_core_apply_rule_decls(r, sel_base, is_scoped, scope_dist, compact_all, mut best_prio, mut props, mut all_prio, mut all_val)
     }
     if want_pseudo.is_empty() {
