@@ -122,6 +122,95 @@ pub fn probe_fd_readiness(
     poll_fd_readiness(mut poller, token, timeout_ns)?
 }
 
+/// Outcome of a non-blocking TCP dial (`Net.connect_start` + `Poll` + `Net.connect_finish`).
+@derive(Copy, Eq, Show)
+pub enum NonBlockingConnectOutcome {
+    ConnectedImmediate
+    ConnectedAfterPoll
+    TimedOut
+    Refused
+    Failed
+}
+
+/// Complete an `InProgress` non-blocking socket returned by `std.sys.Net.connect_start` by
+/// waiting for writability via `std.sys.Poll` (up to `timeout_ns`) and finalizing with
+/// `std.sys.Net.connect_finish`. Closes `fd` on timeout or error.
+priv fn finish_nonblocking_connect_with_poll(
+    move fd: std.os.Fd,
+    addr: std.sys.SocketAddr,
+    timeout_ns: Option<u64>,
+) -> Result<(std.os.Fd, NonBlockingConnectOutcome), std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(e) {
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+        std.sys.Net.close_quiet(move fd)
+        return .Err(e)
+    }
+    let ready = try poll_fd_readiness(mut poller, tok, timeout_ns)
+    let _ = (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())).ok()
+    let _ = (try std.sys.Poll.close(mut poller)).ok()
+    match ready {
+        .Ok(.Writable | .ReadWrite | .Hangup | .Error) => {
+            match try std.sys.Net.connect_finish(fd) {
+                .Ok(_) => .Ok((move fd, .ConnectedAfterPoll))
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    .Err(std.sys.IoError { kind: e.kind, path: e.path.clone() })
+                }
+            }
+        }
+        .Ok(.TimedOut | .Readable) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(std.sys.IoError { kind: .TimedOut, path: addr.text() })
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(std.sys.IoError { kind: e.kind, path: e.path.clone() })
+        }
+    }
+}
+
+/// Dial `addr` non-blockingly using `std.sys.Net.connect_start`: returns immediately on
+/// `Connected`, or waits for writability through `std.sys.Poll` and completes via
+/// `std.sys.Net.connect_finish` on `InProgress`.
+pub fn connect_nonblocking_with_poll(
+    addr: std.sys.SocketAddr,
+    timeout_ns: Option<u64>,
+) -> Result<(std.os.Fd, NonBlockingConnectOutcome), std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    match try std.sys.Net.connect_start(addr) {
+        .Ok(.Connected { fd }) => .Ok((move fd, .ConnectedImmediate))
+        .Ok(.InProgress { fd }) => finish_nonblocking_connect_with_poll(move fd, addr, timeout_ns)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Non-blocking TCP reachability probe using `Net.connect_start` + `Poll` + `Net.connect_finish`.
+/// Establishes and cleanly closes the test socket, classifying immediate vs polled completion,
+/// timeout, connection refusal, or transport error.
+pub fn probe_tcp_connect_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ns: Option<u64>,
+) -> NonBlockingConnectOutcome needs { std.sys.Net, std.sys.Poll } {
+    match connect_nonblocking_with_poll(addr, timeout_ns) {
+        .Ok((fd, outcome)) => {
+            std.sys.Net.close_quiet(move fd)
+            outcome
+        }
+        .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => .TimedOut
+        .Err(std.sys.IoError { kind: .Other { code }, .. }) => {
+            if code == std.os.ECONNREFUSED { .Refused } else { .Failed }
+        }
+        .Err(_) => .Failed
+    }
+}
+
 /// Non-blocking readiness check for stdin IPC (`fd = 0`, 0 ns timeout).
 /// Regular files or non-pollable descriptors (e.g. Linux `EPERM` on `epoll_ctl`) map to `.TimedOut`.
 priv fn probe_stdin_ipc_ready() -> ReadinessState needs { std.sys.Poll } {
@@ -2249,6 +2338,21 @@ pub fn run_ipc_loop(
     0u8
 }
 
+priv fn resolve_probe_tcp_arg(args: [str]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--probe-tcp" && i + 1u64 < args.len {
+            return .Some(args[i + 1u64].clone())
+        }
+        if a.starts_with("--probe-tcp=") {
+            return .Some(a[12u64..a.len()].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Entry point for the isolated `vixen-net` OS process.
 pub fn main() -> u8 {
     let config = http.ClientReactorConfig.default()
@@ -2262,6 +2366,16 @@ pub fn main() -> u8 {
         http.Client.Reactor(config),
     } {
         let args = std.os.args()
+        if resolve_probe_tcp_arg(args.view_of()) is .Some(raw_addr) {
+            let .Some(addr) = (try std.sys.SocketAddr.parse(raw_addr)).ok() else {
+                log_ipc_error("invalid --probe-tcp address: $raw_addr")
+                return 2u8
+            }
+            return match probe_tcp_connect_nonblocking(addr, .Some(2_000_000_000u64)) {
+                .ConnectedImmediate | .ConnectedAfterPoll => 0u8
+                .TimedOut | .Refused | .Failed => 1u8
+            }
+        }
         let db_path = resolve_db_path(args.view_of())
         let svc = try { NetService.with_db_path(db_path)? } catch {
             web_storage.Error.Sql(_) | web_storage.Error.InvalidData(_) => {

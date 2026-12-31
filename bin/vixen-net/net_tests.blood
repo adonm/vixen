@@ -1829,3 +1829,81 @@ test "resolve_db_path supports --db-path, environment override, and in-memory mo
         std.sys.Env.Test.unset("VIXEN_NET_DB")
     }
 }
+
+test "w3-b2 connect_nonblocking_with_poll handles immediate, delayed InProgress, timeout, and refused under SimNet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        // 1. Unbound port refuses immediately.
+        assert probe_tcp_connect_nonblocking(std.sys.SocketAddr.localhost(12345u16), .Some(5_000_000u64)) == .Refused
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+
+        // 2. Immediate non-blocking connect succeeds with `.ConnectedImmediate` and transfers data.
+        match connect_nonblocking_with_poll(addr, .Some(10_000_000u64)) {
+            .Ok((cfd, outcome)) => {
+                defer std.sys.Net.close_quiet(move cfd)
+                assert outcome == .ConnectedImmediate
+                let afd = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move afd)
+                std.sys.Net.send(cfd, b"ping-imm")?
+                let rx = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(afd, mut rx, 32u64)? == 8u64
+                assert std.bytes.eq(rx.view_of(), b"ping-imm")
+            }
+            .Err(_) => assert false
+        }
+
+        // 3. Delayed connect yields `InProgress`, times out at 0 ns, refuses closed port, and succeeds via Poll + `connect_finish`.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 10_000_000u64 })
+        assert probe_tcp_connect_nonblocking(addr, .Some(0u64)) == .TimedOut
+        assert probe_tcp_connect_nonblocking(std.sys.SocketAddr.localhost(12346u16), .Some(50_000_000u64)) == .Refused
+
+        match connect_nonblocking_with_poll(addr, .Some(50_000_000u64)) {
+            .Ok((cfd2, outcome2)) => {
+                defer std.sys.Net.close_quiet(move cfd2)
+                assert outcome2 == .ConnectedAfterPoll
+                let afd2 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move afd2)
+                std.sys.Net.send(cfd2, b"ping-polled")?
+                std.sim.ClockCtrl.advance(20_000_000u64)
+                std.sim.NetCtrl.deliver_due(std.sim.ClockCtrl.peek_ns())
+                let rx2 = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(afd2, mut rx2, 32u64)? == 11u64
+                assert std.bytes.eq(rx2.view_of(), b"ping-polled")
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "w3-b2 connect_nonblocking_with_poll and probe_tcp_connect_nonblocking work over live loopback TCP" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let p = std.sys.Net.local_port(listener)?
+            let addr = std.sys.SocketAddr.localhost(p)
+
+            match connect_nonblocking_with_poll(addr, .Some(2_000_000_000u64)) {
+                .Ok((cfd, outcome)) => {
+                    defer std.sys.Net.close_quiet(move cfd)
+                    assert outcome == .ConnectedImmediate || outcome == .ConnectedAfterPoll
+                    let afd = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move afd)
+                    std.sys.Net.send(cfd, b"live-ok")?
+                    let rx = std.bytes.Bytes.new()
+                    assert std.sys.Net.recv_upto(afd, mut rx, 32u64)? == 7u64
+                    assert std.bytes.eq(rx.view_of(), b"live-ok")
+                }
+                .Err(_) => assert false
+            }
+            p
+        }
+
+        // Listener is closed on block exit; verify non-blocking probe detects `.Refused`.
+        let closed_outcome = probe_tcp_connect_nonblocking(std.sys.SocketAddr.localhost(port), .Some(1_000_000_000u64))
+        assert closed_outcome == .Refused || closed_outcome == .Failed
+    }
+}

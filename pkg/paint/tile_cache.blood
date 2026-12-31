@@ -844,8 +844,8 @@ priv fn populate_dirty_tile_csr_bins(mut cache: TileCache, total_tiles: u64) {
 }
 
 @inline
-priv fn clear_tile_scratch(
-    mut cache: TileCache,
+priv fn clear_tile_buffer(
+    mut dst: Vec<u8>,
     tile_w: i32,
     tile_h: i32,
     tile_stride: u64,
@@ -853,14 +853,15 @@ priv fn clear_tile_scratch(
 ) {
     let row_y: i32 = 0
     while row_y < tile_h {
-        fill_span_opaque_simd(mut cache.tile_scratch, 0, tile_w, row_y.to_u64() * tile_stride, bg.r, bg.g, bg.b, bg.a)
+        fill_span_opaque_simd(mut dst, 0, tile_w, row_y.to_u64() * tile_stride, bg.r, bg.g, bg.b, bg.a)
         row_y += 1
     }
 }
 
 @inline
-priv fn commit_tile_scratch_to_fb(
+priv fn commit_tile_buffer_to_fb(
     mut cache: TileCache,
+    src: [u8],
     tid: u64,
     origin_x: i32,
     origin_y: i32,
@@ -872,7 +873,7 @@ priv fn commit_tile_scratch_to_fb(
     while by < tile_h {
         let dst_off = (origin_y + by).to_u64() * fb_stride + origin_x.to_u64() * 4
         let src_off = by.to_u64() * tile_stride
-        copy_span_simd(mut cache.framebuffer.rgba, dst_off, cache.tile_scratch.view_of(), src_off, tile_stride)
+        copy_span_simd(mut cache.framebuffer.rgba, dst_off, src, src_off, tile_stride)
         by += 1
     }
     cache.tile_hashes[tid] = cache.next_hashes[tid]
@@ -880,54 +881,90 @@ priv fn commit_tile_scratch_to_fb(
 }
 
 @inline
-priv fn rasterize_tile_ops_binned(
-    mut cache: TileCache,
+priv fn rasterize_tile_ops_binned_into(
+    resolved_ops: [ResolvedDrawOp],
+    tile_offsets: [u32],
+    bin_entries: [u32],
     list: DisplayList,
     tid: u64,
     origin_x: i32,
     origin_y: i32,
     tile_clip: ClipI32,
     tile_stride: u64,
-) {
+    mut dst: Vec<u8>,
+) -> u64 {
     let bg = list.background
-    let b0 = cache.tile_offsets[tid].to_u64()
-    let b1 = cache.tile_offsets[tid + 1].to_u64()
+    let b0 = tile_offsets[tid].to_u64()
+    let b1 = tile_offsets[tid + 1].to_u64()
+    let drawn: u64 = 0u64
     for bi in b0..b1 {
-        let ro = cache.resolved_ops[cache.bin_entries[bi].to_u64()]
+        let ro = resolved_ops[bin_entries[bi].to_u64()]
         let eff_clip = intersect_clip(ro.clip, tile_clip)
         if eff_clip.x1 > eff_clip.x0 && eff_clip.y1 > eff_clip.y0 {
             rasterize_drawable_op_region(
-                list.ops[ro.op_index], bg, mut cache.tile_scratch, tile_stride,
+                list.ops[ro.op_index], bg, mut dst, tile_stride,
                 origin_x, origin_y, eff_clip, ro.opacity, ro.tf, true,
             )
+            drawn += 1u64
         }
     }
+    drawn
 }
 
 @inline
-priv fn rasterize_tile_ops_scan(
-    mut cache: TileCache,
+priv fn rasterize_tile_ops_scan_into(
+    resolved_ops: [ResolvedDrawOp],
     list: DisplayList,
     origin_x: i32,
     origin_y: i32,
     tile_clip: ClipI32,
     tile_stride: u64,
-) {
+    mut dst: Vec<u8>,
+) -> u64 {
     let bg = list.background
-    let n_draw = cache.resolved_ops.len()
+    let n_draw = resolved_ops.len
+    let drawn: u64 = 0u64
     for di in 0..n_draw {
-        let ro = cache.resolved_ops[di]
+        let ro = resolved_ops[di]
         if ro.x1 <= tile_clip.x0 || ro.x0 >= tile_clip.x1 || ro.y1 <= tile_clip.y0 || ro.y0 >= tile_clip.y1 {
             continue
         }
         let eff_clip = intersect_clip(ro.clip, tile_clip)
         if eff_clip.x1 > eff_clip.x0 && eff_clip.y1 > eff_clip.y0 {
             rasterize_drawable_op_region(
-                list.ops[ro.op_index], bg, mut cache.tile_scratch, tile_stride,
+                list.ops[ro.op_index], bg, mut dst, tile_stride,
                 origin_x, origin_y, eff_clip, ro.opacity, ro.tf, true,
             )
+            drawn += 1u64
         }
     }
+    drawn
+}
+
+@inline
+priv fn prepare_dirty_tiles(
+    mut cache: TileCache,
+    list: DisplayList,
+    damage: [DamageRect],
+) -> (u64, u64, bool) {
+    let total_tiles = cache.cols.to_u64() * cache.rows.to_u64()
+    if cache.width == 0 || cache.height == 0 || total_tiles == 0 {
+        return (0u64, 0u64, false)
+    }
+    hash_and_resolve_display_list(mut cache, list)
+    if !damage.is_empty() {
+        mark_explicit_damage_tiles(mut cache, damage)
+    }
+    let repainted = count_and_mark_dirty_tiles(mut cache, total_tiles)
+    if repainted == 0 {
+        return (total_tiles, 0u64, false)
+    }
+    let use_bins = repainted > 32 && !cache.resolved_ops.is_empty()
+    if use_bins {
+        accumulate_dirty_tile_counts(mut cache, total_tiles)
+        populate_dirty_tile_csr_bins(mut cache, total_tiles)
+    }
+    (total_tiles, repainted, use_bins)
 }
 
 @inline
@@ -955,13 +992,29 @@ priv fn repaint_dirty_tiles(mut cache: TileCache, list: DisplayList, use_bins: b
                 x1: origin_x + tile_w
                 y1: origin_y + tile_h
             }
-            clear_tile_scratch(mut cache, tile_w, tile_h, tile_stride, bg)
+            clear_tile_buffer(mut cache.tile_scratch, tile_w, tile_h, tile_stride, bg)
             if use_bins {
-                rasterize_tile_ops_binned(mut cache, list, tid, origin_x, origin_y, tile_clip, tile_stride)
+                let _ = rasterize_tile_ops_binned_into(
+                    cache.resolved_ops.view_of(), cache.tile_offsets.view_of(), cache.bin_entries.view_of(),
+                    list, tid, origin_x, origin_y, tile_clip, tile_stride, mut cache.tile_scratch,
+                )
             } else {
-                rasterize_tile_ops_scan(mut cache, list, origin_x, origin_y, tile_clip, tile_stride)
+                let _ = rasterize_tile_ops_scan_into(
+                    cache.resolved_ops.view_of(), list, origin_x, origin_y,
+                    tile_clip, tile_stride, mut cache.tile_scratch,
+                )
             }
-            commit_tile_scratch_to_fb(mut cache, tid, origin_x, origin_y, tile_h, tile_stride, fb_stride)
+            let scratch_len = tile_h.to_u64() * tile_stride
+            let by: i32 = 0
+            while by < tile_h {
+                let dst_off = (origin_y + by).to_u64() * fb_stride + origin_x.to_u64() * 4
+                let src_off = by.to_u64() * tile_stride
+                copy_span_simd(mut cache.framebuffer.rgba, dst_off, cache.tile_scratch.view_of(), src_off, tile_stride)
+                by += 1
+            }
+            let _ = scratch_len
+            cache.tile_hashes[tid] = cache.next_hashes[tid]
+            cache.tile_valid[tid] = true
         }
     }
 }
@@ -975,36 +1028,217 @@ pub fn rasterize_incremental(
     list: DisplayList,
     damage: [DamageRect],
 ) -> TileRenderStats {
-    let total_tiles = cache.cols.to_u64() * cache.rows.to_u64()
-    if cache.width == 0 || cache.height == 0 || total_tiles == 0 {
-        return TileRenderStats {}
-    }
-
-    hash_and_resolve_display_list(mut cache, list)
-    if !damage.is_empty() {
-        mark_explicit_damage_tiles(mut cache, damage)
-    }
-    let repainted = count_and_mark_dirty_tiles(mut cache, total_tiles)
-    if repainted == 0 {
+    let (total_tiles, repainted, use_bins) = prepare_dirty_tiles(mut cache, list, damage)
+    if total_tiles == 0 || repainted == 0 {
         return TileRenderStats {
             total_tiles
             tiles_reused: total_tiles
             tiles_repainted: 0
         }
     }
-
-    let use_bins = repainted > 32 && !cache.resolved_ops.is_empty()
-    if use_bins {
-        accumulate_dirty_tile_counts(mut cache, total_tiles)
-        populate_dirty_tile_csr_bins(mut cache, total_tiles)
-    }
     repaint_dirty_tiles(mut cache, list, use_bins)
-
     TileRenderStats {
         total_tiles
         tiles_reused: total_tiles - repainted
         tiles_repainted: repainted
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped Parallel Tile Rasterization (`std.tasks.par_for_chunks_mut` + `CachePadded`)
+// Strictly pure `caps: []` via `needs { std.tasks.Tasks }` with bit-exact serial parity.
+// ---------------------------------------------------------------------------
+
+/// Per-tile/per-worker cache-line-padded counters recorded during parallel tile rasterization.
+@derive(Copy, Eq, Show)
+pub struct ParTileWorkerStats {
+    pub tiles_rasterized: u64 = 0u64
+    pub ops_drawn: u64 = 0u64
+    pub pixels_written: u64 = 0u64
+}
+
+/// Combined tile stats, damage rects, and parallel worker counters returned by
+/// `rasterize_incremental_par_with_damage`.
+@derive(Eq, Show)
+pub struct ParTileRenderResult {
+    pub stats: TileRenderStats = TileRenderStats {}
+    pub damage_rects: Vec<DamageRect> = []
+    pub ops_drawn: u64 = 0u64
+    pub pixels_written: u64 = 0u64
+    pub chunks_dispatched: u64 = 0u64
+}
+
+priv struct ParTileSlot {
+    tid: u64
+    origin_x: i32
+    origin_y: i32
+    tile_w: i32
+    tile_h: i32
+    rgba: Vec<u8>
+    stats: ParTileWorkerStats = ParTileWorkerStats {}
+}
+
+priv fn collect_dirty_par_tile_slots(cache: TileCache, repainted: u64) -> Vec<std.sync.CachePadded<ParTileSlot>> {
+    let ts_i32 = TILE_SIZE.to_i32()
+    let w_i32 = cache.width.to_i32()
+    let h_i32 = cache.height.to_i32()
+    let cols_u64 = cache.cols.to_u64()
+    let rows_u64 = cache.rows.to_u64()
+    let slots: Vec<std.sync.CachePadded<ParTileSlot>> = Vec.with_capacity(repainted)
+
+    for ty_u in 0..rows_u64 {
+        let origin_y = (ty_u * TILE_SIZE.to_u64()).to_i32()
+        let tile_h = i32_min(ts_i32, h_i32 - origin_y)
+        for tx_u in 0..cols_u64 {
+            let tid = ty_u * cols_u64 + tx_u
+            if !cache.dirty_flags[tid] { continue }
+            let origin_x = (tx_u * TILE_SIZE.to_u64()).to_i32()
+            let tile_w = i32_min(ts_i32, w_i32 - origin_x)
+            slots.push(std.sync.CachePadded.new(ParTileSlot {
+                tid
+                origin_x
+                origin_y
+                tile_w
+                tile_h
+                rgba: []
+            }))
+        }
+    }
+    slots
+}
+
+priv fn rasterize_par_tile_slot(
+    mut slot: ParTileSlot,
+    resolved_ops: Vec<ResolvedDrawOp>,
+    tile_offsets: Vec<u32>,
+    bin_entries: Vec<u32>,
+    list: DisplayList,
+    use_bins: bool,
+) {
+    let tile_stride = slot.tile_w.to_u64() * 4u64
+    let byte_len = slot.tile_h.to_u64() * tile_stride
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let tile_clip = ClipI32 {
+        x0: slot.origin_x
+        y0: slot.origin_y
+        x1: slot.origin_x + slot.tile_w
+        y1: slot.origin_y + slot.tile_h
+    }
+    clear_tile_buffer(mut buf, slot.tile_w, slot.tile_h, tile_stride, list.background)
+    let ops_drawn = if use_bins {
+        rasterize_tile_ops_binned_into(
+            resolved_ops.view_of(), tile_offsets.view_of(), bin_entries.view_of(),
+            list, slot.tid, slot.origin_x, slot.origin_y, tile_clip, tile_stride, mut buf,
+        )
+    } else {
+        rasterize_tile_ops_scan_into(
+            resolved_ops.view_of(), list, slot.origin_x, slot.origin_y,
+            tile_clip, tile_stride, mut buf,
+        )
+    }
+    slot.rgba = move buf
+    slot.stats.tiles_rasterized += 1u64
+    slot.stats.ops_drawn += ops_drawn
+    slot.stats.pixels_written += slot.tile_w.to_u64() * slot.tile_h.to_u64()
+}
+
+priv fn choose_par_tile_chunk_len(n_dirty: u64, chunk_size_override: u64) -> u64 needs { std.tasks.Tasks } {
+    if chunk_size_override > 0u64 {
+        return chunk_size_override
+    }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n_dirty <= 1u64 {
+        return if n_dirty == 0u64 { 1u64 } else { n_dirty }
+    }
+    let target_chunks = w * 2u64
+    let step = (n_dirty + target_chunks - 1u64) / target_chunks
+    if step == 0u64 { 1u64 } else { step }
+}
+
+/// Incrementally rasterize dirty 64×64 tiles in parallel using `std.tasks.par_for_chunks_mut`
+/// and `std.sync.CachePadded` per-slot output/stats buffers (strictly pure `caps: []`).
+/// Produces 100% byte-for-byte identical RGBA output to serial `rasterize_incremental`.
+pub fn rasterize_incremental_par_with_damage(
+    mut cache: TileCache,
+    list: DisplayList,
+    damage: [DamageRect],
+    chunk_size_override: u64,
+) -> ParTileRenderResult needs { std.tasks.Tasks } {
+    let (total_tiles, repainted, use_bins) = prepare_dirty_tiles(mut cache, list, damage)
+    if total_tiles == 0 || repainted == 0 {
+        return ParTileRenderResult {
+            stats: TileRenderStats {
+                total_tiles
+                tiles_reused: total_tiles
+                tiles_repainted: 0
+            }
+            damage_rects: []
+        }
+    }
+
+    let slots = collect_dirty_par_tile_slots(cache, repainted)
+    let n_dirty = slots.len()
+    let chunk_len = choose_par_tile_chunk_len(n_dirty, chunk_size_override)
+    let chunks_dispatched = if n_dirty == 0u64 { 0u64 } else { (n_dirty - 1u64) / chunk_len + 1u64 }
+
+    let resolved_snap = cache.resolved_ops.clone()
+    let offsets_snap = cache.tile_offsets.clone()
+    let bins_snap = cache.bin_entries.clone()
+    {
+        let slice: [std.sync.CachePadded<ParTileSlot>] = slots.view_of_mut()
+        std.tasks.par_for_chunks_mut<std.sync.CachePadded<ParTileSlot>>(
+            mut slice,
+            chunk_len,
+            |_: u64, mut chunk: [std.sync.CachePadded<ParTileSlot>]| -> () {
+                for j in 0..chunk.len {
+                    rasterize_par_tile_slot(
+                        mut chunk[j].value,
+                        resolved_snap,
+                        offsets_snap,
+                        bins_snap,
+                        list,
+                        use_bins,
+                    )
+                }
+            },
+        )
+    }
+
+    let fb_stride = cache.width.to_u64() * 4u64
+    let ops_drawn: u64 = 0u64
+    let pixels_written: u64 = 0u64
+    for slot in move slots {
+        let inner = std.sync.CachePadded.into_inner(move slot)
+        let tile_stride = inner.tile_w.to_u64() * 4u64
+        commit_tile_buffer_to_fb(
+            mut cache, inner.rgba.view_of(), inner.tid,
+            inner.origin_x, inner.origin_y, inner.tile_h, tile_stride, fb_stride,
+        )
+        ops_drawn += inner.stats.ops_drawn
+        pixels_written += inner.stats.pixels_written
+    }
+
+    let rects = cache.damage_rects()
+    ParTileRenderResult {
+        stats: TileRenderStats {
+            total_tiles
+            tiles_reused: total_tiles - repainted
+            tiles_repainted: repainted
+        }
+        damage_rects: move rects
+        ops_drawn
+        pixels_written
+        chunks_dispatched
+    }
+}
+
+/// Pure `caps: []` parallel drop-in counterpart to `rasterize_incremental` over `std.tasks.Tasks`.
+pub fn rasterize_incremental_par(
+    mut cache: TileCache,
+    list: DisplayList,
+    damage: [DamageRect],
+) -> TileRenderStats needs { std.tasks.Tasks } {
+    rasterize_incremental_par_with_damage(mut cache, list, damage, 0u64).stats
 }
 
 /// Incrementally rasterize `list` and return both tile telemetry and coalesced pixel-space

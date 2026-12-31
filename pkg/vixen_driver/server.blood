@@ -797,6 +797,22 @@ pub fn announce_driver_ready(
     .Ok(())
 }
 
+priv fn new_client_conn(token: u64, move fd: std.os.Fd) -> ClientConn {
+    ClientConn {
+        token
+        fd: move fd
+        mode: .Http
+        rx: std.bytes.Bytes.with_capacity(4096u64)
+        tx: std.bytes.Bytes.new()
+        tx_offset: 0u64
+        close_after_flush: false
+        frag_active: false
+        frag_opcode: 0u8
+        frag_payload: std.bytes.Bytes.new()
+        want_write: false
+    }
+}
+
 priv fn accept_pending_conns(
     listener: std.os.Fd,
     mut poller: std.sys.Poller,
@@ -814,19 +830,7 @@ priv fn accept_pending_conns(
                     std.sys.Token { raw: tok },
                     std.sys.Interest.of(.Readable),
                 )).ok().is_some() {
-                    conns.push(ClientConn {
-                        token: tok
-                        fd: move cfd
-                        mode: .Http
-                        rx: std.bytes.Bytes.with_capacity(4096u64)
-                        tx: std.bytes.Bytes.new()
-                        tx_offset: 0u64
-                        close_after_flush: false
-                        frag_active: false
-                        frag_opcode: 0u8
-                        frag_payload: std.bytes.Bytes.new()
-                        want_write: false
-                    })
+                    conns.push(new_client_conn(tok, move cfd))
                 } else {
                     std.sys.Net.close_quiet(move cfd)
                 }
@@ -1013,28 +1017,240 @@ priv fn handle_client_poll_event(
     if !alive { close_conn_at(mut poller, mut conns, idx) }
 }
 
-pub fn run_driver_server_with(
+// ---------------------------------------------------------------------------
+// Optional Linux `std.sys.Uring` Fast-Path with Automatic `std.sys.Poll` Fallback
+// ---------------------------------------------------------------------------
+
+priv const URING_TIMEOUT_TOKEN: u64 = 0x1fff_ffff_ffff_fffeu64
+priv const URING_CANCEL_TOKEN: u64 = 0x1fff_ffff_ffff_fffdu64
+
+/// Readiness multiplexer backend selected for the loopback driver server.
+@derive(Copy, Eq, Show)
+pub enum DriverMuxBackend {
+    Uring
+    Poll
+}
+
+priv linear struct UringRetiringFd {
+    token: u64
+    fd: std.os.Fd
+}
+
+/// Attempt to open a Linux `std.sys.Uring` ring for `listener`.
+/// Returns `.None` automatically on non-Linux hosts, under non-native/simulated `Net` layers
+/// (`Net.native_fd` returns `.None`), or whenever `io_uring_setup` is unavailable/blocked.
+pub fn try_open_driver_uring(listener: std.os.Fd) -> Option<std.sys.Uring> needs { std.sys.Net } {
+    let .Some(nat) = std.sys.Net.native_fd(listener) else {
+        return .None
+    }
+    std.sys.Uring.open(nat)
+}
+
+/// Probe which readiness multiplexer (`Uring` fast-path vs `Poll` fallback) is active for `listener`.
+pub fn probe_driver_mux_backend(listener: std.os.Fd) -> DriverMuxBackend needs { std.sys.Net } {
+    match try_open_driver_uring(listener) {
+        .Some(ring) => {
+            std.sys.Uring.close(move ring)
+            .Uring
+        }
+        .None => .Poll
+    }
+}
+
+priv fn uring_arm_accept(
+    listener: std.os.Fd,
+    mut ring: std.sys.Uring,
+    mut accept_armed: bool,
+) needs { std.sys.Net } {
+    if accept_armed { return }
+    if std.sys.Net.native_fd(listener) is .Some(nat) {
+        if ring.push_accept(nat, LISTENER_TOKEN) {
+            accept_armed = true
+        }
+    }
+}
+
+priv fn uring_register_accepted_fd(
+    raw_fd: i32,
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut next_token: u64,
+) needs { std.sys.Net } {
+    if raw_fd < 0i32 { return }
+    let cfd = std.os.from_raw(raw_fd)
+    let tok = next_token
+    next_token += 1u64
+    let queued = match std.sys.Net.native_fd(cfd) {
+        .Some(cnat) => {
+            ring.tune_tcp(cnat)
+            ring.push_poll_mshot(cnat, tok)
+        }
+        .None => false
+    }
+    if queued {
+        conns.push(new_client_conn(tok, move cfd))
+    } else {
+        std.sys.Net.close_quiet(move cfd)
+    }
+}
+
+priv fn uring_retire_conn_at(
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut retiring: Vec<UringRetiringFd>,
+    idx: u64,
+    poll_active: bool,
+) needs { std.sys.Net } {
+    if (try conns.swap_remove(idx)).ok() is .Some(conn) {
+        let ClientConn { token: tok, fd, .. } = move conn
+        if !poll_active {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        if std.sys.Net.native_fd(fd) is .Some(cnat) {
+            ring.shutdown_rdwr(cnat)
+        }
+        let _ = ring.push_cancel_raw(tok, URING_CANCEL_TOKEN)
+        retiring.push(UringRetiringFd { token: tok, fd: move fd })
+    }
+}
+
+priv fn uring_reap_retiring_fd(
+    mut retiring: Vec<UringRetiringFd>,
+    token: u64,
+) needs { std.sys.Net } {
+    let found: Option<u64> = .None
+    for i in 0..retiring.len() {
+        if retiring[i].token == token {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        if (try retiring.swap_remove(idx)).ok() is .Some(entry) {
+            let UringRetiringFd { fd, .. } = move entry
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn handle_client_uring_cqe(
     mut state: DriverState,
-    user_data_dir: Option<str>,
-    initial_url: Option<str>,
-) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let listener = match open_driver_listener(state.host, state.port) {
-        .Ok(fd) => move fd
-        .Err(rc) => return rc
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut retiring: Vec<UringRetiringFd>,
+    idx: u64,
+    cqe: std.sys.UringCqe,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net } {
+    let poll_active = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+    let alive = cqe.res >= 0i32
+    if alive {
+        let read_ok = drain_conn_rx(mut conns[idx])
+        process_conn_rx(mut state, mut conns[idx])
+        if conns[idx].tx_offset < conns[idx].tx.len() {
+            if !flush_conn_tx(mut conns[idx]) { alive = false }
+        }
+        if alive && !read_ok && conns[idx].tx_offset >= conns[idx].tx.len() {
+            alive = false
+        } else if alive && !read_ok {
+            conns[idx].close_after_flush = true
+        }
     }
-    let poller = match open_driver_poller(listener) {
-        .Ok(p) => move p
-        .Err(rc) => { std.sys.Net.close_quiet(move listener); return rc }
+    if alive && !poll_active {
+        let rearmed = match std.sys.Net.native_fd(conns[idx].fd) {
+            .Some(cnat) => ring.push_poll_mshot(cnat, conns[idx].token)
+            .None => false
+        }
+        if rearmed {
+            poll_active = true
+        } else {
+            alive = false
+        }
     }
-    state.port = (try std.sys.Net.local_port(listener)).ok() ?? state.port
-    if initial_url is .Some(url) { let _ = create_initial_page(mut state, url) }
-    if announce_driver_ready(state, user_data_dir) is .Err(msg) {
-        let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
-        let _ = (try std.sys.Poll.close(mut poller)).ok()
-        std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("driver: $msg")
-        return 1u8
+    if !alive {
+        uring_retire_conn_at(mut ring, mut conns, mut retiring, idx, poll_active)
     }
+}
+
+priv fn pump_driver_uring_once(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut retiring: Vec<UringRetiringFd>,
+    mut next_token: u64,
+    mut accept_armed: bool,
+    timeout_ns: Option<u64>,
+) -> bool needs { automation.PageNavigator, automation.PageCapture, std.sys.Net } {
+    uring_arm_accept(listener, mut ring, mut accept_armed)
+    let min_complete: u32 = match timeout_ns {
+        .Some(0u64) => 0u32
+        .Some(ns) => {
+            let _ = ring.push_timeout(ns, URING_TIMEOUT_TOKEN)
+            1u32
+        }
+        .None => 1u32
+    }
+    if ring.submit_and_wait(min_complete) < 0i32 {
+        return false
+    }
+    loop {
+        let cqe = ring.pop_cqe()
+        if !cqe.ok { break }
+        if cqe.user_data == LISTENER_TOKEN {
+            accept_armed = false
+            uring_register_accepted_fd(cqe.res, mut ring, mut conns, mut next_token)
+            uring_arm_accept(listener, mut ring, mut accept_armed)
+        } else if cqe.user_data == URING_TIMEOUT_TOKEN || cqe.user_data == URING_CANCEL_TOKEN {
+            let _ = cqe.res
+        } else if find_conn_index(conns, cqe.user_data) is .Some(idx) {
+            handle_client_uring_cqe(mut state, mut ring, mut conns, mut retiring, idx, cqe)
+        } else if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+            uring_reap_retiring_fd(mut retiring, cqe.user_data)
+        }
+    }
+    ring.commit_cq()
+    true
+}
+
+priv fn close_driver_uring_resources(
+    move ring: std.sys.Uring,
+    move conns: Vec<ClientConn>,
+    move retiring: Vec<UringRetiringFd>,
+) needs { std.sys.Net } {
+    // Contract: `Uring.close` cancels and drains all in-flight SQEs BEFORE closing descriptors.
+    std.sys.Uring.close(move ring)
+    for conn in move conns {
+        let ClientConn { fd, .. } = move conn
+        std.sys.Net.close_quiet(move fd)
+    }
+    for entry in move retiring {
+        let UringRetiringFd { fd, .. } = move entry
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn run_driver_uring_loop(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    move ring: std.sys.Uring,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net } {
+    let conns: Vec<ClientConn> = []
+    let retiring: Vec<UringRetiringFd> = []
+    let next_token: u64 = 1u64
+    let accept_armed = false
+    while pump_driver_uring_once(
+        mut state, listener, mut ring, mut conns, mut retiring,
+        mut next_token, mut accept_armed, .None,
+    ) {}
+    close_driver_uring_resources(move ring, move conns, move retiring)
+}
+
+priv fn run_driver_poll_loop(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
     let conns: Vec<ClientConn> = []
     let next_token: u64 = 1u64
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
@@ -1054,6 +1270,46 @@ pub fn run_driver_server_with(
     }
     let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
     let _ = (try std.sys.Poll.close(mut poller)).ok()
-    std.sys.Net.close_quiet(move listener)
-    0u8
+}
+
+pub fn run_driver_server_with(
+    mut state: DriverState,
+    user_data_dir: Option<str>,
+    initial_url: Option<str>,
+) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let listener = match open_driver_listener(state.host, state.port) {
+        .Ok(fd) => move fd
+        .Err(rc) => return rc
+    }
+    state.port = (try std.sys.Net.local_port(listener)).ok() ?? state.port
+    if initial_url is .Some(url) { let _ = create_initial_page(mut state, url) }
+    match try_open_driver_uring(listener) {
+        .Some(ring) => {
+            if announce_driver_ready(state, user_data_dir) is .Err(msg) {
+                std.sys.Uring.close(move ring)
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("driver: $msg")
+                return 1u8
+            }
+            run_driver_uring_loop(mut state, listener, move ring)
+            std.sys.Net.close_quiet(move listener)
+            0u8
+        }
+        .None => {
+            let poller = match open_driver_poller(listener) {
+                .Ok(p) => move p
+                .Err(rc) => { std.sys.Net.close_quiet(move listener); return rc }
+            }
+            if announce_driver_ready(state, user_data_dir) is .Err(msg) {
+                let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
+                let _ = (try std.sys.Poll.close(mut poller)).ok()
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("driver: $msg")
+                return 1u8
+            }
+            run_driver_poll_loop(mut state, listener, mut poller)
+            std.sys.Net.close_quiet(move listener)
+            0u8
+        }
+    }
 }
