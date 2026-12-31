@@ -43,6 +43,44 @@ pub struct IndexedOp {
     pub sy: f32
 }
 
+/// Dense Struct-of-Arrays geometry & hash row for hot spatial culling and tile hit-testing.
+/// Stored as contiguous `min_x`/`min_y`/`max_x`/`max_y`/`op_hash` columns via `@derive(std.SoA)`
+/// so band CSR construction, viewport culling, and per-tile hashing never stride across full AoS
+/// `IndexedOp` payloads.
+@derive(Copy, Eq, std.SoA)
+pub struct OpBounds {
+    pub min_x: i32
+    pub min_y: i32
+    pub max_x: i32
+    pub max_y: i32
+    pub op_hash: u64
+}
+
+@inline
+priv fn op_bounds_of(iop: IndexedOp) -> OpBounds {
+    OpBounds {
+        min_x: iop.x0
+        min_y: iop.y0
+        max_x: iop.x1
+        max_y: iop.y1
+        op_hash: iop.op_hash
+    }
+}
+
+@inline
+priv fn bounds_overlaps_rect(
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    rx0: i32,
+    ry0: i32,
+    rx1: i32,
+    ry1: i32,
+) -> bool {
+    max_x > rx0 && min_x < rx1 && max_y > ry0 && min_y < ry1
+}
+
 /// One dirty 64×64 document tile scheduled for rasterization by `plan_viewport`.
 @derive(Copy, Eq, Show)
 pub struct DirtyTileJob {
@@ -64,6 +102,8 @@ pub struct DisplayListSpatialIndex {
     pub band_count: u32 = 0u32
     pub ops: Vec<IndexedOp> = []
     pub interactive_ops: Vec<IndexedOp> = []
+    pub op_bounds: OpBounds.SoA = OpBounds.SoA.new()
+    pub interactive_bounds: OpBounds.SoA = OpBounds.SoA.new()
     priv indexed: bool = false
     priv band_offsets: Vec<u32> = []
     priv band_entries: Vec<u32> = []
@@ -264,7 +304,7 @@ priv fn resolve_interactive_op(
 }
 
 priv fn build_band_csr(
-    ops: Vec<IndexedOp>,
+    bounds: OpBounds.SoA,
     band_count: u32,
     mut offsets: Vec<u32>,
     mut entries: Vec<u32>,
@@ -280,12 +320,14 @@ priv fn build_band_csr(
     }
     let counts: Vec<u32> = Vec.filled(bc, 0u32)
     let bc_i32 = band_count.to_i32()
+    let cols = bounds.view_of()
+    let n_bounds = cols.min_y.len
 
-    for i in 0..ops.len() {
-        let op = ops[i]
-        if op.y1 <= 0 { continue }
-        let b0 = i32_max(0, floor_div_tile(op.y0))
-        let b1 = i32_min(bc_i32 - 1, floor_div_tile(op.y1 - 1))
+    for i in 0..n_bounds {
+        let y1 = cols.max_y[i]
+        if y1 <= 0 { continue }
+        let b0 = i32_max(0, floor_div_tile(cols.min_y[i]))
+        let b1 = i32_min(bc_i32 - 1, floor_div_tile(y1 - 1))
         if b1 < b0 { continue }
         let span = (b1 - b0 + 1).to_u32()
         if span > MAX_OP_BANDS {
@@ -312,11 +354,11 @@ priv fn build_band_csr(
     entries.reserve(total)
     for _ in 0..total { entries.push(0u32) }
 
-    for i in 0..ops.len() {
-        let op = ops[i]
-        if op.y1 <= 0 { continue }
-        let b0 = i32_max(0, floor_div_tile(op.y0))
-        let b1 = i32_min(bc_i32 - 1, floor_div_tile(op.y1 - 1))
+    for i in 0..n_bounds {
+        let y1 = cols.max_y[i]
+        if y1 <= 0 { continue }
+        let b0 = i32_max(0, floor_div_tile(cols.min_y[i]))
+        let b1 = i32_min(bc_i32 - 1, floor_div_tile(y1 - 1))
         if b1 < b0 { continue }
         let span = (b1 - b0 + 1).to_u32()
         if span > MAX_OP_BANDS { continue }
@@ -332,6 +374,7 @@ priv fn build_band_csr(
 }
 
 /// Rebuild `idx` in one linear pass over `dl.ops` at surface scale `scale`.
+@cold
 pub fn DisplayListSpatialIndex.rebuild(
     mut idx: DisplayListSpatialIndex,
     dl: DisplayList,
@@ -341,6 +384,8 @@ pub fn DisplayListSpatialIndex.rebuild(
     let eff_scale = if scale > 0.05 { scale } else { 1.0 }
     idx.ops.clear()
     idx.interactive_ops.clear()
+    idx.op_bounds.clear()
+    idx.interactive_bounds.clear()
 
     let max_x = i32_max(1_048_576, ceil_i32(dl.viewport_width * eff_scale) + 65_536)
     let max_y = i32_max(1_048_576, ceil_i32(dl.content_height * eff_scale) + 65_536)
@@ -356,11 +401,13 @@ pub fn DisplayListSpatialIndex.rebuild(
         if resolve_interactive_op(oi, op, state.cur_clip, state.cur_opacity, state.cur_tf) is .Some(iop) {
             if iop.y1 > peak_y { peak_y = iop.y1 }
             idx.interactive_ops.push(iop)
+            idx.interactive_bounds.push(op_bounds_of(iop))
             continue
         }
         if resolve_extended_visual_op(oi, op, state.cur_clip, state.cur_opacity, state.cur_tf) is .Some(vop) {
             if vop.y1 > peak_y { peak_y = vop.y1 }
             idx.ops.push(vop)
+            idx.op_bounds.push(op_bounds_of(vop))
         }
     }
 
@@ -377,9 +424,9 @@ pub fn DisplayListSpatialIndex.rebuild(
         raw_bands
     }
 
-    build_band_csr(idx.ops, band_count, mut idx.band_offsets, mut idx.band_entries, mut idx.global_ops)
+    build_band_csr(idx.op_bounds, band_count, mut idx.band_offsets, mut idx.band_entries, mut idx.global_ops)
     build_band_csr(
-        idx.interactive_ops,
+        idx.interactive_bounds,
         band_count,
         mut idx.inter_band_offsets,
         mut idx.inter_band_entries,
@@ -432,7 +479,8 @@ pub fn DisplayListSpatialIndex.ops_for_band(
     }
 }
 
-/// Populate `out` with unique indices into `idx.interactive_ops` overlapping `[y0, y1)`.
+/// Populate `out` with unique indices into `idx.interactive_ops` overlapping `[y0, y1)`,
+/// scanning dense contiguous `min_y`/`max_y` columns from `idx.interactive_bounds`.
 pub fn DisplayListSpatialIndex.query_interactive_y_range(
     idx: DisplayListSpatialIndex,
     y0: i32,
@@ -440,11 +488,12 @@ pub fn DisplayListSpatialIndex.query_interactive_y_range(
     mut out: Vec<u32>,
 ) {
     out.clear()
-    if y1 <= y0 || idx.interactive_ops.is_empty() { return }
+    if y1 <= y0 || idx.interactive_bounds.is_empty() { return }
+    let cols = idx.interactive_bounds.view_of()
     for gi in 0..idx.inter_global_ops.len() {
         let oi = idx.inter_global_ops[gi]
-        let op = idx.interactive_ops[oi.to_u64()]
-        if op.y0 < y1 && op.y1 > y0 {
+        let idx_u = oi.to_u64()
+        if cols.min_y[idx_u] < y1 && cols.max_y[idx_u] > y0 {
             out.push(oi)
         }
     }
@@ -461,9 +510,60 @@ pub fn DisplayListSpatialIndex.query_interactive_y_range(
         let e1 = idx.inter_band_offsets[b.to_u64() + 1u64].to_u64()
         for ei in e0..e1 {
             let oi = idx.inter_band_entries[ei]
-            let op = idx.interactive_ops[oi.to_u64()]
-            let first_visit = b == b_start || op.y0 >= band_top
-            if first_visit && op.y0 < y1 && op.y1 > y0 {
+            let idx_u = oi.to_u64()
+            let oy0 = cols.min_y[idx_u]
+            let first_visit = b == b_start || oy0 >= band_top
+            if first_visit && oy0 < y1 && cols.max_y[idx_u] > y0 {
+                out.push(oi)
+            }
+        }
+        b += 1
+    }
+}
+
+/// Populate `out` with unique indices into `idx.ops` overlapping `[min_x, max_x) × [min_y, max_y)`,
+/// scanning dense contiguous `min_x`/`min_y`/`max_x`/`max_y` columns from `idx.op_bounds`.
+pub fn DisplayListSpatialIndex.cull_ops_in_rect(
+    idx: DisplayListSpatialIndex,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    if max_x <= min_x || max_y <= min_y || idx.op_bounds.is_empty() { return }
+    let cols = idx.op_bounds.view_of()
+    for gi in 0..idx.global_ops.len() {
+        let oi = idx.global_ops[gi]
+        let idx_u = oi.to_u64()
+        if bounds_overlaps_rect(
+            cols.min_x[idx_u], cols.min_y[idx_u], cols.max_x[idx_u], cols.max_y[idx_u],
+            min_x, min_y, max_x, max_y,
+        ) {
+            out.push(oi)
+        }
+    }
+    if idx.band_count == 0u32 { return }
+    let b_start = i32_max(0, floor_div_tile(min_y))
+    let b_end = i32_min(idx.band_count.to_i32() - 1, floor_div_tile(max_y - 1))
+    if b_end < b_start { return }
+
+    let ts_i32 = TILE_SIZE.to_i32()
+    let b = b_start
+    while b <= b_end {
+        let band_top = b * ts_i32
+        let e0 = idx.band_offsets[b.to_u64()].to_u64()
+        let e1 = idx.band_offsets[b.to_u64() + 1u64].to_u64()
+        for ei in e0..e1 {
+            let oi = idx.band_entries[ei]
+            let idx_u = oi.to_u64()
+            let oy0 = cols.min_y[idx_u]
+            let first_visit = b == b_start || oy0 >= band_top
+            if first_visit && bounds_overlaps_rect(
+                cols.min_x[idx_u], oy0, cols.max_x[idx_u], cols.max_y[idx_u],
+                min_x, min_y, max_x, max_y,
+            ) {
                 out.push(oi)
             }
         }
@@ -519,9 +619,8 @@ pub fn ViewportTileCache.new(viewport_w: u32, viewport_h: u32) -> ViewportTileCa
     cache
 }
 
-/// Resize the viewport framebuffer and 64×64 modular torus pool (no-op when unchanged).
-pub fn ViewportTileCache.resize(mut cache: ViewportTileCache, viewport_w: u32, viewport_h: u32) {
-    if cache.viewport_w == viewport_w && cache.viewport_h == viewport_h { return }
+@cold
+priv fn resize_viewport_pool(mut cache: ViewportTileCache, viewport_w: u32, viewport_h: u32) {
     cache.viewport_w = viewport_w
     cache.viewport_h = viewport_h
     cache.prev_valid = false
@@ -559,7 +658,15 @@ pub fn ViewportTileCache.resize(mut cache: ViewportTileCache, viewport_w: u32, v
     }
 }
 
+/// Resize the viewport framebuffer and 64×64 modular torus pool (no-op when unchanged).
+@inline
+pub fn ViewportTileCache.resize(mut cache: ViewportTileCache, viewport_w: u32, viewport_h: u32) {
+    if cache.viewport_w == viewport_w && cache.viewport_h == viewport_h { return }
+    resize_viewport_pool(mut cache, viewport_w, viewport_h)
+}
+
 /// Invalidate every cached 64×64 tile slot so the next frame repaints visible tiles.
+@cold
 pub fn ViewportTileCache.invalidate_all(mut cache: ViewportTileCache) {
     for i in 0..cache.slot_valid.len() {
         cache.slot_valid[i] = false
@@ -585,7 +692,7 @@ priv fn tile_overlaps_doc_damage(tile_x0: i32, tile_y0: i32, doc_damage: [Damage
 @inline
 @overflow(wrap)
 priv fn scatter_row_hashes(
-    ops: Vec<IndexedOp>,
+    bounds: OpBounds.SoA,
     row_ops: Vec<u32>,
     doc_tx0: i32,
     vis_cols: u32,
@@ -596,17 +703,21 @@ priv fn scatter_row_hashes(
     row_hashes.clear()
     for _ in 0..vc_u64 { row_hashes.push(bg_seed) }
 
+    let cols = bounds.view_of()
     let vc_i32 = vis_cols.to_i32()
     let doc_tx1 = doc_tx0 + vc_i32 - 1
     for ri in 0..row_ops.len() {
-        let op = ops[row_ops[ri].to_u64()]
-        if op.x1 <= op.x0 { continue }
-        let tx0 = i32_max(doc_tx0, floor_div_tile(op.x0))
-        let tx1 = i32_min(doc_tx1, floor_div_tile(op.x1 - 1))
+        let idx_u = row_ops[ri].to_u64()
+        let x0 = cols.min_x[idx_u]
+        let x1 = cols.max_x[idx_u]
+        if x1 <= x0 { continue }
+        let tx0 = i32_max(doc_tx0, floor_div_tile(x0))
+        let tx1 = i32_min(doc_tx1, floor_div_tile(x1 - 1))
+        let h = cols.op_hash[idx_u]
         let tx = tx0
         while tx <= tx1 {
             let col = (tx - doc_tx0).to_u64()
-            row_hashes[col] = hash_mix_u64(row_hashes[col], op.op_hash)
+            row_hashes[col] = hash_mix_u64(row_hashes[col], h)
             tx += 1
         }
     }
@@ -624,6 +735,7 @@ priv fn append_dirty_row_jobs(
     let tile_y1 = tile_y0 + ts_i32
     let slot_y = mod_pos_u32(doc_ty, cache.pool_rows)
     let pool_cols_u64 = cache.pool_cols.to_u64()
+    let cols = cache.index.op_bounds.view_of()
 
     for c in 0..vis_cols.to_u64() {
         if !cache.row_dirty[c] { continue }
@@ -636,8 +748,11 @@ priv fn append_dirty_row_jobs(
 
         for ri in 0..cache.row_ops.len() {
             let idx_u32 = cache.row_ops[ri]
-            let op = cache.index.ops[idx_u32.to_u64()]
-            if op.x1 > tile_x0 && op.x0 < tile_x1 && op.y1 > tile_y0 && op.y0 < tile_y1 {
+            let idx_u = idx_u32.to_u64()
+            if bounds_overlaps_rect(
+                cols.min_x[idx_u], cols.min_y[idx_u], cols.max_x[idx_u], cols.max_y[idx_u],
+                tile_x0, tile_y0, tile_x1, tile_y1,
+            ) {
                 cache.dirty_job_ops.push(idx_u32)
             }
         }
@@ -726,7 +841,7 @@ pub fn ViewportTileCache.plan_viewport(
         let slot_y = mod_pos_u32(doc_ty, cache.pool_rows)
 
         cache.index.ops_for_band(doc_ty, mut cache.row_ops)
-        scatter_row_hashes(cache.index.ops, cache.row_ops, doc_tx0, vis_cols, bg_seed, mut cache.row_hashes)
+        scatter_row_hashes(cache.index.op_bounds, cache.row_ops, doc_tx0, vis_cols, bg_seed, mut cache.row_hashes)
 
         cache.row_dirty.clear()
         let row_has_dirty = false
@@ -919,6 +1034,7 @@ pub fn ViewportTileCache.finish_composite(mut cache: ViewportTileCache) -> Vec<D
     coalesce_viewport_damage(cache)
 }
 
+@cold
 priv fn blit_rgba_scaled_into_tile(
     mut tile: [u8],
     tile_x0: i32,
