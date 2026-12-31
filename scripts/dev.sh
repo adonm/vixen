@@ -20,22 +20,12 @@ Usage: ./scripts/dev.sh <command> [args...]
 
 Commands:
   setup-os-deps      Install OS-level build/packaging packages (Debian/Ubuntu apt or macOS brew)
-  fetch              Fetch locked Blood workspace packages (delegated to tools/dev)
-  check              Type-check all Blood workspace packages (delegated to tools/dev)
-  lint               Run Blood lint across pkg/, tools/, bin/, app/ + shellcheck
+  fetch              Fetch locked Blood workspace packages
+  check              Type-check all Blood workspace packages
+  lint               Run Blood lint across pkg/, bin/, app/ + shellcheck
   test [TARGET...]   Run native Blood tests; forward targets and options
   test-focused TARGET [args...]  Run a focused Blood test selection, preferring the VM
-  test-fast          Run pure caps:[] packages on the VM lane (tools/dev)
-  test-io            Run I/O packages natively (tools/dev)
-  test-changed       Run tests only for changed packages (tools/dev)
-  pbt                Run native Blood property-based tests (tools/dev)
-  test-hardened      Run hardened --guard, --asan, --tsan, --ubsan, and --fuzz lanes (tools/dev)
-  test-vm            Alias for test-fast (pure VM lane)
-  audit-safety       Capability/unsafe/FFI workspace audit (tools/dev)
-  quality            Run bandage against bandage.toml + baseline (tools/dev)
-  wpt-build|wpt      Build/run the unified WPT runner (tools/dev)
-  bench-build|bench|bench-all|bench-browser|bench-compare  JS/engine/browser benchmarks & --compare (tools/dev)
-  worktree|worktree-clean      Isolated swarm worktrees at ../.vixen-wt (tools/dev)
+  quality            Run bandage against bandage.toml + baseline
   build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
   build-dev [TARGET...]  Fast local dev build (--dev); defaults to all three binaries
   build-release-lto  Alias for release build (--release --lto thin, with --pgo support)
@@ -58,21 +48,7 @@ EOF
 run_shellcheck() {
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s sh scripts/install.sh
-    shellcheck scripts/dev.sh scripts/build-appimage.sh scripts/package-release.sh scripts/ci-setup-swap.sh scripts/ci-wpt-canary.sh
-  fi
-}
-
-# Canonical Blood tooling CLI (tools/dev): builds .tmp/vixen-dev on demand.
-ensure_vixen_dev() {
-  mkdir -p .tmp
-  local stale=0
-  if [[ ! -x .tmp/vixen-dev ]]; then
-    stale=1
-  elif [[ -n "$(find tools/dev -type f -newer .tmp/vixen-dev -print -quit)" ]]; then
-    stale=1
-  fi
-  if [[ "$stale" -eq 1 ]]; then
-    blood build --dev dev.main -o .tmp/vixen-dev
+    shellcheck scripts/dev.sh scripts/build-appimage.sh scripts/package-release.sh scripts/ci-setup-swap.sh
   fi
 }
 
@@ -377,28 +353,25 @@ case "$cmd" in
   fetch)
     blood pkg fetch
     ;;
-  check|test-fast|test-io|test-changed|pbt|test-hardened|test-native|wpt-build|wpt|bench-build|bench|bench-all|bench-browser|bench-compare|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
-    ensure_vixen_dev
-    exec .tmp/vixen-dev "$cmd" "$@"
+  check)
+    exec blood --frozen check --all-errors "$@"
+    ;;
+  quality)
+    exec bandage --fail-on warn --baseline bandage-baseline.json "$@"
     ;;
   lint)
-    ensure_vixen_dev
-    .tmp/vixen-dev lint "$@"
+    blood --frozen lint pkg bin app "$@"
     run_shellcheck
     ;;
   test)
-    exec blood test "$@"
+    exec blood --frozen test "$@"
     ;;
   test-focused)
     if [[ $# -eq 0 || "$1" == -* ]]; then
       echo "usage: ./scripts/dev.sh test-focused TARGET [blood test options]" >&2
       exit 2
     fi
-    BLOOD_TEST_VM=1 exec blood test "$@"
-    ;;
-  test-vm)
-    ensure_vixen_dev
-    .tmp/vixen-dev test-fast "$@"
+    BLOOD_TEST_VM=1 exec blood --frozen test "$@"
     ;;
   build)
     cmd_build "$@"
@@ -429,9 +402,16 @@ case "$cmd" in
     ;;
   verify)
     blood --version
-    ensure_vixen_dev
-    .tmp/vixen-dev verify
+    if [[ "${VIXEN_SKIP_FETCH:-0}" != "1" ]]; then
+      blood pkg fetch
+    fi
+    blood --frozen check --all-errors
+    blood --frozen lint pkg bin app
     run_shellcheck
+    if [[ "${VIXEN_SKIP_BANDAGE:-0}" != "1" ]]; then
+      bandage --fail-on warn --baseline bandage-baseline.json
+    fi
+    blood --frozen test --all-reaching app bin/vixen-net bin/vixen-tab pkg/conformance pkg/net-ipc
     cmd_build
     cmd_cli_smoke
     ;;

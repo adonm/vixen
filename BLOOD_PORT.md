@@ -1,6 +1,6 @@
 # Rust (Rune) → 100% Blood Migration Record
 
-> **Historical record (`Blood v0.0.19`):** This document preserves the original Rust+Rune → 100% Blood migration record from git tag `archive/rust-rune-prototype`. Package names and sizes reflect that initial port (`pkg/dom`, `pkg/style`, `pkg/js`); see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the current Blood `0.0.28` 22-package workspace (`334.4k` LOC, standalone `adonm/blood-js`, multi-process binary IPC, and `bandage.toml` boundaries).
+> **Historical record (`Blood v0.0.19`):** This document preserves the original Rust+Rune → 100% Blood migration record from git tag `archive/rust-rune-prototype`. Package names and sizes reflect that initial port (`pkg/dom`, `pkg/style`, `pkg/js`); see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the current Blood `0.0.28` 5-package browser shell (`39.5k` LOC) backed by standalone [`adonm/blood-web`](https://github.com/adonm/blood-web) (`298.6k` LOC) and [`adonm/blood-js`](https://github.com/adonm/blood-js).
 
 This document records the completed translation of Vixen from the initial Rust + Rune prototype (preserved at git tag `archive/rust-rune-prototype`) to a **100% native [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) workspace** with zero Rust remaining on `main`.
 

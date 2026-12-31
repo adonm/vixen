@@ -1,66 +1,50 @@
 ---
 title: Development & Testing
-description: Test lanes, Blood benchmarks, Bandage static analysis, WPT runner, and docs authoring.
+description: Test lanes, Bandage static analysis, dev builds, smoke checks, and docs authoring.
 icon: code
 ---
 
-Workspace tasks are driven by `./scripts/dev.sh` (which delegates orchestration to pure-Blood `tools/dev`) or directly via `blood`.
+Workspace tasks in `adonm/vixen` are driven by `./scripts/dev.sh` or directly via `blood`. Engine-level WPT, `blood bench`, and whole-browser benchmarks live in standalone [`adonm/blood-web`](https://github.com/adonm/blood-web).
 
-## Test Lanes (`939` Test Blocks)
+## Test Lanes (`136` Shell & Worker Tests)
 
 :::tabs
-::tab[Fast VM Lane]
-Runs pure `caps: []` packages on Blood's VM engine (`BLOOD_TEST_VM=1`) for rapid iteration:
+::tab[Focused VM Lane]
+Runs pure `caps: []` targets on Blood's VM engine (`BLOOD_TEST_VM=1`) for rapid iteration:
 
 ```sh
-./scripts/dev.sh test-fast
-./scripts/dev.sh test-focused pkg/css/style_tests.blood -k 'cascades specificity'
+./scripts/dev.sh test-focused pkg/conformance
 ```
-::tab[Native & I/O Lanes]
-Runs capability-bearing packages (`web_storage`, `browser`, `automation`, `vixen_driver`, `vixen-net`, `app`) natively:
+::tab[Native Shell & Worker Lanes]
+Runs capability-bearing shell, IPC, and worker packages natively:
 
 ```sh
-./scripts/dev.sh test-io
-./scripts/dev.sh test-changed
-./scripts/dev.sh pbt           # pkg/verify property-based & model tests
-./scripts/dev.sh test-hardened # --guard, --asan, and --fuzz hardened lanes
+./scripts/dev.sh test pkg/net-ipc bin/vixen-tab bin/vixen-net
+./scripts/dev.sh test app/linear_handles_tests.blood
 ```
 ::tab[Full Gate]
-Runs type-check, lint, test, release build, conformance, screenshot, and multi-process verification:
+Runs type-check, lint, shellcheck, bandage, workspace tests, release build, and CLI smoke checks:
 
 ```sh
 ./scripts/dev.sh verify
 ```
 :::
 
-## Safety, Quality & Benchmarking
+## Quality, Builds & Smoke Checks
 
 ```sh
-./scripts/dev.sh audit-safety   # verify 0 unsafe / 0 FFI across pkg/, bin/, tools/
-./scripts/dev.sh quality        # bandage DAG + boundary + baseline check
-./scripts/dev.sh wpt            # run unified WPT runner (tools/wpt-runner)
-./scripts/dev.sh bench-browser  # offline whole-browser benchmark suite
-blood bench                     # run 91 statistical blood bench functions
+./scripts/dev.sh quality        # bandage DAG + baseline check
+./scripts/dev.sh build-dev      # fast --dev build of vixen, vixen-net, vixen-tab
+./scripts/dev.sh build          # release --lto thin build of all 3 binaries
+./scripts/dev.sh smoke          # CLI, conformance, screenshot, MCP & multi-process checks
 ```
-
-## Isolated Worktrees
-
-For parallel work without clobbering the main store DB:
-
-```sh
-./scripts/dev.sh worktree <name>
-./scripts/dev.sh worktree-clean
-```
-
-`tools/dev` creates isolated worktrees under `../.vixen-wt/` seeded via reflink store copies.
 
 ## Working on These Docs
 
 These docs are built with [Bloody](https://bloodydocs.com). From the repository root:
 
 ```sh
-cd docs
-bloody dev              # live reload server on http://localhost:3000
-bloody check --strict   # verify links, headings, images, and settings
-bloody build            # write static HTML + search + llms.txt to docs/out/
+./scripts/dev.sh docs-dev       # live reload server on http://localhost:3000
+./scripts/dev.sh docs-check     # verify links, headings, images, and settings
+./scripts/dev.sh docs-build     # write static HTML + search + llms.txt to docs/out/
 ```

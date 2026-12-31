@@ -60,11 +60,11 @@ blood --version
 ## Fast Development Loop
 
 ```sh
-./scripts/dev.sh test-fast                                    # pure caps:[] packages on Blood VM lane
-./scripts/dev.sh test-focused pkg/css/style_tests.blood -k 'specificity'
-./scripts/dev.sh audit-safety                                 # verify 0 unsafe / 0 FFI in engine
+./scripts/dev.sh test-focused pkg/conformance                 # pure caps:[] tests on Blood VM lane
+./scripts/dev.sh test pkg/net-ipc bin/vixen-tab bin/vixen-net # native worker & IPC tests
 ./scripts/dev.sh quality                                      # bandage boundary & quality checks
 ./scripts/dev.sh build-dev                                    # fast --dev build of all 3 binaries
+./scripts/dev.sh smoke                                        # CLI, conformance, screenshot & MCP checks
 ```
 
 See the [CLI Reference](./guides/cli.md) and [Development Guide](./guides/development.md) for full workflows.

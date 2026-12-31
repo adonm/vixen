@@ -4,7 +4,7 @@ description: Drive Vixen from AI agents, Bloodwright, and WebDriver BiDi clients
 icon: globe
 ---
 
-Vixen ships first-class, zero-FFI automation transports in `pkg/automation` and `pkg/vixen_driver` (also available standalone via `tools/blood-headless`).
+Vixen ships first-class, zero-FFI automation transports powered by `automation` and `vixen_driver` from standalone [`adonm/blood-web`](https://github.com/adonm/blood-web) (also available standalone via `blood-headless` in `adonm/blood-web`).
 
 ## Model Context Protocol (MCP)
 

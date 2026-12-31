@@ -5,7 +5,7 @@ icon: history
 ---
 
 :::note[Historical Record (Blood v0.0.19)]
-This page preserves the original Rust+Rune → 100% Blood migration record from git tag `archive/rust-rune-prototype`. Package names and sizes reflect that initial port (`pkg/dom`, `pkg/style`, `pkg/js`). See [Architecture Overview](../architecture/index.md) for the current Blood `0.0.28` 22-package workspace (`360.6k` LOC).
+This page preserves the original Rust+Rune → 100% Blood migration record from git tag `archive/rust-rune-prototype`. Package names and sizes reflect that initial port (`pkg/dom`, `pkg/style`, `pkg/js`). See [Architecture Overview](../architecture/index.md) for the current Blood `0.0.28` 5-package browser shell (`39.5k` LOC) backed by standalone `adonm/blood-web` (`298.6k` LOC).
 :::
 
 ## Completed Package-by-Package Translation
