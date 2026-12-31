@@ -6,7 +6,7 @@ icon: code
 
 Workspace tasks are driven by `./scripts/dev.sh` (which delegates orchestration to pure-Blood `tools/dev`) or directly via `blood`.
 
-## Test Lanes (`896` Test Blocks)
+## Test Lanes (`931` Test Blocks)
 
 :::tabs
 ::tab[Fast VM Lane]
@@ -40,7 +40,7 @@ Runs type-check, lint, test, release build, conformance, screenshot, and multi-p
 ./scripts/dev.sh quality        # bandage DAG + boundary + baseline check
 ./scripts/dev.sh wpt            # run unified WPT runner (tools/wpt-runner)
 ./scripts/dev.sh bench-browser  # offline whole-browser benchmark suite
-blood bench                     # run 100 statistical blood bench functions
+blood bench                     # run 91 statistical blood bench functions
 ```
 
 ## Isolated Worktrees

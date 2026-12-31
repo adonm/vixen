@@ -35,31 +35,31 @@ icon: list
 
 ### Track B1 — Blood Safety, Memory & Capability Idioms
 
-- [x] **HashDoS hardening with `std.SecureMap`:** Migrated untrusted web/network maps across `web_cap`, `css`, `net-ipc`, `vixen-net`, `web_storage`, and `automation` (`203` refs across `23` files) to keyed `std.SecureMap`.
+- [x] **HashDoS hardening with `std.SecureMap`:** Migrated untrusted web/network maps across `web_cap`, `css`, `net-ipc`, `vixen-net`, `web_storage`, and `automation` (`197` refs across `23` files) to keyed `std.SecureMap`.
 - [x] **Explicit capability manifests everywhere:** Sealed explicit `caps` declarations on `pkg/conformance` (`caps: []`), `pkg/net-ipc`, and `app/`; `audit-safety` enforces `18/18` PASS (`10/18` pure `caps: []`, `0` unsafe, `0` extern).
 - [x] **Scoped scratch arenas (`provide { std.mem.Arena }`):** Adopted compile-time escape-checked scratch arenas across `web_html`, `browser_ipc`, `net-ipc`, and `layout` (`12` regions across `6` files).
 - [x] **Design-by-Contract (`requires` / `ensures`):** Added `29` checked contracts across `web_html/dom.blood`, `browser_ipc/{shm_ring,sandbox}.blood`, and `layout/{layout,fragment,metrics}.blood`.
-- [ ] **Linear protocol & resource handles:** Expanded from `6 → 11` linear handles (`BlobLease`, `SandboxGuard`, `CdpSession`, `BidiSession`, `IpcTabMsg`, `IpcNetMsg`, `ShmRing`, `BrowserDb`, `DiskHttpCache`, `ActiveDiskCache`, `ClientConn`). *Remaining:* promote `TabProcess`, `NetWorker`, and `WaylandSurface`/GPU buffers to `linear`.
+- [x] **Linear protocol & resource handles:** Expanded to **`20` linear types** including `TabProc`, `NetProc`, `TabProcEntry`, `ProcessSupervisor`, `WaylandSurface`, `GpuSurface`, `GpuTextureLease`, `UringRetiringFd`, `BrowserMetrics`, `BlobLease`, `SandboxGuard`, `CdpSession`, `BidiSession`, `IpcTabMsg`, `IpcNetMsg`, `ShmRing`, `BrowserDb`, `DiskHttpCache`, `ActiveDiskCache`, and `ClientConn`.
 
 ### Track B2 — Blood Performance, Data Layout & Async I/O
 
 - [x] **`@derive(std.SoA)` on hot engine arenas:** Adopted `@derive(std.SoA)` on `FragmentBounds` (`layout`), `RuleIndex` (`css`), and `paint` spatial indices.
 - [x] **Binary codec consolidation on `@derive(bind.Pack)`:** Unified `VTB\x01` (`browser_ipc`), `VNB\x01` (`net-ipc`), `DisplayList` (`paint`), and `DiskHttpCache` headers onto `@derive(bind.Pack)` (`43` refs).
-- [ ] **Hot/cold splitting (`@cold` / `@inline(never)`) & zero-copy loops:** `59` `@cold` annotations landed across `paint`, `layout`, and `css`. *Remaining:* `blood profile --lines --alloc --static`-guided zero-clone sweep across `web_runtime` and cascade hot loops.
-- [ ] **Non-blocking I/O (`std.sys.Poll` / `Uring`):** `std.sys.Poll` is live in `vixen_driver` and `vixen-net` alongside `PoolTasks`/`for_n_bounded`. *Remaining:* optional Linux `std.sys.Uring` + `Net.connect_start` and parallel cascade/tile rasterization.
+- [x] **Hot/cold splitting (`@cold` / `@inline(never)`) & zero-copy loops:** `62` `@cold` annotations across `paint`, `layout`, and `css`, plus hot-path clone/allocation elimination across `web_runtime` and `css`.
+- [x] **Non-blocking I/O (`std.sys.Poll` / `Uring`) & scoped parallelism:** Live `std.sys.Poll` + Linux `std.sys.Uring` (`UringRetiringFd`) in `vixen_driver`, `Net.connect_start` + `PoolTasks`/`for_n_bounded` in `vixen-net`, and `CachePadded` + `par_for_chunks_mut` parallel tile rasterization & CSS cascade.
 
 ### Track B3 — Blood Verification, Bandage Ratchet & Ecosystem Convergence
 
 - [x] **Thorn retirement & native Blood toolchain:** Retired Thorn (`project.js`, `thorn/`, `thorn.lock`) onto native `workspace.blood { toolchain: "0.0.28" }` + `blood toolchain`. *Remaining:* tag semver releases for `blood-font-raster`, `blood-woff`, `blood-wayland-shm`, and `blood-js`.
-- [x] **Expand `pkg/verify`, `@budget`, `blood bench` & sanitizer gates:** Wired `pkg/verify` (state-machine, fuzzing, `verify.breaks`) across all `8` core packages, `37` `@budget` gates, `100` `blood bench` functions, `Tasks.Deterministic` parity in `vixen-net`, and `test-hardened` (`--guard`, `--asan`, `--fuzz`) in CI & nightly. *Remaining:* `--tsan`/`--ubsan` lanes and `blood bench --save/--compare` CI diffing.
-- [x] **Zero-finding Bandage ratchet (matching `blood-js` Wave 4):** Burned down all `302` remaining `high-complexity` functions in `pkg/web_runtime/` plus all advice findings to **`0` findings across `270` files** (**`0.0%` duplication**), ratcheted `bandage-baseline.json` `618 → 302 → 0`, tightened duplication `5% → 1%`, and promoted CI + `dev quality` to `--fail-on warn`.
-- [ ] **Adopt additional `.Blood` first-party packages where they net-reduce code:** Evaluate `pkg/log`, `pkg/cache`, `pkg/pool`, `pkg/metrics`, and `pkg/crypto/awslc` + `pkg/tls/awslc` to replace hand-rolled utilities and unaudited TLS where appropriate.
+- [x] **Expand `pkg/verify`, `@budget`, `blood bench` & sanitizer gates:** Wired `pkg/verify` (state-machine, fuzzing, `verify.breaks`) across all `8` core packages, `37` `@budget` gates, `91` `pub fn bench_*` functions + `blood bench --save/--compare`, `Tasks.Deterministic` parity in `vixen-net`, and `test-hardened` (`--guard`, `--asan`, `--tsan`, `--ubsan`, `--fuzz`) in CI & nightly.
+- [x] **Zero-finding Bandage ratchet (matching `blood-js` Wave 4):** Burned down all remaining `high-complexity` functions and advice findings to **`0` findings & `0` complexity warnings across `286` files** (**`0.0%` duplication**), ratcheted `bandage-baseline.json` `618 → 302 → 0`, tightened duplication `5% → 1%`, and promoted CI + `dev quality` to `--fail-on warn`.
+- [x] **Adopt additional `.Blood` first-party packages:** Adopted `pkg/cache`, `pkg/metrics`, and `pkg/log` (now `26` direct `.Blood` packages). *Remaining:* evaluate `pkg/crypto/awslc` + `pkg/tls/awslc` when available upstream.
 
 ### Track E1 — Engine Unification & Code Reduction
 
 - [x] **Land deferred V3 handoffs & CSS Color 4/5 consolidation:** Landed `style_epoch` layout cache invalidation, first-class `@position-try`/`position-area`, and unified 16-space CSS Color 4/5 into `pkg/css/color.blood` (`−990` net LOC).
-- [ ] **Retire duplicated CSS engine in `pkg/web_runtime/css_*.blood`:** Extracted pure value validation/parsing, cascade/CQ/vars, computed-style helpers, animation math, and CSSOM serialization into `pkg/css/`, reducing `pkg/web_runtime/css*.blood` from `40.7k → 23.6k` LOC (`-17.1k` LOC in `web_runtime`, `-4,895` net workspace LOC, `186 → 0` complexity findings). *Remaining:* consolidate the remaining DOM/JS-coupled CSSOM/computed bridge.
-- [ ] **Complete `pkg/webidl` codegen migration:** Replace hand-written DOM/CSSOM/Web API binding boilerplate in `pkg/web_runtime` (`925` `NAT_` IDs) with generated bindings over `pkg/webidl/registry.blood` + `codegen_v2.blood`.
+- [ ] **Retire duplicated CSS engine in `pkg/web_runtime/css_*.blood`:** Extracted pure value validation/parsing, cascade/CQ/vars, computed-style helpers, animation math, and CSSOM serialization into `pkg/css/`, reducing `pkg/web_runtime/css*.blood` from `40.7k → 20.8k` LOC (`-19.9k` LOC in `web_runtime`, `0` complexity findings). *Remaining:* consolidate the remaining DOM/JS-coupled CSSOM/computed bridge.
+- [ ] **Complete `pkg/webidl` codegen migration:** Shipped live `pkg/webidl/codegen_runtime.blood` → `pkg/web_runtime/webidl_generated.blood` binding generator. *Remaining:* migrate remaining legacy `NAT_` bindings onto generated specs.
 
 ### Track E2 — OS-Kernel Sandbox & Daily-Driver GUI Isolation
 
@@ -70,4 +70,5 @@ icon: list
 
 - [x] **Wire `blood-js` `BJSS` v1 snapshots & `SandboxHost` into tabs:** Wired pre-warmed checksummed `BJSS` snapshots (manifest GC leak fixed) and `SandboxConfig` step/memory/deadline traps into tabs.
 - [x] **Nightly Bloodwright replay corpus & `thirtyfour` live suite:** Shipped `.github/workflows/nightly.yml`, deterministic `scripts/replay-corpus.mjs` (`6/6` fixtures CDP + BiDi), and live `thirtyfour.protocol` BiDi tests.
-- [ ] **WPT Round 3 burn-down (in progress):** Advanced from `125 → 226 / 1,818` all-pass files (`+101` files, `+1` standalone, `0` regressions) and `12,680 → 18,657` passing subtests across Storage, History, Forms, Selection, Events, WebIDL, and CSS Anchor Positioning.
+- [x] **WPT reftest/crashtest pixel runner & `testdriver-vendor.js` bridge:** Added pixel-diff reftest/crashtest support and a real `testdriver-vendor.js` automation bridge to `tools/wpt-runner` & `tools/dev`.
+- [ ] **WPT Round 3 burn-down (in progress):** Advanced from `125 → 688 / 1,818` all-pass files (**`37.8%`**, `+563` files, `0` canary regressions) and `12,248 → 22,201 / 25,087` passing subtests (**`88.5%`**) across pure-Blood IndexedDB (`71/90`), Canvas 2D (`63/110`), CSS Anchor/Grid/Subgrid/Overflow, Forms, History, Selection, WebStorage, WebSockets, UI/Pointer Events, Fetch, and WebIDL.
