@@ -33,6 +33,7 @@ pub struct PackageAuditResult {
     pub name: str
     pub files: u64
     pub loc: u64
+    pub has_caps: bool
     pub caps: Vec<str>
     pub has_ffi: bool
     pub ffi_c_sources: Vec<str>
@@ -62,7 +63,7 @@ priv fn audit_usage_text() -> str {
     r#"Usage: dev audit-safety [options]
 
 Pure-Blood workspace-wide capability & unsafe/FFI security auditor.
-Scans every pkg/*/package.blood and pkg/*/*.blood and exits non-zero on regression.
+Scans every workspace package (pkg/*, bin/*, app/) and exits non-zero on regression.
 
 Options:
   --json PATH            Write machine-readable audit report JSON to PATH
@@ -648,6 +649,29 @@ priv fn is_pure_library_pkg(pkg_dir: str) -> bool {
         || pkg_dir == "pkg/webidl"
         || pkg_dir == "pkg/web_cap"
         || pkg_dir == "pkg/browser_ipc"
+        || pkg_dir == "pkg/conformance"
+}
+
+priv fn expected_caps_for_pkg(pkg_dir: str) -> Option<Vec<str>> {
+    if pkg_dir == "pkg/web_storage" {
+        return .Some([".Clock", ".Fs", ".Random", ".Stdio"])
+    }
+    if pkg_dir == "pkg/browser" || pkg_dir == "pkg/automation" {
+        return .Some([".Clock", ".Fs", ".Random", ".Stdio", ".Scheduler"])
+    }
+    if pkg_dir == "pkg/vixen_driver" {
+        return .Some([".Clock", ".Fs", ".Net", ".Random", ".Scheduler", ".Stdio"])
+    }
+    if pkg_dir == "pkg/net-ipc" {
+        return .Some([".Clock", ".Fs", ".Net", ".Process", ".Random", ".Scheduler"])
+    }
+    if pkg_dir == "bin/vixen-tab" {
+        return .Some([".Stdio"])
+    }
+    if pkg_dir == "bin/vixen-net" || pkg_dir == "app" {
+        return .Some([".Clock", ".Env", ".Fs", ".Net", ".Process", ".Random", ".Scheduler", ".Stdio"])
+    }
+    .None
 }
 
 /// Evaluate the workspace security & capability policy for a single package.
@@ -715,20 +739,18 @@ pub fn evaluate_package_policy(
     if unsafe_count > 0u64 {
         violations.push("forbidden `unsafe` usage ($unsafe_count): ${std.text.join(unsafe_sites, ", ")}")
     }
+    if !manifest.has_caps {
+        violations.push("missing explicit top-level `caps:` declaration (implicit open capability ceiling)")
+    }
     if is_pure_library_pkg(pkg_dir) {
-        if !manifest.caps.is_empty() {
+        if manifest.has_caps && !manifest.caps.is_empty() {
             violations.push("pure library must declare caps: [] (found ${format_caps_list(manifest.caps)})")
         }
         check_no_extern_or_ffi(manifest, extern_sites, "pure library must not declare an `ffi` block", mut violations)
-    } else if pkg_dir == "pkg/browser" || pkg_dir == "pkg/automation" || pkg_dir == "pkg/web_storage" || pkg_dir == "pkg/vixen_driver" {
-        let allowed: Vec<str> = if pkg_dir == "pkg/web_storage" {
-            [".Clock", ".Fs", ".Random", ".Stdio"]
-        } else if pkg_dir == "pkg/vixen_driver" {
-            [".Clock", ".Fs", ".Net", ".Random", ".Scheduler", ".Stdio"]
-        } else {
-            [".Clock", ".Fs", ".Random", ".Stdio", ".Scheduler"]
+    } else if expected_caps_for_pkg(pkg_dir) is .Some(allowed) {
+        if manifest.has_caps {
+            check_expected_caps(manifest.caps, allowed, mut violations)
         }
-        check_expected_caps(manifest.caps, allowed, mut violations)
         check_no_extern_or_ffi(manifest, extern_sites, "package must not declare an `ffi` block", mut violations)
     } else if pkg_dir == "pkg/js-blood-aot" {
         note = check_js_blood_aot_policy(manifest, extern_sites, mut violations)
@@ -738,7 +760,7 @@ pub fn evaluate_package_policy(
     let pkg_name = if manifest.name.is_empty() { pkg_dir.clone() } else { manifest.name.clone() }
     PackageAuditResult {
         pkg_dir: pkg_dir.clone(), name: pkg_name, files, loc,
-        caps: manifest.caps.clone(), has_ffi: manifest.has_ffi, ffi_c_sources: manifest.ffi_c_sources.clone(),
+        has_caps: manifest.has_caps, caps: manifest.caps.clone(), has_ffi: manifest.has_ffi, ffi_c_sources: manifest.ffi_c_sources.clone(),
         unsafe_count, extern_count,
         unsafe_sites: unsafe_sites.clone(), extern_sites: extern_sites.clone(),
         passed: violations.is_empty(), note, violations,
@@ -808,22 +830,45 @@ pub fn audit_package_dir(root: str, pkg_dir: str) -> Result<PackageAuditResult, 
     ))
 }
 
-/// Audit all `pkg/*` packages in a workspace root.
-pub fn audit_workspace(root: str) -> Result<AuditReport, str> needs { std.sys.Fs } {
-    let pkg_root = std.path.join(root, "pkg")
-    if !is_dir(pkg_root) {
-        return .Err("audit-safety: pkg/ directory not found in $root")
+priv fn collect_subdir_packages(
+    root: str,
+    parent_rel: str,
+    required: bool,
+    mut out: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let dir_abs = std.path.join(root, parent_rel)
+    if !is_dir(dir_abs) {
+        if required {
+            return .Err("audit-safety: $parent_rel/ directory not found in $root")
+        }
+        return .Ok(())
     }
-    let entries = (try std.sys.Fs.list(pkg_root)).ok() ?? return .Err("audit-safety: failed to list $pkg_root")
-    let pkg_dirs: Vec<str> = []
+    let entries = (try std.sys.Fs.list(dir_abs)).ok() ?? return .Err("audit-safety: failed to list $dir_abs")
     for ent in entries {
         if ent.kind != .Dir || ent.name.starts_with(".") {
             continue
         }
-        let pkg_dir = "pkg/${ent.name}"
+        let pkg_dir = "$parent_rel/${ent.name}"
         if is_file(std.path.join(root, "$pkg_dir/package.blood")) {
-            pkg_dirs.push(pkg_dir)
+            out.push(pkg_dir)
         }
+    }
+    .Ok(())
+}
+
+/// Audit all `pkg/*`, `bin/*`, and `app/` packages in a workspace root.
+pub fn audit_workspace(root: str) -> Result<AuditReport, str> needs { std.sys.Fs } {
+    let pkg_dirs: Vec<str> = []
+    match collect_subdir_packages(root, "pkg", true, mut pkg_dirs) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    match collect_subdir_packages(root, "bin", false, mut pkg_dirs) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    if is_file(std.path.join(root, "app/package.blood")) {
+        pkg_dirs.push("app")
     }
     pkg_dirs.sort()
 
@@ -846,7 +891,7 @@ pub fn audit_workspace(root: str) -> Result<AuditReport, str> needs { std.sys.Fs
         } else {
             failed_count += 1u64
         }
-        if res.caps.is_empty() {
+        if res.has_caps && res.caps.is_empty() {
             pure_count += 1u64
         }
         total_files += res.files
@@ -898,7 +943,7 @@ pub fn format_audit_table(report: AuditReport) -> str {
     out.push_str("\n")
 
     for p in report.packages {
-        let caps_str = format_caps_list(p.caps)
+        let caps_str = if p.has_caps { format_caps_list(p.caps) } else { "(implicit)" }
         let status_str = if p.passed {
             if p.note.is_empty() { "PASS" } else { "PASS (${p.note})" }
         } else {
@@ -985,6 +1030,7 @@ pub fn audit_report_to_json(report: AuditReport) -> str {
         w.field_str("name", p.name)
         w.field_u64("files", p.files)
         w.field_u64("loc", p.loc)
+        w.field_bool("has_caps", p.has_caps)
         w.key("caps")
         w.begin_array()
         for c in p.caps {

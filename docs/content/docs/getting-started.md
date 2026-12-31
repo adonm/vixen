@@ -18,8 +18,8 @@ blood --version
 # blood 0.0.28 (...)
 ```
 
-:::tip[Thorn optional]
-If you use [Thorn](https://github.com/anomalyco/thorn), `thorn.lock` and `thorn/blood.js` also track Blood `0.0.28`. Native `workspace.blood` (`toolchain: "0.0.28"`) works directly without Thorn.
+:::tip[Native toolchain pinning]
+`workspace.blood` pins `toolchain: "0.0.28"` natively via `blood toolchain` — no external toolchain wrapper is needed.
 :::
 
 ### Install OS libraries & fetch locked packages
