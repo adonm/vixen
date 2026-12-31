@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/adonm/vixen.svg)](https://bloodpkg.org/pkg/adonm/vixen/)
+
 <p align="center">
   <img src="assets/vixen.svg" width="84" height="84" alt="Vixen logo" />
 </p>
