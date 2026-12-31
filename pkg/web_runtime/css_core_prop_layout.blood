@@ -85,6 +85,30 @@ priv fn css_core_collect_grid_children(
     res
 }
 
+priv fn css_core_compute_subgrid_template(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    is_col: bool, canon: str, rules: Vec<CssRawRule>, depth: u32, use_cache: bool,
+) -> str {
+    let cur_p = dom.nodes[nid.index()].parent
+    let parent_is_grid = false
+    while cur_p is .Some(pnid) {
+        if pnid.index() >= dom.nodes.len() { break }
+        if !(dom.nodes[pnid.index()].kind is .Element(_)) { break }
+        let pdisp = compute_element_css_prop_inner(vm, web, dom, pnid, .None, "display", rules, depth + 1, .None, use_cache)
+        if pdisp == "contents" {
+            cur_p = dom.nodes[pnid.index()].parent
+            continue
+        }
+        parent_is_grid = pdisp == "grid" || pdisp == "inline-grid"
+        break
+    }
+    if !parent_is_grid { return "none" }
+    if dom_lookup_grid_tracks(vm, web, dom, nid, is_col) is .Some(tks) {
+        return css.css_expand_subgrid_line_names(canon, tks.len())
+    }
+    css.css_expand_subgrid_line_names(canon, 0u64)
+}
+
 priv fn css_core_compute_grid_template_prop(
     vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, prop: str,
     canon: str, cmap: Map<str, str>, rules: Vec<CssRawRule>, depth: u32, use_cache: bool, ctx: CssMathCtx,
@@ -98,24 +122,7 @@ priv fn css_core_compute_grid_template_prop(
     let is_col = prop == "grid-template-columns"
     let canon_lw = std.text.ascii_lower_str(canon.trim())
     if canon_lw == "subgrid" || canon_lw.starts_with("subgrid ") || canon_lw.starts_with("subgrid[") {
-        let cur_p = dom.nodes[nid.index()].parent
-        let parent_is_grid = false
-        while cur_p is .Some(pnid) {
-            if pnid.index() >= dom.nodes.len() { break }
-            if !(dom.nodes[pnid.index()].kind is .Element(_)) { break }
-            let pdisp = compute_element_css_prop_inner(vm, web, dom, pnid, .None, "display", rules, depth + 1, .None, use_cache)
-            if pdisp == "contents" {
-                cur_p = dom.nodes[pnid.index()].parent
-                continue
-            }
-            parent_is_grid = pdisp == "grid" || pdisp == "inline-grid"
-            break
-        }
-        if !parent_is_grid { return "none" }
-        if dom_lookup_grid_tracks(vm, web, dom, nid, is_col) is .Some(tks) {
-            return css.css_expand_subgrid_line_names(canon, tks.len())
-        }
-        return css.css_expand_subgrid_line_names(canon, 0u64)
+        return css_core_compute_subgrid_template(vm, web, dom, nid, is_col, canon, rules, depth, use_cache)
     }
     if canon.starts_with("fit-content(") && canon.contains("%") {
         if css_core_format_layout_grid_tracks(vm, web, dom, nid, is_col, false) is .Some(res) { return res }
@@ -905,69 +912,114 @@ priv fn css_core_invalid_anchor_unset(
     "auto"
 }
 
+priv fn css_core_is_margin_side(prop: str) -> bool {
+    prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left"
+}
+
+priv fn css_core_format_metric_margin(em: layout.ElementBoxMetrics, prop: str) -> str {
+    let mv = match prop {
+        "margin-top" => em.margin_top.to_f64()
+        "margin-right" => em.margin_right.to_f64()
+        "margin-bottom" => em.margin_bottom.to_f64()
+        _ => em.margin_left.to_f64()
+    }
+    "${css.css_format_f64(mv)}px"
+}
+
+priv fn css_core_eval_backdrop_try_rule(
+    pr: css.PositionTryRule, prop: str,
+    base_l: f64, base_t: f64, base_w: f64, base_h: f64,
+    eff_vw: f64, eff_vh: f64, ctx: CssMathCtx,
+) -> (bool, Option<str>) {
+    let cl = base_l; let ct = base_t; let cw = base_w; let ch = base_h
+    let override_v: Option<str> = .None
+    for d in pr.declarations {
+        let dk = std.text.ascii_lower_str(d.property.trim())
+        let dv = d.value.trim()
+        match dk {
+            "left" => { cl = css.s23_parse_px_or(dv, cl) }
+            "top" => { ct = css.s23_parse_px_or(dv, ct) }
+            "width" => { cw = css.s23_parse_px_or(dv, cw) }
+            "height" => { ch = css.s23_parse_px_or(dv, ch) }
+            _ => {}
+        }
+        if dk == prop { override_v = .Some(dv.clone()) }
+    }
+    if cl < -0.5 || ct < -0.5 || cl + cw > eff_vw + 0.5 || ct + ch > eff_vh + 0.5 {
+        return (false, .None)
+    }
+    let formatted: Option<str> = match override_v {
+        .Some(ov) => if css_eval_math_sum(ov, ctx, 0) is .Some(mv) {
+            .Some("${css.css_format_f64(mv.val)}px")
+        } else {
+            .Some(ov)
+        }
+        .None => .None
+    }
+    (true, formatted)
+}
+
+priv fn css_core_try_backdrop_fallback_prop(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    prop: str, cmap: Map<str, str>, eff_vw: f64, eff_vh: f64, ctx: CssMathCtx,
+) -> Option<str> {
+    let .Some(ptf) = cmap.lookup("position-try-fallbacks") else { return .None }
+    if std.text.ascii_lower_str(ptf.trim()) == "none" || cmap.lookup("\0imp:$prop").is_some() { return .None }
+    let base_l = css.s23_parse_px_or(cmap.lookup("left") ?? "0px", 0.0)
+    let base_t = css.s23_parse_px_or(cmap.lookup("top") ?? "0px", 0.0)
+    let base_w = css.s23_parse_px_or(cmap.lookup("width") ?? "${eff_vw}px", eff_vw)
+    let base_h = css.s23_parse_px_or(cmap.lookup("height") ?? "${eff_vh}px", eff_vh)
+    if base_l >= -0.5 && base_t >= -0.5 && base_l + base_w <= eff_vw + 0.5 && base_t + base_h <= eff_vh + 0.5 {
+        return .None
+    }
+    let pt_rules = s23_collect_position_try_rules(vm, web, dom)
+    for fb in layout.parse_position_try_fallback_list(ptf) {
+        let .Some(rname) = fb.try_rule_name else { continue }
+        for pr in pt_rules {
+            if pr.name != rname { continue }
+            let (fits, res_opt) = css_core_eval_backdrop_try_rule(pr, prop, base_l, base_t, base_w, base_h, eff_vw, eff_vh, ctx)
+            if fits {
+                if res_opt is .Some(rv) { return .Some(rv) }
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn css_core_try_pos_try_used_box_prop(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    prop: str, canon: str, cmap: Map<str, str>,
+) -> Option<str> {
+    let .Some(ptf) = cmap.lookup("position-try-fallbacks") else { return .None }
+    if std.text.ascii_lower_str(ptf.trim()) == "none" { return .None }
+    if css_core_is_margin_side(prop) {
+        let em = dom_compute_element_metrics(vm, web, dom, nid)
+        return .Some(css_core_format_metric_margin(em, prop))
+    }
+    if (prop == "left" || prop == "top") && std.text.ascii_lower_str(canon.trim()) != "auto" {
+        let em = dom_compute_element_metrics(vm, web, dom, nid)
+        if em.used_fallback_index >= 0 {
+            let iv = if prop == "left" { em.offset_left.to_f64() - em.margin_left.to_f64() } else { em.offset_top.to_f64() - em.margin_top.to_f64() }
+            return .Some("${css.css_format_f64(iv)}px")
+        }
+    }
+    .None
+}
+
 priv fn css_core_compute_box_length_prop(
     vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, prop: str,
     canon: str, cmap: Map<str, str>, eff_vw: f64, eff_vh: f64, rules: Vec<CssRawRule>, depth: u32, use_cache: bool,
     ctx: CssMathCtx,
 ) -> Option<str> {
     if pseudo_opt is .Some(ps_raw) && css.css_normalize_pseudo(ps_raw) == "::backdrop" && dom.modal_dialogs.contains(nid.raw) {
-        if cmap.lookup("position-try-fallbacks") is .Some(ptf) && std.text.ascii_lower_str(ptf.trim()) != "none" && cmap.lookup("\0imp:$prop").is_none() {
-            let base_l = css.s23_parse_px_or(cmap.lookup("left") ?? "0px", 0.0)
-            let base_t = css.s23_parse_px_or(cmap.lookup("top") ?? "0px", 0.0)
-            let base_w = css.s23_parse_px_or(cmap.lookup("width") ?? "${eff_vw}px", eff_vw)
-            let base_h = css.s23_parse_px_or(cmap.lookup("height") ?? "${eff_vh}px", eff_vh)
-            let overflows = base_l < -0.5 || base_t < -0.5 || base_l + base_w > eff_vw + 0.5 || base_t + base_h > eff_vh + 0.5
-            if overflows {
-                let pt_rules = s23_collect_position_try_rules(vm, web, dom)
-                for fb in layout.parse_position_try_fallback_list(ptf) {
-                    if fb.try_rule_name is .Some(rname) {
-                        for pr in pt_rules {
-                            if pr.name != rname { continue }
-                            let cl = base_l; let ct = base_t; let cw = base_w; let ch = base_h
-                            let override_v: Option<str> = .None
-                            for d in pr.declarations {
-                                let dk = std.text.ascii_lower_str(d.property.trim())
-                                let dv = d.value.trim()
-                                if dk == "left" { cl = css.s23_parse_px_or(dv, cl) }
-                                else if dk == "top" { ct = css.s23_parse_px_or(dv, ct) }
-                                else if dk == "width" { cw = css.s23_parse_px_or(dv, cw) }
-                                else if dk == "height" { ch = css.s23_parse_px_or(dv, ch) }
-                                if dk == prop { override_v = .Some(dv.clone()) }
-                            }
-                            if cl >= -0.5 && ct >= -0.5 && cl + cw <= eff_vw + 0.5 && ct + ch <= eff_vh + 0.5 {
-                                if override_v is .Some(ov) {
-                                    if css_eval_math_sum(ov, ctx, 0) is .Some(mv) {
-                                        return .Some("${css.css_format_f64(mv.val)}px")
-                                    }
-                                    return .Some(ov)
-                                }
-                                break
-                            }
-                        }
-                    }
-                }
-            }
+        if css_core_try_backdrop_fallback_prop(vm, web, dom, prop, cmap, eff_vw, eff_vh, ctx) is .Some(res) {
+            return .Some(res)
         }
     }
     if pseudo_opt.is_none() {
-        if cmap.lookup("position-try-fallbacks") is .Some(ptf) && std.text.ascii_lower_str(ptf.trim()) != "none" {
-            if prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left" {
-                let em = dom_compute_element_metrics(vm, web, dom, nid)
-                let mv = match prop {
-                    "margin-top" => em.margin_top.to_f64()
-                    "margin-right" => em.margin_right.to_f64()
-                    "margin-bottom" => em.margin_bottom.to_f64()
-                    _ => em.margin_left.to_f64()
-                }
-                return .Some("${css.css_format_f64(mv)}px")
-            }
-            if (prop == "left" || prop == "top") && std.text.ascii_lower_str(canon.trim()) != "auto" {
-                let em = dom_compute_element_metrics(vm, web, dom, nid)
-                if em.used_fallback_index >= 0 {
-                    let iv = if prop == "left" { em.offset_left.to_f64() - em.margin_left.to_f64() } else { em.offset_top.to_f64() - em.margin_top.to_f64() }
-                    return .Some("${css.css_format_f64(iv)}px")
-                }
-            }
+        if css_core_try_pos_try_used_box_prop(vm, web, dom, nid, prop, canon, cmap) is .Some(res) {
+            return .Some(res)
         }
     }
     let eff_canon = canon.clone()
@@ -2151,6 +2203,23 @@ priv fn css_core_undecl_before_counter_w(
     .Some("${css.css_format_f64(if bff.contains("ahem") { bfs } else { bfs * 0.5 })}px")
 }
 
+priv fn css_core_undecl_backdrop_prop(prop: str) -> Option<str> {
+    if prop == "position" { return .Some("fixed") }
+    if prop == "top" || prop == "right" || prop == "bottom" || prop == "left" { return .Some("0px") }
+    .None
+}
+
+priv fn css_core_undecl_pos_try_margin(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    prop: str, cmap: Map<str, str>,
+) -> Option<str> {
+    let .Some(ptf) = cmap.lookup("position-try-fallbacks") else { return .None }
+    if std.text.ascii_lower_str(ptf.trim()) == "none" { return .None }
+    let em = dom_compute_element_metrics(vm, web, dom, nid)
+    if em.used_fallback_index < 0 { return .None }
+    .Some(css_core_format_metric_margin(em, prop))
+}
+
 priv fn css_core_undecl_box_or_pos(
     vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
     pseudo_opt: Option<str>, prop: str, cmap: Map<str, str>, rules: Vec<CssRawRule>,
@@ -2168,24 +2237,10 @@ priv fn css_core_undecl_box_or_pos(
         if css_core_undecl_used_box_size(vm, web, dom, nid, prop == "height", cmap, rules, depth, use_cache) is .Some(sz) { return .Some(sz) }
     }
     if pseudo_opt is .Some(ps_bd) && css.css_normalize_pseudo(ps_bd) == "::backdrop" {
-        if prop == "position" { return .Some("fixed") }
-        if prop == "top" || prop == "right" || prop == "bottom" || prop == "left" { return .Some("0px") }
+        if css_core_undecl_backdrop_prop(prop) is .Some(bv) { return .Some(bv) }
     }
-    if pseudo_opt.is_none()
-        && (prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left")
-    {
-        if cmap.lookup("position-try-fallbacks") is .Some(ptf) && std.text.ascii_lower_str(ptf.trim()) != "none" {
-            let em = dom_compute_element_metrics(vm, web, dom, nid)
-            if em.used_fallback_index >= 0 {
-                let mv = match prop {
-                    "margin-top" => em.margin_top.to_f64()
-                    "margin-right" => em.margin_right.to_f64()
-                    "margin-bottom" => em.margin_bottom.to_f64()
-                    _ => em.margin_left.to_f64()
-                }
-                return .Some("${css.css_format_f64(mv)}px")
-            }
-        }
+    if pseudo_opt.is_none() && css_core_is_margin_side(prop) {
+        if css_core_undecl_pos_try_margin(vm, web, dom, nid, prop, cmap) is .Some(mv) { return .Some(mv) }
     }
     if (prop == "margin-top" || prop == "margin-bottom") && pseudo_opt.is_none()
         && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el_h) && el_h.tag == "h1"
