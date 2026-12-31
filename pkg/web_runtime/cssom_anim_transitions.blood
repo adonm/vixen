@@ -1,0 +1,958 @@
+namespace web_runtime
+
+// Decomposed CSS Transitions snapshotting, canonical value resolution, and element/pseudo-element sync.
+
+priv fn css_tr_is_non_tr_prop(k: str, skip_content: bool) -> bool {
+    k.starts_with("\0") || k.starts_with("transition") || k.starts_with("animation")
+        || k == "overlay" || k == "all" || (skip_content && k == "content")
+}
+
+priv fn css_tr_ensure_obj(mut vm: web_js.Vm, key: str, mark_has_any: bool) -> web_js.ObjId {
+    if vm.heap.get_own_prop(vm.global_obj, key) is .Some(.Object(o)) { return o }
+    let o = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(vm.global_obj, key, .Object(o))
+    if mark_has_any { vm.heap.set_prop(vm.global_obj, "\0has_any_tr_state", .Bool(true)) }
+    o
+}
+
+priv fn css_tr_write_simple_entry(mut vm: web_js.Vm, snap_oid: web_js.ObjId, prop: str, val: str, tainted: bool) {
+    let entry = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(val)))
+    vm.heap.set_prop(entry, "t", .Bool(tainted))
+    vm.heap.set_prop(snap_oid, prop, .Object(entry))
+}
+
+priv fn css_tr_cancel_prop(
+    mut vm: web_js.Vm, mut web: WebState, tr_active: web_js.ObjId, anim_pfx: str, nid: web_html.NodeId, prop: str, mark_done_always: bool,
+) {
+    let cancelled_obj = if vm.heap.get_own_prop(vm.global_obj, "$anim_pfx$prop") is .Some(.Object(ta)) {
+        s13_cancel_anim_obj(mut vm, mut web, ta, nid, true)
+        true
+    } else { false }
+    if (mark_done_always || !cancelled_obj) && vm.heap.get_own_prop(tr_active, prop) is .Some(.Object(cur_tr)) {
+        vm.heap.set_prop(cur_tr, "done", .Bool(true))
+    }
+}
+
+priv fn css_tr_cancel_all(mut vm: web_js.Vm, mut web: WebState, active_k: str, anim_pfx: str, nid: web_html.NodeId) {
+    let .Some(.Object(tr_map)) = vm.heap.get_own_prop(vm.global_obj, active_k) else { return }
+    for ak in vm.heap.object_keys(tr_map) {
+        css_tr_cancel_prop(mut vm, mut web, tr_map, anim_pfx, nid, ak, false)
+    }
+}
+
+priv fn css_tr_schedule_timers(mut vm: web_js.Vm, mut web: WebState, ta: web_js.ObjId, eff_delay: f64, eff_combined: f64) {
+    s13_schedule_anim_lifecycle(mut vm, mut web, ta, 0)
+    if eff_delay > 0.0 && eff_delay <= 5000.0 { s13_schedule_anim_lifecycle(mut vm, mut web, ta, eff_delay.to_u64()) }
+    if eff_combined > 0.0 && eff_combined <= 5000.0 { s13_schedule_anim_lifecycle(mut vm, mut web, ta, eff_combined.to_u64()) }
+}
+
+priv fn css_tr_next_batch_gen(mut vm: web_js.Vm, mut web: WebState, mut batch_gen: Option<f64>) -> f64 {
+    if batch_gen is .Some(g) { return g }
+    let g = s13_next_tr_gen(mut vm, mut web)
+    batch_gen = .Some(g)
+    g
+}
+
+// --- Canonical property value resolution (s14_transition_prop_canonical_val) ---
+
+priv fn css_tr_canon_custom_prop(
+    dom: web_html.Arena, nid: web_html.NodeId, prop: str, cmap: Map<str, str>,
+    after_res: CssResolvedVars, live_res: CssResolvedVars, reg_props: Map<str, CssRegPropDef>, tr_ctx: CssMathCtx,
+) -> (str, bool) {
+    let rv = after_res.values.lookup(prop) ?? (match reg_props.lookup(prop) { .Some(rp) => rp.initial_value ?? "", .None => "" })
+    let base_raw_t = match cmap.lookup(prop) {
+        .Some(brv) => {
+            let bmap: Map<str, str> = Map.new()
+            for ck in cmap.keys_view() {
+                if ck.starts_with("--") && cmap.lookup(ck) is .Some(cv) { bmap.insert(ck.clone(), cv) }
+            }
+            css_is_attr_tainted(brv, bmap, 0)
+        }
+        .None => false
+    }
+    let dep_live_t = css_expr_uses_tainted_var(rv, live_res.attr_tainted, live_res.values, 0)
+    let rt = after_res.attr_tainted.lookup(prop) == .Some(true) || css_is_attr_tainted(rv, after_res.values, 0) || base_raw_t || dep_live_t
+    let s1 = css_subst_vars(rv, after_res.values, 0, [prop.clone()]) ?? rv
+    let s2 = css_subst_attr_with_vars(s1, dom, nid, tr_ctx, 0, prop, after_res.values) ?? s1
+    let s2_t = css_tag_random_keys(s2, prop, nid.raw, false)
+    let s3 = match reg_props.lookup(prop) {
+        .Some(rp) if rp.syntax != "*" => css_validate_registered_prop_value(rp.syntax, s2_t, tr_ctx) ?? s2_t
+        _ => s2_t
+    }
+    (s3, rt)
+}
+
+priv fn css_tr_ua_revert_with(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    pseudo_opt: Option<str>, prop: str, rules: Vec<CssRawRule>, inherit_rules_opt: Option<Vec<CssRawRule>>,
+) -> str {
+    match inherit_rules_opt {
+        .Some(ir) => css_ua_revert_value(vm, web, dom, nid, pseudo_opt, prop, ir, 0)
+        .None => css_ua_revert_value(vm, web, dom, nid, pseudo_opt, prop, rules, 0)
+    }
+}
+
+priv fn css_tr_resolve_revert_layers(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    pseudo_opt: Option<str>, prop: str, init_raw: str, rules: Vec<CssRawRule>, inherit_rules_opt: Option<Vec<CssRawRule>>,
+) -> str {
+    let raw_p = init_raw.clone()
+    let cur_rules = rules.clone()
+    let rev_guard: u32 = 0
+    while rev_guard < 16 {
+        let rlw = std.text.ascii_lower_str(raw_p.trim())
+        if rlw != "revert-layer" && rlw != "revert-rule" { break }
+        rev_guard += 1
+        let .Some((wl, wr)) = css_find_winning_origin(dom, nid, pseudo_opt, prop, cur_rules) else {
+            return css_tr_ua_revert_with(vm, web, dom, nid, pseudo_opt, prop, rules, inherit_rules_opt)
+        }
+        cur_rules = css_filter_rules_for_revert(cur_rules, wl, wr, rlw == "revert-layer")
+        let fmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, cur_rules)
+        raw_p = match fmap.lookup(prop) {
+            .Some(v) => v
+            .None => css_tr_ua_revert_with(vm, web, dom, nid, pseudo_opt, prop, rules, inherit_rules_opt)
+        }
+    }
+    raw_p
+}
+
+priv fn css_tr_resolve_wide_kw(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    pseudo_opt: Option<str>, prop: str, raw_p: str, rules: Vec<CssRawRule>, inherit_rules_opt: Option<Vec<CssRawRule>>,
+) -> str {
+    let raw_plw = std.text.ascii_lower_str(raw_p.trim())
+    if raw_plw == "revert" { return css_tr_ua_revert_with(vm, web, dom, nid, pseudo_opt, prop, rules, inherit_rules_opt) }
+    if raw_plw == "initial" { return css.initial_value(dom, nid, prop) }
+    if raw_plw == "inherit" || (raw_plw == "unset" && css.is_inherited_css_property(prop)) {
+        let target_nid = if pseudo_opt.is_some() { nid }
+            else if dom.nodes[nid.index()].parent is .Some(par_tr) && dom.nodes[par_tr.index()].kind is .Element(_) { par_tr }
+            else { return css.initial_value(dom, nid, prop) }
+        return match inherit_rules_opt {
+            .Some(ir) => compute_element_css_prop_inner(vm, web, dom, target_nid, .None, prop, ir, 1)
+            .None => compute_element_css_prop_inner(vm, web, dom, target_nid, .None, prop, rules, 1)
+        }
+    }
+    if raw_plw == "unset" { return css.initial_value(dom, nid, prop) }
+    raw_p.clone()
+}
+
+priv fn css_tr_prop_canonical_val_impl(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str,
+    cmap: Map<str, str>, rules: Vec<CssRawRule>, after_res: CssResolvedVars, live_res: CssResolvedVars,
+    reg_props: Map<str, CssRegPropDef>, tr_ctx: CssMathCtx,
+    pseudo_opt: Option<str>, inherit_rules_opt: Option<Vec<CssRawRule>>,
+) -> (str, bool) {
+    if prop.starts_with("--") {
+        return css_tr_canon_custom_prop(dom, nid, prop, cmap, after_res, live_res, reg_props, tr_ctx)
+    }
+    let raw_p = s14_transition_raw_prop_val(vm, web, dom, nid, prop, cmap, rules, pseudo_opt, inherit_rules_opt)
+    let init_rlw = std.text.ascii_lower_str(raw_p.trim())
+    if init_rlw == "revert-layer" || init_rlw == "revert-rule" {
+        raw_p = css_tr_resolve_revert_layers(vm, web, dom, nid, pseudo_opt, prop, raw_p, rules, inherit_rules_opt)
+    }
+    raw_p = css_tr_resolve_wide_kw(vm, web, dom, nid, pseudo_opt, prop, raw_p, rules, inherit_rules_opt)
+    let s1 = css_subst_vars(raw_p, after_res.values, 0, []) ?? raw_p
+    let s2 = css_subst_attr(s1, dom, nid, tr_ctx, 0) ?? s1
+    let s2_t = css_tag_random_keys(s2, prop, nid.raw, false)
+    (s14_transition_finalize_val(vm, web, dom, nid, prop, s2_t, rules, tr_ctx, pseudo_opt), false)
+}
+
+// --- Property snapshotting (css_snapshot_prop_for_transition) ---
+
+priv fn css_tr_snap_same_sig_hit(
+    vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str,
+) -> bool {
+    if web.css_rules_has_sibling_sel || web.css_rules_has_state_pseudo || web.css_rules_has_container { return false }
+    if web.tr_snap_fp != web.css_rules_cache_fp {
+        web.tr_snap_sigs.clear()
+        web.tr_snap_fp = web.css_rules_cache_fp.clone()
+    }
+    let sig_now = css_el_cascade_sig(dom, nid, "", true)
+    let same_sig = match web.tr_snap_sigs.lookup(nid.raw) { .Some(prev) => prev == sig_now, .None => false }
+    if !same_sig { return false }
+    let .Some(.Object(so)) = vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") else { return false }
+    if !css_tr_is_non_tr_prop(prop, false) && !(vm.heap.get_own_prop(so, prop) is .Some(.Object(_))) { return false }
+    let _ = web.tr_snap_el_done.insert(nid.raw)
+    true
+}
+
+priv fn css_tr_snap_fast_already_snapped(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str,
+) {
+    if css_tr_is_non_tr_prop(prop, false) { return }
+    let .Some(.Object(snap_oid)) = vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") else { return }
+    if vm.heap.get_own_prop(snap_oid, prop).is_some() { return }
+    let root_f = dom_get_root_node(vm, web, dom, nid, true)
+    s13_ensure_rules_cache(mut vm, mut web, dom, root_f)
+    let (evw_f, evh_f) = css_effective_viewport(vm, web, dom, root_f)
+    let cmap_f = css_get_or_insert_cascaded_map(vm, mut web, dom, nid, .None, web.css_rules_cache, root_f.raw, evw_f, evh_f)
+    if (cmap_f.lookup(prop) ?? "").contains("random(") { return }
+    let empty_vars_f = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    let empty_reg_f: Map<str, CssRegPropDef> = Map.new()
+    let tr_ctx_f = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: evw_f, vh: evh_f, doc_seed: root_f.raw }
+    let (val_f, vt_f) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap_f, web.css_rules_cache, empty_vars_f, empty_vars_f, empty_reg_f, tr_ctx_f)
+    css_tr_write_simple_entry(mut vm, snap_oid, prop, val_f, vt_f)
+}
+
+priv fn css_tr_snap_pseudos(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId) {
+    if web.css_rules_cache_fp.contains("@starting-style") { return }
+    if !web.css_rules_cache_fp.contains("before") && !web.css_rules_cache_fp.contains("after") { return }
+    let p_list: Vec<str> = ["::before", "::after"]
+    let need_pseudo_sync = false
+    for pe in p_list {
+        let psnap_k = "\0tr_snap_${nid.raw}_$pe"
+        let pcmap = css_collect_element_cascaded_map(dom, nid, .Some(pe.clone()), web.css_rules_cache)
+        let p_has_tr = pcmap.lookup("transition").is_some() || pcmap.lookup("transition-property").is_some() || pcmap.lookup("transition-duration").is_some()
+        if vm.heap.get_own_prop(vm.global_obj, psnap_k).is_none() {
+            css_tr_seed_pseudo_initial_snap(mut vm, web, dom, nid, root, pe, psnap_k, pcmap)
+        } else if p_has_tr || vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}_$pe").is_some() {
+            need_pseudo_sync = true
+        }
+    }
+    if !need_pseudo_sync { return }
+    let reg_props_p = css_collect_registered_props(vm, web, dom)
+    let kfs_p = s14_collect_keyframes_for_root_vm(vm, web, dom, root)
+    let root_fs_p = match dom_find_first_tag_in(dom, root, "html") {
+        .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, web.css_rules_cache, 0)
+        .None => 16.0
+    }
+    let start_rules_p: Vec<CssRawRule> = []
+    s14_sync_pseudo_transitions_for_el_cached(mut vm, mut web, dom, nid, root, web.css_rules_cache, reg_props_p, kfs_p, root_fs_p, start_rules_p)
+}
+
+priv fn css_tr_seed_pseudo_initial_snap(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId,
+    pe: str, psnap_k: str, pcmap: Map<str, str>,
+) {
+    let pcv = std.text.ascii_lower_str((pcmap.lookup("content") ?? "none").trim())
+    if pcv == "none" || pcv == "normal" || std.text.ascii_lower_str((pcmap.lookup("display") ?? "inline").trim()) == "none" { return }
+    let po = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(vm.global_obj, psnap_k, .Object(po))
+    vm.heap.set_prop(po, "\0snapped", .Bool(true))
+    let empty_vars = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    let empty_reg: Map<str, CssRegPropDef> = Map.new()
+    let pfs = css_compute_font_size_px(vm, web, dom, nid, .Some(pe.clone()), web.css_rules_cache, 0)
+    let (pvw, pvh) = css_effective_viewport(vm, web, dom, nid)
+    let pctx = CssMathCtx { font_size: pfs, root_font_size: 16.0, vw: pvw, vh: pvh, doc_seed: root.raw }
+    for ck in pcmap.keys_view() {
+        if css_tr_is_non_tr_prop(ck, true) { continue }
+        for sp in s13_expand_shorthand_for_transition(ck) {
+            let (sv, st) = s14_transition_prop_canonical_val(vm, web, dom, nid, sp, pcmap, web.css_rules_cache, empty_vars, empty_vars, empty_reg, pctx, .Some(pe.clone()))
+            css_tr_write_simple_entry(mut vm, po, sp, sv, st)
+        }
+    }
+}
+
+priv fn css_tr_snap_when_has_tr(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    root: web_html.NodeId, prop: str, cmap: Map<str, str>,
+) {
+    if web.tr_last_sync_epoch != .Some(web.dom_mutation_epoch)
+        || web.tr_last_sync_style_epoch != .Some(web.style_epoch)
+        || web.css_rules_has_container
+        || root.raw != web_html.ROOT_NODE.raw
+    {
+        css_sync_transitions_for_el(mut vm, mut web, dom, nid)
+    }
+    if css_tr_is_non_tr_prop(prop, false) { return }
+    let snap_oid = css_tr_ensure_obj(mut vm, "\0tr_snap_${nid.raw}", false)
+    vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
+    if vm.heap.get_own_prop(snap_oid, prop).is_some() { return }
+    let empty_vars = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    let empty_reg: Map<str, CssRegPropDef> = Map.new()
+    let tr_ctx = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: 900.0, vh: 600.0, doc_seed: root.raw }
+    let (val, vt) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, web.css_rules_cache, empty_vars, empty_vars, empty_reg, tr_ctx)
+    s16_write_tr_snap_entry(mut vm, snap_oid, prop, val, vt, s16_el_inherits_prop_val(prop, cmap, empty_reg))
+}
+
+priv fn css_tr_snap_write_cascaded(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId,
+    prop: str, cmap: Map<str, str>, snap_oid: web_js.ObjId,
+) {
+    let need_cp = prop.starts_with("--") || web.css_rules_cache_fp.contains("--") || web.css_rules_cache_fp.contains("@property")
+        || s14_ancestors_have_inline_custom_prop(dom, nid)
+    let reg_props: Map<str, CssRegPropDef> = if need_cp { css_collect_registered_props(vm, web, dom) } else { Map.new() }
+    let keyframes: Map<str, Vec<CssKeyframeStop>> = if need_cp && web.css_rules_cache_fp.contains("@keyframes") {
+        s14_collect_keyframes_for_root_vm(vm, web, dom, root)
+    } else { Map.new() }
+    let after_res = if need_cp {
+        css_resolve_custom_props_full(vm, web, dom, nid, .None, web.css_rules_cache, reg_props, keyframes, false)
+    } else { CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() } }
+    let (vw_tr, vh_tr) = css_effective_viewport(vm, web, dom, nid)
+    let tr_ctx = CssMathCtx {
+        font_size: css_compute_font_size_px(vm, web, dom, nid, .None, web.css_rules_cache, 0)
+        root_font_size: 16.0, vw: vw_tr, vh: vh_tr, doc_seed: root.raw,
+    }
+    let updated_snap: Set<str> = Set.new()
+    if !css_tr_is_non_tr_prop(prop, false) {
+        let (val, vt) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, web.css_rules_cache, after_res, after_res, reg_props, tr_ctx)
+        s16_write_tr_snap_entry(mut vm, snap_oid, prop, val, vt, s16_el_inherits_prop_val(prop, cmap, reg_props))
+        let _ = updated_snap.insert(prop.clone())
+    }
+    for ck in cmap.keys_view() {
+        if css_tr_is_non_tr_prop(ck, false) { continue }
+        for sp in s13_expand_shorthand_for_transition(ck) {
+            if sp == prop { continue }
+            let (sv, st) = s14_transition_prop_canonical_val(vm, web, dom, nid, sp, cmap, web.css_rules_cache, after_res, after_res, reg_props, tr_ctx)
+            s16_write_tr_snap_entry(mut vm, snap_oid, sp, sv, st, s16_el_inherits_prop_val(sp, cmap, reg_props))
+            let _ = updated_snap.insert(sp.clone())
+        }
+    }
+    for sk in vm.heap.object_keys(snap_oid) {
+        if sk.starts_with("\0") || updated_snap.contains(sk) { continue }
+        if vm.heap.get_own_prop(snap_oid, sk) is .Some(.Object(prev)) {
+            let (sv, st) = s14_transition_prop_canonical_val(vm, web, dom, nid, sk, cmap, web.css_rules_cache, after_res, after_res, reg_props, tr_ctx)
+            vm.heap.set_prop(prev, "v", .Str(vm.heap.alloc_str(sv)))
+            vm.heap.set_prop(prev, "t", .Bool(st))
+            vm.heap.set_prop(prev, "inh", .Bool(s16_el_inherits_prop_val(sk, cmap, reg_props)))
+        }
+    }
+}
+
+priv fn css_snapshot_prop_for_transition_impl(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop_raw: str) {
+    if nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
+    if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
+    let prop = dom_style_alias_key(css.css_prop_name(prop_raw))
+    if prop.is_empty() || css_tr_snap_try_skip_no_tr(mut vm, mut web, dom, nid) { return }
+    if web.tr_snap_el_epoch != web.style_epoch || web.tr_snap_el_dom_epoch != web.dom_mutation_epoch {
+        web.tr_snap_el_done.clear()
+        web.tr_snap_el_epoch = web.style_epoch
+        web.tr_snap_el_dom_epoch = web.dom_mutation_epoch
+    }
+    let already_snapped = web.tr_snap_el_done.contains(nid.raw)
+    if !already_snapped && css_tr_snap_same_sig_hit(vm, mut web, dom, nid, prop) { return }
+    if already_snapped { css_tr_snap_fast_already_snapped(mut vm, mut web, dom, nid, prop); return }
+    let _ = web.tr_snap_el_done.insert(nid.raw)
+    if !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo && !web.css_rules_has_container {
+        if web.tr_snap_fp != web.css_rules_cache_fp { web.tr_snap_sigs.clear(); web.tr_snap_fp = web.css_rules_cache_fp.clone() }
+        web.tr_snap_sigs.insert(nid.raw, css_el_cascade_sig(dom, nid, "", true))
+    }
+    let root = dom_get_root_node(vm, web, dom, nid, true)
+    let prev_cmap_lazy = css_tr_snap_prev_cmap_if_unseen(vm, web, nid)
+    let prev_cs_lazy = css_tr_snap_prev_cs_if_unseen(vm, web, nid, prop)
+    s13_ensure_rules_cache(mut vm, mut web, dom, root)
+    s13_sync_css_animations_lifecycle(mut vm, mut web, dom)
+    if root.raw != web_html.ROOT_NODE.raw { s13_ensure_rules_cache(mut vm, mut web, dom, root) }
+    if s13_is_in_display_none_subtree(vm, web, dom, nid, web.css_rules_cache) { return }
+    if prev_cmap_lazy.is_some() || prev_cs_lazy.is_some() {
+        css_seed_lazy_tr_snap_from_prev(mut vm, mut web, dom, nid, root, .Some(prop.clone()), prev_cmap_lazy, prev_cs_lazy, web.css_rules_cache)
+    }
+    let (evw_s, evh_s) = css_effective_viewport(vm, web, dom, root)
+    let cmap = css_get_or_insert_cascaded_map(vm, mut web, dom, nid, .None, web.css_rules_cache, root.raw, evw_s, evh_s)
+    css_tr_snap_pseudos(mut vm, mut web, dom, nid, root)
+    let has_tr = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some() || cmap.lookup("transition-duration").is_some()
+    if has_tr { css_tr_snap_when_has_tr(mut vm, mut web, dom, nid, root, prop, cmap); return }
+    if (cmap.lookup(prop) ?? "").contains("random(") { return }
+    let snap_oid = css_tr_ensure_obj(mut vm, "\0tr_snap_${nid.raw}", false)
+    vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
+    css_tr_snap_write_cascaded(mut vm, web, dom, nid, root, prop, cmap, snap_oid)
+}
+
+// --- Shared check_props collection for element & pseudo-element transition sync ---
+
+priv fn css_tr_add_expanded_check(
+    prop_raw: str, ts: CssTransSpec,
+    mut check_map: Map<str, CssTransSpec>, mut check_order: Vec<str>, mut active_spec_props: Set<str>,
+) {
+    for sp in s13_expand_shorthand_for_transition(prop_raw) {
+        if !check_map.contains(sp) { check_order.push(sp.clone()) }
+        check_map.insert(sp.clone(), ts.clone())
+        let _ = active_spec_props.insert(sp.clone())
+    }
+}
+
+priv fn css_tr_collect_check_props(
+    vm: web_js.Vm, cmap: Map<str, str>, snap_oid: web_js.ObjId, tr_specs: Vec<CssTransSpec>, skip_content: bool,
+) -> (Vec<(str, CssTransSpec)>, Set<str>, bool) {
+    let check_map: Map<str, CssTransSpec> = Map.new()
+    let check_order: Vec<str> = []
+    let active_spec_props: Set<str> = Set.new()
+    let has_explicit_tp = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some()
+    let all_covers_active = !has_explicit_tp
+    for ts in tr_specs {
+        if ts.prop != "all" {
+            css_tr_add_expanded_check(ts.prop, ts, mut check_map, mut check_order, mut active_spec_props)
+            continue
+        }
+        if skip_content || has_explicit_tp || ts.dur_ms + ts.delay_ms > 0.0 { all_covers_active = true }
+        for sp_raw in cmap.keys_view() {
+            if !sp_raw.starts_with("--") && !css_tr_is_non_tr_prop(sp_raw, skip_content) {
+                css_tr_add_expanded_check(sp_raw, ts, mut check_map, mut check_order, mut active_spec_props)
+            }
+        }
+        for sp_raw in vm.heap.object_keys(snap_oid) {
+            if !sp_raw.starts_with("--") && !css_tr_is_non_tr_prop(sp_raw, skip_content) {
+                css_tr_add_expanded_check(sp_raw, ts, mut check_map, mut check_order, mut active_spec_props)
+            }
+        }
+    }
+    let check_props: Vec<(str, CssTransSpec)> = []
+    for cp_k in check_order {
+        if check_map.lookup(cp_k) is .Some(cp_ts) && cp_ts.dur_ms + cp_ts.delay_ms > 0.0 {
+            check_props.push((cp_k.clone(), cp_ts))
+        }
+    }
+    (check_props, active_spec_props, all_covers_active)
+}
+
+// --- Element transition sync (css_sync_transitions_for_el_cached) ---
+
+priv fn css_tr_el_pre_snap(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId,
+    cmap: Map<str, str>, rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>, root_fs_tr: f64, pre_snap_props: Vec<str>,
+) {
+    if pre_snap_props.is_empty() || compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0) == "none" { return }
+    let (vw_pre, vh_pre) = css_effective_viewport(vm, web, dom, nid)
+    let pre_ctx = CssMathCtx {
+        font_size: css_compute_font_size_px(vm, web, dom, nid, .None, rules, 0)
+        root_font_size: root_fs_tr, vw: vw_pre, vh: vh_pre, doc_seed: root.raw,
+    }
+    let empty_rv = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    let snap_o = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(snap_o, "\0snapped", .Bool(true))
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+    for pp in pre_snap_props {
+        for sp in s13_expand_shorthand_for_transition(pp) {
+            let (pv, pt) = s14_transition_prop_canonical_val(vm, web, dom, nid, sp, cmap, rules, empty_rv, empty_rv, reg_props, pre_ctx)
+            s16_write_tr_snap_entry(mut vm, snap_o, sp, pv, pt, s16_el_inherits_prop_val(sp, cmap, reg_props))
+        }
+    }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+    vm.heap.set_prop(vm.global_obj, "\0tr_snap_${nid.raw}", .Object(snap_o))
+}
+
+priv fn css_tr_el_handle_display_none(
+    mut vm: web_js.Vm, mut web: WebState, nid: web_html.NodeId, disp_v: str, tr_specs: Vec<CssTransSpec>,
+) -> bool {
+    let can_transition_display = disp_v == "none" && for ts in tr_specs {
+        if ts.allow_discrete && (ts.prop == "display" || ts.prop == "all") { break true }
+    } else { false }
+    let had_display_tr = vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}") is .Some(.Object(tm))
+        && vm.heap.get_own_prop(tm, "display") is .Some(.Object(dr))
+        && vm.heap.get_own_prop(dr, "done") != .Some(.Bool(true))
+    if can_transition_display || had_display_tr { return false }
+    css_tr_cancel_all(mut vm, mut web, "\0tr_active_${nid.raw}", "\0css_tr_anim_${nid.raw}_", nid)
+    let _ = vm.heap.delete_prop(vm.global_obj, "\0tr_snap_${nid.raw}")
+    let _ = web.tr_lazy_skipped.remove(nid.raw)
+    true
+}
+
+priv fn css_tr_seed_start_prop_entry(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, o: web_js.ObjId,
+    sp_raw: str, smap: Map<str, str>, rules: Vec<CssRawRule>, start_rules: Vec<CssRawRule>,
+    start_res: CssResolvedVars, reg_props: Map<str, CssRegPropDef>, tr_ctx: CssMathCtx,
+) {
+    for sp in s13_expand_shorthand_for_transition(sp_raw) {
+        let (sv, st) = s14_transition_prop_canonical_val(vm, web, dom, nid, sp, smap, start_rules, start_res, start_res, reg_props, tr_ctx, .None, .Some(rules.clone()))
+        s16_write_tr_snap_entry(mut vm, o, sp, sv, st, s16_el_inherits_prop_val(sp, smap, reg_props))
+    }
+}
+
+priv fn css_tr_seed_starting_style_el(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, o: web_js.ObjId,
+    rules: Vec<CssRawRule>, start_rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>,
+    keyframes: Map<str, Vec<CssKeyframeStop>>, tr_specs: Vec<CssTransSpec>, tr_ctx: CssMathCtx, need_cp_tr: bool,
+) {
+    if start_rules.is_empty() { return }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+    if compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", start_rules, 0) != "none" {
+        let start_res = if need_cp_tr {
+            css_resolve_custom_props_full(vm, web, dom, nid, .None, start_rules, reg_props, keyframes, false)
+        } else { CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() } }
+        let smap = css_collect_element_cascaded_map(dom, nid, .None, start_rules)
+        for ts in tr_specs {
+            let tp = ts.prop
+            if tp.starts_with("--") {
+                let sv = start_res.values.lookup(tp) ?? (match reg_props.lookup(tp) { .Some(rp) => rp.initial_value ?? "", .None => "" })
+                let st = start_res.attr_tainted.lookup(tp) == .Some(true) || css_is_attr_tainted(sv, start_res.values, 0)
+                let s_sub = css_subst_vars(sv, start_res.values, 0, [tp.clone()]) ?? sv
+                let s_a = css_subst_attr_with_vars(s_sub, dom, nid, tr_ctx, 0, tp, start_res.values) ?? s_sub
+                s16_write_tr_snap_entry(mut vm, o, tp, s_a, st, s16_el_inherits_prop_val(tp, smap, reg_props))
+            } else if tp != "all" {
+                css_tr_seed_start_prop_entry(mut vm, web, dom, nid, o, tp, smap, rules, start_rules, start_res, reg_props, tr_ctx)
+            } else {
+                for sp_raw in smap.keys_view() {
+                    if !sp_raw.starts_with("--") && !css_tr_is_non_tr_prop(sp_raw, false) {
+                        css_tr_seed_start_prop_entry(mut vm, web, dom, nid, o, sp_raw, smap, rules, start_rules, start_res, reg_props, tr_ctx)
+                    }
+                }
+            }
+        }
+    }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+}
+
+priv fn css_tr_refresh_untransitioned_snaps(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    snap_oid: web_js.ObjId, tr_active: web_js.ObjId, cmap: Map<str, str>, rules: Vec<CssRawRule>,
+    after_res: CssResolvedVars, live_res: CssResolvedVars, reg_props: Map<str, CssRegPropDef>, tr_ctx: CssMathCtx,
+) {
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+    for sk in vm.heap.object_keys(snap_oid) {
+        let .Some(.Object(prev)) = vm.heap.get_own_prop(snap_oid, sk) else { continue }
+        let old_sv = (vm.heap.get_own_prop(prev, "v") ?? .Undefined).to_display(vm.heap)
+        let (nv, nt) = s14_transition_prop_canonical_val(vm, web, dom, nid, sk, cmap, rules, after_res, live_res, reg_props, tr_ctx)
+        if nv != old_sv {
+            let cancel_tr = if vm.heap.get_own_prop(tr_active, sk) is .Some(.Object(cur_tr)) {
+                nv != (vm.heap.get_own_prop(cur_tr, "to") ?? .Undefined).to_display(vm.heap)
+            } else { true }
+            if cancel_tr { css_tr_cancel_prop(mut vm, mut web, tr_active, "\0css_tr_anim_${nid.raw}_", nid, sk, true) }
+        }
+        vm.heap.set_prop(prev, "v", .Str(vm.heap.alloc_str(nv)))
+        vm.heap.set_prop(prev, "t", .Bool(nt))
+        vm.heap.set_prop(prev, "inh", .Bool(s16_el_inherits_prop_val(sk, cmap, reg_props)))
+    }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+}
+
+priv fn css_tr_el_read_prev_snap(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str,
+    snap_oid: web_js.ObjId, was_snapped: bool, rules: Vec<CssRawRule>, tr_ctx: CssMathCtx,
+) -> Option<(str, bool, Option<bool>, Option<web_js.ObjId>)> {
+    if vm.heap.get_own_prop(snap_oid, prop) is .Some(.Object(prev)) {
+        let p_inh: Option<bool> = match vm.heap.get_own_prop(prev, "inh") { .Some(.Bool(b)) => .Some(b), _ => .None }
+        return .Some((
+            (vm.heap.get_own_prop(prev, "v") ?? .Undefined).to_display(vm.heap),
+            vm.heap.get_own_prop(prev, "t") == .Some(.Bool(true)),
+            p_inh,
+            .Some(prev),
+        ))
+    }
+    if !was_snapped || prop.starts_with("--") { return .None }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+    let imp_v = css_ua_revert_value(vm, web, dom, nid, .None, prop, rules, 0)
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+    let imp_canon = if css.css_is_color_prop(prop) {
+        css_parse_and_validate_color_inner(imp_v, true, "rgb(0, 0, 0)", 0, tr_ctx, true) ?? imp_v
+    } else { imp_v }
+    .Some((imp_canon, false, .Some(css.is_inherited_css_property(prop)), .None))
+}
+
+priv fn css_tr_el_start_transition(
+    mut vm: web_js.Vm, mut web: WebState, nid: web_html.NodeId, prop: str, ts: CssTransSpec,
+    syn_opt: Option<str>, tr_ctx: CssMathCtx, tr_active: web_js.ObjId,
+    old_v: str, old_t: bool, new_v: str, new_t: bool, mut batch_gen: Option<f64>,
+) {
+    let from_v = old_v.clone(); let from_t = old_t
+    let eff_dur = ts.dur_ms; let eff_delay = ts.delay_ms
+    let orig_from_v = old_v.clone(); let rev_factor = 1.0; let prev_sym_cc = false
+    if vm.heap.get_own_prop(tr_active, prop) is .Some(.Object(cur_tr))
+        && vm.heap.get_own_prop(cur_tr, "done") != .Some(.Bool(true))
+    {
+        prev_sym_cc = vm.heap.get_own_prop(cur_tr, "\0tr_sym_cc") == .Some(.Bool(true))
+        let prev_orig_from = (vm.heap.get_own_prop(cur_tr, "\0tr_orig_from") ?? vm.heap.get_own_prop(cur_tr, "from") ?? .Undefined).to_display(vm.heap)
+        let prev_rev_factor = (vm.heap.get_own_prop(cur_tr, "\0tr_rev_factor") ?? .Number(1.0)).to_number(vm.heap)
+        let prev_dur = (vm.heap.get_own_prop(cur_tr, "dur") ?? .Number(0.0)).to_number(vm.heap)
+        let prev_delay = (vm.heap.get_own_prop(cur_tr, "delay") ?? .Number(0.0)).to_number(vm.heap)
+        let prev_start = (vm.heap.get_own_prop(cur_tr, "start") ?? .Number(0.0)).to_number(vm.heap)
+        let prev_easing = (vm.heap.get_own_prop(cur_tr, "easing") ?? .Str(vm.heap.alloc_str("ease"))).to_display(vm.heap)
+        let prev_el = s23_tr_prev_current_time(vm, nid, prop, cur_tr, prev_start) - prev_delay
+        if prev_el < prev_dur {
+            if css_eval_active_transition(vm, nid, prop, syn_opt, tr_ctx) is .Some(cur_tr_val) {
+                from_v = cur_tr_val.0; from_t = cur_tr_val.1 || old_t
+            }
+        }
+        if prev_orig_from == new_v && prev_dur > 0.0 && prev_el < prev_dur {
+            let prev_raw_t = if prev_el < 0.0 { 0.0 } else { css.css_clamp_finite(prev_el / prev_dur, 0.0, 1.0) }
+            let prev_out = css.css_eval_easing(prev_easing, prev_raw_t)
+            rev_factor = css.css_clamp_finite(std.f64.abs(prev_out * prev_rev_factor + (1.0 - prev_rev_factor)), 0.0, 1.0)
+            eff_dur = ts.dur_ms * rev_factor
+            if ts.delay_ms < 0.0 { eff_delay = ts.delay_ms * rev_factor }
+            orig_from_v = (vm.heap.get_own_prop(cur_tr, "to") ?? .Str(vm.heap.alloc_str(old_v))).to_display(vm.heap)
+        }
+        if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$prop") is .Some(.Object(prev_ta)) {
+            s13_cancel_anim_obj(mut vm, mut web, prev_ta, nid, true)
+        }
+    }
+    let gen_val = css_tr_next_batch_gen(mut vm, mut web, mut batch_gen)
+    let rec = s14_alloc_transition_record(mut vm, from_v, new_v, from_t, new_t, eff_dur, eff_delay, ts.easing, ts.allow_discrete)
+    vm.heap.set_prop(rec, "\0tr_gen", .Number(gen_val))
+    vm.heap.set_prop(rec, "\0tr_orig_from", .Str(vm.heap.alloc_str(orig_from_v)))
+    vm.heap.set_prop(rec, "\0tr_rev_factor", .Number(rev_factor))
+    let is_sym_cc = css.css_is_color_prop(prop) && prop != "color"
+        && (prev_sym_cc || std.text.ascii_lower_str(from_v.trim()) == "currentcolor" || std.text.ascii_lower_str(new_v.trim()) == "currentcolor")
+    if is_sym_cc { vm.heap.set_prop(rec, "\0tr_sym_cc", .Bool(true)) }
+    vm.heap.set_prop(tr_active, prop, .Object(rec))
+    let ta = s12_make_css_transition_anim(mut vm, mut web, nid, prop, rec)
+    css_tr_schedule_timers(mut vm, mut web, ta, eff_delay, eff_dur + eff_delay)
+}
+
+priv fn css_tr_el_process_prop(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    prop: str, ts: CssTransSpec, cmap: Map<str, str>, rules: Vec<CssRawRule>,
+    after_res: CssResolvedVars, live_res: CssResolvedVars, reg_props: Map<str, CssRegPropDef>,
+    tr_ctx: CssMathCtx, snap_oid: web_js.ObjId, tr_active: web_js.ObjId, was_snapped: bool, mut batch_gen: Option<f64>,
+) {
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+    let (new_v, new_t) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, rules, after_res, live_res, reg_props, tr_ctx)
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+    let now_inh = s16_el_inherits_prop_val(prop, cmap, reg_props)
+    let .Some((old_v, old_t, old_inh_opt, prev_obj_opt)) = css_tr_el_read_prev_snap(mut vm, web, dom, nid, prop, snap_oid, was_snapped, rules, tr_ctx) else {
+        s16_write_tr_snap_entry(mut vm, snap_oid, prop, new_v, new_t, now_inh)
+        return
+    }
+    if new_v != old_v || new_t != old_t {
+        let syn_opt: Option<str> = if prop.starts_with("--") {
+            match reg_props.lookup(prop) { .Some(rp) => .Some(rp.syntax.clone()), .None => .None }
+        } else { .None }
+        let wa_covered = s16_has_active_wa_anim_on_prop(vm, web, nid, prop)
+        let inherited_tr_anc = s16_inherits_from_transitioning_ancestor(vm, mut web, dom, nid, prop, now_inh, old_inh_opt, old_v, new_v, rules, reg_props)
+        let can_tr = !wa_covered && !inherited_tr_anc && (ts.dur_ms + ts.delay_ms > 0.0)
+            && (ts.allow_discrete || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some())
+        if can_tr {
+            css_tr_el_start_transition(mut vm, mut web, nid, prop, ts, syn_opt, tr_ctx, tr_active, old_v, old_t, new_v, new_t, mut batch_gen)
+        } else {
+            css_tr_cancel_prop(mut vm, mut web, tr_active, "\0css_tr_anim_${nid.raw}_", nid, prop, false)
+        }
+    }
+    match prev_obj_opt {
+        .Some(prev) => {
+            vm.heap.set_prop(prev, "v", .Str(vm.heap.alloc_str(new_v)))
+            vm.heap.set_prop(prev, "t", .Bool(new_t))
+            vm.heap.set_prop(prev, "inh", .Bool(now_inh))
+        }
+        .None => s16_write_tr_snap_entry(mut vm, snap_oid, prop, new_v, new_t, now_inh)
+    }
+}
+
+priv fn css_sync_transitions_for_el_cached_impl(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId,
+    rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+    root_fs_tr: f64, start_rules: Vec<CssRawRule>, pre_snap_props: Vec<str>,
+) {
+    if nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
+    if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
+    let prev_cmap_sync = css_tr_snap_prev_cmap_if_unseen(vm, web, nid)
+    let cmap = css_collect_element_cascaded_map_memo(mut web, dom, nid, .None, rules)
+    let has_tr = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some() || cmap.lookup("transition-duration").is_some()
+    css_maybe_seed_lazy_tr_snap_for_sync(mut vm, mut web, dom, nid, root, has_tr, prev_cmap_sync, rules)
+    let has_snap = vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}").is_some()
+    let has_active = vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
+    if !has_tr && !has_snap && !has_active {
+        css_tr_el_pre_snap(mut vm, web, dom, nid, root, cmap, rules, reg_props, root_fs_tr, pre_snap_props)
+        return
+    }
+    let disp_v = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0)
+    let need_cp_tr = !reg_props.is_empty() || web.css_rules_cache_fp.contains("--") || s14_ancestors_have_inline_custom_prop(dom, nid)
+    let after_res = if need_cp_tr { css_resolve_custom_props_full(vm, web, dom, nid, .None, rules, reg_props, keyframes, false) }
+        else { CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() } }
+    let tr_specs = css_parse_all_transitions(cmap, after_res.values, dom, nid)
+    if (disp_v == "none" || s13_is_in_display_none_subtree(vm, web, dom, nid, rules))
+        && css_tr_el_handle_display_none(mut vm, mut web, nid, disp_v, tr_specs) { return }
+    let (vw_tr, vh_tr) = css_effective_viewport(vm, web, dom, nid)
+    let (si_tr, sc_tr) = if web.css_rules_cache_fp.contains("sibling-") { css_element_sibling_pos(dom, nid) } else { (1u64, 1u64) }
+    let tr_ctx = CssMathCtx {
+        font_size: css_compute_font_size_px(vm, web, dom, nid, .None, rules, 0)
+        root_font_size: root_fs_tr, vw: vw_tr, vh: vh_tr, sibling_index: si_tr, sibling_count: sc_tr, doc_seed: root.raw,
+    }
+    let live_res = if need_cp_tr { css_resolve_custom_props_full(vm, web, dom, nid, .None, rules, reg_props, keyframes, true) }
+        else { CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() } }
+    let snap_oid = match vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") {
+        .Some(.Object(o)) => o
+        _ => {
+            let o = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(vm.global_obj, "\0tr_snap_${nid.raw}", .Object(o))
+            css_tr_seed_starting_style_el(mut vm, web, dom, nid, o, rules, start_rules, reg_props, keyframes, tr_specs, tr_ctx, need_cp_tr)
+            o
+        }
+    }
+    let tr_active = css_tr_ensure_obj(mut vm, "\0tr_active_${nid.raw}", true)
+    let (check_props, active_spec_props, all_covers_active) = css_tr_collect_check_props(vm, cmap, snap_oid, tr_specs, false)
+    for ak in vm.heap.object_keys(tr_active) {
+        if !all_covers_active && !active_spec_props.contains(ak) {
+            css_tr_cancel_prop(mut vm, mut web, tr_active, "\0css_tr_anim_${nid.raw}_", nid, ak, true)
+        }
+    }
+    if check_props.is_empty() {
+        css_tr_refresh_untransitioned_snaps(mut vm, mut web, dom, nid, snap_oid, tr_active, cmap, rules, after_res, live_res, reg_props, tr_ctx)
+        return
+    }
+    let was_snapped = vm.heap.get_own_prop(snap_oid, "\0snapped") == .Some(.Bool(true))
+    vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
+    let batch_gen: Option<f64> = .None
+    for (prop, ts) in check_props {
+        css_tr_el_process_prop(mut vm, mut web, dom, nid, prop, ts, cmap, rules, after_res, live_res, reg_props, tr_ctx, snap_oid, tr_active, was_snapped, mut batch_gen)
+    }
+}
+
+// --- Tree-wide transition sync (css_sync_transitions_all) ---
+
+priv fn css_tr_collect_pre_snap_props_from_val(dv: str, mut tr_pre_snap_props: Vec<str>) {
+    for item in css.css_split_top_level(dv, ',') {
+        for tk in css.css_split_ws_top_level(item.trim()) {
+            let tlw = std.text.ascii_lower_str(tk)
+            if tlw == "all" || tlw == "none" || tlw == "normal" || tlw == "allow-discrete"
+                || css_anim_is_timing_token(tlw) || tlw.starts_with("calc(") || tlw.starts_with("var(")
+                || (css.css_parse_number_and_unit(tk) is .Some((_, u)) && (u == "s" || u == "ms"))
+            { continue }
+            if !tr_pre_snap_props.contains(tlw) { tr_pre_snap_props.push(tlw) }
+        }
+    }
+}
+
+priv fn css_tr_collect_rule_index(rules: Vec<CssRawRule>) -> (Vec<(str, Option<str>)>, Set<str>, bool, Vec<str>) {
+    let tr_rule_entries: Vec<(str, Option<str>)> = []
+    let tr_id_set: Set<str> = Set.new()
+    let all_tr_have_id = true
+    let tr_pre_snap_props: Vec<str> = []
+    for r in rules {
+        let has_td = for (dk, _, _) in r.decls {
+            if dk == "transition" || dk == "transition-property" || dk == "transition-duration" { break true }
+        } else { false }
+        if !has_td { continue }
+        for (dk, dv, _) in r.decls {
+            if dk == "transition" || dk == "transition-property" { css_tr_collect_pre_snap_props_from_val(dv, mut tr_pre_snap_props) }
+        }
+        if r.selector.contains("::") || r.selector.contains(":before") || r.selector.contains(":after") { continue }
+        let lid = s14_selector_leading_id(r.selector)
+        match lid { .Some(rid) => { tr_id_set.insert(rid.clone()) }, .None => { all_tr_have_id = false } }
+        tr_rule_entries.push((r.selector.clone(), lid))
+    }
+    (tr_rule_entries, tr_id_set, all_tr_have_id, tr_pre_snap_props)
+}
+
+priv fn css_tr_el_may_match(
+    vm: web_js.Vm, dom: web_html.Arena, nid: web_html.NodeId,
+    tr_rule_entries: Vec<(str, Option<str>)>, tr_id_set: Set<str>, all_tr_have_id: bool,
+) -> (bool, bool) {
+    let has_existing_el = vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
+        || vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}").is_some()
+    if has_existing_el { return (true, false) }
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
+        if el.attr("style") is .Some(st) && std.text.ascii_lower_str(st).contains("transition") { return (true, false) }
+    }
+    if tr_rule_entries.is_empty() { return (false, false) }
+    let anc_ids_t = s14_collect_ancestor_ids(dom, nid)
+    if all_tr_have_id {
+        let hit = for aid in anc_ids_t { if tr_id_set.contains(aid) { break true } } else { false }
+        if !hit { return (false, false) }
+    }
+    let own_id = dom.get_element_attr(nid, "id") ?? ""
+    for (tr_sel, lid_opt) in tr_rule_entries {
+        if lid_opt is .Some(rid) {
+            if !anc_ids_t.contains(rid) { continue }
+            if !own_id.is_empty() && own_id == rid { return (true, true) }
+        }
+        if !tr_sel.contains(":") && s14_selector_fast_reject(dom, nid, tr_sel) { continue }
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn css_tr_has_any_inline_needle(dom: web_html.Arena, nids: Vec<web_html.NodeId>, needle: str) -> bool {
+    for cn in nids {
+        if cn.index() < dom.nodes.len() && dom.nodes[cn.index()].kind is .Element(el)
+            && el.attr("style") is .Some(st) && st.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn css_tr_any_dom_inline_tr(dom: web_html.Arena) -> bool {
+    for ni in 0..dom.nodes.len() {
+        if dom.nodes[ni].kind is .Element(el) && el.attr("style") is .Some(st) && st.contains("transition") { return true }
+    }
+    false
+}
+
+priv fn css_tr_sync_one_el_in_all(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    tr_rule_entries: Vec<(str, Option<str>)>, tr_id_set: Set<str>, all_tr_have_id: bool, tr_pre_snap_props: Vec<str>,
+    reg_props: Map<str, CssRegPropDef>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+    root_fs_tr: f64, start_rules: Vec<CssRawRule>, can_skip: bool, has_pseudo_tr: bool,
+) {
+    let (may_match, matched_leading_id) = css_tr_el_may_match(vm, dom, nid, tr_rule_entries, tr_id_set, all_tr_have_id)
+    if may_match {
+        let el_sig = if can_skip { css_el_cascade_sig(dom, nid, "", true) } else { "" }
+        let unchanged = can_skip && match web.tr_sync_sigs.lookup(nid.raw) { .Some(prev) => prev == el_sig, .None => false }
+        if !unchanged {
+            let pre_props: Vec<str> = if matched_leading_id { tr_pre_snap_props.clone() } else { [] }
+            css_sync_transitions_for_el_cached(mut vm, mut web, dom, nid, web_html.ROOT_NODE, web.css_rules_cache, reg_props, keyframes, root_fs_tr, start_rules, pre_props)
+            if can_skip { web.tr_sync_sigs.insert(nid.raw, el_sig) }
+        }
+    }
+    if has_pseudo_tr {
+        s14_sync_pseudo_transitions_for_el_cached(mut vm, mut web, dom, nid, web_html.ROOT_NODE, web.css_rules_cache, reg_props, keyframes, root_fs_tr, start_rules)
+    }
+}
+
+priv fn css_sync_transitions_all_impl(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena) {
+    if web.tr_last_sync_epoch == .Some(web.dom_mutation_epoch) && web.tr_last_sync_style_epoch == .Some(web.style_epoch) { return }
+    web.tr_last_sync_epoch = .Some(web.dom_mutation_epoch)
+    web.tr_last_sync_style_epoch = .Some(web.style_epoch)
+    s13_ensure_rules_cache(mut vm, mut web, dom, web_html.ROOT_NODE)
+    let any_sheet_or_adopted_tr = web.css_rules_has_transition_decl || web.css_rules_has_starting_style
+    if !any_sheet_or_adopted_tr && vm.heap.get_own_prop(vm.global_obj, "\0has_any_tr_state") != .Some(.Bool(true)) && !css_tr_any_dom_inline_tr(dom) {
+        return
+    }
+    css_ensure_cascaded_map_cache(mut web, web_html.ROOT_NODE.raw, web.viewport_width, web.viewport_height)
+    let reg_props: Map<str, CssRegPropDef> = if web.css_rules_cache_fp.contains("@property") || web.has_css_reg_props {
+        css_collect_registered_props(vm, web, dom)
+    } else { Map.new() }
+    let conn_els = s14_collect_connected_elements(dom, web_html.ROOT_NODE)
+    let any_cp_tr = !reg_props.is_empty() || web.css_rules_cache_fp.contains("--") || css_tr_has_any_inline_needle(dom, conn_els, "--")
+    let keyframes: Map<str, Vec<CssKeyframeStop>> = if any_cp_tr && web.css_rules_cache_fp.contains("@keyframes") {
+        s14_collect_keyframes_for_root_vm(vm, web, dom, web_html.ROOT_NODE)
+    } else { Map.new() }
+    let root_fs_tr = match dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") {
+        .Some(hn) => css_compute_font_size_px(vm, web, dom, hn, .None, web.css_rules_cache, 0)
+        .None => 16.0
+    }
+    let start_rules: Vec<CssRawRule> = if web.css_rules_cache_fp.contains("@starting-style") {
+        css_collect_starting_style_rules(vm, web, dom, web_html.ROOT_NODE)
+    } else { [] }
+    let has_pseudo_tr = any_sheet_or_adopted_tr && (web.css_rules_cache_fp.contains("::") || web.css_rules_cache_fp.contains(":before") || web.css_rules_cache_fp.contains(":after"))
+    let (tr_rule_entries, tr_id_set, all_tr_have_id, tr_pre_snap_props): (Vec<(str, Option<str>)>, Set<str>, bool, Vec<str>) = if any_sheet_or_adopted_tr {
+        css_tr_collect_rule_index(web.css_rules_cache)
+    } else { ([], Set.new(), true, []) }
+    if web.tr_sync_fp != web.css_rules_cache_fp { web.tr_sync_sigs.clear(); web.tr_sync_fp = web.css_rules_cache_fp.clone() }
+    let can_skip = !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo && !web.css_rules_has_container
+    for nid in conn_els {
+        css_tr_sync_one_el_in_all(mut vm, mut web, dom, nid, tr_rule_entries, tr_id_set, all_tr_have_id, tr_pre_snap_props, reg_props, keyframes, root_fs_tr, start_rules, can_skip, has_pseudo_tr)
+    }
+}
+
+// --- Pseudo-element transition sync (s14_sync_pseudo_transitions_for_el_cached) ---
+
+priv fn css_tr_pseudo_is_rendered(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pe: str, cmap: Map<str, str>, rules: Vec<CssRawRule>,
+) -> bool {
+    let el_disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0)
+    if el_disp == "none" || s13_is_in_display_none_subtree(vm, web, dom, nid, rules) { return false }
+    if pe == "::before" || pe == "::after" {
+        let cv = std.text.ascii_lower_str((cmap.lookup("content") ?? "none").trim())
+        return cv != "none" && cv != "normal" && std.text.ascii_lower_str((cmap.lookup("display") ?? "inline").trim()) != "none"
+    }
+    if pe == "::marker" { return el_disp == "list-item" && std.text.ascii_lower_str((cmap.lookup("display") ?? "inline").trim()) != "none" }
+    dom.nodes[nid.index()].kind is .Element(el) && el.tag == "dialog" && el.attr("open").is_some()
+}
+
+priv fn css_tr_pseudo_seed_starting_style(
+    mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pe: str, o: web_js.ObjId,
+    rules: Vec<CssRawRule>, start_rules: Vec<CssRawRule>, tr_specs: Vec<CssTransSpec>,
+    after_res: CssResolvedVars, live_res: CssResolvedVars, reg_props: Map<str, CssRegPropDef>, tr_ctx: CssMathCtx,
+) {
+    if start_rules.is_empty() { return }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+    let smap = css_collect_element_cascaded_map(dom, nid, .Some(pe.clone()), start_rules)
+    for ts in tr_specs {
+        if ts.prop == "all" || ts.prop.starts_with("--") { continue }
+        for sp in s13_expand_shorthand_for_transition(ts.prop) {
+            let (sv, _) = s14_transition_prop_canonical_val(vm, web, dom, nid, sp, smap, start_rules, after_res, live_res, reg_props, tr_ctx, .Some(pe.clone()), .Some(rules.clone()))
+            css_tr_write_simple_entry(mut vm, o, sp, sv, false)
+        }
+    }
+    vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+}
+
+priv fn css_tr_pseudo_process_prop(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pe: str, suf: str,
+    prop: str, ts: CssTransSpec, cmap: Map<str, str>, rules: Vec<CssRawRule>,
+    after_res: CssResolvedVars, live_res: CssResolvedVars, reg_props: Map<str, CssRegPropDef>,
+    tr_ctx: CssMathCtx, snap_oid: web_js.ObjId, tr_active: web_js.ObjId, was_snapped: bool, mut batch_gen: Option<f64>,
+) {
+    let (new_v, new_t) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, rules, after_res, live_res, reg_props, tr_ctx, .Some(pe.clone()))
+    let prev_opt: Option<(str, bool, Option<web_js.ObjId>)> = match vm.heap.get_own_prop(snap_oid, prop) {
+        .Some(.Object(prev)) => .Some(((vm.heap.get_own_prop(prev, "v") ?? .Undefined).to_display(vm.heap), vm.heap.get_own_prop(prev, "t") == .Some(.Bool(true)), .Some(prev)))
+        _ => if was_snapped && !prop.starts_with("--") {
+            let imp_v = css_ua_revert_value(vm, web, dom, nid, .Some(pe.clone()), prop, rules, 0)
+            let imp_canon = if css.css_is_color_prop(prop) { css_parse_and_validate_color_inner(imp_v, true, "rgb(0, 0, 0)", 0, tr_ctx, true) ?? imp_v } else { imp_v }
+            .Some((imp_canon, false, .None))
+        } else { .None }
+    }
+    let .Some((old_v, old_t, prev_obj_opt)) = prev_opt else {
+        css_tr_write_simple_entry(mut vm, snap_oid, prop, new_v, new_t)
+        return
+    }
+    if new_v != old_v || new_t != old_t {
+        let syn_opt: Option<str> = if prop.starts_with("--") {
+            match reg_props.lookup(prop) { .Some(rp) => .Some(rp.syntax.clone()), .None => .None }
+        } else { .None }
+        let combined_dur = ts.dur_ms + ts.delay_ms
+        if combined_dur > 0.0 && (ts.allow_discrete || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some()) {
+            let from_v = old_v.clone(); let from_t = old_t
+            if vm.heap.get_own_prop(tr_active, prop) is .Some(.Object(cur_tr)) && vm.heap.get_own_prop(cur_tr, "done") != .Some(.Bool(true)) {
+                if css_eval_active_transition(vm, nid, prop, syn_opt, tr_ctx, .Some(pe.clone())) is .Some(cur_tr_val) {
+                    from_v = cur_tr_val.0; from_t = cur_tr_val.1 || old_t
+                }
+                if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${suf}_$prop") is .Some(.Object(prev_ta)) {
+                    s13_cancel_anim_obj(mut vm, mut web, prev_ta, nid, true)
+                }
+            }
+            let gen_val = css_tr_next_batch_gen(mut vm, mut web, mut batch_gen)
+            let rec = s14_alloc_transition_record(mut vm, from_v, new_v, from_t, new_t, ts.dur_ms, ts.delay_ms, ts.easing, ts.allow_discrete)
+            vm.heap.set_prop(rec, "\0tr_gen", .Number(gen_val))
+            vm.heap.set_prop(tr_active, prop, .Object(rec))
+            let ta = s12_make_css_transition_anim(mut vm, mut web, nid, prop, rec, pe)
+            css_tr_schedule_timers(mut vm, mut web, ta, ts.delay_ms, combined_dur)
+        }
+    }
+    match prev_obj_opt {
+        .Some(prev) => { vm.heap.set_prop(prev, "v", .Str(vm.heap.alloc_str(new_v))); vm.heap.set_prop(prev, "t", .Bool(new_t)) }
+        .None => css_tr_write_simple_entry(mut vm, snap_oid, prop, new_v, new_t)
+    }
+}
+
+priv fn css_tr_sync_one_pseudo(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId,
+    pe: str, rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>,
+    keyframes: Map<str, Vec<CssKeyframeStop>>, root_fs_tr: f64, start_rules: Vec<CssRawRule>,
+) {
+    let suf = "${nid.raw}_$pe"
+    let snap_k = "\0tr_snap_$suf"; let active_k = "\0tr_active_$suf"
+    let cmap = css_collect_element_cascaded_map(dom, nid, .Some(pe.clone()), rules)
+    let has_tr = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some() || cmap.lookup("transition-duration").is_some()
+    if !has_tr && vm.heap.get_own_prop(vm.global_obj, snap_k).is_none() && vm.heap.get_own_prop(vm.global_obj, active_k).is_none() { return }
+    if !css_tr_pseudo_is_rendered(vm, web, dom, nid, pe, cmap, rules) {
+        css_tr_cancel_all(mut vm, mut web, active_k, "\0css_tr_anim_${suf}_", nid)
+        let _ = vm.heap.delete_prop(vm.global_obj, snap_k)
+        return
+    }
+    let need_cp_tr = !reg_props.is_empty() || web.css_rules_cache_fp.contains("--") || s14_ancestors_have_inline_custom_prop(dom, nid)
+    let after_res = if need_cp_tr { css_resolve_custom_props_full(vm, web, dom, nid, .Some(pe.clone()), rules, reg_props, keyframes, false) }
+        else { CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() } }
+    let live_res = if need_cp_tr { css_resolve_custom_props_full(vm, web, dom, nid, .Some(pe.clone()), rules, reg_props, keyframes, true) }
+        else { CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() } }
+    let tr_specs = css_parse_all_transitions(cmap, after_res.values, dom, nid)
+    let (vw_tr, vh_tr) = css_effective_viewport(vm, web, dom, nid)
+    let tr_ctx = CssMathCtx {
+        font_size: css_compute_font_size_px(vm, web, dom, nid, .Some(pe.clone()), rules, 0)
+        root_font_size: root_fs_tr, vw: vw_tr, vh: vh_tr, doc_seed: root.raw,
+    }
+    let snap_oid = match vm.heap.get_own_prop(vm.global_obj, snap_k) {
+        .Some(.Object(o)) => o
+        _ => {
+            let o = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(vm.global_obj, snap_k, .Object(o))
+            css_tr_pseudo_seed_starting_style(mut vm, web, dom, nid, pe, o, rules, start_rules, tr_specs, after_res, live_res, reg_props, tr_ctx)
+            o
+        }
+    }
+    let tr_active = css_tr_ensure_obj(mut vm, active_k, false)
+    let (check_props, active_spec_props, all_covers_active) = css_tr_collect_check_props(vm, cmap, snap_oid, tr_specs, true)
+    for ak in vm.heap.object_keys(tr_active) {
+        if !all_covers_active && !active_spec_props.contains(ak) {
+            css_tr_cancel_prop(mut vm, mut web, tr_active, "\0css_tr_anim_${suf}_", nid, ak, false)
+        }
+    }
+    if check_props.is_empty() { return }
+    let was_snapped = vm.heap.get_own_prop(snap_oid, "\0snapped") == .Some(.Bool(true))
+    vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
+    let batch_gen: Option<f64> = .None
+    for (prop, ts) in check_props {
+        css_tr_pseudo_process_prop(mut vm, mut web, dom, nid, pe, suf, prop, ts, cmap, rules, after_res, live_res, reg_props, tr_ctx, snap_oid, tr_active, was_snapped, mut batch_gen)
+    }
+}
+
+priv fn css_sync_pseudo_transitions_for_el_cached_impl(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, root: web_html.NodeId,
+    rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+    root_fs_tr: f64, start_rules: Vec<CssRawRule>,
+) {
+    if nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
+    if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
+    let pseudos: Vec<str> = ["::marker", "::before", "::after", "::backdrop"]
+    for pe in pseudos {
+        css_tr_sync_one_pseudo(mut vm, mut web, dom, nid, root, pe, rules, reg_props, keyframes, root_fs_tr, start_rules)
+    }
+}
