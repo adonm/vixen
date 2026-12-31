@@ -560,6 +560,46 @@ pub fn has_horizontal_overflow(
     check_overflow_x_dfs(doc, styles, tab, root, viewport_w, false)
 }
 
+priv fn element_overflows_viewport_x(
+    styles: css.Tree,
+    tab: browser.TabState,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    viewport_w: f32,
+) -> bool {
+    if el.tag == "html" || el.tag == "body" {
+        return false
+    }
+    let idx = nid.index()
+    if idx < styles.styles.len() && styles.styles[idx].opacity <= 0.0 {
+        return false
+    }
+    let .Some(r) = tab.layout_state.bounding_box(nid) else {
+        return false
+    }
+    r.width > 0.0 && r.height > 0.0 && (r.x + r.width) > viewport_w + 1.0
+}
+
+priv fn element_clips_within_viewport_x(
+    styles: css.Tree,
+    tab: browser.TabState,
+    nid: web_html.NodeId,
+    viewport_w: f32,
+) -> bool {
+    let idx = nid.index()
+    if idx >= styles.styles.len() {
+        return false
+    }
+    let st = styles.styles[idx]
+    if st.overflow == .Visible && !st.overflow_x_scroll_container {
+        return false
+    }
+    let .Some(r) = tab.layout_state.bounding_box(nid) else {
+        return false
+    }
+    (r.x + r.width) <= viewport_w + 1.0
+}
+
 priv fn check_overflow_x_dfs(
     doc: web_html.Arena,
     styles: css.Tree,
@@ -573,27 +613,12 @@ priv fn check_overflow_x_dfs(
         return false
     }
     let next_clips = ancestor_clips_x
-    if doc.nodes[idx].kind is .Element(el) {
-        if !is_self_hidden(styles, nid) {
-            let st_ok = idx < styles.styles.len()
-            let opacity_ok = !st_ok || styles.styles[idx].opacity > 0.0
-            if opacity_ok && el.tag != "html" && el.tag != "body" && !ancestor_clips_x {
-                if tab.layout_state.bounding_box(nid) is .Some(r) {
-                    if r.width > 0.0 && r.height > 0.0 && (r.x + r.width) > viewport_w + 1.0 {
-                        return true
-                    }
-                }
-            }
-            if st_ok {
-                let st = styles.styles[idx]
-                if st.overflow != .Visible || st.overflow_x_scroll_container {
-                    if tab.layout_state.bounding_box(nid) is .Some(r) {
-                        if (r.x + r.width) <= viewport_w + 1.0 {
-                            next_clips = true
-                        }
-                    }
-                }
-            }
+    if doc.nodes[idx].kind is .Element(el) && !is_self_hidden(styles, nid) {
+        if !ancestor_clips_x && element_overflows_viewport_x(styles, tab, nid, el, viewport_w) {
+            return true
+        }
+        if element_clips_within_viewport_x(styles, tab, nid, viewport_w) {
+            next_clips = true
         }
     }
     let ccur = doc.nodes[idx].first_child
@@ -651,6 +676,228 @@ pub fn audit_page(
     report
 }
 
+priv fn audit_missing_accessible_name(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    interactive: bool,
+    labels: std.SecureMap<str, str>,
+    ref_id: str,
+    tag_desc: str,
+    ref_suffix: str,
+    bbox_opt: Option<A11yBox>,
+    mut report: AuditReport,
+) {
+    if el.tag == "img" {
+        let has_alt = el.attr("alt").is_some()
+        let has_aria = match el.attr("aria-label") {
+            .Some(s) => !s.trim().is_empty()
+            .None => false
+        }
+        if !has_alt && !has_aria {
+            report.issues.push(AuditIssue {
+                kind: .MissingAccessibleName
+                severity: "warning"
+                node_id: nid
+                ref_id: ref_id.clone()
+                tag: el.tag.clone()
+                message: "$tag_desc$ref_suffix missing alt attribute"
+                bbox: bbox_opt
+            })
+        }
+        return
+    }
+    if !interactive { return }
+    let role = infer_a11y_role(el) ?? el.tag.clone()
+    let acc_name = compute_accessible_name(doc, styles, nid, el, role, labels)
+    if acc_name.is_empty() {
+        report.issues.push(AuditIssue {
+            kind: .MissingAccessibleName
+            severity: "warning"
+            node_id: nid
+            ref_id: ref_id.clone()
+            tag: el.tag.clone()
+            message: "$tag_desc$ref_suffix has empty accessible name"
+            bbox: bbox_opt
+        })
+    }
+}
+
+priv fn audit_interactive_geometry(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    tab: browser.TabState,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    overlays: Vec<PositionedOverlay>,
+    ref_id: str,
+    tag_desc: str,
+    ref_suffix: str,
+    bbox_opt: Option<A11yBox>,
+    mut report: AuditReport,
+) {
+    let is_zero = match bbox_opt {
+        .Some(b) => b.width <= 0.0 || b.height <= 0.0
+        .None => true
+    }
+    if is_zero {
+        report.issues.push(AuditIssue {
+            kind: .ZeroSizeInteractive
+            severity: "error"
+            node_id: nid
+            ref_id: ref_id.clone()
+            tag: el.tag.clone()
+            message: "$tag_desc$ref_suffix rendered with 0x0 geometry"
+            bbox: bbox_opt
+        })
+        return
+    }
+    let .Some(b) = bbox_opt else { return }
+    if find_occluding_node(doc, styles, tab, nid, b, overlays) is .Some(blocker) {
+        let blocker_tag = describe_node_tag(doc, blocker)
+        report.issues.push(AuditIssue {
+            kind: .OccludedInteractive
+            severity: "error"
+            node_id: nid
+            ref_id: ref_id.clone()
+            tag: el.tag.clone()
+            message: "$tag_desc$ref_suffix is occluded by $blocker_tag"
+            bbox: .Some(b)
+            related_node_id: .Some(blocker)
+        })
+    }
+}
+
+priv fn is_clipped_inside_viewport(clip_stack: Vec<ClipEntry>, viewport_w: f32) -> bool {
+    for ce in clip_stack {
+        if (ce.rect.x + ce.rect.width) <= viewport_w + 1.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rect_exceeds_clip(b: A11yBox, clip_r: layout.Rect) -> bool {
+    if clip_r.width <= 0.0 || clip_r.height <= 0.0 {
+        return false
+    }
+    let out_r = (b.x + b.width) > (clip_r.x + clip_r.width + 1.0)
+    let out_b = (b.y + b.height) > (clip_r.y + clip_r.height + 1.0)
+    let out_l = b.x < (clip_r.x - 1.0)
+    let out_t = b.y < (clip_r.y - 1.0)
+    out_r || out_b || out_l || out_t
+}
+
+priv fn audit_overflow_and_clipping(
+    doc: web_html.Arena,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    viewport_w: f32,
+    clip_stack: Vec<ClipEntry>,
+    ref_id: str,
+    tag_desc: str,
+    ref_suffix: str,
+    bbox_opt: Option<A11yBox>,
+    mut report: AuditReport,
+) {
+    if el.tag == "html" || el.tag == "body" { return }
+    let .Some(b) = bbox_opt else { return }
+    if b.width <= 0.0 || b.height <= 0.0 { return }
+
+    if !is_clipped_inside_viewport(clip_stack, viewport_w) && (b.x + b.width) > viewport_w + 1.0 {
+        report.has_horizontal_overflow = true
+        report.issues.push(AuditIssue {
+            kind: .HorizontalOverflow
+            severity: "warning"
+            node_id: nid
+            ref_id: ref_id.clone()
+            tag: el.tag.clone()
+            message: "$tag_desc$ref_suffix overflows viewport width (${b.x + b.width}px > ${viewport_w}px)"
+            bbox: .Some(b)
+        })
+    }
+
+    let k = clip_stack.len()
+    while k > 0 {
+        k -= 1
+        let ce = clip_stack[k]
+        if !ce.is_hidden_overflow { continue }
+        if rect_exceeds_clip(b, ce.rect) {
+            let anc_tag = describe_node_tag(doc, ce.dom_id)
+            report.issues.push(AuditIssue {
+                kind: .ClippedContent
+                severity: "warning"
+                node_id: nid
+                ref_id: ref_id.clone()
+                tag: el.tag.clone()
+                message: "$tag_desc$ref_suffix is clipped by overflow:hidden ancestor $anc_tag"
+                bbox: .Some(b)
+                related_node_id: .Some(ce.dom_id)
+            })
+            break
+        }
+    }
+}
+
+priv fn maybe_push_clip_entry(
+    styles: css.Tree,
+    tab: browser.TabState,
+    nid: web_html.NodeId,
+    mut clip_stack: Vec<ClipEntry>,
+) -> bool {
+    let idx = nid.index()
+    if idx >= styles.styles.len() { return false }
+    let st = styles.styles[idx]
+    let clips = st.overflow != .Visible || st.overflow_x_scroll_container || st.overflow_y_scroll_container
+    if !clips { return false }
+    let .Some(r) = tab.layout_state.bounding_box(nid) else { return false }
+    clip_stack.push(ClipEntry {
+        dom_id: nid
+        rect: r
+        is_hidden_overflow: st.overflow == .Hidden
+    })
+    true
+}
+
+priv fn audit_element_node(
+    doc: web_html.Arena,
+    styles: css.Tree,
+    tab: browser.TabState,
+    viewport_w: f32,
+    labels: std.SecureMap<str, str>,
+    node_to_ref: Map<u32, str>,
+    overlays: Vec<PositionedOverlay>,
+    mut clip_stack: Vec<ClipEntry>,
+    nid: web_html.NodeId,
+    el: web_html.ElementData,
+    mut report: AuditReport,
+) -> bool {
+    let idx = nid.index()
+    let hidden = is_self_hidden(styles, nid)
+        || (idx < styles.styles.len() && styles.styles[idx].opacity <= 0.0)
+    if hidden { return false }
+
+    let ref_id = node_to_ref.get_cloned(nid.raw) ?? ""
+    let tag_desc = describe_node_tag(doc, nid)
+    let ref_suffix = if ref_id.is_empty() { "" } else { " $ref_id" }
+    let bbox_opt = lookup_node_bbox_full(doc, tab, nid)
+    let interactive = is_interactive_tag_el(el)
+
+    audit_missing_accessible_name(
+        doc, styles, nid, el, interactive, labels, ref_id, tag_desc, ref_suffix, bbox_opt, mut report,
+    )
+    if interactive {
+        audit_interactive_geometry(
+            doc, styles, tab, nid, el, overlays, ref_id, tag_desc, ref_suffix, bbox_opt, mut report,
+        )
+    }
+    audit_overflow_and_clipping(
+        doc, nid, el, viewport_w, clip_stack, ref_id, tag_desc, ref_suffix, bbox_opt, mut report,
+    )
+    maybe_push_clip_entry(styles, tab, nid, mut clip_stack)
+}
+
 priv fn audit_walk_dfs(
     doc: web_html.Arena,
     styles: css.Tree,
@@ -666,155 +913,12 @@ priv fn audit_walk_dfs(
     let idx = nid.index()
     if idx >= doc.nodes.len() || is_subtree_skipped(doc, styles, nid) { return }
 
-    let pushed_clip = false
-    if doc.nodes[idx].kind is .Element(el) {
-        let hidden = is_self_hidden(styles, nid)
-            || (idx < styles.styles.len() && styles.styles[idx].opacity <= 0.0)
-        if !hidden {
-            let ref_id = node_to_ref.get_cloned(nid.raw) ?? ""
-            let tag_desc = describe_node_tag(doc, nid)
-            let ref_suffix = if ref_id.is_empty() { "" } else { " $ref_id" }
-            let bbox_opt = lookup_node_bbox_full(doc, tab, nid)
-            let interactive = is_interactive_tag_el(el)
-
-            // 1. Missing accessible name (`<button>`, `<a>`, `<input>`, `<textarea>`, `<select>`, `<img>`)
-            if el.tag == "img" {
-                let has_alt = el.attr("alt").is_some()
-                let has_aria = match el.attr("aria-label") {
-                    .Some(s) => !s.trim().is_empty()
-                    .None => false
-                }
-                if !has_alt && !has_aria {
-                    report.issues.push(AuditIssue {
-                        kind: .MissingAccessibleName
-                        severity: "warning"
-                        node_id: nid
-                        ref_id: ref_id.clone()
-                        tag: el.tag.clone()
-                        message: "$tag_desc$ref_suffix missing alt attribute"
-                        bbox: bbox_opt
-                    })
-                }
-            } else if interactive {
-                let role = infer_a11y_role(el) ?? el.tag.clone()
-                let acc_name = compute_accessible_name(doc, styles, nid, el, role, labels)
-                if acc_name.is_empty() {
-                    report.issues.push(AuditIssue {
-                        kind: .MissingAccessibleName
-                        severity: "warning"
-                        node_id: nid
-                        ref_id: ref_id.clone()
-                        tag: el.tag.clone()
-                        message: "$tag_desc$ref_suffix has empty accessible name"
-                        bbox: bbox_opt
-                    })
-                }
-            }
-
-            // 2. Zero-size interactive control
-            if interactive {
-                let is_zero = match bbox_opt {
-                    .Some(b) => b.width <= 0.0 || b.height <= 0.0
-                    .None => true
-                }
-                if is_zero {
-                    report.issues.push(AuditIssue {
-                        kind: .ZeroSizeInteractive
-                        severity: "error"
-                        node_id: nid
-                        ref_id: ref_id.clone()
-                        tag: el.tag.clone()
-                        message: "$tag_desc$ref_suffix rendered with 0x0 geometry"
-                        bbox: bbox_opt
-                    })
-                } else if bbox_opt is .Some(b) {
-                    // 3. Occluded interactive control
-                    if find_occluding_node(doc, styles, tab, nid, b, overlays) is .Some(blocker) {
-                        let blocker_tag = describe_node_tag(doc, blocker)
-                        report.issues.push(AuditIssue {
-                            kind: .OccludedInteractive
-                            severity: "error"
-                            node_id: nid
-                            ref_id: ref_id.clone()
-                            tag: el.tag.clone()
-                            message: "$tag_desc$ref_suffix is occluded by $blocker_tag"
-                            bbox: .Some(b)
-                            related_node_id: .Some(blocker)
-                        })
-                    }
-                }
-            }
-
-            // 4. Horizontal overflow past viewport width (skip html/body and elements clipped inside viewport)
-            if el.tag != "html" && el.tag != "body" {
-                if bbox_opt is .Some(b) {
-                    if b.width > 0.0 && b.height > 0.0 {
-                        let clipped_inside_vp = false
-                        for ce in clip_stack {
-                            if (ce.rect.x + ce.rect.width) <= viewport_w + 1.0 {
-                                clipped_inside_vp = true
-                            }
-                        }
-                        if !clipped_inside_vp && (b.x + b.width) > viewport_w + 1.0 {
-                            report.has_horizontal_overflow = true
-                            report.issues.push(AuditIssue {
-                                kind: .HorizontalOverflow
-                                severity: "warning"
-                                node_id: nid
-                                ref_id: ref_id.clone()
-                                tag: el.tag.clone()
-                                message: "$tag_desc$ref_suffix overflows viewport width (${b.x + b.width}px > ${viewport_w}px)"
-                                bbox: .Some(b)
-                            })
-                        }
-
-                        // 5. Clipped content outside an `overflow: hidden` ancestor
-                        let k = clip_stack.len()
-                        while k > 0 {
-                            k -= 1
-                            let ce = clip_stack[k]
-                            if !ce.is_hidden_overflow { continue }
-                            let clip_r = ce.rect
-                            if clip_r.width > 0.0 && clip_r.height > 0.0 {
-                                let out_r = (b.x + b.width) > (clip_r.x + clip_r.width + 1.0)
-                                let out_b = (b.y + b.height) > (clip_r.y + clip_r.height + 1.0)
-                                let out_l = b.x < (clip_r.x - 1.0)
-                                let out_t = b.y < (clip_r.y - 1.0)
-                                if out_r || out_b || out_l || out_t {
-                                    let anc_tag = describe_node_tag(doc, ce.dom_id)
-                                    report.issues.push(AuditIssue {
-                                        kind: .ClippedContent
-                                        severity: "warning"
-                                        node_id: nid
-                                        ref_id: ref_id.clone()
-                                        tag: el.tag.clone()
-                                        message: "$tag_desc$ref_suffix is clipped by overflow:hidden ancestor $anc_tag"
-                                        bbox: .Some(b)
-                                        related_node_id: .Some(ce.dom_id)
-                                    })
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Push onto clip_stack if this element clips overflow
-            if idx < styles.styles.len() {
-                let st = styles.styles[idx]
-                if st.overflow != .Visible || st.overflow_x_scroll_container || st.overflow_y_scroll_container {
-                    if tab.layout_state.bounding_box(nid) is .Some(r) {
-                        clip_stack.push(ClipEntry {
-                            dom_id: nid
-                            rect: r
-                            is_hidden_overflow: st.overflow == .Hidden
-                        })
-                        pushed_clip = true
-                    }
-                }
-            }
-        }
+    let pushed_clip = if doc.nodes[idx].kind is .Element(el) {
+        audit_element_node(
+            doc, styles, tab, viewport_w, labels, node_to_ref, overlays, mut clip_stack, nid, el, mut report,
+        )
+    } else {
+        false
     }
 
     let ccur = doc.nodes[idx].first_child
