@@ -357,3 +357,54 @@ test "http_cache persists headers via bind.Pack binary blobs and reads legacy JS
         assert hit is .Fresh(_)
     }
 }
+
+test "b3 DiskHttpCache hot blob cache tier serves repeated lookups from RAM, rejects oversized, and purges on invalidate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("vixen-http-cache-hot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+
+        let cfg = DiskHttpCacheConfig {
+            max_bytes: 10_000u64
+            inline_threshold_bytes: 64u64
+            hot_max_bytes: 512u64
+            hot_max_entries: 4u64
+        }
+        let dc = DiskHttpCache.open_dir_with_config(dir, cfg)?
+        defer DiskHttpCache.close(move dc)
+
+        let hdrs: Vec<(str, str)> = [("Cache-Control", "public, max-age=300")]
+        let warm_body = make_filled_bytes(200u64, 0x33u8)
+        let huge_body = make_filled_bytes(700u64, 0x44u8)
+
+        assert dc.store_with_expires("GET", "https://cdn.test/warm.bin", 200u16, [], hdrs, warm_body, 1_000u64, .None)?
+        assert dc.store_with_expires("GET", "https://cdn.test/huge.bin", 200u16, [], hdrs, huge_body, 1_000u64, .None)?
+
+        // First lookup misses hot RAM tier and populates it from disk blob
+        assert dc.lookup("GET", "https://cdn.test/warm.bin", [], 2_000u64)? is .Fresh(e1) && e1.body == warm_body
+        let s1 = dc.hot_cache_stats()
+        assert s1.misses == 1u64
+        assert s1.hits == 0u64
+        assert s1.entries == 1u64
+        assert s1.weight == 200u64
+
+        // Second lookup hits hot RAM tier directly
+        assert dc.lookup("GET", "https://cdn.test/warm.bin", [], 3_000u64)? is .Fresh(e2) && e2.body == warm_body
+        let s2 = dc.hot_cache_stats()
+        assert s2.hits == 1u64
+        assert s2.misses == 1u64
+
+        // Oversized blob (700 B > hot_max_bytes 512 B) is still served from disk and rejected cleanly by weighted hot tier
+        assert dc.lookup("GET", "https://cdn.test/huge.bin", [], 4_000u64)? is .Fresh(e3) && e3.body == huge_body
+        let s3 = dc.hot_cache_stats()
+        assert s3.rejected_oversized == 1u64
+        assert s3.entries == 1u64
+        assert s3.weight == 200u64
+
+        // Invalidate removes disk entry + purges blob from hot RAM tier
+        dc.invalidate("https://cdn.test/warm.bin")?
+        let s4 = dc.hot_cache_stats()
+        assert s4.entries == 0u64
+        assert s4.weight == 0u64
+    }
+}

@@ -827,3 +827,208 @@ priv fn cmd_bench_all(
     }
     0u8
 }
+
+
+// ---------------------------------------------------------------------------
+// Native Blood Benchmark Save/Compare Regression Diffing (`dev bench-compare`)
+// ---------------------------------------------------------------------------
+
+pub struct BenchCompareConfig {
+    pub targets: Vec<str>
+    pub filter: str
+    pub samples: u64
+    pub warmup_ms: str
+    pub min_ms: str
+    pub save: str
+    pub compare: str
+    pub hw: bool
+    pub json: bool
+    pub help: bool
+}
+
+priv fn bench_compare_usage_text() -> str {
+    r#"Usage: dev bench-compare [TARGET...] [options]
+
+Wrap `blood bench --save` and `blood bench --compare` for deterministic
+statistical regression diffing (propagates Blood's exit code 2 on instruction,
+allocation, buffer-copy, wall-time CI, or RSS regressions).
+
+Options:
+  --save PATH|NAME       Save benchmark baseline via `blood bench --save`
+  --compare REF          Compare against saved baseline via `blood bench --compare`
+  --samples N            Samples per benchmark (default: 5)
+  --warmup-ms MS         Forward `--warmup-ms` to `blood bench`
+  --min-ms MS            Forward `--min-ms` to `blood bench`
+  --hw                   Enable hardware perf counters (`--hw`)
+  -k, --filter SUBSTR    Filter `bench_*` functions by substring
+  --json                 Emit machine-readable `blood bench --json` output
+  -h, --help             Show this help text"#
+}
+
+pub fn default_bench_compare_targets() -> Vec<str> {
+    ["pkg/browser_ipc", "pkg/web_cap"]
+}
+
+priv fn parse_bench_compare_step(
+    args: Vec<str>,
+    mut i: u64,
+    mut cfg: BenchCompareConfig,
+) -> Result<(), str> {
+    let a = args[i]
+    if a == "-h" || a == "--help" { cfg.help = true; i += 1; return .Ok(()) }
+    if a == "--hw" { cfg.hw = true; i += 1; return .Ok(()) }
+    if a == "--json" { cfg.json = true; i += 1; return .Ok(()) }
+    if match_opt(a, "--save") {
+        cfg.save = match consume_nonempty_opt(args, mut i, "--save", "bench-compare: --save value cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if match_opt(a, "--compare") {
+        cfg.compare = match consume_nonempty_opt(args, mut i, "--compare", "bench-compare: --compare value cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if match_opt(a, "--samples") {
+        let val = match consume_opt_value(args, mut i, "--samples") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let parsed = (try std.num.parse_u64(val)).ok() ?? return .Err("bench-compare: invalid --samples: $val")
+        if parsed == 0u64 { return .Err("bench-compare: --samples must be >= 1") }
+        cfg.samples = parsed
+        return .Ok(())
+    }
+    if match_opt(a, "--warmup-ms") {
+        cfg.warmup_ms = match consume_nonempty_opt(args, mut i, "--warmup-ms", "bench-compare: --warmup-ms cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if match_opt(a, "--min-ms") {
+        cfg.min_ms = match consume_nonempty_opt(args, mut i, "--min-ms", "bench-compare: --min-ms cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if a == "-k" || match_opt(a, "--filter") {
+        let flag = if a == "-k" { "-k" } else { "--filter" }
+        cfg.filter = match consume_opt_value(args, mut i, flag) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    if a.starts_with("-") { return .Err("bench-compare: unknown option: $a") }
+    cfg.targets.push(a.clone())
+    i += 1
+    .Ok(())
+}
+
+pub fn parse_bench_compare_args(args: Vec<str>) -> Result<BenchCompareConfig, str> {
+    let cfg = BenchCompareConfig {
+        targets: [], filter: "", samples: 5u64, warmup_ms: "", min_ms: "",
+        save: "", compare: "", hw: false, json: false, help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        if parse_bench_compare_step(args, mut i, mut cfg) is .Err(e) { return .Err(e) }
+    }
+    if !cfg.help && cfg.save.is_empty() && cfg.compare.is_empty() {
+        return .Err("bench-compare: pass at least one of --save PATH|NAME or --compare REF")
+    }
+    .Ok(move cfg)
+}
+
+pub fn build_bench_compare_blood_args(cfg: BenchCompareConfig) -> Vec<str> {
+    let out: Vec<str> = ["bench"]
+    if cfg.json { out.push("--json") }
+    if !cfg.filter.is_empty() {
+        out.push("-k")
+        out.push(cfg.filter.clone())
+    }
+    out.push("--samples")
+    out.push("${cfg.samples}")
+    if !cfg.warmup_ms.is_empty() {
+        out.push("--warmup-ms")
+        out.push(cfg.warmup_ms.clone())
+    }
+    if !cfg.min_ms.is_empty() {
+        out.push("--min-ms")
+        out.push(cfg.min_ms.clone())
+    }
+    if cfg.hw { out.push("--hw") }
+    if !cfg.save.is_empty() {
+        out.push("--save")
+        out.push(cfg.save.clone())
+    }
+    if !cfg.compare.is_empty() {
+        out.push("--compare")
+        out.push(cfg.compare.clone())
+    }
+    let tgts = if cfg.targets.is_empty() { default_bench_compare_targets() } else { cfg.targets.clone() }
+    for t in tgts { out.push(t.clone()) }
+    out
+}
+
+priv fn ensure_save_parent_dir(root: str, save_ref: str) -> Result<(), str> needs { std.sys.Fs } {
+    if save_ref.is_empty() || (!save_ref.contains("/") && !save_ref.ends_with(".json")) {
+        return .Ok(())
+    }
+    let out_path = resolve_artifact_path(root, save_ref)
+    if (try std.path.parent(out_path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                std.sys.IoError { .. } => return .Err("bench-compare: failed to create parent directory $parent")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cmd_bench_compare(
+    root: str,
+    env_list: Vec<str>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.Log } {
+    let cfg = match parse_bench_compare_args(args) {
+        .Ok(c) => c
+        .Err(e) => {
+            write_err(e)
+            return 2u8
+        }
+    }
+    if cfg.help {
+        write_out("${bench_compare_usage_text()}\n")
+        return 0u8
+    }
+    if ensure_save_parent_dir(root, cfg.save) is .Err(e) {
+        write_err(e)
+        return 1u8
+    }
+    let blood_args = build_bench_compare_blood_args(cfg)
+    let cmd_str = std.text.join(blood_args, " ")
+    write_err("[bench-compare] blood $cmd_str")
+    std.Log.log(.Info, "dev.bench_compare", "starting benchmark comparison", [
+        .Str("save", cfg.save),
+        .Str("compare", cfg.compare),
+        .Uint("samples", cfg.samples),
+    ])
+    let t0 = std.sys.Clock.now()
+    let rc = run_inherit("blood", blood_args, root, env_list)
+    let dt_s = elapsed_secs(t0, std.sys.Clock.now())
+    if rc == 0u8 {
+        write_err("[bench-compare] ok in ${format_fixed_2(dt_s)}s")
+        std.Log.log(.Info, "dev.bench_compare", "benchmark comparison passed", [
+            .Float("elapsed_s", dt_s),
+        ])
+    } else if rc == 2u8 {
+        write_err("[bench-compare] REGRESSION DETECTED (blood bench exited 2) in ${format_fixed_2(dt_s)}s")
+        std.Log.log(.Warn, "dev.bench_compare", "benchmark regression detected", [
+            .Uint("exit_code", 2u64),
+            .Float("elapsed_s", dt_s),
+        ])
+    } else {
+        write_err("[bench-compare] blood bench exited with code $rc in ${format_fixed_2(dt_s)}s")
+        std.Log.log(.Error, "dev.bench_compare", "benchmark comparison failed", [
+            .Uint("exit_code", rc.to_u64()),
+            .Float("elapsed_s", dt_s),
+        ])
+    }
+    rc
+}
