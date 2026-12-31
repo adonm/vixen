@@ -151,6 +151,21 @@ priv fn r3_event_handler_set(
 // ============================================================================
 
 priv fn r3_doc_base_url(vm: web_js.Vm, web: WebState) -> str {
+    if vm.current_realm_global is .Some(rg) {
+        if vm.heap.get_own_prop(rg, "\0worker_url") is .Some(.Str(ws)) {
+            return vm.heap.get_str(ws)
+        }
+        if vm.heap.get_own_prop(rg, "location") is .Some(.Object(loc)) {
+            if vm.heap.get_own_prop(loc, "\0href_val") is .Some(.Str(ls)) {
+                let s = vm.heap.get_str(ls)
+                if !s.is_empty() && s != "about:blank" { return s }
+            }
+            if vm.heap.get_own_prop(loc, "href") is .Some(.Str(ls)) {
+                let s = vm.heap.get_str(ls)
+                if !s.is_empty() && s != "about:blank" { return s }
+            }
+        }
+    }
     match vm.heap.get_own_prop(web.location_obj, "href") {
         .Some(.Str(sid)) => vm.heap.get_str(sid)
         _ => "about:blank"
@@ -368,6 +383,7 @@ priv fn r3_queue_zero_timer(mut vm: web_js.Vm, mut web: WebState, nat_id: u32, p
         callback: .Function(cb_fid)
         interval_ms: .None
         fire_at_ms: vm.now_ms
+        owner_global: vm.current_realm_global
     })
 }
 
@@ -423,7 +439,9 @@ priv fn r3_es_parse_url(
     if is_http && (parsed.host.is_empty() || parsed.host.contains(" ")) {
         fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid EventSource URL '$raw_url'"))
     }
-    (parsed.to_string(), is_http)
+    let base_is_file = match base_u { .Some(bu) => bu.scheme == "file", .None => false }
+    let scheme_ok = is_http || (base_is_file && parsed.scheme == "file")
+    (parsed.to_string(), scheme_ok)
 }
 
 priv fn r3_es_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
@@ -472,7 +490,9 @@ priv fn r3_es_fail_connect_task(
 priv fn idb_str_to_utf16_units(s: str) -> Vec<u16> {
     let out: Vec<u16> = Vec.with_capacity(s.len())
     for cp in s.chars() {
-        if cp <= 0xFFFFu32 {
+        if cp >= 0x10F000u32 && cp <= 0x10F7FFu32 {
+            out.push((0xD800u32 + (cp - 0x10F000u32)).to_u16())
+        } else if cp <= 0xFFFFu32 {
             out.push(cp.to_u16())
         } else {
             let v = cp - 0x10000u32
@@ -837,6 +857,14 @@ priv fn idb_eval_single_segment(
                     return .Some(dom_get_member(mut vm, mut web, mut dom, cur, seg)?)
                 }
             }
+            let aidx = aid.raw.to_u64()
+            if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+                if vm.heap.arrays[aidx].extra_props is .Some(ep) {
+                    if vm.heap.get_own_prop(ep, seg).is_some() || vm.heap.object_own_prop_names(ep).contains(seg) {
+                        return .Some(dom_get_member(mut vm, mut web, mut dom, cur, seg)?)
+                    }
+                }
+            }
             .None
         }
         .Object(oid) => {
@@ -990,11 +1018,36 @@ priv fn idb_check_key_path_injectable(vm: web_js.Vm, val: web_js.Value, kp: str)
     let parts = kp.split(".")
     let cur = val
     for i in 0..parts.len() {
-        let .Object(oid) = cur else { return false }
-        if i + 1 == parts.len() { return true }
-        match vm.heap.get_own_prop(oid, parts[i]) {
-            .Some(next) => cur = next
-            .None => return true
+        let seg = parts[i]
+        match cur {
+            .Object(oid) => {
+                if i + 1 == parts.len() { return true }
+                match vm.heap.get_own_prop(oid, seg) {
+                    .Some(next) => cur = next
+                    .None => return true
+                }
+            }
+            .Array(aid) => {
+                if seg == "length" { return false }
+                if i + 1 == parts.len() { return true }
+                let aidx = aid.raw.to_u64()
+                if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return false }
+                if (try std.text.parse_u64(seg)).ok() is .Some(idx) {
+                    if idb_array_has_own_index(vm, aid, idx) {
+                        cur = vm.heap.array_get(aid, idx)
+                    } else {
+                        return true
+                    }
+                } else if vm.heap.arrays[aidx].extra_props is .Some(ep) {
+                    match vm.heap.get_own_prop(ep, seg) {
+                        .Some(next) => cur = next
+                        .None => return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            _ => return false
         }
     }
     true
@@ -1005,20 +1058,54 @@ priv fn idb_inject_key_into_value(mut vm: web_js.Vm, val: web_js.Value, kp: str,
     let parts = kp.split(".")
     let cur = val
     for i in 0..parts.len() {
-        let .Object(oid) = cur else { return false }
         let seg = parts[i]
-        if i + 1 == parts.len() {
-            let kv = idb_key_to_value(mut vm, key)
-            vm.heap.set_prop(oid, seg, kv)
-            return true
-        }
-        match vm.heap.get_own_prop(oid, seg) {
-            .Some(next) => cur = next
-            .None => {
-                let child = vm.heap.alloc_object()
-                vm.heap.set_prop(oid, seg, .Object(child))
-                cur = .Object(child)
+        match cur {
+            .Object(oid) => {
+                if i + 1 == parts.len() {
+                    let kv = idb_key_to_value(mut vm, key)
+                    vm.heap.set_prop(oid, seg, kv)
+                    return true
+                }
+                match vm.heap.get_own_prop(oid, seg) {
+                    .Some(next) => cur = next
+                    .None => {
+                        let child = vm.heap.alloc_object()
+                        vm.heap.set_prop(oid, seg, .Object(child))
+                        cur = .Object(child)
+                    }
+                }
             }
+            .Array(aid) => {
+                if seg == "length" { return false }
+                let aidx = aid.raw.to_u64()
+                if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return false }
+                let ep = match vm.heap.arrays[aidx].extra_props {
+                    .Some(e) => e
+                    .None => {
+                        let e = vm.heap.alloc_object()
+                        vm.heap.arrays[aidx].extra_props = .Some(e)
+                        e
+                    }
+                }
+                if i + 1 == parts.len() {
+                    let kv = idb_key_to_value(mut vm, key)
+                    if (try std.text.parse_u64(seg)).ok() is .Some(idx) {
+                        let _ = vm.heap.array_set(aid, idx, kv)
+                    } else {
+                        vm.heap.set_prop(ep, seg, kv)
+                    }
+                    return true
+                }
+                match vm.heap.get_own_prop(ep, seg) {
+                    .Some(next) => cur = next
+                    .None => {
+                        let child = vm.heap.alloc_object()
+                        vm.heap.set_prop(ep, seg, .Object(child))
+                        cur = .Object(child)
+                    }
+                }
+            }
+            _ => return false
         }
     }
     true

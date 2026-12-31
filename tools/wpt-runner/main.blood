@@ -288,13 +288,370 @@ priv fn load_local_stylesheets(base_url: web_cap.Url, wpt_root: str, dom: web_ht
     sheets
 }
 
+priv fn wpt_query_pairs(query_opt: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(q) = query_opt else { return out }
+    for part in q.split("&") {
+        if part.is_empty() { continue }
+        match (try part.find("=")).ok() {
+            .Some(eq) => {
+                let kv: view str = part[0..eq]
+                let vv: view str = part[(eq + 1u64)..part.len()]
+                out.push((web_cap.percent_decode(kv.to_owned().replace("+", " ")), web_cap.percent_decode(vv.to_owned().replace("+", " "))))
+            }
+            .None => out.push((web_cap.percent_decode(part.replace("+", " ")), ""))
+        }
+    }
+    out
+}
+
+priv fn wpt_query_first(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for (k, v) in pairs {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn wpt_query_has(pairs: Vec<(str, str)>, key: str) -> bool {
+    for (k, _) in pairs {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn wpt_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn wpt_decode_hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        if wpt_hex_nibble(hex.byte(i)) is .Some(hi) && wpt_hex_nibble(hex.byte(i + 1)) is .Some(lo) {
+            out.push(hi * 16u8 + lo)
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn wpt_parse_u16_str(s: str, default_v: u16) -> u16 {
+    if s.is_empty() { return default_v }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return default_v }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 999u64 { return default_v }
+    }
+    acc.to_u16()
+}
+
+priv fn wpt_extract_sse_meta(body: str) -> (u32, str) {
+    let attempt: u32 = 0
+    let last_id = ""
+    for line in body.lines() {
+        if line.starts_with("sse:attempt=") {
+            let v: view str = line[12..line.len()]
+            attempt = wpt_parse_u16_str(v.to_owned(), 0u16).to_u32()
+        } else if line.starts_with("Last-Event-ID:") {
+            let v: view str = line[14..line.len()]
+            last_id = v.to_owned()
+        }
+    }
+    (attempt, last_id)
+}
+
+priv fn wpt_handle_sse_cors_cookie(
+    resolved: web_cap.Url,
+    qpairs: Vec<(str, str)>,
+    body: str,
+) -> web_runtime.FetchReply {
+    let (_, last_id) = wpt_extract_sse_meta(body)
+    let ck = if body.contains("withCredentials:true") { "COOKIE" } else { "NO_COOKIE" }
+    let origin_hdr = wpt_query_first(qpairs, "origin") ?? "*"
+    let cred_hdr = wpt_query_first(qpairs, "credentials") ?? "true"
+    let hdrs: Vec<(str, str)> = []
+    if origin_hdr != "none" { hdrs.push(("Access-Control-Allow-Origin", origin_hdr)) }
+    if cred_hdr != "none" { hdrs.push(("Access-Control-Allow-Credentials", cred_hdr)) }
+    if last_id.is_empty() {
+        hdrs.push(("Content-Type", "text/event-stream"))
+        return web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: move hdrs,
+            body: "id: 1\nretry: 200\ndata: first NO_COOKIE\n\n",
+        }
+    }
+    if last_id == "1" {
+        hdrs.push(("Content-Type", "text/event-stream"))
+        return web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: move hdrs,
+            body: "id: 2\ndata: second $ck\n\n",
+        }
+    }
+    hdrs.push(("Content-Type", "stop"))
+    web_runtime.FetchReply {
+        status: 200u16, status_text: "OK", url: resolved.to_string(),
+        headers: move hdrs,
+        body: "data: $last_id$ck\n\n",
+    }
+}
+
+priv fn wpt_handle_sse_py_extra(
+    path_low: str,
+    resolved: web_cap.Url,
+    qpairs: Vec<(str, str)>,
+    body: str,
+) -> Option<web_runtime.FetchReply> {
+    if path_low.ends_with("/eventsource/resources/status-reconnect.py") {
+        let (attempt, _) = wpt_extract_sse_meta(body)
+        let sc = wpt_parse_u16_str(wpt_query_first(qpairs, "status") ?? "204", 204u16)
+        let (st, b) = if attempt >= 1u32 {
+            (200u16, "data: data\n\n")
+        } else {
+            let extra = if wpt_query_has(qpairs, "ok_first") { "data: ok\n\n" } else { "" }
+            (sc, "retry: 2\n$extra")
+        }
+        return .Some(web_runtime.FetchReply {
+            status: st, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream")], body: b,
+        })
+    }
+    if path_low.ends_with("/xhr/resources/content-in-chunks.py") {
+        let ctype = wpt_query_first(qpairs, "type") ?? "text/plain"
+        let all_bytes: Vec<u8> = []
+        for (k, v) in qpairs {
+            if k == "chunk" {
+                for b in wpt_decode_hex_bytes(v) { all_bytes.push(b) }
+            }
+        }
+        let txt = (try std.text.from_utf8(all_bytes)).ok() ?? ""
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", ctype)], body: txt,
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/status-error.py") {
+        let sc = wpt_parse_u16_str(wpt_query_first(qpairs, "status") ?? "404", 404u16)
+        return .Some(web_runtime.FetchReply {
+            status: sc, status_text: "Error", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream")], body: "data: data\n\n",
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/cache-control.event_stream") {
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream")], body: "data: no-cache\n\n",
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/cors.py") {
+        let run = wpt_query_first(qpairs, "run") ?? "message"
+        let b = if run == "message" { "data: data\n\n" } else if run == "cache-control" { "data: no-cache\n\n" } else { "data: ok\n\n" }
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream"), ("Access-Control-Allow-Origin", "*")], body: b,
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/accept.event_stream") {
+        let acc = if body.starts_with("sse:") { "text/event-stream" } else { "*/*" }
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream")], body: "data: $acc\n\n",
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/cors-cookie.py") {
+        return .Some(wpt_handle_sse_cors_cookie(resolved, qpairs, body))
+    }
+    .None
+}
+
+priv fn wpt_handle_sse_py(
+    path_low: str,
+    resolved: web_cap.Url,
+    body: str,
+) -> Option<web_runtime.FetchReply> {
+    let qpairs = wpt_query_pairs(resolved.query)
+    if path_low.ends_with("/eventsource/resources/message.py") {
+        let mime = wpt_query_first(qpairs, "mime") ?? "text/event-stream"
+        let msg = wpt_query_first(qpairs, "message") ?? "data: data"
+        let nl = if wpt_query_first(qpairs, "newline") == .Some("none") { "" } else { "\n\n" }
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", mime)],
+            body: "$msg$nl\n",
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/last-event-id2.py") {
+        let t = wpt_query_first(qpairs, "type") ?? "1"
+        let b = if t == "1" {
+            "id: 1\ndata: 1\n\ndata: 2\n\nid: 2\ndata:3\n\ndata:4\n\n"
+        } else if t == "2" {
+            "id: 1\ndata: 1\n\nid:\ndata:2\n\ndata:3\n\n"
+        } else if t == "3" {
+            "id: 1\ndata: 1\n\nid\ndata:2\n\ndata:3\n\n"
+        } else {
+            "data: invalid_test\n\n"
+        }
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream")], body: b,
+        })
+    }
+    if path_low.ends_with("/eventsource/resources/last-event-id.py") {
+        let (_, last_id) = wpt_extract_sse_meta(body)
+        let out_b = if wpt_query_has(qpairs, "reset") && !last_id.is_empty() {
+            "id:\ndata: $last_id\n\n"
+        } else if !last_id.is_empty() {
+            "data: $last_id\n\n"
+        } else {
+            let idv = wpt_query_first(qpairs, "idvalue") ?? "\u{2026}"
+            "id: $idv\nretry: 200\ndata: hello\n\n"
+        }
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/event-stream")], body: out_b,
+        })
+    }
+    wpt_handle_sse_py_extra(path_low, resolved, qpairs, body)
+}
+
+priv fn wpt_handle_fetch_py(
+    path_low: str,
+    resolved: web_cap.Url,
+    norm_method: str,
+    body: str,
+) -> Option<web_runtime.FetchReply> {
+    let qpairs = wpt_query_pairs(resolved.query)
+    if path_low.ends_with("/fetch/api/resources/status.py") {
+        let code = wpt_parse_u16_str(wpt_query_first(qpairs, "code") ?? "200", 200u16)
+        let st_txt = wpt_query_first(qpairs, "text") ?? "OK"
+        let ctype = wpt_query_first(qpairs, "type") ?? "text/plain"
+        let content = wpt_query_first(qpairs, "content") ?? ""
+        let is_null_body = code == 204u16 || code == 205u16 || code == 304u16 || norm_method == "head"
+        return .Some(web_runtime.FetchReply {
+            status: code, status_text: st_txt, url: resolved.to_string(),
+            headers: [("Content-Type", ctype)],
+            body: if is_null_body { "" } else { content },
+        })
+    }
+    if path_low.ends_with("/fetch/api/resources/echo-content.py") || path_low.ends_with("/fetch/api/resources/echo-content.h2.py") {
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: [("Content-Type", "text/plain")],
+            body: if norm_method == "head" { "" } else { body.clone() },
+        })
+    }
+    if path_low.ends_with("/fetch/api/resources/inspect-headers.py") {
+        let req_hdrs: Map<str, str> = Map.new()
+        req_hdrs.insert("accept", "*/*")
+        if body.starts_with("\0vixen_req_hdrs\n") {
+            for line in body.lines() {
+                if line == "\0vixen_req_hdrs" { continue }
+                if (try line.find(":")).ok() is .Some(ci) {
+                    let kv: view str = line[0..ci]
+                    let vv: view str = line[(ci + 1u64)..line.len()]
+                    req_hdrs.insert(web_cap.to_ascii_lower(kv.to_owned().trim()), vv.to_owned().trim())
+                }
+            }
+        }
+        let resp_hdrs: Vec<(str, str)> = [("Content-Type", "text/plain")]
+        let filter_names = wpt_query_first(qpairs, "headers") ?? ""
+        for raw_nm in filter_names.split("|") {
+            let low_nm = web_cap.to_ascii_lower(raw_nm.trim())
+            if low_nm.is_empty() { continue }
+            if req_hdrs.lookup(low_nm) is .Some(v) {
+                resp_hdrs.push(("x-request-$low_nm", v))
+            }
+        }
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: resolved.to_string(),
+            headers: move resp_hdrs, body: "",
+        })
+    }
+    .None
+}
+
+priv fn wpt_try_handle_redirect(
+    path_low: str,
+    resolved: web_cap.Url,
+    base_url: web_cap.Url,
+    wpt_root: str,
+    norm_method: str,
+    body: str,
+) -> Option<web_runtime.FetchReply> needs { std.sys.Fs } {
+    if !path_low.ends_with("/common/redirect.py") && !path_low.ends_with("/fetch/api/resources/redirect.py") {
+        return .None
+    }
+    let qpairs = wpt_query_pairs(resolved.query)
+    let .Some(loc) = wpt_query_first(qpairs, "location") else { return .None }
+    let sc = wpt_parse_u16_str(wpt_query_first(qpairs, "status") ?? "302", 302u16)
+    if sc != 301u16 && sc != 302u16 && sc != 303u16 && sc != 307u16 && sc != 308u16 {
+        return .Some(web_runtime.FetchReply {
+            status: sc, status_text: "Redirect", url: resolved.to_string(),
+            headers: [("Location", loc)], body: "",
+        })
+    }
+    let loc_trimmed = loc.trim()
+    let target_url = if loc_trimmed.starts_with("/") && !wpt_root.is_empty() {
+        "file://${std.path.normalize(std.path.join(wpt_root, strip_leading_slashes(loc_trimmed)))}"
+    } else if loc_trimmed.starts_with("http://") || loc_trimmed.starts_with("https://") {
+        let scheme_end = if loc_trimmed.starts_with("https://") { 8u64 } else { 7u64 }
+        let rest: view str = loc_trimmed[scheme_end..loc_trimmed.len()]
+        let (orig_str, pq_str) = match (try rest.find("/")).ok() {
+            .Some(si) => {
+                let ov: view str = loc_trimmed[0..(scheme_end + si)]
+                let pv: view str = rest[si..rest.len()]
+                (ov.to_owned(), pv.to_owned())
+            }
+            .None => (loc_trimmed.clone(), "/")
+        }
+        let (raw_path, q_suf) = match (try pq_str.find("?")).ok() {
+            .Some(qi) => {
+                let pv: view str = pq_str[0..qi]
+                let qv: view str = pq_str[qi..pq_str.len()]
+                (pv.to_owned(), qv.to_owned())
+            }
+            .None => (pq_str.clone(), "")
+        }
+        let mapped = "file://${std.path.normalize(std.path.join(wpt_root, strip_leading_slashes(raw_path)))}$q_suf"
+        if (try web_cap.Url.parse(mapped)).ok() is .Some(mu) {
+            if wpt_handle_sse_py(web_cap.to_ascii_lower(mu.path), mu, body) is .Some(mut_rep) {
+                let out_h = mut_rep.headers.clone()
+                out_h.push(("X-Vixen-Final-Origin", orig_str))
+                return .Some(web_runtime.FetchReply {
+                    status: mut_rep.status, status_text: mut_rep.status_text,
+                    url: loc_trimmed.clone(), headers: move out_h, body: mut_rep.body,
+                })
+            }
+        }
+        return .None
+    } else {
+        match (try base_url.resolve(loc_trimmed)).ok() {
+            .Some(u) => u.to_string()
+            .None => return .None
+        }
+    }
+    let .Some(tu) = (try web_cap.Url.parse(target_url)).ok() else { return .None }
+    let tlow = web_cap.to_ascii_lower(tu.path)
+    if wpt_handle_sse_py(tlow, tu, body) is .Some(r) { return .Some(move r) }
+    if wpt_handle_fetch_py(tlow, tu, norm_method, body) is .Some(r) { return .Some(move r) }
+    if resolve_local_url_path(tu, wpt_root) is .Some((dp, txt)) {
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: tu.to_string(),
+            headers: load_local_sidecar_headers(dp),
+            body: if norm_method == "head" { "" } else { move txt },
+        })
+    }
+    .None
+}
+
 priv layer LocalFileFetch(base_url: web_cap.Url, wpt_root: str): web_runtime.Fetch needs { std.sys.Fs } {
     fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
-        let _ = body
         let norm_method = web_cap.to_ascii_lower(method.trim())
-        if !norm_method.is_empty() && norm_method != "get" && norm_method != "head" {
-            fail web_js.Error.Runtime("fetch: HTTP method `$method` is not supported")
-        }
         let target = url.trim()
         let resolved = try { base_url.resolve(target)? } catch {
             e => fail web_js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
@@ -302,10 +659,16 @@ priv layer LocalFileFetch(base_url: web_cap.Url, wpt_root: str): web_runtime.Fet
         if resolved.scheme != "file" {
             fail web_js.Error.Runtime("fetch offline: non-file URL `$url`")
         }
-        // WPT's dom/nodes/encoding.py handler serves an HTML document whose only
-        // meaningful content is `<meta charset="$label">`. The filtered corpus omits
-        // Python handlers, so synthesize the response for this well-known endpoint.
         let path_low = web_cap.to_ascii_lower(resolved.path)
+        if wpt_try_handle_redirect(path_low, resolved, base_url, wpt_root, norm_method, body) is .Some(rep) {
+            return rep
+        }
+        if wpt_handle_sse_py(path_low, resolved, body) is .Some(rep) {
+            return rep
+        }
+        if wpt_handle_fetch_py(path_low, resolved, norm_method, body) is .Some(rep) {
+            return rep
+        }
         if path_low.ends_with("/encoding.py") || path_low == "encoding.py" {
             let raw_q = match resolved.query {
                 .Some(q) => q,
