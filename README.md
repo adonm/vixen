@@ -93,7 +93,7 @@ Every `v*` tag ships binaries for `linux-x86_64`, `linux-aarch64`, `macos-arm64`
 
 ## Build & Run from Source
 
-`workspace.blood` pins Blood **`0.0.26`** (install via the [Blood installer](https://github.com/anomalyco/blood/releases) / `blood toolchain install 0.0.26`, or optionally via [Thorn](https://github.com/anomalyco/thorn) using `thorn install` and `thorn run -- ...`). `scripts/dev.sh` delegates workspace tasks to pure-Blood `tools/dev`:
+`workspace.blood` pins Blood **`0.0.28`** natively via `toolchain` (install via the [Blood installer](https://github.com/anomalyco/blood/releases) or `blood toolchain install 0.0.28`). `scripts/dev.sh` delegates workspace tasks to pure-Blood `tools/dev`:
 
 ```sh
 ./scripts/dev.sh fetch   # fetch locked Blood packages (package.lock)
