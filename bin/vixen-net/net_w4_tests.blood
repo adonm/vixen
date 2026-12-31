@@ -9,8 +9,7 @@ priv fn wait_briefly_ms(ms: u64) needs { std.sys.Poll } {
 }
 
 priv fn loopback_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
-    let addr = std.sys.SocketAddr.localhost(0u16)
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     (move listener, port)
@@ -27,10 +26,10 @@ priv fn parse_req_headers(raw_head: str) -> Vec<(str, str)> {
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { break }
-        if (try line.find(":")).ok() is .Some(colon) {
-            let k_v: view str = line[0u64..colon]
-            let v_v: view str = line[(colon + 1u64)..]
-            out.push((web_cap.to_ascii_lower(k_v.to_owned().trim()), v_v.to_owned().trim()))
+        if (try line.find(":")).ok() is .Some(c) {
+            let kv: view str = line[0u64..c]
+            let vv: view str = line[(c + 1u64)..]
+            out.push((web_cap.to_ascii_lower(kv.to_owned().trim()), vv.to_owned().trim()))
         }
     }
     out
@@ -42,17 +41,20 @@ priv fn make_h2_resp_msg(status: str, ct: str, body_txt: str) -> http.H2Message 
             http.H2Field { name: std.bytes.of_str(":status"), value: std.bytes.of_str(status) },
             http.H2Field { name: std.bytes.of_str("content-type"), value: std.bytes.of_str(ct) },
             http.H2Field { name: std.bytes.of_str("x-served-by"), value: std.bytes.of_str("vixen-h2-loopback") },
-        ]
-        body: std.bytes.of_str(body_txt)
-        trailers: []
+        ],
+        body: std.bytes.of_str(body_txt), trailers: [],
     }
+}
+
+priv fn ws_sample_nonce() -> [u8; 16] {
+    [0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8, 0x61u8, 0x6Du8, 0x70u8,
+     0x6Cu8, 0x65u8, 0x20u8, 0x6Eu8, 0x6Fu8, 0x6Eu8, 0x63u8, 0x65u8]
 }
 
 test "w4 HTTP/2 header normalization strips RFC 9113 forbidden headers and maps responses" {
     let url = web_cap.Url.parse("https://h2.example.test:8443/api/v1?q=1")?
     let msg = build_h2_request_message(
-        url,
-        .Post,
+        url, .Post,
         [
             vixen.net_ipc.Header { key: "Connection", value: "keep-alive" },
             vixen.net_ipc.Header { key: "Keep-Alive", value: "timeout=5" },
@@ -62,336 +64,233 @@ test "w4 HTTP/2 header normalization strips RFC 9113 forbidden headers and maps 
             vixen.net_ipc.Header { key: "TE", value: "trailers" },
             vixen.net_ipc.Header { key: "X-Custom", value: "ok" },
         ],
-        std.bytes.of_str("payload"),
-        true,
-        .Some("sid=abc"),
-        "https://app.example.test",
+        std.bytes.of_str("payload"), true, .Some("sid=abc"), "https://app.example.test",
     )
-    assert http.h2_text(msg.headers, ":method")? == "POST"
-    assert http.h2_text(msg.headers, ":scheme")? == "https"
-    assert http.h2_text(msg.headers, ":authority")? == "h2.example.test:8443"
-    assert http.h2_text(msg.headers, ":path")? == "/api/v1?q=1"
-    assert http.h2_text(msg.headers, "x-custom")? == "ok"
-    assert http.h2_text(msg.headers, "te")? == "trailers"
-    assert http.h2_text(msg.headers, "cookie")? == "sid=abc"
-    assert http.h2_text(msg.headers, "origin")? == "https://app.example.test"
-    assert !h2_has_field(msg.headers, "connection")
-    assert !h2_has_field(msg.headers, "keep-alive")
-    assert !h2_has_field(msg.headers, "host")
-    assert !h2_has_field(msg.headers, "upgrade")
+    let want: Vec<(str, str)> = [
+        (":method", "POST"), (":scheme", "https"), (":authority", "h2.example.test:8443"),
+        (":path", "/api/v1?q=1"), ("x-custom", "ok"), ("te", "trailers"),
+        ("cookie", "sid=abc"), ("origin", "https://app.example.test"),
+    ]
+    for kv in want { assert http.h2_text(msg.headers, kv.0)? == kv.1 }
+    for bad in ["connection", "keep-alive", "host", "upgrade"] { assert !h2_has_field(msg.headers, bad) }
 
-    let resp_msg = make_h2_resp_msg("201", "application/json", "{\"ok\":true}")
-    let cresp = h2_message_to_client_response(resp_msg, .Post, url.to_string())?
+    let cresp = h2_message_to_client_response(make_h2_resp_msg("201", "application/json", "{\"ok\":true}"), .Post, url.to_string())?
     assert cresp.status == 201u16
     assert cresp.headers.get("content-type") == .Some("application/json")
     assert cresp.headers.get("x-served-by") == .Some("vixen-h2-loopback")
     assert (std.bytes.to_str(cresp.body.view_of()) ?? "") == "{\"ok\":true}"
-
     assert !h2_fetch_error_allows_h1_fallback(http.FetchError.BadUrl { url: "bad" })
     assert !h2_fetch_error_allows_h1_fallback(http.FetchError.PrivateAddress { host: "127.0.0.1", addr: "127.0.0.1" })
     assert h2_fetch_error_allows_h1_fallback(http.FetchError.Timeout {})
 }
 
 test "w4 live loopback HTTP/2 single + 4-stream multiplexed exchange and HTTP/1.1 fallback" {
-    let h2_cfg = H2TransportConfig {
-        allow_http_prior_knowledge: true
-        allow_private_ips: true
-        timeout_ms: 5_000u64
-        max_streams: 32u32
-    }
-    let h1_cfg = http.ClientReactorConfig.default()
-        .with_allow_http(true)
-        .with_allow_private_ips(true)
-    provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
-        tls.Unaudited,
-        http.DnsLookup,
-        http.Client.Reactor(h1_cfg),
-        H2Transport.Live(h2_cfg),
-    } {
-        // 1. Real loopback HTTP/2 server (accepts single request + 4-stream multiplexed batch)
+    let h2_cfg = H2TransportConfig { allow_http_prior_knowledge: true, allow_private_ips: true, timeout_ms: 5_000u64, max_streams: 32u32 }
+    let h1_cfg = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(h1_cfg), H2Transport.Live(h2_cfg) } {
         let (h2_listener, h2_port) = loopback_listen()?
         defer std.sys.Net.close_quiet(move h2_listener)
-
         scope {
             let srv = fork {
                 let deadline = http.read_deadline(std.sys.Clock.now(), 5_000u64)
-                // Connection 1: single H2 request via NetService
-                if (try std.sys.Net.accept(h2_listener)).ok() is .Some(peer1) {
-                    if (try http.H2Socket.accept(move peer1, http.H2Config {})).ok() is .Some(sock1) {
-                        defer http.H2Socket.close(move sock1)
-                        let ev1: Option<Option<http.H2Event>> = try sock1.next(deadline)
+                if (try std.sys.Net.accept(h2_listener)).ok() is .Some(p1) {
+                    if (try http.H2Socket.accept(move p1, http.H2Config {})).ok() is .Some(s1) {
+                        defer http.H2Socket.close(move s1)
+                        let ev1: Option<Option<http.H2Event>> = try s1.next(deadline)
                         if move ev1 is .Some(.Some(.Message { stream, .. })) {
-                            let _ = try sock1.respond(stream, make_h2_resp_msg("200", "text/plain", "hello-over-h2"))
-                            let _ = try sock1.flush(deadline)
+                            let _ = try s1.respond(stream, make_h2_resp_msg("200", "text/plain", "hello-over-h2"))
+                            let _ = try s1.flush(deadline)
                         }
                     }
                 }
-                // Connection 2: 4 multiplexed streams answered in REVERSE stream order
-                if (try std.sys.Net.accept(h2_listener)).ok() is .Some(peer2) {
-                    if (try http.H2Socket.accept(move peer2, http.H2Config {})).ok() is .Some(sock2) {
-                        defer http.H2Socket.close(move sock2)
+                if (try std.sys.Net.accept(h2_listener)).ok() is .Some(p2) {
+                    if (try http.H2Socket.accept(move p2, http.H2Config {})).ok() is .Some(s2) {
+                        defer http.H2Socket.close(move s2)
                         let seen: Vec<(u32, str)> = []
                         while seen.len() < 4u64 {
-                            let ev_opt: Option<Option<http.H2Event>> = try sock2.next(deadline)
+                            let ev_opt: Option<Option<http.H2Event>> = try s2.next(deadline)
                             let .Some(.Some(.Message { stream, message })) = move ev_opt else { break }
-                            let path = (try http.h2_text(message.headers, ":path")).ok() ?? "/"
-                            seen.push((stream, path))
+                            seen.push((stream, (try http.h2_text(message.headers, ":path")).ok() ?? "/"))
                         }
                         let idx = seen.len()
                         while idx > 0u64 {
                             idx -= 1u64
-                            let (sid, path) = seen[idx]
-                            let _ = try sock2.respond(sid, make_h2_resp_msg("200", "text/plain", "mux:$path"))
+                            let _ = try s2.respond(seen[idx].0, make_h2_resp_msg("200", "text/plain", "mux:${seen[idx].1}"))
                         }
-                        let _ = try sock2.flush(deadline)
+                        let _ = try s2.flush(deadline)
                     }
                 }
             }
             defer srv.join_ok()
 
-            // Single fetch through NetService -> negotiates "h2" and caches origin protocol
             let svc = NetService.new(16u64)
             svc.h2_enabled = true
             svc.h2_prior_knowledge_http = true
             let adc = open_active_disk_cache(mut svc)
             defer close_active_disk_cache(move adc)
 
-            let h2_url = "http://127.0.0.1:$h2_port/hello"
-            let wire = handle_fetch_wire_core(
-                vixen.net_ipc.FetchSpec { id: 1u64, url: h2_url.clone() },
-                1_000u64,
-                mut svc,
-                mut adc,
-            )
+            let wire = handle_fetch_wire_core(vixen.net_ipc.FetchSpec { id: 1u64, url: "http://127.0.0.1:$h2_port/hello" }, 1_000u64, mut svc, mut adc)
             assert vixen.net_ipc.wire_response_protocol(wire) == vixen.net_ipc.PROTOCOL_H2
             assert svc.origin_protocols.get_cloned_str("http://127.0.0.1:$h2_port") == .Some(vixen.net_ipc.PROTOCOL_H2)
-            if wire is .Json(.TextResult { ok, status, body, protocol, .. }) {
-                assert ok && status == 200u16
-                assert body == "hello-over-h2"
-                assert protocol == "h2"
-            } else {
-                assert false
-            }
+            assert wire is .Json(.TextResult { ok: true, status: 200u16, body: "hello-over-h2", protocol: "h2", .. })
 
-            // 4-stream multiplexed H2 burst on a single connection
-            let origin_u = web_cap.Url.parse("http://127.0.0.1:$h2_port/")?
-            let batch_items: Vec<H2BatchItem> = [
-                H2BatchItem { method: .Get, url: web_cap.Url.parse("http://127.0.0.1:$h2_port/a")? },
-                H2BatchItem { method: .Get, url: web_cap.Url.parse("http://127.0.0.1:$h2_port/b")? },
-                H2BatchItem { method: .Get, url: web_cap.Url.parse("http://127.0.0.1:$h2_port/c")? },
-                H2BatchItem { method: .Get, url: web_cap.Url.parse("http://127.0.0.1:$h2_port/d")? },
-            ]
-            let mux_res = execute_h2_multiplexed_origin(origin_u, batch_items, 65_536u64, h2_cfg)?
+            let batch_items: Vec<H2BatchItem> = []
+            for p in ["/a", "/b", "/c", "/d"] {
+                batch_items.push(H2BatchItem { method: .Get, url: web_cap.Url.parse("http://127.0.0.1:$h2_port$p")? })
+            }
+            let mux_res = execute_h2_multiplexed_origin(web_cap.Url.parse("http://127.0.0.1:$h2_port/")?, batch_items, 65_536u64, h2_cfg)?
             assert mux_res.len() == 4u64
             let expected: Vec<str> = ["mux:/a", "mux:/b", "mux:/c", "mux:/d"]
             for i in 0..4u64 {
                 if mux_res[i] is .Ok(res) {
-                    assert res.protocol == "h2"
-                    assert res.resp.status == 200u16
+                    assert res.protocol == "h2" && res.resp.status == 200u16
                     assert (std.bytes.to_str(res.resp.body.view_of()) ?? "") == expected[i]
-                } else {
-                    assert false
-                }
+                } else { assert false }
             }
         }
 
-        // 2. Real loopback HTTP/1.1-only server -> H2 attempt gracefully falls back to HTTP/1.1!
         let (h1_listener, h1_port) = loopback_listen()?
         defer std.sys.Net.close_quiet(move h1_listener)
-
         scope {
             let srv = fork {
-                // First connection receives H2 client preface; respond with HTTP/1.1 400 and close
-                if (try std.sys.Net.accept(h1_listener)).ok() is .Some(p1) {
-                    defer std.sys.Net.close_quiet(move p1)
-                    let tmp = std.bytes.Bytes.new()
-                    let _ = try std.sys.Net.recv(p1, mut tmp)
-                    let _ = try std.sys.Net.send(p1, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())
-                }
-                // Second connection is the automatic HTTP/1.1 fallback request
-                if (try std.sys.Net.accept(h1_listener)).ok() is .Some(p2) {
-                    defer std.sys.Net.close_quiet(move p2)
-                    let tmp = std.bytes.Bytes.new()
-                    let _ = try std.sys.Net.recv(p2, mut tmp)
-                    let _ = try std.sys.Net.send(
-                        p2,
-                        std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\nfallback-h1-ok").view_of(),
-                    )
+                for resp_raw in [
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\nfallback-h1-ok",
+                ] {
+                    if (try std.sys.Net.accept(h1_listener)).ok() is .Some(p) {
+                        defer std.sys.Net.close_quiet(move p)
+                        let tmp = std.bytes.Bytes.new()
+                        let _ = try std.sys.Net.recv(p, mut tmp)
+                        let _ = try std.sys.Net.send(p, std.bytes.of_str(resp_raw).view_of())
+                    }
                 }
             }
-
             let svc = NetService.new(16u64)
             svc.h2_enabled = true
             svc.h2_prior_knowledge_http = true
             let adc = open_active_disk_cache(mut svc)
             defer close_active_disk_cache(move adc)
 
-            let wire = handle_fetch_wire_core(
-                vixen.net_ipc.FetchSpec { id: 2u64, url: "http://127.0.0.1:$h1_port/legacy" },
-                2_000u64,
-                mut svc,
-                mut adc,
-            )
+            let wire = handle_fetch_wire_core(vixen.net_ipc.FetchSpec { id: 2u64, url: "http://127.0.0.1:$h1_port/legacy" }, 2_000u64, mut svc, mut adc)
             assert vixen.net_ipc.wire_response_protocol(wire) == vixen.net_ipc.PROTOCOL_HTTP11
-            if wire is .Json(.TextResult { ok, status, body, protocol, .. }) {
-                assert ok && status == 200u16
-                assert body == "fallback-h1-ok"
-                assert protocol == "http/1.1"
-            } else {
-                assert false
-            }
+            assert wire is .Json(.TextResult { ok: true, status: 200u16, body: "fallback-h1-ok", protocol: "http/1.1", .. })
             srv.join_ok()
         }
     }
 }
 
+priv fn take_ws_tx(mut c: http.WsClient) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in c.tx_view() { out.push(b) }
+    c.consume_tx(out.len())
+    out
+}
+
 test "w4 RFC 6455 WebSocket handshake, masked client frames, fragmentation, auto-pong, close, and queue cap" {
-    // 1. Handshake key verification (RFC 6455 §1.3 test vector)
-    let client_key = "dGhlIHNhbXBsZSBub25jZQ=="
-    let accept = http.websocket_accept_key(client_key)
+    let accept = http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
     assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-
-    let good_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: chat.v1\r\nSec-WebSocket-Extensions: permessage-deflate"
-    let (proto, exts) = verify_ws_upgrade_response(good_head, client_key, ["chat.v1", "json"])?
-    assert proto == "chat.v1"
-    assert exts == "permessage-deflate"
-
-    // Bad accept key, wrong HTTP status, or unrequested protocol all fail cleanly
-    let bad_key_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONG=="
-    assert (try verify_ws_upgrade_response(bad_key_head, client_key, [])).is_err()
-    let bad_status_head = "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept"
-    assert (try verify_ws_upgrade_response(bad_status_head, client_key, [])).is_err()
-    assert (try verify_ws_upgrade_response(good_head, client_key, ["other"])).is_err()
-
-    // 2. Masked client frame encoding
-    let policy = BrokerPolicy { max_ws_queue_frames: 4u64, max_ws_queue_bytes: 1024u64 }
-    let st = WsSessionState.new(1u64, "chat.v1", "", policy)
     let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
-    let _ = st.encode_client_send(.Text, std.bytes.of_str("hello masked").view_of(), mask)?
-    let wire_tx = st.take_tx()
-    if http.ws_decode_frame(wire_tx.view_of(), 4096u64) is .Frame { frame, .. } {
-        assert frame.fin && frame.masked
-        assert frame.opcode == http.WS_OPCODE_TEXT
-        assert (std.bytes.to_str(frame.payload.view_of()) ?? "") == "hello masked"
-    } else {
-        assert false
+    let good_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: chat.v1\r\n\r\n"
+    let plain_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+
+    let client = http.WsClient.connect("chat.test", "/ws", ws_sample_nonce(), [], .Some("chat.v1"), http.WsClientConfig {})?
+    let _ = take_ws_tx(mut client)
+    let evs: Vec<http.WsEvent> = []
+    client.receive(std.bytes.of_str(good_head).view_of(), mut evs)?
+    assert evs.len() == 1u64 && evs[0] == .Opened { protocol: .Some("chat.v1") }
+    evs.clear()
+
+    let bad_heads: Vec<(Option<str>, str)> = [
+        (.None, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONG==\r\n\r\n"),
+        (.None, "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"),
+        (.Some("other"), good_head),
+    ]
+    for bh in bad_heads {
+        let bad_c = http.WsClient.connect("chat.test", "/ws", ws_sample_nonce(), [], bh.0, http.WsClientConfig {})?
+        let b_evs: Vec<http.WsEvent> = []
+        assert (try bad_c.receive(std.bytes.of_str(bh.1).view_of(), mut b_evs)).is_err()
     }
 
-    // 3. Fragmented text + interleaved Ping (auto-Pong) + Close handshake
-    let f1 = http.ws_encode_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("hel").view_of(), .None)
-    let ping = http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("hb-1").view_of(), .None)
-    let f2 = http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("lo world").view_of(), .None)
-    let close_pl: Vec<u8> = [0x03u8, 0xE9u8, 'b', 'y', 'e']
-    let close_fr = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_pl.view_of(), .None)
+    client.send_text("hello masked", mask)?
+    let wire_tx = take_ws_tx(mut client)
+    if http.ws_decode_frame(wire_tx.view_of(), 4096u64) is .Frame { frame, .. } {
+        assert frame.fin && frame.masked && frame.opcode == http.WS_OPCODE_TEXT
+        assert (std.bytes.to_str(frame.payload.view_of()) ?? "") == "hello masked"
+    } else { assert false }
 
     let combined = std.bytes.Bytes.new()
-    combined.push_bytes(f1.view_of())
-    combined.push_bytes(ping.view_of())
-    combined.push_bytes(f2.view_of())
-    combined.push_bytes(close_fr.view_of())
-    st.feed_server_bytes(combined.view_of(), mask)?
+    let close_pl: Vec<u8> = [0x03u8, 0xE9u8, 'b', 'y', 'e']
+    combined.push_bytes(http.ws_encode_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("hel").view_of(), .None).view_of())
+    combined.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("hb-1").view_of(), .None).view_of())
+    combined.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("lo world").view_of(), .None).view_of())
+    combined.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_pl.view_of(), .None).view_of())
+    client.receive(combined.view_of(), mut evs)?
+    while client.has_pending_reply() { let _ = client.encode_next_reply(mask) }
 
-    // Auto-Pong + Close echo must both be queued as masked client frames
-    let replies = st.take_tx()
+    let replies = take_ws_tx(mut client)
     if http.ws_decode_frame(replies.view_of(), 4096u64) is .Frame { frame: pong_f, consumed } {
         assert pong_f.masked && pong_f.opcode == http.WS_OPCODE_PONG
         assert (std.bytes.to_str(pong_f.payload.view_of()) ?? "") == "hb-1"
         if http.ws_decode_frame(replies.view_of()[consumed..replies.len()], 4096u64) is .Frame { frame: close_echo, .. } {
             assert close_echo.masked && close_echo.opcode == http.WS_OPCODE_CLOSE
-        } else {
-            assert false
-        }
-    } else {
-        assert false
-    }
+        } else { assert false }
+    } else { assert false }
 
-    let drained = st.drain_frames(10u32)
-    assert drained.len() == 3u64
-    assert drained[0].opcode == .Ping
+    let q = ws_frame_queue_from_policy(BrokerPolicy { max_ws_queue_frames: 4u64, max_ws_queue_bytes: 1024u64 })
+    for ev in move evs { let _ = ws_queue_push_event(mut q, move ev) }
+    let drained = ws_queue_drain(mut q, 10u32)
+    assert drained.len() == 3u64 && drained[0].opcode == .Ping
     assert drained[1].opcode == .Text && drained[1].text == "hello world"
     assert drained[2].opcode == .Close && drained[2].close_code == 1001u16 && drained[2].close_reason == "bye"
-    assert !st.open && st.close_received && st.close_sent
+    assert !q.open && q.close_received
 
-    // 4. Server-sent masked frame is rejected per RFC 6455 §5.1
-    let st2 = WsSessionState.new(2u64, "", "", policy)
-    let illegal_masked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("bad").view_of(), .Some(mask))
-    assert (try st2.feed_server_bytes(illegal_masked.view_of(), mask)).is_err()
+    let c2 = http.WsClient.connect("chat.test", "/ws", ws_sample_nonce(), [], .None, http.WsClientConfig {})?
+    let ev2: Vec<http.WsEvent> = []
+    c2.receive(std.bytes.of_str(plain_head).view_of(), mut ev2)?
+    let illegal = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("bad").view_of(), .Some(mask))
+    assert (try c2.receive(illegal.view_of(), mut ev2)).is_err()
 
-    // 5. Bounded receive queue caps memory growth
-    let st3 = WsSessionState.new(3u64, "", "", BrokerPolicy { max_ws_queue_frames: 2u64, max_ws_queue_bytes: 1024u64 })
-    for _ in 0..5 {
-        let fr = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("msg").view_of(), .None)
-        st3.feed_server_bytes(fr.view_of(), mask)?
-    }
-    assert st3.queue.len() == 2u64
-    assert st3.queue_overflow
+    let q3 = ws_frame_queue_from_policy(BrokerPolicy { max_ws_queue_frames: 2u64, max_ws_queue_bytes: 1024u64 })
+    for _ in 0..5 { let _ = ws_queue_push_event(mut q3, .Message(.Text("msg"))) }
+    assert q3.queue.len() == 2u64 && q3.overflow
 }
 
 test "w4 SSE parser handles multi-line data, event, id, retry, chunked decoding, and bounded queues" {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked"
-    let (status, ct, is_chunked) = parse_sse_response_head(head)?
-    assert status == 200u16 && is_chunked
-    assert ct.starts_with("text/event-stream")
+    let (status, ct, is_chunked) = parse_sse_response_head("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked")?
+    assert status == 200u16 && is_chunked && ct.starts_with("text/event-stream")
     assert (try parse_sse_response_head("HTTP/1.1 200 OK\r\nContent-Type: text/html")).is_err()
 
     let st = SseSessionState.new(1u64, status, ct, false, BrokerPolicy { max_sse_queue_events: 2u64 })
-    let raw = ": keepalive comment\nevent: ticker\nid: evt-10\nretry: 2500\ndata: line one\ndata: line two\n\ndata: default event\n\ndata: overflow dropped\n\n"
-    // Feed in small chunks to verify incremental framing
-    let bytes = std.bytes.of_str(raw)
+    let bytes = std.bytes.of_str(": keepalive comment\nevent: ticker\nid: evt-10\nretry: 2500\ndata: line one\ndata: line two\n\ndata: default event\n\ndata: overflow dropped\n\n")
     let pos: u64 = 0u64
     while pos < bytes.len() {
         let end = if pos + 7u64 < bytes.len() { pos + 7u64 } else { bytes.len() }
         st.feed_bytes(bytes.view_of()[pos..end])?
         pos = end
     }
-    assert st.queue.len() == 2u64
-    assert st.queue_overflow
-    assert st.last_event_id() == "evt-10"
-    assert st.retry_ms() == .Some(2500u64)
-
+    assert st.queue.len() == 2u64 && st.queue_overflow
+    assert st.last_event_id() == "evt-10" && st.retry_ms() == .Some(2500u64)
     let evs = st.drain_events(10u32)
     assert evs.len() == 2u64
-    assert evs[0].event == "ticker"
-    assert evs[0].id == "evt-10"
-    assert evs[0].retry == .Some(2500u64)
-    assert evs[0].data == "line one\nline two"
-    assert evs[1].event == "message"
-    assert evs[1].data == "default event"
-    assert evs[1].id == "evt-10"
+    assert evs[0].event == "ticker" && evs[0].id == "evt-10" && evs[0].retry == .Some(2500u64) && evs[0].data == "line one\nline two"
+    assert evs[1].event == "message" && evs[1].data == "default event" && evs[1].id == "evt-10"
 }
 
 test "w4 SSRF and origin validation rejects private/metadata IPs, mixed content, and header injection" {
     let strict = BrokerPolicy {}
-    let blocked_hosts: Vec<str> = [
-        "127.0.0.1",
-        "localhost",
-        "api.localhost",
-        "169.254.169.254",
-        "10.0.0.1",
-        "172.16.0.5",
-        "192.168.1.10",
-        "0.0.0.0",
-        "[::1]",
-        "[::ffff:127.0.0.1]",
-        "[fe80::1]",
-        "0x7f000001",
-        "2130706433",
-    ]
-    for h in blocked_hosts {
+    for h in [
+        "127.0.0.1", "localhost", "api.localhost", "169.254.169.254", "10.0.0.1",
+        "172.16.0.5", "192.168.1.10", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]",
+        "[fe80::1]", "0x7f000001", "2130706433",
+    ] {
         assert is_ssrf_blocked_host(h)
         assert (try validate_ws_open("ws://$h:8080/ws", [], [], "", strict)).is_err()
         assert (try validate_sse_open("http://$h:8080/events", "", [], "", strict)).is_err()
     }
-    assert !is_ssrf_blocked_host("example.com")
-    assert !is_ssrf_blocked_host("93.184.216.34")
+    assert !is_ssrf_blocked_host("example.com") && !is_ssrf_blocked_host("93.184.216.34")
     assert (try validate_ws_open("wss://example.com/ws", ["chat.v1"], [], "https://example.com", strict)).is_ok()
     assert (try validate_sse_open("https://example.com/events", "id-1", [], "https://example.com", strict)).is_ok()
-
-    // Mixed-content ws:// from https:// origin is blocked
     assert (try validate_ws_open("ws://example.com/ws", [], [], "https://example.com", strict)).is_err()
-    // Duplicate subprotocol, CRLF injection, forbidden WS header, and bad scheme are blocked
     assert (try validate_ws_open("wss://example.com/ws", ["a", "a"], [], "", strict)).is_err()
     assert (try validate_ws_open("wss://example.com/ws", [], [vixen.net_ipc.Header { key: "Sec-WebSocket-Key", value: "x" }], "", strict)).is_err()
     assert (try validate_sse_open("https://example.com/e", "bad\r\nid", [], "", strict)).is_err()
@@ -400,151 +299,77 @@ test "w4 SSRF and origin validation rejects private/metadata IPs, mixed content,
 }
 
 test "w4 live loopback NetBroker serves WebSocket and SSE IPC sessions with cap and RAII cleanup" {
-    provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
-        tls.Unaudited,
-        http.DnsLookup,
-    } {
-        // 1. Live loopback WebSocket broker round-trip + session cap enforcement
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup } {
         let (ws_listener, ws_port) = loopback_listen()?
         defer std.sys.Net.close_quiet(move ws_listener)
-
         scope {
             let ws_srv = fork {
                 if (try std.sys.Net.accept(ws_listener)).ok() is .Some(peer) {
                     defer std.sys.Net.close_quiet(move peer)
                     let (req_head, _) = (try read_http_head_from_fd(peer, 3_000u64)).ok() ?? ("", [])
-                    let hdrs = parse_req_headers(req_head)
-                    let key = vixen.net_ipc.header_get(hdrs, "sec-websocket-key") ?? ""
+                    let key = vixen.net_ipc.header_get(parse_req_headers(req_head), "sec-websocket-key") ?? ""
                     let accept = http.websocket_accept_key(key)
-                    let resp_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: echo\r\n\r\n"
-                    let _ = try std.sys.Net.send(peer, std.bytes.of_str(resp_head).view_of())
-
-                    // Read masked client text frame and echo it back unmasked + send a Ping
+                    let _ = try std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: echo\r\n\r\n").view_of())
                     let in_buf = std.bytes.Bytes.new()
                     for _ in 0..20 {
                         let _ = try std.sys.Net.recv(peer, mut in_buf)
                         if http.ws_decode_frame(in_buf.view_of(), 65_536u64) is .Frame { frame, .. } {
                             let txt = std.bytes.to_str(frame.payload.view_of()) ?? ""
-                            let echo_fr = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("echo:$txt").view_of(), .None)
-                            let ping_fr = http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("p1").view_of(), .None)
-                            let _ = try std.sys.Net.send(peer, echo_fr.view_of())
-                            let _ = try std.sys.Net.send(peer, ping_fr.view_of())
+                            let _ = try std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("echo:$txt").view_of(), .None).view_of())
+                            let _ = try std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("p1").view_of(), .None).view_of())
                             break
                         }
                     }
                 }
             }
-
-            let broker = NetBroker.new(BrokerPolicy {
-                allow_private_ips: true
-                max_ws_sessions: 1u64
-                max_sse_sessions: 1u64
-            })
+            let broker = NetBroker.new(BrokerPolicy { allow_private_ips: true, max_ws_sessions: 1u64, max_sse_sessions: 1u64 })
             defer NetBroker.close_all(move broker)
-
-            let opened = broker.handle_request(vixen.net_ipc.Request.WsOpen {
-                id: 1u64
-                url: "ws://127.0.0.1:$ws_port/chat"
-                protocols: ["echo"]
-                origin: "http://127.0.0.1:$ws_port"
-            })
-            let conn_id: u64 = match opened {
-                .Some(.WsOpened { ok: true, conn_id: cid, protocol, .. }) => {
-                    assert protocol == "echo"
-                    cid
-                }
-                _ => {
-                    assert false
-                    0u64
-                }
+            let conn_id: u64 = match broker.handle_request(.WsOpen { id: 1u64, url: "ws://127.0.0.1:$ws_port/chat", protocols: ["echo"], origin: "http://127.0.0.1:$ws_port" }) {
+                .Some(.WsOpened { ok: true, conn_id: cid, protocol, .. }) => { assert protocol == "echo"; cid }
+                _ => { assert false; 0u64 }
             }
             assert broker.ws_slots.len() == 1u64
-
-            // Second open hits max_ws_sessions cap cleanly
-            let capped = broker.handle_request(vixen.net_ipc.Request.WsOpen {
-                id: 2u64
-                url: "ws://127.0.0.1:$ws_port/chat"
-            })
-            assert capped is .Some(.WsOpened { ok: false, .. })
-
-            let ack = broker.handle_request(vixen.net_ipc.Request.WsSend {
-                id: 3u64
-                conn_id
-                opcode: .Text
-                text: "vixen-live"
-            })
-            assert ack is .Some(.WsAck { ok: true, .. })
-
-            // Poll until echoed frame arrives
+            assert broker.handle_request(.WsOpen { id: 2u64, url: "ws://127.0.0.1:$ws_port/chat" }) is .Some(.WsOpened { ok: false, .. })
+            assert broker.handle_request(.WsSend { id: 3u64, conn_id, opcode: .Text, text: "vixen-live" }) is .Some(.WsAck { ok: true, .. })
             let got_echo = false
             for _ in 0..50 {
-                if broker.handle_request(vixen.net_ipc.Request.WsPoll { id: 4u64, conn_id, max_frames: 16u32 }) is .Some(.WsFrames { ok: true, frames, .. }) {
-                    for f in frames {
-                        if f.opcode == .Text && f.text == "echo:vixen-live" {
-                            got_echo = true
-                        }
-                    }
+                if broker.handle_request(.WsPoll { id: 4u64, conn_id, max_frames: 16u32 }) is .Some(.WsFrames { ok: true, frames, .. }) {
+                    for f in frames { if f.opcode == .Text && f.text == "echo:vixen-live" { got_echo = true } }
                     if got_echo { break }
                 }
                 wait_briefly_ms(10u64)
             }
             assert got_echo
-
-            let closed = broker.handle_request(vixen.net_ipc.Request.WsClose {
-                id: 5u64
-                conn_id
-                code: 1000u16
-                reason: "done"
-            })
-            assert closed is .Some(.WsClosed { ok: true, code: 1000u16, .. })
+            assert broker.handle_request(.WsClose { id: 5u64, conn_id, code: 1000u16, reason: "done" }) is .Some(.WsClosed { ok: true, code: 1000u16, .. })
             assert broker.ws_slots.len() == 0u64
             ws_srv.join_ok()
         }
 
-        // 2. Live loopback SSE broker round-trip
         let (sse_listener, sse_port) = loopback_listen()?
         defer std.sys.Net.close_quiet(move sse_listener)
-
         scope {
             let sse_srv = fork {
                 if (try std.sys.Net.accept(sse_listener)).ok() is .Some(peer) {
                     defer std.sys.Net.close_quiet(move peer)
                     let (req_head, _) = (try read_http_head_from_fd(peer, 3_000u64)).ok() ?? ("", [])
-                    let hdrs = parse_req_headers(req_head)
-                    let last_id = vixen.net_ipc.header_get(hdrs, "last-event-id") ?? ""
+                    let last_id = vixen.net_ipc.header_get(parse_req_headers(req_head), "last-event-id") ?? ""
                     let body = "event: resume\nid: next-1\nretry: 1500\ndata: from-$last_id\ndata: second-line\n\n"
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$body"
-                    let _ = try std.sys.Net.send(peer, std.bytes.of_str(resp).view_of())
+                    let _ = try std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$body").view_of())
                 }
             }
-
             let broker = NetBroker.new(BrokerPolicy { allow_private_ips: true })
             defer NetBroker.close_all(move broker)
-
-            let opened = broker.handle_request(vixen.net_ipc.Request.SseOpen {
-                id: 10u64
-                url: "http://127.0.0.1:$sse_port/stream"
-                last_event_id: "prev-9"
-            })
-            let stream_id: u64 = match opened {
+            let stream_id: u64 = match broker.handle_request(.SseOpen { id: 10u64, url: "http://127.0.0.1:$sse_port/stream", last_event_id: "prev-9" }) {
                 .Some(.SseOpened { ok: true, stream_id: sid, status: 200u16, .. }) => sid
-                _ => {
-                    assert false
-                    0u64
-                }
+                _ => { assert false; 0u64 }
             }
             assert broker.sse_slots.len() == 1u64
-
             let got_evt = false
             for _ in 0..50 {
-                if broker.handle_request(vixen.net_ipc.Request.SsePoll { id: 11u64, stream_id, max_events: 8u32 }) is .Some(.SseEvents { ok: true, events, last_event_id, retry_ms, .. }) {
+                if broker.handle_request(.SsePoll { id: 11u64, stream_id, max_events: 8u32 }) is .Some(.SseEvents { ok: true, events, last_event_id, retry_ms, .. }) {
                     if !events.is_empty() {
-                        assert events[0].event == "resume"
-                        assert events[0].data == "from-prev-9\nsecond-line"
-                        assert last_event_id == "next-1"
-                        assert retry_ms == .Some(1500u64)
+                        assert events[0].event == "resume" && events[0].data == "from-prev-9\nsecond-line"
+                        assert last_event_id == "next-1" && retry_ms == .Some(1500u64)
                         got_evt = true
                         break
                     }
@@ -552,9 +377,7 @@ test "w4 live loopback NetBroker serves WebSocket and SSE IPC sessions with cap 
                 wait_briefly_ms(10u64)
             }
             assert got_evt
-
-            let closed = broker.handle_request(vixen.net_ipc.Request.SseClose { id: 12u64, stream_id })
-            assert closed is .Some(.SseClosed { ok: true, .. })
+            assert broker.handle_request(.SseClose { id: 12u64, stream_id }) is .Some(.SseClosed { ok: true, .. })
             assert broker.sse_slots.len() == 0u64
             sse_srv.join_ok()
         }

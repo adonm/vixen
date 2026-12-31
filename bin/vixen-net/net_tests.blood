@@ -1,14 +1,41 @@
 namespace vixen_net
 
-priv fn stub_set_header(mut hdrs: http.ClientHeaders, name: str, value: str) {
-    assert (try hdrs.set(name, value)).is_ok()
+priv fn stub_route_path(method: Option<http.Method>, path: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute {
+        method, matcher: .Exact { path: path.clone() },
+        reply: .Ok { status, headers: stub_hdrs(headers), body: body.clone() },
+    })
 }
 
-/// Test dispatch wrapper for single `net_ipc.Request` at explicit timestamp `now_ms`.
+priv fn build_http_request(
+    raw_url: str, method: http.Method, headers: Vec<browser_ipc.KeyValue>, body: str,
+    origin: str, accept_text: bool, cookie_header: Option<str>, max_response_bytes: u64,
+) -> http.ClientRequest {
+    let ipc_headers: Vec<vixen.net_ipc.Header> = []
+    for kv in headers { ipc_headers.push(vixen.net_ipc.Header { key: kv.key.clone(), value: kv.value.clone() }) }
+    let req_body: http.ClientBody = if body.is_empty() { .Empty } else { .Text { data: body.clone() } }
+    build_http_request_body(raw_url, method, ipc_headers, req_body, origin, accept_text, cookie_header, max_response_bytes)
+}
+
+priv fn handle_offline_req(req: browser_ipc.NetReq, mut cookies: web_storage.CookieJar) -> Option<browser_ipc.NetResp> {
+    match req {
+        .Ping { id } => .Some(.Pong { id, role: ROLE, caps: CAPS_LABEL })
+        .GetCookieHeader { id, url } => {
+            let h = match (try web_cap.Url.parse(url)).ok() { .Some(p) => cookies.cookie_header_for(p, 0) ?? "", .None => "" }
+            .Some(.CookieHeader { id, header: h })
+        }
+        .SetCookie { id, url, set_cookie } => {
+            let ok = if (try web_cap.Url.parse(url)).ok() is .Some(p) {
+                if web_storage.parse_set_cookie(set_cookie, p, 0) is .Some(c) { cookies.set(move c, 0); true } else { false }
+            } else { false }
+            .Some(.Ack { id, ok })
+        }
+        .FetchText { .. } | .FetchBytes { .. } | .Shutdown => .None
+    }
+}
+
 priv fn handle_ipc_req_at(
-    req: vixen.net_ipc.Request,
-    now_ms: u64,
-    mut svc: NetService,
+    req: vixen.net_ipc.Request, now_ms: u64, mut svc: NetService,
 ) -> vixen.net_ipc.Response needs { http.Client, std.sys.Fs } {
     provide { H2Transport.Disabled } {
         let adc = open_active_disk_cache(mut svc)
@@ -18,768 +45,200 @@ priv fn handle_ipc_req_at(
         }
         if req is .FetchBatch { id, requests } {
             let out: Vec<vixen.net_ipc.Response> = Vec.with_capacity(requests.len())
-            for i in 0..requests.len() {
-                let wire = handle_fetch_wire_core(requests[i], now_ms, mut svc, mut adc)
-                out.push(vixen.net_ipc.wire_to_response(wire))
-            }
-            return vixen.net_ipc.Response.BatchResult { id, results: move out }
+            for r in requests { out.push(vixen.net_ipc.wire_to_response(handle_fetch_wire_core(r, now_ms, mut svc, mut adc))) }
+            return .BatchResult { id, results: move out }
         }
-        vixen.net_ipc.Response.Ack { id: 0, ok: true }
+        .Ack { id: 0, ok: true }
     }
 }
 
-/// Test dispatch wrapper for legacy `browser_ipc.NetReq` at explicit timestamp `now_ms`.
 priv fn handle_net_req_at(
-    req: browser_ipc.NetReq,
-    now_ms: u64,
-    mut svc: NetService,
+    req: browser_ipc.NetReq, now_ms: u64, mut svc: NetService,
 ) -> browser_ipc.NetResp needs { http.Client, std.sys.Fs } {
     let rich: vixen.net_ipc.Request = match req {
-        .Ping { id } => vixen.net_ipc.Request.Ping { id }
-        .GetCookieHeader { id, url } => vixen.net_ipc.Request.GetCookieHeader { id, url: url.clone() }
-        .SetCookie { id, url, set_cookie } => vixen.net_ipc.Request.SetCookie { id, url: url.clone(), set_cookie: set_cookie.clone() }
+        .Ping { id } => .Ping { id }
+        .GetCookieHeader { id, url } => .GetCookieHeader { id, url: url.clone() }
+        .SetCookie { id, url, set_cookie } => .SetCookie { id, url: url.clone(), set_cookie: set_cookie.clone() }
         .FetchText { id, url, method, headers, body, origin } => {
-            let ipc_headers: Vec<vixen.net_ipc.Header> = Vec.with_capacity(headers.len())
-            for kv in headers {
-                ipc_headers.push(vixen.net_ipc.Header { key: kv.key.clone(), value: kv.value.clone() })
-            }
-            vixen.net_ipc.Request.Fetch {
-                id
-                url: url.clone()
-                method: method.clone()
-                headers: ipc_headers
-                body: body.clone()
-                body_b64: ""
-                body_binary: false
-                origin: origin.clone()
-                binary_response: false
-            }
+            let hs: Vec<vixen.net_ipc.Header> = []
+            for kv in headers { hs.push(vixen.net_ipc.Header { key: kv.key.clone(), value: kv.value.clone() }) }
+            .Fetch { id, url: url.clone(), method: method.clone(), headers: hs, body: body.clone(), body_b64: "", body_binary: false, origin: origin.clone(), binary_response: false }
         }
-        .FetchBytes { id, url } => vixen.net_ipc.Request.Fetch {
-            id
-            url: url.clone()
-            method: "GET"
-            headers: []
-            body: ""
-            body_b64: ""
-            body_binary: false
-            origin: ""
-            binary_response: true
-        }
-        .Shutdown => vixen.net_ipc.Request.Shutdown
+        .FetchBytes { id, url } => fetch_get_req(id, url, true)
+        .Shutdown => .Shutdown
     }
-    let resp = handle_ipc_req_at(rich, now_ms, mut svc)
-    vixen.net_ipc.to_legacy_response(resp)
+    vixen.net_ipc.to_legacy_response(handle_ipc_req_at(rich, now_ms, mut svc))
 }
 
-priv fn handle_net_req(
-    req: browser_ipc.NetReq,
-    mut svc: NetService,
-) -> browser_ipc.NetResp needs { http.Client, std.sys.Clock, std.sys.Fs } {
-    let now_ms = std.sys.Clock.now() / 1_000_000
-    handle_net_req_at(req, now_ms, mut svc)
+priv fn handle_net_req(req: browser_ipc.NetReq, mut svc: NetService) -> browser_ipc.NetResp needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    handle_net_req_at(req, std.sys.Clock.now() / 1_000_000, mut svc)
+}
+
+priv fn net_get(id: u64, url: str) -> browser_ipc.NetReq {
+    .FetchText { id, url: url.clone(), method: "GET", headers: [], body: "", origin: "" }
+}
+
+priv fn net_req(id: u64, method: str, url: str, headers: Vec<(str, str)>, body: str, origin: str) -> browser_ipc.NetReq {
+    let hs: Vec<browser_ipc.KeyValue> = []
+    for p in headers { hs.push(browser_ipc.KeyValue { key: p.0.clone(), value: p.1.clone() }) }
+    .FetchText { id, url: url.clone(), method: method.clone(), headers: hs, body: body.clone(), origin: origin.clone() }
+}
+
+priv fn open_test_tempdir(prefix: str) -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = if !std.os.windows() && (std.sys.Fs.exists("/tmp") ?? false) { "/tmp" } else { std.sys.Fs.resolve(".")? }
+    std.r#test.TempDir.new_in(base, prefix)?
 }
 
 test "offline ping reports vixen-net role and capabilities" {
     let cookies = web_storage.CookieJar.new()
-    let resp = handle_offline_req(browser_ipc.NetReq.Ping { id: 42 }, mut cookies)
-    assert resp == .Some(browser_ipc.NetResp.Pong {
-        id: 42
-        role: "vixen-net"
-        caps: "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
-    })
+    assert handle_offline_req(.Ping { id: 42 }, mut cookies) == .Some(.Pong { id: 42, role: "vixen-net", caps: CAPS_LABEL })
 }
 
 test "offline cookie jar enforces domain, path, and secure isolation" {
     let cookies = web_storage.CookieJar.new()
-
-    // Store cookie scoped to example.com/app
-    let r1 = handle_offline_req(
-        browser_ipc.NetReq.SetCookie {
-            id: 1
-            url: "https://example.com/app/home"
-            set_cookie: "sid=alpha123; Path=/app"
-        },
-        mut cookies,
-    )
-    assert r1 == .Some(browser_ipc.NetResp.Ack { id: 1, ok: true })
-
-    // Store Secure cookie on sub.example.com
-    let r2 = handle_offline_req(
-        browser_ipc.NetReq.SetCookie {
-            id: 2
-            url: "https://sub.example.com/"
-            set_cookie: "sec=onlytls; Secure; Path=/"
-        },
-        mut cookies,
-    )
-    assert r2 == .Some(browser_ipc.NetResp.Ack { id: 2, ok: true })
-
-    // Reject cross-domain spoofing and bare TLD public suffixes
-    let spoof = handle_offline_req(
-        browser_ipc.NetReq.SetCookie {
-            id: 3
-            url: "https://evil.com/"
-            set_cookie: "sid=stolen; Domain=example.com"
-        },
-        mut cookies,
-    )
-    assert spoof == .Some(browser_ipc.NetResp.Ack { id: 3, ok: false })
-
-    // Same host + matching path gets cookie
-    let q1 = handle_offline_req(
-        browser_ipc.NetReq.GetCookieHeader { id: 4, url: "https://example.com/app/settings" },
-        mut cookies,
-    )
-    assert q1 == .Some(browser_ipc.NetResp.CookieHeader { id: 4, header: "sid=alpha123" })
-
-    // Same host + non-matching path does NOT get cookie
-    let q2 = handle_offline_req(
-        browser_ipc.NetReq.GetCookieHeader { id: 5, url: "https://example.com/other" },
-        mut cookies,
-    )
-    assert q2 == .Some(browser_ipc.NetResp.CookieHeader { id: 5, header: "" })
-
-    // Different host does NOT get cookie
-    let q3 = handle_offline_req(
-        browser_ipc.NetReq.GetCookieHeader { id: 6, url: "https://evil.com/app/home" },
-        mut cookies,
-    )
-    assert q3 == .Some(browser_ipc.NetResp.CookieHeader { id: 6, header: "" })
-
-    // Secure cookie sent over HTTPS, hidden over HTTP
-    let q4 = handle_offline_req(
-        browser_ipc.NetReq.GetCookieHeader { id: 7, url: "https://sub.example.com/page" },
-        mut cookies,
-    )
-    assert q4 == .Some(browser_ipc.NetResp.CookieHeader { id: 7, header: "sec=onlytls" })
-
-    let q5 = handle_offline_req(
-        browser_ipc.NetReq.GetCookieHeader { id: 8, url: "http://sub.example.com/page" },
-        mut cookies,
-    )
-    assert q5 == .Some(browser_ipc.NetResp.CookieHeader { id: 8, header: "" })
-
-    // FetchText is not handled by offline dispatcher
-    let fetch_res = handle_offline_req(
-        browser_ipc.NetReq.FetchText {
-            id: 9
-            url: "https://example.com/"
-            method: "GET"
-            headers: []
-            body: ""
-            origin: ""
-        },
-        mut cookies,
-    )
-    assert fetch_res.is_none()
+    let sets: Vec<(u64, str, str, bool)> = [
+        (1, "https://example.com/app/home", "sid=alpha123; Path=/app", true),
+        (2, "https://sub.example.com/", "sec=onlytls; Secure; Path=/", true),
+        (3, "https://evil.com/", "sid=stolen; Domain=example.com", false),
+    ]
+    for s in sets {
+        assert handle_offline_req(.SetCookie { id: s.0, url: s.1.clone(), set_cookie: s.2.clone() }, mut cookies) == .Some(.Ack { id: s.0, ok: s.3 })
+    }
+    let gets: Vec<(u64, str, str)> = [
+        (4, "https://example.com/app/settings", "sid=alpha123"),
+        (5, "https://example.com/other", ""),
+        (6, "https://evil.com/app/home", ""),
+        (7, "https://sub.example.com/page", "sec=onlytls"),
+        (8, "http://sub.example.com/page", ""),
+    ]
+    for g in gets {
+        assert handle_offline_req(.GetCookieHeader { id: g.0, url: g.1.clone() }, mut cookies) == .Some(.CookieHeader { id: g.0, header: g.2.clone() })
+    }
+    assert handle_offline_req(net_get(9, "https://example.com/"), mut cookies).is_none()
 }
 
 test "decode_body supports identity, gzip, and brotli" {
-    // 1. identity / empty encoding
     let plain = std.bytes.of_str("plain vixen body")
-    let id_out = (try decode_body(plain.view_of(), "identity", 4096)).ok() ?? []
-    assert (std.text.from_utf8(id_out) ?? "") == "plain vixen body"
-
-    let empty_enc_out = (try decode_body(plain.view_of(), "", 4096)).ok() ?? []
-    assert (std.text.from_utf8(empty_enc_out) ?? "") == "plain vixen body"
-
-    // 2. gzip and x-gzip
+    assert (std.text.from_utf8((try decode_body(plain.view_of(), "identity", 4096)).ok() ?? []) ?? "") == "plain vixen body"
+    assert (std.text.from_utf8((try decode_body(plain.view_of(), "", 4096)).ok() ?? []) ?? "") == "plain vixen body"
     let gz = std.compress.gzip.compress(std.bytes.of_str("gzipped vixen response").view_of())
-    let gz_out = (try decode_body(gz.view_of(), "gzip", 4096)).ok() ?? []
-    assert (std.text.from_utf8(gz_out) ?? "") == "gzipped vixen response"
-
-    let xgz_out = (try decode_body(gz.view_of(), "X-GZIP", 4096)).ok() ?? []
-    assert (std.text.from_utf8(xgz_out) ?? "") == "gzipped vixen response"
-
-    // 3. brotli (RFC 7932 uncompressed meta-block for "hello brotli" + empty last block)
-    let br_payload: Vec<u8> = [
-        0xb0u8, 0x00u8, 0x10u8,
-        'h', 'e', 'l', 'l', 'o', ' ', 'b', 'r', 'o', 't', 'l', 'i',
-        0x03u8,
-    ]
-    let br_out = (try decode_body(br_payload.view_of(), "br", 4096)).ok() ?? []
-    assert (std.text.from_utf8(br_out) ?? "") == "hello brotli"
-
-    // 4. max_out enforcement rejects oversized output
-    let too_small = try decode_body(plain.view_of(), "identity", 4)
-    assert too_small.is_err()
+    assert (std.text.from_utf8((try decode_body(gz.view_of(), "gzip", 4096)).ok() ?? []) ?? "") == "gzipped vixen response"
+    assert (std.text.from_utf8((try decode_body(gz.view_of(), "X-GZIP", 4096)).ok() ?? []) ?? "") == "gzipped vixen response"
+    let br: Vec<u8> = [0xb0u8, 0x00u8, 0x10u8, 'h', 'e', 'l', 'l', 'o', ' ', 'b', 'r', 'o', 't', 'l', 'i', 0x03u8]
+    assert (std.text.from_utf8((try decode_body(br.view_of(), "br", 4096)).ok() ?? []) ?? "") == "hello brotli"
+    assert (try decode_body(plain.view_of(), "identity", 4)).is_err()
 }
 
 test "handle_net_req follows cookie-aware redirects, caches plain GETs, and handles POST/PUT/DELETE and FetchBytes" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        // Route 1: /login redirects 302 -> /dashboard while setting a session cookie
-        let redir_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut redir_hdrs, "Location", "/dashboard")
-        stub_set_header(mut redir_hdrs, "Set-Cookie", "session=vixen42; Path=/")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/login" }
-            reply: .Ok { status: 302u16, headers: redir_hdrs, body: [] }
-        })
-
-        // Route 2: /dashboard returns gzipped HTML
-        let dash_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut dash_hdrs, "Content-Type", "text/html; charset=utf-8")
-        stub_set_header(mut dash_hdrs, "Content-Encoding", "gzip")
-        let dash_gz = std.compress.gzip.compress(std.bytes.of_str("<h1>Welcome Dashboard</h1>").view_of())
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/dashboard" }
-            reply: .Ok { status: 200u16, headers: dash_hdrs, body: move dash_gz }
-        })
-
-        // Route 3: /cacheable returns plain GET response that should hit LRU cache on 2nd request
-        let cache_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut cache_hdrs, "Content-Type", "text/plain")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/cacheable" }
-            reply: .Ok {
-                status: 200u16
-                headers: cache_hdrs
-                body: std.bytes.of_str("cached payload")
-            }
-        })
-
-        // Route 4: POST, PUT, DELETE /api/items
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_route_path(.Some(.Get), "/login", 302u16, [("Location", "/dashboard"), ("Set-Cookie", "session=vixen42; Path=/")], [])
+        stub_route_path(.Some(.Get), "/dashboard", 200u16, [("Content-Type", "text/html; charset=utf-8"), ("Content-Encoding", "gzip")], std.compress.gzip.compress(std.bytes.of_str("<h1>Welcome Dashboard</h1>").view_of()))
+        stub_route_path(.Some(.Get), "/cacheable", 200u16, [("Content-Type", "text/plain")], std.bytes.of_str("cached payload"))
         http.ClientStubCtrl.on_post("/api/items", 201u16, "{\"created\":true}")
         http.ClientStubCtrl.on_put("/api/items/1", 200u16, "{\"updated\":true}")
         http.ClientStubCtrl.on_delete("/api/items/1", 204u16, "")
-
-        // Route 5: binary asset /logo.bin
-        let bin_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut bin_hdrs, "Content-Type", "application/octet-stream")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/logo.bin" }
-            reply: .Ok {
-                status: 200u16
-                headers: bin_hdrs
-                body: [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8]
-            }
-        })
+        let bin: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8]
+        stub_route_path(.Some(.Get), "/logo.bin", 200u16, [("Content-Type", "application/octet-stream")], bin)
 
         let svc = NetService.new(32)
-
-        // A. Plain GET on cacheable.test should be cached on second request
-        let c1 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 10
-                url: "https://cacheable.test/cacheable"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        let c2 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 11
-                url: "https://cacheable.test/cacheable"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
+        let c1 = handle_net_req(net_get(10, "https://cacheable.test/cacheable"), mut svc)
+        let c2 = handle_net_req(net_get(11, "https://cacheable.test/cacheable"), mut svc)
         assert http.ClientStubCtrl.request_count() == 1
-        assert c1 == browser_ipc.NetResp.TextResult {
-            id: 10
-            ok: true
-            status: 200u16
-            final_url: "https://cacheable.test/cacheable"
-            content_type: "text/plain"
-            body: "cached payload"
-            error: ""
-        }
-        assert c2 == browser_ipc.NetResp.TextResult {
-            id: 11
-            ok: true
-            status: 200u16
-            final_url: "https://cacheable.test/cacheable"
-            content_type: "text/plain"
-            body: "cached payload"
-            error: ""
-        }
+        assert c1 == .TextResult { id: 10, ok: true, status: 200u16, final_url: "https://cacheable.test/cacheable", content_type: "text/plain", body: "cached payload", error: "" }
+        assert c2 == .TextResult { id: 11, ok: true, status: 200u16, final_url: "https://cacheable.test/cacheable", content_type: "text/plain", body: "cached payload", error: "" }
 
-        // B. Cookie-aware redirect: /login sets cookie and redirects to /dashboard with Cookie attached
         http.ClientStubCtrl.clear_requests()
-        let login_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 12
-                url: "https://app.test/login"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert login_resp == browser_ipc.NetResp.TextResult {
-            id: 12
-            ok: true
-            status: 200u16
-            final_url: "https://app.test/dashboard"
-            content_type: "text/html; charset=utf-8"
-            body: "<h1>Welcome Dashboard</h1>"
-            error: ""
-        }
-        let seen_reqs = http.ClientStubCtrl.requests()
-        assert seen_reqs.len() == 2
-        assert seen_reqs[1].headers.get("cookie") == .Some("session=vixen42")
+        assert handle_net_req(net_get(12, "https://app.test/login"), mut svc) == .TextResult { id: 12, ok: true, status: 200u16, final_url: "https://app.test/dashboard", content_type: "text/html; charset=utf-8", body: "<h1>Welcome Dashboard</h1>", error: "" }
+        assert http.ClientStubCtrl.requests().len() == 2 && http.ClientStubCtrl.requests()[1].headers.get("cookie") == .Some("session=vixen42")
+        assert handle_net_req(.GetCookieHeader { id: 13, url: "https://app.test/profile" }, mut svc) == .CookieHeader { id: 13, header: "session=vixen42" }
 
-        // Verify GetCookieHeader reflects stored redirect cookie
-        let ck = handle_net_req(
-            browser_ipc.NetReq.GetCookieHeader { id: 13, url: "https://app.test/profile" },
-            mut svc,
-        )
-        assert ck == browser_ipc.NetResp.CookieHeader { id: 13, header: "session=vixen42" }
-
-        // C. POST/PUT/DELETE requests preserve method, custom headers, origin, and body
         http.ClientStubCtrl.clear_requests()
-        let post_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 14
-                url: "https://app.test/api/items"
-                method: "POST"
-                headers: [
-                    browser_ipc.KeyValue { key: "Content-Type", value: "application/json" }
-                    browser_ipc.KeyValue { key: "X-Token", value: "abc" }
-                ]
-                body: "{\"name\":\"vixen\"}"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert post_resp == browser_ipc.NetResp.TextResult {
-            id: 14
-            ok: true
-            status: 201u16
-            final_url: "https://app.test/api/items"
-            content_type: "text/html; charset=utf-8"
-            body: "{\"created\":true}"
-            error: ""
-        }
-        let put_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 15
-                url: "https://app.test/api/items/1"
-                method: "PUT"
-                headers: [browser_ipc.KeyValue { key: "Content-Type", value: "application/json" }]
-                body: "{\"name\":\"vixen2\"}"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert put_resp == browser_ipc.NetResp.TextResult {
-            id: 15
-            ok: true
-            status: 200u16
-            final_url: "https://app.test/api/items/1"
-            content_type: "text/html; charset=utf-8"
-            body: "{\"updated\":true}"
-            error: ""
-        }
-        let del_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 16
-                url: "https://app.test/api/items/1"
-                method: "DELETE"
-                headers: []
-                body: ""
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert del_resp == browser_ipc.NetResp.TextResult {
-            id: 16
-            ok: true
-            status: 204u16
-            final_url: "https://app.test/api/items/1"
-            content_type: "text/html; charset=utf-8"
-            body: ""
-            error: ""
-        }
-        let mut_reqs = http.ClientStubCtrl.requests()
-        assert mut_reqs.len() == 3
-        assert mut_reqs[0].method == .Post
-        assert mut_reqs[0].headers.get("x-token") == .Some("abc")
-        assert mut_reqs[0].headers.get("origin") == .Some("https://app.test")
-        assert mut_reqs[0].headers.get("cookie") == .Some("session=vixen42")
-        assert mut_reqs[1].method == .Put
-        assert mut_reqs[2].method == .Delete
+        assert handle_net_req(net_req(14, "POST", "https://app.test/api/items", [("Content-Type", "application/json"), ("X-Token", "abc")], "{\"name\":\"vixen\"}", "https://app.test"), mut svc)
+            == .TextResult { id: 14, ok: true, status: 201u16, final_url: "https://app.test/api/items", content_type: "text/html; charset=utf-8", body: "{\"created\":true}", error: "" }
+        assert handle_net_req(net_req(15, "PUT", "https://app.test/api/items/1", [("Content-Type", "application/json")], "{\"name\":\"vixen2\"}", "https://app.test"), mut svc)
+            == .TextResult { id: 15, ok: true, status: 200u16, final_url: "https://app.test/api/items/1", content_type: "text/html; charset=utf-8", body: "{\"updated\":true}", error: "" }
+        assert handle_net_req(net_req(16, "DELETE", "https://app.test/api/items/1", [], "", "https://app.test"), mut svc)
+            == .TextResult { id: 16, ok: true, status: 204u16, final_url: "https://app.test/api/items/1", content_type: "text/html; charset=utf-8", body: "", error: "" }
+        let mr = http.ClientStubCtrl.requests()
+        assert mr.len() == 3 && mr[0].method == .Post && mr[0].headers.get("x-token") == .Some("abc") && mr[0].headers.get("origin") == .Some("https://app.test") && mr[0].headers.get("cookie") == .Some("session=vixen42") && mr[1].method == .Put && mr[2].method == .Delete
 
-        // D. FetchBytes returns base64-encoded binary payload
-        let bin_resp = handle_net_req(
-            browser_ipc.NetReq.FetchBytes { id: 17, url: "https://app.test/logo.bin" },
-            mut svc,
-        )
-        let expected_b64 = browser_ipc.encode_base64([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8])
-        assert bin_resp == browser_ipc.NetResp.BytesResult {
-            id: 17
-            ok: true
-            status: 200u16
-            content_type: "application/octet-stream"
-            body_b64: expected_b64
-            error: ""
-        }
+        assert handle_net_req(.FetchBytes { id: 17, url: "https://app.test/logo.bin" }, mut svc)
+            == .BytesResult { id: 17, ok: true, status: 200u16, content_type: "application/octet-stream", body_b64: browser_ipc.encode_base64(bin.view_of()), error: "" }
     }
 }
 
 test "redirect security strips cross-origin auth, blocks https downgrade, and enforces hop limit" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        // Cross-origin 302 from origin-a.test -> origin-b.test must strip Authorization header
-        let xorig_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut xorig_hdrs, "Location", "https://origin-b.test/landing")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/bounce" }
-            reply: .Ok { status: 302u16, headers: xorig_hdrs, body: [] }
-        })
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_route_path(.Some(.Get), "/bounce", 302u16, [("Location", "https://origin-b.test/landing")], [])
         http.ClientStubCtrl.on_get("/landing", 200u16, "landed")
-
-        // HTTPS -> HTTP downgrade redirect must be blocked
-        let down_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut down_hdrs, "Location", "http://insecure.test/plain")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/downgrade" }
-            reply: .Ok { status: 302u16, headers: down_hdrs, body: [] }
-        })
-
-        // Infinite redirect loop must terminate after max_redirects
-        let loop_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut loop_hdrs, "Location", "/loop")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/loop" }
-            reply: .Ok { status: 302u16, headers: loop_hdrs, body: [] }
-        })
+        stub_route_path(.Some(.Get), "/downgrade", 302u16, [("Location", "http://insecure.test/plain")], [])
+        stub_route_path(.Some(.Get), "/loop", 302u16, [("Location", "/loop")], [])
 
         let svc = NetService.new(16)
-
-        // 1. Cross-origin strips Authorization
-        let bounce = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 1
-                url: "https://origin-a.test/bounce"
-                method: "GET"
-                headers: [browser_ipc.KeyValue { key: "Authorization", value: "Bearer secret" }]
-                body: ""
-                origin: "https://origin-a.test"
-            },
-            mut svc,
-        )
-        assert bounce is .TextResult { ok: true, status: 200u16, body: "landed", .. }
+        assert handle_net_req(net_req(1, "GET", "https://origin-a.test/bounce", [("Authorization", "Bearer secret")], "", "https://origin-a.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "landed", .. }
         let reqs = http.ClientStubCtrl.requests()
-        assert reqs.len() == 2
-        assert reqs[0].headers.get("authorization") == .Some("Bearer secret")
-        assert reqs[1].headers.get("authorization").is_none()
-
-        // 2. HTTPS -> HTTP downgrade fails
-        let down = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 2
-                url: "https://secure.test/downgrade"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert down is .TextResult { ok: false, .. }
-
-        // 3. Infinite loop exceeds max_redirects
-        let looped = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 3
-                url: "https://loop.test/loop"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert looped is .TextResult { ok: false, .. }
-
-        // 4. Unsupported scheme fails cleanly
-        let bad_scheme = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 4
-                url: "file:///etc/passwd"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert bad_scheme is .TextResult { ok: false, .. }
+        assert reqs.len() == 2 && reqs[0].headers.get("authorization") == .Some("Bearer secret") && reqs[1].headers.get("authorization").is_none()
+        for url in ["https://secure.test/downgrade", "https://loop.test/loop", "file:///etc/passwd"] {
+            assert handle_net_req(net_get(2, url), mut svc) is .TextResult { ok: false, .. }
+        }
     }
-}
-
-priv fn open_test_tempdir(prefix: str) -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
-    let base = if !std.os.windows() && (std.sys.Fs.exists("/tmp") ?? false) {
-        "/tmp"
-    } else {
-        std.sys.Fs.resolve(".")?
-    }
-    std.r#test.TempDir.new_in(base, prefix)?
 }
 
 test "build_http_request and handle_net_req support full HTTP methods, headers, safe Origin, and body Content-Type rules" {
-    // 1. Direct build_http_request assertions for Content-Type defaults, preservation, and unsafe Origin rejection
     let form_req = build_http_request(
-        "https://api.test/submit",
-        .Post,
+        "https://api.test/submit", .Post,
         [
-            browser_ipc.KeyValue { key: "X-Custom", value: "v1" }
-            browser_ipc.KeyValue { key: "Host", value: "spoofed.evil" }
-            browser_ipc.KeyValue { key: "User-Agent", value: "spoofed" }
-            browser_ipc.KeyValue { key: "Content-Length", value: "999" }
-            browser_ipc.KeyValue { key: "Connection", value: "close" }
-            browser_ipc.KeyValue { key: "Transfer-Encoding", value: "chunked" }
+            browser_ipc.KeyValue { key: "X-Custom", value: "v1" },
+            browser_ipc.KeyValue { key: "Host", value: "spoofed.evil" },
+            browser_ipc.KeyValue { key: "User-Agent", value: "spoofed" },
+            browser_ipc.KeyValue { key: "Content-Length", value: "999" },
+            browser_ipc.KeyValue { key: "Connection", value: "close" },
+            browser_ipc.KeyValue { key: "Transfer-Encoding", value: "chunked" },
         ],
-        "user=ada&lang=blood",
-        "https://app.test:8443/some/path?q=1",
-        true,
-        .Some("sid=1"),
-        vixen.net_ipc.MAX_RESPONSE_BYTES,
+        "user=ada&lang=blood", "https://app.test:8443/some/path?q=1", true, .Some("sid=1"), vixen.net_ipc.MAX_RESPONSE_BYTES,
     )
-    assert form_req.method == .Post
-    assert form_req.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
-    assert form_req.headers.get("origin") == .Some("https://app.test:8443")
-    assert form_req.headers.get("x-custom") == .Some("v1")
-    assert form_req.headers.get("cookie") == .Some("sid=1")
-    assert form_req.headers.get("host").is_none()
-    assert form_req.headers.get("user-agent").is_none()
-    assert form_req.headers.get("content-length").is_none()
-    assert form_req.headers.get("connection").is_none()
-    assert form_req.headers.get("transfer-encoding").is_none()
+    assert form_req.method == .Post && form_req.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    assert form_req.headers.get("origin") == .Some("https://app.test:8443") && form_req.headers.get("x-custom") == .Some("v1") && form_req.headers.get("cookie") == .Some("sid=1")
+    for h in ["host", "user-agent", "content-length", "connection", "transfer-encoding"] { assert form_req.headers.get(h).is_none() }
     assert form_req.body == http.ClientBody.Text { data: "user=ada&lang=blood" }
 
-    // Explicit Content-Type is preserved; unsafe Origin values are rejected
-    let json_req = build_http_request(
-        "https://api.test/items/1",
-        .Patch,
-        [
-            browser_ipc.KeyValue { key: "content-type", value: "application/merge-patch+json" }
-            browser_ipc.KeyValue { key: "Origin", value: "file:///etc/passwd" }
-        ],
-        "{\"title\":\"café\"}",
-        "javascript:alert(1)",
-        true,
-        .None,
-        vixen.net_ipc.MAX_RESPONSE_BYTES,
-    )
-    assert json_req.method == .Patch
-    assert json_req.headers.get("content-type") == .Some("application/merge-patch+json")
-    assert json_req.headers.get("origin").is_none()
-    assert json_req.body == http.ClientBody.Text { data: "{\"title\":\"café\"}" }
+    let json_req = build_http_request("https://api.test/items/1", .Patch, [browser_ipc.KeyValue { key: "content-type", value: "application/merge-patch+json" }, browser_ipc.KeyValue { key: "Origin", value: "file:///etc/passwd" }], "{\"title\":\"café\"}", "javascript:alert(1)", true, .None, vixen.net_ipc.MAX_RESPONSE_BYTES)
+    assert json_req.method == .Patch && json_req.headers.get("content-type") == .Some("application/merge-patch+json") && json_req.headers.get("origin").is_none() && json_req.body == http.ClientBody.Text { data: "{\"title\":\"café\"}" }
+    assert build_http_request("https://api.test/items", .Post, [], "k=v", "https://user:pass@app.test", false, .None, vixen.net_ipc.MAX_RESPONSE_BYTES).headers.get("origin").is_none()
+    assert build_http_request("https://api.test/items", .Post, [], "k=v", "https://app.test\r\nX-Injected: 1", false, .None, vixen.net_ipc.MAX_RESPONSE_BYTES).headers.get("origin").is_none()
+    let head_req = build_http_request("https://api.test/items", .Head, [], "ignored", "https://app.test", true, .None, vixen.net_ipc.MAX_RESPONSE_BYTES)
+    assert head_req.method == .Head && head_req.body == http.ClientBody.Empty && head_req.headers.get("content-type").is_none() && head_req.headers.get("origin").is_none()
 
-    let cred_origin_req = build_http_request(
-        "https://api.test/items",
-        .Post,
-        [],
-        "k=v",
-        "https://user:pass@app.test",
-        false,
-        .None,
-        vixen.net_ipc.MAX_RESPONSE_BYTES,
-    )
-    assert cred_origin_req.headers.get("origin").is_none()
-
-    let crlf_origin_req = build_http_request(
-        "https://api.test/items",
-        .Post,
-        [],
-        "k=v",
-        "https://app.test\r\nX-Injected: 1",
-        false,
-        .None,
-        vixen.net_ipc.MAX_RESPONSE_BYTES,
-    )
-    assert crlf_origin_req.headers.get("origin").is_none()
-
-    // HEAD ignores body and does not attach Content-Type or Origin
-    let head_req = build_http_request(
-        "https://api.test/items",
-        .Head,
-        [],
-        "ignored",
-        "https://app.test",
-        true,
-        .None,
-        vixen.net_ipc.MAX_RESPONSE_BYTES,
-    )
-    assert head_req.method == .Head
-    assert head_req.body == http.ClientBody.Empty
-    assert head_req.headers.get("content-type").is_none()
-    assert head_req.headers.get("origin").is_none()
-
-    // 2. End-to-end execution for HEAD (with gzip Content-Encoding & empty body), PATCH, OPTIONS, POST, PUT, DELETE
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        let head_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut head_hdrs, "Content-Type", "text/html")
-        stub_set_header(mut head_hdrs, "Content-Encoding", "gzip")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Head)
-            matcher: .Exact { path: "/doc" }
-            reply: .Ok { status: 200u16, headers: head_hdrs, body: [] }
-        })
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_route_path(.Some(.Head), "/doc", 200u16, [("Content-Type", "text/html"), ("Content-Encoding", "gzip")], [])
         http.ClientStubCtrl.on_patch("/items/1", 200u16, "{\"patched\":true}")
         http.ClientStubCtrl.on_post("/form", 200u16, "form-ok")
         http.ClientStubCtrl.on_put("/items/1", 200u16, "{\"put\":true}")
         http.ClientStubCtrl.on_delete("/items/1", 200u16, "{\"deleted\":true}")
-        let opt_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut opt_hdrs, "Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Options)
-            matcher: .Exact { path: "/items/1" }
-            reply: .Ok { status: 204u16, headers: opt_hdrs, body: [] }
-        })
+        stub_route_path(.Some(.Options), "/items/1", 204u16, [("Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS")], [])
 
         let svc = NetService.new(16)
-
-        let head_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 1
-                url: "https://api.test/doc"
-                method: "HEAD"
-                headers: []
-                body: ""
-                origin: "https://api.test"
-            },
-            mut svc,
-        )
-        assert head_resp == browser_ipc.NetResp.TextResult {
-            id: 1
-            ok: true
-            status: 200u16
-            final_url: "https://api.test/doc"
-            content_type: "text/html"
-            body: ""
-            error: ""
-        }
-
-        let patch_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 2
-                url: "https://api.test/items/1"
-                method: "PATCH"
-                headers: [browser_ipc.KeyValue { key: "X-If-Match", value: "v3" }]
-                body: "status=done"
-                origin: "https://api.test"
-            },
-            mut svc,
-        )
-        assert patch_resp is .TextResult { ok: true, status: 200u16, body: "{\"patched\":true}", .. }
-
-        let opt_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 3
-                url: "https://api.test/items/1"
-                method: "OPTIONS"
-                headers: [browser_ipc.KeyValue { key: "Access-Control-Request-Method", value: "PATCH" }]
-                body: ""
-                origin: "https://client.test"
-            },
-            mut svc,
-        )
-        assert opt_resp is .TextResult { ok: true, status: 204u16, body: "", .. }
-
-        let post_form = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 4
-                url: "https://api.test/form"
-                method: "POST"
-                headers: []
-                body: "a=1&b=2"
-                origin: "https://api.test"
-            },
-            mut svc,
-        )
-        assert post_form is .TextResult { ok: true, status: 200u16, body: "form-ok", .. }
-
-        let put_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 5
-                url: "https://api.test/items/1"
-                method: "PUT"
-                headers: [browser_ipc.KeyValue { key: "Content-Type", value: "application/json" }]
-                body: "{\"v\":2}"
-                origin: "https://api.test"
-            },
-            mut svc,
-        )
-        assert put_resp is .TextResult { ok: true, status: 200u16, body: "{\"put\":true}", .. }
-
-        let del_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 6
-                url: "https://api.test/items/1"
-                method: "DELETE"
-                headers: []
-                body: ""
-                origin: "https://api.test"
-            },
-            mut svc,
-        )
-        assert del_resp is .TextResult { ok: true, status: 200u16, body: "{\"deleted\":true}", .. }
-
+        assert handle_net_req(net_req(1, "HEAD", "https://api.test/doc", [], "", "https://api.test"), mut svc) == .TextResult { id: 1, ok: true, status: 200u16, final_url: "https://api.test/doc", content_type: "text/html", body: "", error: "" }
+        assert handle_net_req(net_req(2, "PATCH", "https://api.test/items/1", [("X-If-Match", "v3")], "status=done", "https://api.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "{\"patched\":true}", .. }
+        assert handle_net_req(net_req(3, "OPTIONS", "https://api.test/items/1", [("Access-Control-Request-Method", "PATCH")], "", "https://client.test"), mut svc) is .TextResult { ok: true, status: 204u16, body: "", .. }
+        assert handle_net_req(net_req(4, "POST", "https://api.test/form", [], "a=1&b=2", "https://api.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "form-ok", .. }
+        assert handle_net_req(net_req(5, "PUT", "https://api.test/items/1", [("Content-Type", "application/json")], "{\"v\":2}", "https://api.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "{\"put\":true}", .. }
+        assert handle_net_req(net_req(6, "DELETE", "https://api.test/items/1", [], "", "https://api.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "{\"deleted\":true}", .. }
         let seen = http.ClientStubCtrl.requests()
-        assert seen.len() == 6
-        assert seen[0].method == .Head
-        assert seen[0].body == http.ClientBody.Empty
-        assert seen[1].method == .Patch
-        assert seen[1].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
-        assert seen[1].headers.get("x-if-match") == .Some("v3")
-        assert seen[1].body == http.ClientBody.Text { data: "status=done" }
-        assert seen[2].method == .Options
-        assert seen[2].headers.get("origin") == .Some("https://client.test")
-        assert seen[2].headers.get("access-control-request-method") == .Some("PATCH")
-        assert seen[3].method == .Post
-        assert seen[3].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
-        assert seen[3].body == http.ClientBody.Text { data: "a=1&b=2" }
-        assert seen[4].method == .Put
-        assert seen[4].headers.get("content-type") == .Some("application/json")
-        assert seen[4].body == http.ClientBody.Text { data: "{\"v\":2}" }
-        assert seen[5].method == .Delete
-        assert seen[5].body == http.ClientBody.Empty
-        assert seen[5].headers.get("content-type").is_none()
+        assert seen.len() == 6 && seen[0].method == .Head && seen[0].body == http.ClientBody.Empty
+        assert seen[1].method == .Patch && seen[1].headers.get("content-type") == .Some("application/x-www-form-urlencoded") && seen[1].headers.get("x-if-match") == .Some("v3") && seen[1].body == http.ClientBody.Text { data: "status=done" }
+        assert seen[2].method == .Options && seen[2].headers.get("origin") == .Some("https://client.test") && seen[2].headers.get("access-control-request-method") == .Some("PATCH")
+        assert seen[3].method == .Post && seen[3].headers.get("content-type") == .Some("application/x-www-form-urlencoded") && seen[3].body == http.ClientBody.Text { data: "a=1&b=2" }
+        assert seen[4].method == .Put && seen[4].headers.get("content-type") == .Some("application/json") && seen[4].body == http.ClientBody.Text { data: "{\"v\":2}" }
+        assert seen[5].method == .Delete && seen[5].body == http.ClientBody.Empty && seen[5].headers.get("content-type").is_none()
     }
 }
 
 test "non-GET requests bypass LRU cache and successful POST/PUT/PATCH/DELETE invalidate cached GET entries" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_get("/item", 200u16, "v1")
         http.ClientStubCtrl.on_head("/item", 200u16)
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Options)
-            matcher: .Exact { path: "/item" }
-            reply: .Ok { status: 204u16, headers: http.ClientHeaders.new(), body: [] }
-        })
+        stub_route_path(.Some(.Options), "/item", 204u16, [], [])
         http.ClientStubCtrl.on_post("/item", 200u16, "posted")
         http.ClientStubCtrl.on_put("/item", 200u16, "put-ok")
         http.ClientStubCtrl.on_patch("/item", 200u16, "patched")
@@ -788,1034 +247,233 @@ test "non-GET requests bypass LRU cache and successful POST/PUT/PATCH/DELETE inv
         http.ClientStubCtrl.on_post("/fail-post", 500u16, "boom")
 
         let svc = NetService.new(16)
-
-        // 1. Prime GET cache and confirm 2nd GET is a cache hit
-        let g1 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 1, url: "https://cache.test/item", method: "GET", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        let g2 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 2, url: "https://cache.test/item", method: "GET", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        assert g1 is .TextResult { ok: true, body: "v1", .. }
-        assert g2 is .TextResult { ok: true, body: "v1", .. }
+        assert handle_net_req(net_get(1, "https://cache.test/item"), mut svc) is .TextResult { ok: true, body: "v1", .. }
+        assert handle_net_req(net_get(2, "https://cache.test/item"), mut svc) is .TextResult { ok: true, body: "v1", .. }
         assert http.ClientStubCtrl.request_count() == 1
-
-        // 2. HEAD and OPTIONS bypass cache without invalidating cached GET entry
-        let h1 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 3, url: "https://cache.test/item", method: "HEAD", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        let o1 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 4, url: "https://cache.test/item", method: "OPTIONS", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        assert h1 is .TextResult { ok: true, status: 200u16, .. }
-        assert o1 is .TextResult { ok: true, status: 204u16, .. }
+        assert handle_net_req(net_req(3, "HEAD", "https://cache.test/item", [], "", ""), mut svc) is .TextResult { ok: true, status: 200u16, .. }
+        assert handle_net_req(net_req(4, "OPTIONS", "https://cache.test/item", [], "", ""), mut svc) is .TextResult { ok: true, status: 204u16, .. }
+        assert handle_net_req(net_get(5, "https://cache.test/item"), mut svc) is .TextResult { ok: true, body: "v1", .. }
         assert http.ClientStubCtrl.request_count() == 3
 
-        let g3 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 5, url: "https://cache.test/item", method: "GET", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        assert g3 is .TextResult { ok: true, body: "v1", .. }
-        assert http.ClientStubCtrl.request_count() == 3
-
-        // 3. Each successful mutation (POST, PUT, PATCH, DELETE) bypasses and invalidates the GET cache entry
-        let methods: Vec<str> = ["POST", "PUT", "PATCH", "DELETE"]
-        let expected_count: u64 = 3
-        for m in methods {
-            let mut_resp = handle_net_req(
-                browser_ipc.NetReq.FetchText {
-                    id: 10
-                    url: "https://cache.test/item"
-                    method: m.clone()
-                    headers: []
-                    body: "x=1"
-                    origin: "https://cache.test"
-                },
-                mut svc,
-            )
-            assert mut_resp is .TextResult { ok: true, .. }
-            expected_count += 1
-            assert http.ClientStubCtrl.request_count() == expected_count
-
-            // Next GET must miss cache and hit upstream (re-populating cache for the next iteration)
-            let fresh_get = handle_net_req(
-                browser_ipc.NetReq.FetchText {
-                    id: 11
-                    url: "https://cache.test/item"
-                    method: "GET"
-                    headers: []
-                    body: ""
-                    origin: ""
-                },
-                mut svc,
-            )
-            assert fresh_get is .TextResult { ok: true, body: "v1", .. }
-            expected_count += 1
-            assert http.ClientStubCtrl.request_count() == expected_count
+        let expected: u64 = 3
+        for m in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert handle_net_req(net_req(10, m, "https://cache.test/item", [], "x=1", "https://cache.test"), mut svc) is .TextResult { ok: true, .. }
+            expected += 1
+            assert http.ClientStubCtrl.request_count() == expected
+            assert handle_net_req(net_get(11, "https://cache.test/item"), mut svc) is .TextResult { ok: true, body: "v1", .. }
+            expected += 1
+            assert http.ClientStubCtrl.request_count() == expected
         }
 
-        // 4. Failed mutation (HTTP 500) must NOT invalidate cached GET entry
-        let fg1 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 20, url: "https://cache.test/fail-post", method: "GET", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        assert fg1 is .TextResult { ok: true, body: "stable", .. }
-        let before_fail = http.ClientStubCtrl.request_count()
-
-        let fail_post = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 21, url: "https://cache.test/fail-post", method: "POST", headers: [], body: "bad=1", origin: "" },
-            mut svc,
-        )
-        assert fail_post is .TextResult { ok: true, status: 500u16, .. }
-        assert http.ClientStubCtrl.request_count() == before_fail + 1
-
-        let fg2 = handle_net_req(
-            browser_ipc.NetReq.FetchText { id: 22, url: "https://cache.test/fail-post", method: "GET", headers: [], body: "", origin: "" },
-            mut svc,
-        )
-        assert fg2 is .TextResult { ok: true, body: "stable", .. }
-        assert http.ClientStubCtrl.request_count() == before_fail + 1
+        assert handle_net_req(net_get(20, "https://cache.test/fail-post"), mut svc) is .TextResult { ok: true, body: "stable", .. }
+        let before = http.ClientStubCtrl.request_count()
+        assert handle_net_req(net_req(21, "POST", "https://cache.test/fail-post", [], "bad=1", ""), mut svc) is .TextResult { ok: true, status: 500u16, .. }
+        assert handle_net_req(net_get(22, "https://cache.test/fail-post"), mut svc) is .TextResult { ok: true, body: "stable", .. }
+        assert http.ClientStubCtrl.request_count() == before + 1
     }
 }
 
 test "RFC 9110 redirects handle 301/302/303/307/308 method transitions, cross-origin stripping, and per-hop Set-Cookie" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        // 303: POST -> GET (drop body & Content-Type), PUT -> GET, HEAD -> HEAD
-        let h303 = http.ClientHeaders.new()
-        stub_set_header(mut h303, "Location", "/after-303")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .None
-            matcher: .Exact { path: "/r303" }
-            reply: .Ok { status: 303u16, headers: h303, body: [] }
-        })
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_route_path(.None, "/r303", 303u16, [("Location", "/after-303")], [])
         http.ClientStubCtrl.on_get("/after-303", 200u16, "landed-303-get")
         http.ClientStubCtrl.on_head("/after-303", 200u16)
-
-        // 301 & 302: POST -> GET (drop body), PUT -> preserves PUT + body
-        let h301 = http.ClientHeaders.new()
-        stub_set_header(mut h301, "Location", "/after-301")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .None
-            matcher: .Exact { path: "/r301" }
-            reply: .Ok { status: 301u16, headers: h301, body: [] }
-        })
+        stub_route_path(.None, "/r301", 301u16, [("Location", "/after-301")], [])
         http.ClientStubCtrl.on_get("/after-301", 200u16, "landed-301-get")
         http.ClientStubCtrl.on_put("/after-301", 200u16, "landed-301-put")
-
-        // 307 & 308: strictly preserve method, body, and Content-Type
-        let h307 = http.ClientHeaders.new()
-        stub_set_header(mut h307, "Location", "/after-307")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/r307" }
-            reply: .Ok { status: 307u16, headers: h307, body: [] }
-        })
+        stub_route_path(.Some(.Post), "/r307", 307u16, [("Location", "/after-307")], [])
         http.ClientStubCtrl.on_post("/after-307", 200u16, "preserved-307")
-
-        let h308 = http.ClientHeaders.new()
-        stub_set_header(mut h308, "Location", "/after-308")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Patch)
-            matcher: .Exact { path: "/r308" }
-            reply: .Ok { status: 308u16, headers: h308, body: [] }
-        })
+        stub_route_path(.Some(.Patch), "/r308", 308u16, [("Location", "/after-308")], [])
         http.ClientStubCtrl.on_patch("/after-308", 200u16, "preserved-308")
-
-        // Cross-origin 307: preserves POST+body, strips Authorization/Cookie/Origin, captures Set-Cookie on both hops
-        let x307 = http.ClientHeaders.new()
-        stub_set_header(mut x307, "Location", "https://origin-b.test/xtarget")
-        stub_set_header(mut x307, "Set-Cookie", "hop_a=alpha; Path=/")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/x307" }
-            reply: .Ok { status: 307u16, headers: x307, body: [] }
-        })
-        let xtarget_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut xtarget_hdrs, "Set-Cookie", "hop_b=beta; Path=/")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/xtarget" }
-            reply: .Ok { status: 200u16, headers: xtarget_hdrs, body: std.bytes.of_str("xorigin-ok") }
-        })
-
-        // HTTPS -> HTTP downgrade on 307 must be blocked
-        let down307 = http.ClientHeaders.new()
-        stub_set_header(mut down307, "Location", "http://plain.test/drop")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/down307" }
-            reply: .Ok { status: 307u16, headers: down307, body: [] }
-        })
+        stub_route_path(.Some(.Post), "/x307", 307u16, [("Location", "https://origin-b.test/xtarget"), ("Set-Cookie", "hop_a=alpha; Path=/")], [])
+        stub_route_path(.Some(.Post), "/xtarget", 200u16, [("Set-Cookie", "hop_b=beta; Path=/")], std.bytes.of_str("xorigin-ok"))
+        stub_route_path(.Some(.Post), "/down307", 307u16, [("Location", "http://plain.test/drop")], [])
 
         let svc = NetService.new(16)
-
-        // 1. 303 switches POST -> GET and drops body + Content-Type
-        let r_post_303 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 1
-                url: "https://app.test/r303"
-                method: "POST"
-                headers: [browser_ipc.KeyValue { key: "Content-Type", value: "application/json" }]
-                body: "{\"drop\":true}"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert r_post_303 is .TextResult { ok: true, status: 200u16, body: "landed-303-get", .. }
-        let reqs_303 = http.ClientStubCtrl.requests()
-        assert reqs_303.len() == 2
-        assert reqs_303[0].method == .Post
-        assert reqs_303[0].body == http.ClientBody.Text { data: "{\"drop\":true}" }
-        assert reqs_303[1].method == .Get
-        assert reqs_303[1].body == http.ClientBody.Empty
-        assert reqs_303[1].headers.get("content-type").is_none()
-
-        // 2. 303 switches PUT -> GET (drops body), while HEAD stays HEAD
-        http.ClientStubCtrl.clear_requests()
-        let r_put_303 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 2
-                url: "https://app.test/r303"
-                method: "PUT"
-                headers: []
-                body: "put-body"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert r_put_303 is .TextResult { ok: true, body: "landed-303-get", .. }
-        let reqs_put_303 = http.ClientStubCtrl.requests()
-        assert reqs_put_303[1].method == .Get
-        assert reqs_put_303[1].body == http.ClientBody.Empty
+        assert handle_net_req(net_req(1, "POST", "https://app.test/r303", [("Content-Type", "application/json")], "{\"drop\":true}", "https://app.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "landed-303-get", .. }
+        let r303 = http.ClientStubCtrl.requests()
+        assert r303.len() == 2 && r303[0].method == .Post && r303[0].body == http.ClientBody.Text { data: "{\"drop\":true}" } && r303[1].method == .Get && r303[1].body == http.ClientBody.Empty && r303[1].headers.get("content-type").is_none()
 
         http.ClientStubCtrl.clear_requests()
-        let r_head_303 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 3
-                url: "https://app.test/r303"
-                method: "HEAD"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert r_head_303 is .TextResult { ok: true, status: 200u16, .. }
+        assert handle_net_req(net_req(2, "PUT", "https://app.test/r303", [], "put-body", "https://app.test"), mut svc) is .TextResult { ok: true, body: "landed-303-get", .. }
+        assert http.ClientStubCtrl.requests()[1].method == .Get && http.ClientStubCtrl.requests()[1].body == http.ClientBody.Empty
+
+        http.ClientStubCtrl.clear_requests()
+        assert handle_net_req(net_req(3, "HEAD", "https://app.test/r303", [], "", ""), mut svc) is .TextResult { ok: true, status: 200u16, .. }
         assert http.ClientStubCtrl.requests()[1].method == .Head
 
-        // 3. 301 switches POST -> GET, preserves PUT + body
         http.ClientStubCtrl.clear_requests()
-        let r_post_301 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 4
-                url: "https://app.test/r301"
-                method: "POST"
-                headers: []
-                body: "gone=1"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert r_post_301 is .TextResult { ok: true, body: "landed-301-get", .. }
-        assert http.ClientStubCtrl.requests()[1].method == .Get
-        assert http.ClientStubCtrl.requests()[1].body == http.ClientBody.Empty
+        assert handle_net_req(net_req(4, "POST", "https://app.test/r301", [], "gone=1", "https://app.test"), mut svc) is .TextResult { ok: true, body: "landed-301-get", .. }
+        assert http.ClientStubCtrl.requests()[1].method == .Get && http.ClientStubCtrl.requests()[1].body == http.ClientBody.Empty
 
         http.ClientStubCtrl.clear_requests()
-        let r_put_301 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 5
-                url: "https://app.test/r301"
-                method: "PUT"
-                headers: [browser_ipc.KeyValue { key: "Content-Type", value: "text/plain" }]
-                body: "still-here"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert r_put_301 is .TextResult { ok: true, body: "landed-301-put", .. }
-        let reqs_put_301 = http.ClientStubCtrl.requests()
-        assert reqs_put_301[1].method == .Put
-        assert reqs_put_301[1].body == http.ClientBody.Text { data: "still-here" }
-        assert reqs_put_301[1].headers.get("content-type") == .Some("text/plain")
+        assert handle_net_req(net_req(5, "PUT", "https://app.test/r301", [("Content-Type", "text/plain")], "still-here", "https://app.test"), mut svc) is .TextResult { ok: true, body: "landed-301-put", .. }
+        let rp301 = http.ClientStubCtrl.requests()
+        assert rp301[1].method == .Put && rp301[1].body == http.ClientBody.Text { data: "still-here" } && rp301[1].headers.get("content-type") == .Some("text/plain")
 
-        // 4. 307 strictly preserves POST + body + Content-Type
         http.ClientStubCtrl.clear_requests()
-        let r_307 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 6
-                url: "https://app.test/r307"
-                method: "POST"
-                headers: [browser_ipc.KeyValue { key: "Content-Type", value: "application/json" }]
-                body: "{\"keep\":307}"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert r_307 is .TextResult { ok: true, status: 200u16, body: "preserved-307", .. }
-        let reqs_307 = http.ClientStubCtrl.requests()
-        assert reqs_307.len() == 2
-        assert reqs_307[1].method == .Post
-        assert reqs_307[1].body == http.ClientBody.Text { data: "{\"keep\":307}" }
-        assert reqs_307[1].headers.get("content-type") == .Some("application/json")
+        assert handle_net_req(net_req(6, "POST", "https://app.test/r307", [("Content-Type", "application/json")], "{\"keep\":307}", "https://app.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "preserved-307", .. }
+        let rq307 = http.ClientStubCtrl.requests()
+        assert rq307.len() == 2 && rq307[1].method == .Post && rq307[1].body == http.ClientBody.Text { data: "{\"keep\":307}" } && rq307[1].headers.get("content-type") == .Some("application/json")
 
-        // 5. 308 strictly preserves PATCH + body + Content-Type
         http.ClientStubCtrl.clear_requests()
-        let r_308 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 7
-                url: "https://app.test/r308"
-                method: "PATCH"
-                headers: [browser_ipc.KeyValue { key: "Content-Type", value: "application/merge-patch+json" }]
-                body: "{\"keep\":308}"
-                origin: "https://app.test"
-            },
-            mut svc,
-        )
-        assert r_308 is .TextResult { ok: true, status: 200u16, body: "preserved-308", .. }
-        let reqs_308 = http.ClientStubCtrl.requests()
-        assert reqs_308.len() == 2
-        assert reqs_308[1].method == .Patch
-        assert reqs_308[1].body == http.ClientBody.Text { data: "{\"keep\":308}" }
-        assert reqs_308[1].headers.get("content-type") == .Some("application/merge-patch+json")
+        assert handle_net_req(net_req(7, "PATCH", "https://app.test/r308", [("Content-Type", "application/merge-patch+json")], "{\"keep\":308}", "https://app.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "preserved-308", .. }
+        let rq308 = http.ClientStubCtrl.requests()
+        assert rq308.len() == 2 && rq308[1].method == .Patch && rq308[1].body == http.ClientBody.Text { data: "{\"keep\":308}" } && rq308[1].headers.get("content-type") == .Some("application/merge-patch+json")
 
-        // 6. Cross-origin 307 strips Authorization/Cookie/Origin, keeps POST+body+X-Trace, captures per-hop Set-Cookie
         http.ClientStubCtrl.clear_requests()
-        let r_x307 = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 8
-                url: "https://origin-a.test/x307"
-                method: "POST"
-                headers: [
-                    browser_ipc.KeyValue { key: "Authorization", value: "Bearer secret" }
-                    browser_ipc.KeyValue { key: "Cookie", value: "manual=leak" }
-                    browser_ipc.KeyValue { key: "X-Trace", value: "trace-9" }
-                ]
-                body: "payload=ok"
-                origin: "https://origin-a.test"
-            },
-            mut svc,
-        )
-        assert r_x307 is .TextResult { ok: true, status: 200u16, body: "xorigin-ok", .. }
-        let xreqs = http.ClientStubCtrl.requests()
-        assert xreqs.len() == 2
-        assert xreqs[0].headers.get("authorization") == .Some("Bearer secret")
-        assert xreqs[0].headers.get("cookie") == .Some("manual=leak")
-        assert xreqs[0].headers.get("origin") == .Some("https://origin-a.test")
-        assert xreqs[1].method == .Post
-        assert xreqs[1].body == http.ClientBody.Text { data: "payload=ok" }
-        assert xreqs[1].headers.get("x-trace") == .Some("trace-9")
-        assert xreqs[1].headers.get("authorization").is_none()
-        assert xreqs[1].headers.get("cookie").is_none()
-        assert xreqs[1].headers.get("origin").is_none()
-
-        assert handle_net_req(
-            browser_ipc.NetReq.GetCookieHeader { id: 9, url: "https://origin-a.test/check" },
-            mut svc,
-        ) == browser_ipc.NetResp.CookieHeader { id: 9, header: "hop_a=alpha" }
-        assert handle_net_req(
-            browser_ipc.NetReq.GetCookieHeader { id: 10, url: "https://origin-b.test/check" },
-            mut svc,
-        ) == browser_ipc.NetResp.CookieHeader { id: 10, header: "hop_b=beta" }
-
-        // 7. HTTPS -> HTTP downgrade rejected on 307
-        let r_down = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 11
-                url: "https://secure.test/down307"
-                method: "POST"
-                headers: []
-                body: "secret=1"
-                origin: "https://secure.test"
-            },
-            mut svc,
-        )
-        assert r_down is .TextResult { ok: false, .. }
+        assert handle_net_req(net_req(8, "POST", "https://origin-a.test/x307", [("Authorization", "Bearer secret"), ("Cookie", "manual=leak"), ("X-Trace", "trace-9")], "payload=ok", "https://origin-a.test"), mut svc) is .TextResult { ok: true, status: 200u16, body: "xorigin-ok", .. }
+        let xr = http.ClientStubCtrl.requests()
+        assert xr.len() == 2 && xr[0].headers.get("authorization") == .Some("Bearer secret") && xr[0].headers.get("cookie") == .Some("manual=leak") && xr[0].headers.get("origin") == .Some("https://origin-a.test")
+        assert xr[1].method == .Post && xr[1].body == http.ClientBody.Text { data: "payload=ok" } && xr[1].headers.get("x-trace") == .Some("trace-9")
+        assert xr[1].headers.get("authorization").is_none() && xr[1].headers.get("cookie").is_none() && xr[1].headers.get("origin").is_none()
+        assert handle_net_req(.GetCookieHeader { id: 9, url: "https://origin-a.test/check" }, mut svc) == .CookieHeader { id: 9, header: "hop_a=alpha" }
+        assert handle_net_req(.GetCookieHeader { id: 10, url: "https://origin-b.test/check" }, mut svc) == .CookieHeader { id: 10, header: "hop_b=beta" }
+        assert handle_net_req(net_req(11, "POST", "https://secure.test/down307", [], "secret=1", "https://secure.test"), mut svc) is .TextResult { ok: false, .. }
     }
 }
 
 test "persistent CookieJar round-trips across NetService and BrowserDb reopen in TempDir" {
-    provide {
-        std.sys.SystemFs,
-        std.sys.Clock.Fixed,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let tmp = open_test_tempdir("vixen-net-cookies")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-
         let db_path = tmp.join("profile/cookies.db")?
+        stub_route_path(.Some(.Post), "/login", 303u16, [("Location", "/app/home"), ("Set-Cookie", "sid=persist99; Path=/; Secure; HttpOnly; SameSite=Strict")], [])
+        stub_route_path(.Some(.Get), "/app/home", 200u16, [("Set-Cookie", "prefs=compact; Path=/app; Max-Age=3600")], std.bytes.of_str("home"))
+        stub_route_path(.Some(.Post), "/app/clear-prefs", 200u16, [("Set-Cookie", "prefs=; Path=/app; Max-Age=0")], std.bytes.of_str("cleared"))
 
-        // Configure stub routes: /login (302 + Set-Cookie) -> /app/home (200 + Set-Cookie)
-        let hop1_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut hop1_hdrs, "Location", "/app/home")
-        stub_set_header(mut hop1_hdrs, "Set-Cookie", "sid=persist99; Path=/; Secure; HttpOnly; SameSite=Strict")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/login" }
-            reply: .Ok { status: 303u16, headers: hop1_hdrs, body: [] }
-        })
-
-        let hop2_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut hop2_hdrs, "Set-Cookie", "prefs=compact; Path=/app; Max-Age=3600")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/app/home" }
-            reply: .Ok { status: 200u16, headers: hop2_hdrs, body: std.bytes.of_str("home") }
-        })
-
-        let del_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut del_hdrs, "Set-Cookie", "prefs=; Path=/app; Max-Age=0")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/app/clear-prefs" }
-            reply: .Ok { status: 200u16, headers: del_hdrs, body: std.bytes.of_str("cleared") }
-        })
-
-        // Session 1: open with NetService.with_db_path, store via NetReq.SetCookie + redirect Set-Cookie
         {
             let svc1 = NetService.with_db_path(db_path)?
             assert svc1.db_path == .Some(db_path.clone())
-
-            let ack = handle_net_req(
-                browser_ipc.NetReq.SetCookie {
-                    id: 1
-                    url: "https://shop.test/"
-                    set_cookie: "theme=dark; Path=/; Max-Age=7200"
-                },
-                mut svc1,
-            )
-            assert ack == browser_ipc.NetResp.Ack { id: 1, ok: true }
+            assert handle_net_req(.SetCookie { id: 1, url: "https://shop.test/", set_cookie: "theme=dark; Path=/; Max-Age=7200" }, mut svc1) == .Ack { id: 1, ok: true }
+            assert handle_net_req(net_req(2, "POST", "https://shop.test/login", [], "user=ada", "https://shop.test"), mut svc1) is .TextResult { ok: true, status: 200u16, body: "home", .. }
             assert svc1.last_db_error.is_empty()
-
-            let login = handle_net_req(
-                browser_ipc.NetReq.FetchText {
-                    id: 2
-                    url: "https://shop.test/login"
-                    method: "POST"
-                    headers: []
-                    body: "user=ada"
-                    origin: "https://shop.test"
-                },
-                mut svc1,
-            )
-            assert login is .TextResult { ok: true, status: 200u16, body: "home", .. }
-            assert svc1.last_db_error.is_empty()
-
-            let ck = handle_net_req(
-                browser_ipc.NetReq.GetCookieHeader { id: 3, url: "https://shop.test/app/settings" },
-                mut svc1,
-            )
-            assert ck == browser_ipc.NetResp.CookieHeader {
-                id: 3
-                header: "prefs=compact; theme=dark; sid=persist99"
-            }
+            assert handle_net_req(.GetCookieHeader { id: 3, url: "https://shop.test/app/settings" }, mut svc1) == .CookieHeader { id: 3, header: "prefs=compact; theme=dark; sid=persist99" }
         }
-
-        // Verify raw SQLite BrowserDb directly on disk
         {
             let db = web_storage.BrowserDb.open_file(db_path)?
             defer web_storage.BrowserDb.close(move db)
             let rows = db.load_cookies()?
-            assert rows.len() == 3
-            assert rows[0].name == "sid"
-            assert rows[0].value == "persist99"
-            assert rows[0].secure
-            assert rows[0].http_only
-            assert rows[0].same_site == "Strict"
-            assert rows[1].name == "theme"
-            assert rows[1].value == "dark"
-            assert rows[2].name == "prefs"
-            assert rows[2].path == "/app"
+            assert rows.len() == 3 && rows[0].name == "sid" && rows[0].value == "persist99" && rows[0].secure && rows[0].http_only && rows[0].same_site == "Strict"
+            assert rows[1].name == "theme" && rows[1].value == "dark" && rows[2].name == "prefs" && rows[2].path == "/app"
         }
-
-        // Session 2: reopen via NetService.with_cache_and_db, verify cookies sent, update + delete
         {
             let svc2 = NetService.with_cache_and_db(16, db_path)?
             assert svc2.db_path == .Some(db_path.clone())
-
             http.ClientStubCtrl.clear_requests()
-            let revisit = handle_net_req(
-                browser_ipc.NetReq.FetchText {
-                    id: 4
-                    url: "https://shop.test/app/home"
-                    method: "GET"
-                    headers: []
-                    body: ""
-                    origin: ""
-                },
-                mut svc2,
-            )
-            assert revisit is .TextResult { ok: true, body: "home", .. }
-            let seen = http.ClientStubCtrl.requests()
-            assert seen.len() == 1
-            assert seen[0].headers.get("cookie") == .Some("prefs=compact; sid=persist99; theme=dark")
-
-            // Update theme=light via NetReq.SetCookie and delete prefs via Set-Cookie Max-Age=0
-            let upd = handle_net_req(
-                browser_ipc.NetReq.SetCookie {
-                    id: 5
-                    url: "https://shop.test/"
-                    set_cookie: "theme=light; Path=/; Max-Age=7200"
-                },
-                mut svc2,
-            )
-            assert upd == browser_ipc.NetResp.Ack { id: 5, ok: true }
-            let cleared = handle_net_req(
-                browser_ipc.NetReq.FetchText {
-                    id: 6
-                    url: "https://shop.test/app/clear-prefs"
-                    method: "POST"
-                    headers: []
-                    body: ""
-                    origin: "https://shop.test"
-                },
-                mut svc2,
-            )
-            assert cleared is .TextResult { ok: true, body: "cleared", .. }
+            assert handle_net_req(net_get(4, "https://shop.test/app/home"), mut svc2) is .TextResult { ok: true, body: "home", .. }
+            assert http.ClientStubCtrl.requests().len() == 1 && http.ClientStubCtrl.requests()[0].headers.get("cookie") == .Some("prefs=compact; sid=persist99; theme=dark")
+            assert handle_net_req(.SetCookie { id: 5, url: "https://shop.test/", set_cookie: "theme=light; Path=/; Max-Age=7200" }, mut svc2) == .Ack { id: 5, ok: true }
+            assert handle_net_req(net_req(6, "POST", "https://shop.test/app/clear-prefs", [], "", "https://shop.test"), mut svc2) is .TextResult { ok: true, body: "cleared", .. }
             assert svc2.last_db_error.is_empty()
         }
-
-        // Session 3: reopen with NetService.with_db_path and confirm update + deletion persisted
         {
             let svc3 = NetService.with_db_path(db_path)?
-            let ck3 = handle_net_req(
-                browser_ipc.NetReq.GetCookieHeader { id: 7, url: "https://shop.test/app/home" },
-                mut svc3,
-            )
-            assert ck3 == browser_ipc.NetResp.CookieHeader {
-                id: 7
-                header: "sid=persist99; theme=light"
-            }
-
-            // Blank db path keeps zero-disk in-memory mode
+            assert handle_net_req(.GetCookieHeader { id: 7, url: "https://shop.test/app/home" }, mut svc3) == .CookieHeader { id: 7, header: "sid=persist99; theme=light" }
             let mem_svc = NetService.with_cache_and_db(8, "   ")?
-            assert mem_svc.db_path.is_none()
-            assert mem_svc.cookies.is_empty()
+            assert mem_svc.db_path.is_none() && mem_svc.cookies.is_empty()
         }
     }
 }
 
 test "conditional caching honors Cache-Control max-age, ETag/If-None-Match, Last-Modified/If-Modified-Since, and 304" {
     let cc = http_cache.CacheControl.parse("public, max-age=60, must-revalidate")
-    assert !cc.no_store
-    assert !cc.no_cache
-    assert !cc.is_private
-    assert cc.must_revalidate
-    assert cc.max_age == .Some(60)
-
+    assert !cc.no_store && !cc.no_cache && !cc.is_private && cc.must_revalidate && cc.max_age == .Some(60)
     let cc_nc = http_cache.CacheControl.parse("no-cache, max-age=\"0\"")
-    assert cc_nc.no_cache
-    assert cc_nc.max_age == .Some(0)
+    assert cc_nc.no_cache && cc_nc.max_age == .Some(0)
 
-    provide {
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
+    provide { std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let svc = NetService.new(32)
-
-        // 1. First fetch returns 200 with ETag + Last-Modified + max-age=10.
-        let h1 = http.ClientHeaders.new()
-        stub_set_header(mut h1, "Content-Type", "text/html; charset=utf-8")
-        stub_set_header(mut h1, "Cache-Control", "max-age=10")
-        stub_set_header(mut h1, "ETag", "\"v1-etag\"")
-        stub_set_header(mut h1, "Last-Modified", "Wed, 21 Oct 2025 07:28:00 GMT")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/article" }
-            reply: .Ok { status: 200u16, headers: h1, body: std.bytes.of_str("<h1>Cached v1</h1>") }
-        })
-
-        let r1 = handle_net_req_at(
-            browser_ipc.NetReq.FetchText {
-                id: 1
-                url: "https://cache.test/article"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            10_000,
-            mut svc,
-        )
-        assert r1 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        stub_route_path(.Some(.Get), "/article", 200u16, [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "max-age=10"), ("ETag", "\"v1-etag\""), ("Last-Modified", "Wed, 21 Oct 2025 07:28:00 GMT")], std.bytes.of_str("<h1>Cached v1</h1>"))
+        assert handle_net_req_at(net_get(1, "https://cache.test/article"), 10_000, mut svc) is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        assert handle_net_req_at(net_get(2, "https://cache.test/article"), 15_000, mut svc) is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
         assert http.ClientStubCtrl.request_count() == 1
-
-        // 2. Within max-age (15_000 < 20_000): served directly from cache with 0 network hits.
-        let r2 = handle_net_req_at(
-            browser_ipc.NetReq.FetchText {
-                id: 2
-                url: "https://cache.test/article"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            15_000,
-            mut svc,
-        )
-        assert r2 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
-        assert http.ClientStubCtrl.request_count() == 1
-
-        // 3. Past max-age (25_000 >= 20_000): sends If-None-Match + If-Modified-Since, receives 304 Not Modified.
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.clear_requests()
-        let h304 = http.ClientHeaders.new()
-        stub_set_header(mut h304, "Cache-Control", "max-age=30")
-        stub_set_header(mut h304, "ETag", "\"v1-etag\"")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/article" }
-            reply: .Ok { status: 304u16, headers: h304, body: [] }
-        })
-
-        let r3 = handle_net_req_at(
-            browser_ipc.NetReq.FetchText {
-                id: 3
-                url: "https://cache.test/article"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            25_000,
-            mut svc,
-        )
-        assert r3 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
-        let reqs3 = http.ClientStubCtrl.requests()
-        assert reqs3.len() == 1
-        assert reqs3[0].headers.get("if-none-match") == .Some("\"v1-etag\"")
-        assert reqs3[0].headers.get("if-modified-since") == .Some("Wed, 21 Oct 2025 07:28:00 GMT")
-
-        // 4. Refreshed max-age=30 keeps entry fresh at 40_000 (< 55_000) without re-hitting network.
-        let r4 = handle_net_req_at(
-            browser_ipc.NetReq.FetchText {
-                id: 4
-                url: "https://cache.test/article"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            40_000,
-            mut svc,
-        )
-        assert r4 is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
-        assert http.ClientStubCtrl.request_count() == 1
-
-        // 5. Cache-Control: no-cache with ETag stores for conditional revalidation (always revalidates).
-        let h_nc = http.ClientHeaders.new()
-        stub_set_header(mut h_nc, "Cache-Control", "no-cache")
-        stub_set_header(mut h_nc, "ETag", "\"nc-1\"")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/reval" }
-            reply: .Ok { status: 200u16, headers: h_nc, body: std.bytes.of_str("reval body") }
-        })
-        let rn1 = handle_net_req_at(
-            browser_ipc.NetReq.FetchText {
-                id: 5
-                url: "https://cache.test/reval"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            50_000,
-            mut svc,
-        )
-        assert rn1 is .TextResult { ok: true, body: "reval body", .. }
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
-        let h_nc_304 = http.ClientHeaders.new()
-        stub_set_header(mut h_nc_304, "ETag", "\"nc-1\"")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/reval" }
-            reply: .Ok { status: 304u16, headers: h_nc_304, body: [] }
-        })
-        let rn2 = handle_net_req_at(
-            browser_ipc.NetReq.FetchText {
-                id: 6
-                url: "https://cache.test/reval"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            50_001,
-            mut svc,
-        )
-        assert rn2 is .TextResult { ok: true, status: 200u16, body: "reval body", .. }
-        assert http.ClientStubCtrl.requests().len() == 1
-        assert http.ClientStubCtrl.requests()[0].headers.get("if-none-match") == .Some("\"nc-1\"")
+        stub_route_path(.Some(.Get), "/article", 304u16, [("Cache-Control", "max-age=30"), ("ETag", "\"v1-etag\"")], [])
+        assert handle_net_req_at(net_get(3, "https://cache.test/article"), 25_000, mut svc) is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        let r3 = http.ClientStubCtrl.requests()
+        assert r3.len() == 1 && r3[0].headers.get("if-none-match") == .Some("\"v1-etag\"") && r3[0].headers.get("if-modified-since") == .Some("Wed, 21 Oct 2025 07:28:00 GMT")
+        assert handle_net_req_at(net_get(4, "https://cache.test/article"), 40_000, mut svc) is .TextResult { ok: true, status: 200u16, body: "<h1>Cached v1</h1>", .. }
+        assert http.ClientStubCtrl.request_count() == 1
+
+        stub_route_path(.Some(.Get), "/reval", 200u16, [("Cache-Control", "no-cache"), ("ETag", "\"nc-1\"")], std.bytes.of_str("reval body"))
+        assert handle_net_req_at(net_get(5, "https://cache.test/reval"), 50_000, mut svc) is .TextResult { ok: true, body: "reval body", .. }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        stub_route_path(.Some(.Get), "/reval", 304u16, [("ETag", "\"nc-1\"")], [])
+        assert handle_net_req_at(net_get(6, "https://cache.test/reval"), 50_001, mut svc) is .TextResult { ok: true, status: 200u16, body: "reval body", .. }
+        assert http.ClientStubCtrl.requests().len() == 1 && http.ClientStubCtrl.requests()[0].headers.get("if-none-match") == .Some("\"nc-1\"")
     }
 }
 
 test "vixen-net decodes ISO-8859-1 responses, enforces SameSite on cross-site requests, and preserves redirect fragments" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let svc = NetService.new(32)
+        stub_route_path(.Some(.Get), "/latin1", 200u16, [("Content-Type", "text/html; charset=ISO-8859-1")], ['<', 'p', '>', 'C', 'a', 'f', 0xE9u8, ' ', 0x80u8, '9', '<', '/', 'p', '>'])
+        assert handle_net_req(net_get(1, "https://legacy.test/latin1"), mut svc) is .TextResult { ok: true, body: "<p>Café €9</p>", .. }
 
-        // 1. ISO-8859-1 / Windows-1252 response body decoding
-        let lat_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut lat_hdrs, "Content-Type", "text/html; charset=ISO-8859-1")
-        let lat_body: Vec<u8> = ['<', 'p', '>', 'C', 'a', 'f', 0xE9u8, ' ', 0x80u8, '9', '<', '/', 'p', '>']
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/latin1" }
-            reply: .Ok { status: 200u16, headers: lat_hdrs, body: move lat_body }
-        })
-        let lat_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 1
-                url: "https://legacy.test/latin1"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert lat_resp is .TextResult { ok: true, body: "<p>Café €9</p>", .. }
-
-        // 2. Redirect preserves fragment when Location omits fragment
-        let frag_redir = http.ClientHeaders.new()
-        stub_set_header(mut frag_redir, "Location", "/docs/new")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/docs/old" }
-            reply: .Ok { status: 301u16, headers: frag_redir, body: [] }
-        })
+        stub_route_path(.Some(.Get), "/docs/old", 301u16, [("Location", "/docs/new")], [])
         http.ClientStubCtrl.on_get("/docs/new", 200u16, "docs-body")
-        let frag_resp = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 2
-                url: "https://docs.test/docs/old#install"
-                method: "GET"
-                headers: []
-                body: ""
-                origin: ""
-            },
-            mut svc,
-        )
-        assert frag_resp is .TextResult { ok: true, final_url: "https://docs.test/docs/new#install", .. }
+        assert handle_net_req(net_get(2, "https://docs.test/docs/old#install"), mut svc) is .TextResult { ok: true, final_url: "https://docs.test/docs/new#install", .. }
 
-        // 3. SameSite=Strict and SameSite=Lax cookies are withheld on cross-site subresource POST
-        let _ = handle_net_req(
-            browser_ipc.NetReq.SetCookie {
-                id: 3
-                url: "https://bank.test/"
-                set_cookie: "csrf_strict=1; Path=/; SameSite=Strict"
-            },
-            mut svc,
-        )
-        let _ = handle_net_req(
-            browser_ipc.NetReq.SetCookie {
-                id: 4
-                url: "https://bank.test/"
-                set_cookie: "sess_lax=2; Path=/; SameSite=Lax"
-            },
-            mut svc,
-        )
-        let _ = handle_net_req(
-            browser_ipc.NetReq.SetCookie {
-                id: 5
-                url: "https://bank.test/"
-                set_cookie: "third=3; Path=/; SameSite=None; Secure"
-            },
-            mut svc,
-        )
+        for c in ["csrf_strict=1; Path=/; SameSite=Strict", "sess_lax=2; Path=/; SameSite=Lax", "third=3; Path=/; SameSite=None; Secure"] {
+            let _ = handle_net_req(.SetCookie { id: 3, url: "https://bank.test/", set_cookie: c.clone() }, mut svc)
+        }
         http.ClientStubCtrl.on_post("/transfer", 200u16, "ok")
         http.ClientStubCtrl.clear_requests()
-        let _ = handle_net_req(
-            browser_ipc.NetReq.FetchText {
-                id: 6
-                url: "https://bank.test/transfer"
-                method: "POST"
-                headers: []
-                body: "amt=1"
-                origin: "https://evil.test"
-            },
-            mut svc,
-        )
-        let xreqs = http.ClientStubCtrl.requests()
-        assert xreqs.len() == 1
-        assert xreqs[0].headers.get("cookie") == .Some("third=3")
+        let _ = handle_net_req(net_req(6, "POST", "https://bank.test/transfer", [], "amt=1", "https://evil.test"), mut svc)
+        assert http.ClientStubCtrl.requests().len() == 1 && http.ClientStubCtrl.requests()[0].headers.get("cookie") == .Some("third=3")
     }
 }
 
 test "rich IPC binary caching preserves bytes, headers, Vary, and 304 revalidation" {
-    provide {
-        std.sys.Clock.Fixed,
-        std.sys.Fs.Empty,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        let img_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut img_hdrs, "Content-Type", "image/png")
-        stub_set_header(mut img_hdrs, "Cache-Control", "max-age=60")
-        stub_set_header(mut img_hdrs, "ETag", "\"img-v1\"")
-        stub_set_header(mut img_hdrs, "X-Vixen-Test", "keep-me")
-        let img_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0xffu8, 0x00u8, 0x0au8]
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/img.bin" }
-            reply: .Ok { status: 200u16, headers: img_hdrs, body: img_bytes }
-        })
-
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_route_path(.Some(.Get), "/img.bin", 200u16, [("Content-Type", "image/png"), ("Cache-Control", "max-age=60"), ("ETag", "\"img-v1\""), ("X-Vixen-Test", "keep-me")], [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0xffu8, 0x00u8, 0x0au8])
         let svc = NetService.new(16)
 
-        // 1. Binary GET caches bytes + full headers and serves a second hit without network I/O.
-        let r1 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 1
-                url: "https://assets.test/img.bin"
-                method: "GET"
-                headers: []
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: true
-            },
-            1_000u64,
-            mut svc,
-        )
-        let .BytesResult { ok: true, status: 200u16, content_type, headers, body_b64, .. } = r1 else {
-            assert false
-            return
-        }
+        let .BytesResult { ok: true, status: 200u16, content_type, headers, body_b64, .. } = handle_ipc_req_at(fetch_get_req(1, "https://assets.test/img.bin", true), 1_000u64, mut svc) else { assert false; return }
         assert content_type == "image/png"
-        let hdr_pairs = vixen.net_ipc.ipc_headers_to_pairs(headers)
-        assert vixen.net_ipc.header_get(hdr_pairs, "etag") == .Some("\"img-v1\"")
-        assert vixen.net_ipc.header_get(hdr_pairs, "x-vixen-test") == .Some("keep-me")
-        let decoded = (try browser_ipc.decode_base64(body_b64)).ok() ?? []
-        assert decoded.len() == 7u64
-        assert decoded[0u64] == 0x89u8
-        assert decoded[4u64] == 0xffu8
-        assert decoded[6u64] == 0x0au8
-
-        let r2 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 2
-                url: "https://assets.test/img.bin"
-                method: "GET"
-                headers: []
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: true
-            },
-            2_000u64,
-            mut svc,
-        )
-        assert r2 is vixen.net_ipc.Response.BytesResult { ok: true, status: 200u16, .. }
+        let hp = vixen.net_ipc.ipc_headers_to_pairs(headers)
+        assert vixen.net_ipc.header_get(hp, "etag") == .Some("\"img-v1\"") && vixen.net_ipc.header_get(hp, "x-vixen-test") == .Some("keep-me")
+        let dec = (try browser_ipc.decode_base64(body_b64)).ok() ?? []
+        assert dec.len() == 7u64 && dec[0u64] == 0x89u8 && dec[4u64] == 0xffu8 && dec[6u64] == 0x0au8
+        assert handle_ipc_req_at(fetch_get_req(2, "https://assets.test/img.bin", true), 2_000u64, mut svc) is .BytesResult { ok: true, status: 200u16, .. }
         assert http.ClientStubCtrl.request_count() == 1
 
-        // 2. Binary POST body bytes survive IPC (base64) without lossy UTF-8 conversion.
-        let upload_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut upload_hdrs, "X-Upload", "yes")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post)
-            matcher: .Exact { path: "/upload" }
-            reply: .Ok { status: 201u16, headers: upload_hdrs, body: std.bytes.of_str("uploaded") }
-        })
+        stub_route_path(.Some(.Post), "/upload", 201u16, [("X-Upload", "yes")], std.bytes.of_str("uploaded"))
         let payload: Vec<u8> = [0xffu8, 0x00u8, 0x80u8, 0xfeu8, 0x41u8]
-        let payload_b64 = browser_ipc.encode_base64(payload.view_of())
-        let post_resp = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 3
-                url: "https://assets.test/upload"
-                method: "POST"
-                headers: [
-                    vixen.net_ipc.Header { key: "Content-Type", value: "application/octet-stream" }
-                ]
-                body: ""
-                body_b64: payload_b64
-                body_binary: true
-                origin: "https://assets.test"
-                binary_response: false
-            },
-            3_000u64,
-            mut svc,
-        )
-        let .TextResult { ok: true, status: 201u16, body, headers: post_headers, .. } = post_resp else {
-            assert false
-            return
-        }
-        assert body == "uploaded"
-        assert vixen.net_ipc.header_get(
-            vixen.net_ipc.ipc_headers_to_pairs(post_headers),
-            "x-upload",
-        ) == .Some("yes")
+        let post_resp = handle_ipc_req_at(.Fetch { id: 3, url: "https://assets.test/upload", method: "POST", headers: [vixen.net_ipc.Header { key: "Content-Type", value: "application/octet-stream" }], body: "", body_b64: browser_ipc.encode_base64(payload.view_of()), body_binary: true, origin: "https://assets.test", binary_response: false }, 3_000u64, mut svc)
+        let .TextResult { ok: true, status: 201u16, body, headers: post_headers, .. } = post_resp else { assert false; return }
+        assert body == "uploaded" && vixen.net_ipc.header_get(vixen.net_ipc.ipc_headers_to_pairs(post_headers), "x-upload") == .Some("yes")
         let seen = http.ClientStubCtrl.requests()
-        assert seen.len() == 2u64
-        assert seen[1].method == .Post
-        let .Bytes { data: posted_bytes } = seen[1].body else {
-            assert false
-            return
-        }
-        assert posted_bytes.len() == payload.len()
-        for bi in 0..payload.len() {
-            assert posted_bytes[bi] == payload[bi]
-        }
-        assert seen[1].headers.get("content-type") == .Some("application/octet-stream")
+        assert seen.len() == 2u64 && seen[1].method == .Post && seen[1].headers.get("content-type") == .Some("application/octet-stream")
+        let .Bytes { data: posted_bytes } = seen[1].body else { assert false; return }
+        assert posted_bytes == payload
 
-        // 3. Vary: Accept-Language separates cached variants.
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
-        let vary_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut vary_hdrs, "Content-Type", "text/plain")
-        stub_set_header(mut vary_hdrs, "Cache-Control", "max-age=60")
-        stub_set_header(mut vary_hdrs, "Vary", "Accept-Language")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/vary" }
-            reply: .Ok { status: 200u16, headers: vary_hdrs, body: std.bytes.of_str("vary-body") }
-        })
-        let en1 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 10
-                url: "https://vary.test/vary"
-                method: "GET"
-                headers: [vixen.net_ipc.Header { key: "Accept-Language", value: "en" }]
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: false
-            },
-            4_000u64,
-            mut svc,
-        )
-        let fr1 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 11
-                url: "https://vary.test/vary"
-                method: "GET"
-                headers: [vixen.net_ipc.Header { key: "Accept-Language", value: "fr" }]
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: false
-            },
-            5_000u64,
-            mut svc,
-        )
-        let en2 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 12
-                url: "https://vary.test/vary"
-                method: "GET"
-                headers: [vixen.net_ipc.Header { key: "Accept-Language", value: "en" }]
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: false
-            },
-            6_000u64,
-            mut svc,
-        )
-        assert en1 is vixen.net_ipc.Response.TextResult { ok: true, body: "vary-body", .. }
-        assert fr1 is vixen.net_ipc.Response.TextResult { ok: true, body: "vary-body", .. }
-        assert en2 is vixen.net_ipc.Response.TextResult { ok: true, body: "vary-body", .. }
+        stub_route_path(.Some(.Get), "/vary", 200u16, [("Content-Type", "text/plain"), ("Cache-Control", "max-age=60"), ("Vary", "Accept-Language")], std.bytes.of_str("vary-body"))
+        let vary_cases: Vec<(u64, str, u64)> = [(10, "en", 4_000u64), (11, "fr", 5_000u64), (12, "en", 6_000u64)]
+        for vc in vary_cases {
+            let r = handle_ipc_req_at(.Fetch { id: vc.0, url: "https://vary.test/vary", method: "GET", headers: [vixen.net_ipc.Header { key: "Accept-Language", value: vc.1.clone() }], body: "", body_b64: "", body_binary: false, origin: "", binary_response: false }, vc.2, mut svc)
+            assert r is .TextResult { ok: true, body: "vary-body", .. }
+        }
         assert http.ClientStubCtrl.request_count() == 2u64
 
-        // 4. 304 merge refreshes validators/headers while keeping the cached body.
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
-        let reval_hdrs = http.ClientHeaders.new()
-        stub_set_header(mut reval_hdrs, "Content-Type", "text/plain")
-        stub_set_header(mut reval_hdrs, "Cache-Control", "max-age=1")
-        stub_set_header(mut reval_hdrs, "ETag", "\"r1\"")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/reval" }
-            reply: .Ok { status: 200u16, headers: reval_hdrs, body: std.bytes.of_str("reval-body") }
-        })
-        let reval1 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 20
-                url: "https://reval.test/reval"
-                method: "GET"
-                headers: []
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: false
-            },
-            10_000u64,
-            mut svc,
-        )
-        assert reval1 is vixen.net_ipc.Response.TextResult { ok: true, status: 200u16, body: "reval-body", .. }
+        stub_route_path(.Some(.Get), "/reval", 200u16, [("Content-Type", "text/plain"), ("Cache-Control", "max-age=1"), ("ETag", "\"r1\"")], std.bytes.of_str("reval-body"))
+        assert handle_ipc_req_at(fetch_get_req(20, "https://reval.test/reval", false), 10_000u64, mut svc) is .TextResult { ok: true, status: 200u16, body: "reval-body", .. }
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
-        let h304 = http.ClientHeaders.new()
-        stub_set_header(mut h304, "Cache-Control", "max-age=60")
-        stub_set_header(mut h304, "ETag", "\"r1\"")
-        stub_set_header(mut h304, "X-Revalidated", "yes")
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Get)
-            matcher: .Exact { path: "/reval" }
-            reply: .Ok { status: 304u16, headers: h304, body: [] }
-        })
-        let reval2 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 21
-                url: "https://reval.test/reval"
-                method: "GET"
-                headers: []
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: false
-            },
-            20_000u64,
-            mut svc,
-        )
-        let .TextResult { ok: true, status: 200u16, body: reval_body, headers: reval_out, .. } = reval2 else {
-            assert false
-            return
-        }
-        assert reval_body == "reval-body"
-        let reval_pairs = vixen.net_ipc.ipc_headers_to_pairs(reval_out)
-        assert vixen.net_ipc.header_get(reval_pairs, "x-revalidated") == .Some("yes")
-        let reqs304 = http.ClientStubCtrl.requests()
-        assert reqs304.len() == 1u64
-        assert reqs304[0].headers.get("if-none-match") == .Some("\"r1\"")
-
-        let reval3 = handle_ipc_req_at(
-            vixen.net_ipc.Request.Fetch {
-                id: 22
-                url: "https://reval.test/reval"
-                method: "GET"
-                headers: []
-                body: ""
-                body_b64: ""
-                body_binary: false
-                origin: ""
-                binary_response: false
-            },
-            30_000u64,
-            mut svc,
-        )
-        assert reval3 is vixen.net_ipc.Response.TextResult { ok: true, body: "reval-body", .. }
+        stub_route_path(.Some(.Get), "/reval", 304u16, [("Cache-Control", "max-age=60"), ("ETag", "\"r1\""), ("X-Revalidated", "yes")], [])
+        let .TextResult { ok: true, status: 200u16, body: rb, headers: ro, .. } = handle_ipc_req_at(fetch_get_req(21, "https://reval.test/reval", false), 20_000u64, mut svc) else { assert false; return }
+        assert rb == "reval-body" && vixen.net_ipc.header_get(vixen.net_ipc.ipc_headers_to_pairs(ro), "x-revalidated") == .Some("yes")
+        assert http.ClientStubCtrl.requests().len() == 1u64 && http.ClientStubCtrl.requests()[0].headers.get("if-none-match") == .Some("\"r1\"")
+        assert handle_ipc_req_at(fetch_get_req(22, "https://reval.test/reval", false), 30_000u64, mut svc) is .TextResult { ok: true, body: "reval-body", .. }
         assert http.ClientStubCtrl.request_count() == 1u64
     }
 }
@@ -1834,15 +492,11 @@ test "resolve_db_path supports --db-path, environment override, and in-memory mo
 
 test "w3-b2 connect_nonblocking_with_poll handles immediate, delayed InProgress, timeout, and refused under SimNet" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
-        // 1. Unbound port refuses immediately.
         assert probe_tcp_connect_nonblocking(std.sys.SocketAddr.localhost(12345u16), .Some(5_000_000u64)) == .Refused
-
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
         defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-        let addr = std.sys.SocketAddr.localhost(port)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
 
-        // 2. Immediate non-blocking connect succeeds with `.ConnectedImmediate` and transfers data.
         match connect_nonblocking_with_poll(addr, .Some(10_000_000u64)) {
             .Ok((cfd, outcome)) => {
                 defer std.sys.Net.close_quiet(move cfd)
@@ -1851,17 +505,14 @@ test "w3-b2 connect_nonblocking_with_poll handles immediate, delayed InProgress,
                 defer std.sys.Net.close_quiet(move afd)
                 std.sys.Net.send(cfd, b"ping-imm")?
                 let rx = std.bytes.Bytes.new()
-                assert std.sys.Net.recv_upto(afd, mut rx, 32u64)? == 8u64
-                assert std.bytes.eq(rx.view_of(), b"ping-imm")
+                assert std.sys.Net.recv_upto(afd, mut rx, 32u64)? == 8u64 && std.bytes.eq(rx.view_of(), b"ping-imm")
             }
             .Err(_) => assert false
         }
 
-        // 3. Delayed connect yields `InProgress`, times out at 0 ns, refuses closed port, and succeeds via Poll + `connect_finish`.
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 10_000_000u64 })
         assert probe_tcp_connect_nonblocking(addr, .Some(0u64)) == .TimedOut
         assert probe_tcp_connect_nonblocking(std.sys.SocketAddr.localhost(12346u16), .Some(50_000_000u64)) == .Refused
-
         match connect_nonblocking_with_poll(addr, .Some(50_000_000u64)) {
             .Ok((cfd2, outcome2)) => {
                 defer std.sys.Net.close_quiet(move cfd2)
@@ -1872,8 +523,7 @@ test "w3-b2 connect_nonblocking_with_poll handles immediate, delayed InProgress,
                 std.sim.ClockCtrl.advance(20_000_000u64)
                 std.sim.NetCtrl.deliver_due(std.sim.ClockCtrl.peek_ns())
                 let rx2 = std.bytes.Bytes.new()
-                assert std.sys.Net.recv_upto(afd2, mut rx2, 32u64)? == 11u64
-                assert std.bytes.eq(rx2.view_of(), b"ping-polled")
+                assert std.sys.Net.recv_upto(afd2, mut rx2, 32u64)? == 11u64 && std.bytes.eq(rx2.view_of(), b"ping-polled")
             }
             .Err(_) => assert false
         }
@@ -1886,9 +536,7 @@ test "w3-b2 connect_nonblocking_with_poll and probe_tcp_connect_nonblocking work
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
             defer std.sys.Net.close_quiet(move listener)
             let p = std.sys.Net.local_port(listener)?
-            let addr = std.sys.SocketAddr.localhost(p)
-
-            match connect_nonblocking_with_poll(addr, .Some(2_000_000_000u64)) {
+            match connect_nonblocking_with_poll(std.sys.SocketAddr.localhost(p), .Some(2_000_000_000u64)) {
                 .Ok((cfd, outcome)) => {
                     defer std.sys.Net.close_quiet(move cfd)
                     assert outcome == .ConnectedImmediate || outcome == .ConnectedAfterPoll
@@ -1896,15 +544,12 @@ test "w3-b2 connect_nonblocking_with_poll and probe_tcp_connect_nonblocking work
                     defer std.sys.Net.close_quiet(move afd)
                     std.sys.Net.send(cfd, b"live-ok")?
                     let rx = std.bytes.Bytes.new()
-                    assert std.sys.Net.recv_upto(afd, mut rx, 32u64)? == 7u64
-                    assert std.bytes.eq(rx.view_of(), b"live-ok")
+                    assert std.sys.Net.recv_upto(afd, mut rx, 32u64)? == 7u64 && std.bytes.eq(rx.view_of(), b"live-ok")
                 }
                 .Err(_) => assert false
             }
             p
         }
-
-        // Listener is closed on block exit; verify non-blocking probe detects `.Refused`.
         let closed_outcome = probe_tcp_connect_nonblocking(std.sys.SocketAddr.localhost(port), .Some(1_000_000_000u64))
         assert closed_outcome == .Refused || closed_outcome == .Failed
     }

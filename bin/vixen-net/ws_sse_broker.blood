@@ -1,6 +1,5 @@
 namespace vixen_net
 
-/// Default hard caps for the live WebSocket and Server-Sent Events broker.
 pub const MAX_WS_SESSIONS: u64 = 64u64
 pub const MAX_SSE_SESSIONS: u64 = 64u64
 pub const MAX_WS_QUEUE_FRAMES: u64 = 256u64
@@ -11,11 +10,9 @@ pub const MAX_SSE_QUEUE_BYTES: u64 = 4 * 1024 * 1024
 pub const DEFAULT_BROKER_CONNECT_TIMEOUT_MS: u64 = 5_000u64
 priv const MAX_HANDSHAKE_HEAD_BYTES: u64 = 16_384u64
 
-/// Security and resource bounds for `NetBroker` (fail-closed SSRF defaults).
 @derive(Eq, Show)
 pub struct BrokerPolicy {
     pub allow_private_ips: bool = false
-    pub allow_insecure_ws_from_https: bool = false
     pub max_ws_sessions: u64 = MAX_WS_SESSIONS
     pub max_sse_sessions: u64 = MAX_SSE_SESSIONS
     pub max_ws_queue_frames: u64 = MAX_WS_QUEUE_FRAMES
@@ -26,838 +23,293 @@ pub struct BrokerPolicy {
     pub connect_timeout_ms: u64 = DEFAULT_BROKER_CONNECT_TIMEOUT_MS
 }
 
-// ============================================================================
-// SSRF, Origin & Header Validation Helpers
-// ============================================================================
-
 priv fn has_crlf_or_nul(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b == 0u8 || b == '\r' || b == '\n' {
-            return true
-        }
+        if b == '\r' || b == '\n' || b == 0u8 { return true }
     }
     false
 }
 
-priv fn parse_strict_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
-    let parts = host.split(".")
-    if parts.len() != 4u64 {
-        return .None
-    }
-    let octs: Vec<u8> = Vec.with_capacity(4u64)
-    for part in parts {
-        if part.is_empty() || part.len() > 3u64 {
-            return .None
-        }
-        if part.len() > 1u64 && part.byte(0u64) == '0' {
-            return .None
-        }
-        let v = (try std.num.parse_u64(part)).ok() ?? return .None
-        if v > 255u64 {
-            return .None
-        }
-        octs.push(v.to_u8())
-    }
-    .Some((octs[0], octs[1], octs[2], octs[3]))
-}
-
-priv fn is_private_ipv4(a: u8, b: u8, _c: u8, _d: u8) -> bool {
-    if a == 0u8 || a == 10u8 || a == 127u8 {
-        return true
-    }
-    if a == 100u8 && b >= 64u8 && b <= 127u8 {
-        return true
-    }
-    if a == 169u8 && b == 254u8 {
-        return true
-    }
-    if a == 172u8 && b >= 16u8 && b <= 31u8 {
-        return true
-    }
-    if a == 192u8 && b == 168u8 {
-        return true
-    }
-    if a >= 224u8 {
-        return true
-    }
-    false
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 priv fn is_obfuscated_ip_host(lower: str) -> bool {
-    if lower.starts_with("0x") {
-        return true
+    if lower.is_empty() { return true }
+    let all_digits = for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b < '0' || b > '9' { break false }
+    } else { true }
+    if all_digits { return true }
+    if lower.starts_with("0x") && lower.len() > 2u64 {
+        let all_hex = for i in 2..lower.len() {
+            if !is_hex_digit(lower.byte(i)) { break false }
+        } else { true }
+        if all_hex { return true }
     }
-    let all_digits = !lower.is_empty()
-    for i in 0..lower.len() {
-        let ch = lower.byte(i)
-        if ch < '0' || ch > '9' {
-            all_digits = false
-            break
-        }
-    }
-    if all_digits {
-        return true
-    }
-    let parts = lower.split(".")
-    if parts.len() == 4u64 {
-        for p in parts {
-            if p.len() > 1u64 && p.byte(0u64) == '0' {
-                return true
-            }
-        }
+    for seg in lower.split(".") {
+        if seg.starts_with("0x") || (seg.len() > 1u64 && seg.byte(0) == '0') { return true }
     }
     false
 }
 
-priv fn is_private_ipv6(lower: str) -> bool {
-    if lower == "::" || lower == "::1" || lower == "0:0:0:0:0:0:0:1" || lower == "0:0:0:0:0:0:0:0" {
-        return true
-    }
-    if lower.starts_with("fc") || lower.starts_with("fd") {
-        return true
-    }
-    if lower.starts_with("fe8")
-        || lower.starts_with("fe9")
-        || lower.starts_with("fea")
-        || lower.starts_with("feb")
-    {
-        return true
-    }
-    if lower.starts_with("::ffff:") {
-        let tail_v: view str = lower[7u64..]
-        if parse_strict_ipv4(tail_v.to_owned()) is .Some((a, b, c, d)) {
-            return is_private_ipv4(a, b, c, d)
-        }
-        return true
-    }
-    false
-}
-
-/// Return `true` when `host` names a loopback, private, link-local, metadata, or obfuscated IP
-/// address that must be blocked by SSRF policy unless `allow_private_ips` is explicitly enabled.
+/// Fail-closed SSRF guard blocking localhost, RFC 1918/4193/6598, loopback, link-local/metadata,
+/// IPv4-mapped IPv6, and obfuscated integer/hex/octal IP literals.
 pub fn is_ssrf_blocked_host(host: str) -> bool {
-    let trimmed = host.trim()
-    if trimmed.is_empty() {
-        return true
-    }
-    let unwrapped = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
-        let inner: view str = trimmed[1u64..(trimmed.len() - 1u64)]
-        inner.to_owned()
+    let lower = web_cap.to_ascii_lower(host.trim())
+    if lower.is_empty() { return true }
+    let bare = if lower.starts_with("[") && lower.ends_with("]") && lower.len() >= 2u64 {
+        let v: view str = lower[1u64..(lower.len() - 1u64)]
+        v.to_owned()
     } else {
-        trimmed.clone()
+        lower
     }
-    let lower = web_cap.to_ascii_lower(unwrapped)
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+    if bare == "localhost" || bare.ends_with(".localhost") || bare == "metadata.google.internal" {
         return true
     }
-    if lower.contains(":") {
-        return is_private_ipv6(lower)
-    }
-    if parse_strict_ipv4(lower) is .Some((a, b, c, d)) {
-        return is_private_ipv4(a, b, c, d)
-    }
-    is_obfuscated_ip_host(lower)
-}
-
-priv fn is_ws_token_char(b: u8) -> bool {
-    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
-        return true
-    }
-    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
-        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`'
-        || b == '|' || b == '~'
+    if http.is_private(bare) { return true }
+    is_obfuscated_ip_host(bare)
 }
 
 priv fn is_valid_ws_subprotocol(proto: str) -> bool {
-    if proto.is_empty() {
-        return false
-    }
+    if proto.is_empty() || proto.len() > 128u64 { return false }
     for i in 0..proto.len() {
-        if !is_ws_token_char(proto.byte(i)) {
-            return false
-        }
+        let b = proto.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '#' || b == '$'
+            || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '^'
+            || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
     }
     true
 }
 
-priv fn is_forbidden_ws_custom_header(name_lower: str) -> bool {
-    name_lower.is_empty()
-        || name_lower == "host"
-        || name_lower == "upgrade"
-        || name_lower == "connection"
-        || name_lower == "sec-websocket-key"
-        || name_lower == "sec-websocket-version"
-        || name_lower == "sec-websocket-protocol"
-        || name_lower == "sec-websocket-extensions"
-        || name_lower == "origin"
+priv fn is_forbidden_ws_custom_header(lo: str) -> bool {
+    lo.starts_with("sec-websocket-") || lo == "upgrade" || lo == "connection" || lo == "host" || lo == "origin"
 }
 
-priv fn validate_common_headers(
-    headers: Vec<vixen.net_ipc.Header>,
-    forbid_ws_reserved: bool,
-) fails { web_cap.Error } {
+priv fn validate_common_open(
+    url_str: str, plain_scheme: str, tls_scheme: str, headers: Vec<vixen.net_ipc.Header>,
+    origin: str, policy: BrokerPolicy, for_ws: bool,
+) -> web_cap.Url fails { web_cap.Error } {
+    if has_crlf_or_nul(url_str) || has_crlf_or_nul(origin) {
+        fail web_cap.Error.Network("CR/LF/NUL rejected in URL or Origin")
+    }
+    let parsed = try { web_cap.Url.parse(url_str)? } catch {
+        e => fail web_cap.Error.Network("invalid URL: ${e.message()}")
+    }
+    let scheme = web_cap.to_ascii_lower(parsed.scheme)
+    if scheme != plain_scheme && scheme != tls_scheme {
+        fail web_cap.Error.Network("URL requires $plain_scheme:// or $tls_scheme:// scheme: ${parsed.scheme}")
+    }
+    if parsed.host.is_empty() { fail web_cap.Error.Network("URL missing host") }
+    if !policy.allow_private_ips && is_ssrf_blocked_host(parsed.host) {
+        fail web_cap.Error.Network("SSRF policy blocked private/metadata host: ${parsed.host}")
+    }
+    if for_ws && scheme == "ws" && web_cap.to_ascii_lower(origin.trim()).starts_with("https://") {
+        fail web_cap.Error.Network("mixed content blocked: ws:// from https:// origin")
+    }
     for h in headers {
         if has_crlf_or_nul(h.key) || has_crlf_or_nul(h.value) {
-            fail web_cap.Error.Network("header contains forbidden CRLF or NUL byte")
+            fail web_cap.Error.Network("header injection rejected: ${h.key}")
         }
-        let lower = web_cap.to_ascii_lower(h.key.trim())
-        if lower.is_empty() {
-            fail web_cap.Error.Network("empty header name")
-        }
-        if forbid_ws_reserved && is_forbidden_ws_custom_header(lower) {
+        let lo = web_cap.to_ascii_lower(h.key.trim())
+        if for_ws && is_forbidden_ws_custom_header(lo) {
             fail web_cap.Error.Network("forbidden WebSocket handshake header: ${h.key}")
         }
     }
+    parsed
 }
 
-/// Validate WebSocket URL, SSRF target policy, mixed-content origin policy, subprotocols, and headers.
 pub fn validate_ws_open(
-    url: str,
-    protocols: Vec<str>,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-    policy: BrokerPolicy,
+    url_str: str, protocols: Vec<str>, headers: Vec<vixen.net_ipc.Header>, origin: str, policy: BrokerPolicy,
 ) -> web_cap.Url fails { web_cap.Error } {
-    let parsed = try { web_cap.Url.parse(url.trim())? } catch {
-        e => fail web_cap.Error.InvalidUrl(e.message())
+    let parsed = validate_common_open(url_str, "ws", "wss", headers, origin, policy, true)?
+    let seen: Set<str> = Set.new()
+    for p in protocols {
+        if !is_valid_ws_subprotocol(p) { fail web_cap.Error.Network("invalid WebSocket subprotocol token: $p") }
+        if !seen.insert(p.clone()) { fail web_cap.Error.Network("duplicate WebSocket subprotocol: $p") }
     }
-    let scheme = web_cap.to_ascii_lower(parsed.scheme)
-    if scheme != "ws" && scheme != "wss" {
-        fail web_cap.Error.UnsupportedScheme(parsed.scheme)
-    }
-    if parsed.host.is_empty() || !parsed.username.is_empty() || !parsed.password.is_empty() {
-        fail web_cap.Error.InvalidUrl("WebSocket URL must have a host and no embedded credentials")
-    }
-    if !policy.allow_private_ips && is_ssrf_blocked_host(parsed.host) {
-        fail web_cap.Error.Network("SSRF blocked WebSocket target host: ${parsed.host}")
-    }
-    if has_crlf_or_nul(origin) {
-        fail web_cap.Error.Network("invalid WebSocket origin header")
-    }
-    let origin_trim = origin.trim()
-    if !origin_trim.is_empty() {
-        let orig_lower = web_cap.to_ascii_lower(origin_trim)
-        if orig_lower.starts_with("https://") && scheme == "ws" && !policy.allow_insecure_ws_from_https {
-            fail web_cap.Error.Network("blocked mixed-content ws:// from secure origin $origin_trim")
-        }
-    }
-    for i in 0..protocols.len() {
-        let p = protocols[i]
-        if !is_valid_ws_subprotocol(p) {
-            fail web_cap.Error.Network("invalid WebSocket subprotocol token: $p")
-        }
-        for j in 0..i {
-            if protocols[j] == p {
-                fail web_cap.Error.Network("duplicate WebSocket subprotocol: $p")
-            }
-        }
-    }
-    validate_common_headers(headers, true)?
     parsed
 }
 
-/// Validate SSE URL, SSRF target policy, `Last-Event-ID`, origin, and custom headers.
 pub fn validate_sse_open(
-    url: str,
-    last_event_id: str,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-    policy: BrokerPolicy,
+    url_str: str, last_event_id: str, headers: Vec<vixen.net_ipc.Header>, origin: str, policy: BrokerPolicy,
 ) -> web_cap.Url fails { web_cap.Error } {
-    let parsed = try { web_cap.Url.parse(url.trim())? } catch {
-        e => fail web_cap.Error.InvalidUrl(e.message())
-    }
-    if !is_http_scheme(parsed) {
-        fail web_cap.Error.UnsupportedScheme(parsed.scheme)
-    }
-    if parsed.host.is_empty() || !parsed.username.is_empty() || !parsed.password.is_empty() {
-        fail web_cap.Error.InvalidUrl("SSE URL must have a host and no embedded credentials")
-    }
-    if !policy.allow_private_ips && is_ssrf_blocked_host(parsed.host) {
-        fail web_cap.Error.Network("SSRF blocked SSE target host: ${parsed.host}")
-    }
-    if has_crlf_or_nul(last_event_id) || has_crlf_or_nul(origin) {
-        fail web_cap.Error.Network("invalid SSE Last-Event-ID or Origin header")
-    }
-    validate_common_headers(headers, false)?
-    parsed
+    if has_crlf_or_nul(last_event_id) { fail web_cap.Error.Network("CR/LF/NUL rejected in SSE Last-Event-ID") }
+    validate_common_open(url_str, "http", "https", headers, origin, policy, false)?
 }
 
 // ============================================================================
-// Pure RFC 6455 WebSocket Session State Machine
+// Bounded WebSocket Frame Queue & Pure Sans-I/O WsSessionState (over http.WsClient)
 // ============================================================================
 
-/// Generate a random canonical 24-char RFC 6455 `Sec-WebSocket-Key`.
-pub fn generate_ws_client_key() -> str needs { std.sys.Random } {
-    let raw = (try std.sys.Random.bytes(16u64)).ok() ?? [
-        0x76u8, 0x69u8, 0x78u8, 0x65u8, 0x6Eu8, 0x2Du8, 0x77u8, 0x73u8,
-        0x2Du8, 0x6Bu8, 0x65u8, 0x79u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8,
-    ]
-    browser_ipc.encode_base64(raw.view_of())
+priv struct WsFrameQueue {
+    open: bool = true
+    close_received: bool = false
+    close_code: u16 = 0u16
+    close_reason: str = ""
+    queue: Vec<vixen.net_ipc.WsFrameData> = []
+    queue_bytes: u64 = 0u64
+    max_frames: u64 = MAX_WS_QUEUE_FRAMES
+    max_bytes: u64 = MAX_WS_QUEUE_BYTES
+    overflow: bool = false
 }
 
-/// Generate a random 4-byte RFC 6455 client masking key.
-pub fn generate_ws_mask() -> [u8; 4] needs { std.sys.Random } {
-    let raw = (try std.sys.Random.bytes(4u64)).ok() ?? [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
-    if raw.len() >= 4u64 {
-        [raw[0], raw[1], raw[2], raw[3]]
-    } else {
-        [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+priv fn ws_frame_queue_from_policy(p: BrokerPolicy) -> WsFrameQueue {
+    WsFrameQueue {
+        max_frames: if p.max_ws_queue_frames == 0u64 { MAX_WS_QUEUE_FRAMES } else { p.max_ws_queue_frames },
+        max_bytes: if p.max_ws_queue_bytes == 0u64 { MAX_WS_QUEUE_BYTES } else { p.max_ws_queue_bytes },
     }
-}
-
-priv fn host_header_for_url(url: web_cap.Url, def_port: u16) -> str {
-    let host_txt = if url.host.contains(":") && !url.host.starts_with("[") {
-        "[${url.host}]"
-    } else {
-        url.host.clone()
-    }
-    match url.port {
-        .Some(p) if p != def_port => "$host_txt:$p"
-        _ => host_txt
-    }
-}
-
-priv fn target_path_for_url(url: web_cap.Url) -> str {
-    let base = if url.path.is_empty() { "/" } else { url.path.clone() }
-    match url.query {
-        .Some(q) => "$base?$q"
-        .None => base
-    }
-}
-
-/// Build an RFC 6455 HTTP/1.1 Upgrade request head.
-pub fn build_ws_upgrade_request(
-    url: web_cap.Url,
-    client_key: str,
-    protocols: Vec<str>,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-) -> str {
-    let is_wss = web_cap.eq_ignore_ascii_case(url.scheme, "wss")
-    let def_port: u16 = if is_wss { 443u16 } else { 80u16 }
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_str("GET ")
-    out.push_str(target_path_for_url(url))
-    out.push_str(" HTTP/1.1\r\nHost: ")
-    out.push_str(host_header_for_url(url, def_port))
-    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
-    out.push_str(client_key)
-    out.push_str("\r\n")
-    if !origin.trim().is_empty() {
-        out.push_str("Origin: ")
-        out.push_str(origin.trim())
-        out.push_str("\r\n")
-    }
-    if !protocols.is_empty() {
-        out.push_str("Sec-WebSocket-Protocol: ")
-        for i in 0..protocols.len() {
-            if i > 0u64 { out.push_str(", ") }
-            out.push_str(protocols[i])
-        }
-        out.push_str("\r\n")
-    }
-    for h in headers {
-        let k = h.key.trim()
-        if !k.is_empty() {
-            out.push_str(k)
-            out.push_str(": ")
-            out.push_str(h.value)
-            out.push_str("\r\n")
-        }
-    }
-    out.push_str("\r\n")
-    out.to_str() ?? ""
-}
-
-priv fn parse_http_status_code(status_line: str) -> u16 fails { web_cap.Error } {
-    let trimmed = status_line.trim()
-    let sp1 = try { trimmed.find(" ")? } catch {
-        _ => fail web_cap.Error.Network("malformed HTTP status line: $trimmed")
-    }
-    let rest_v: view str = trimmed[(sp1 + 1u64)..]
-    let rest = rest_v.to_owned().trim()
-    if rest.len() < 3u64 {
-        fail web_cap.Error.Network("short HTTP status line: $trimmed")
-    }
-    let code_v: view str = rest[0u64..3u64]
-    let code_u64 = try { std.num.parse_u64(code_v.to_owned())? } catch {
-        _ => fail web_cap.Error.Network("invalid HTTP status code: $trimmed")
-    }
-    code_u64.to_u16()
-}
-
-priv fn parse_head_headers(raw_head: str) -> (u16, Vec<(str, str)>) fails { web_cap.Error } {
-    let lines = raw_head.split("\r\n")
-    if lines.is_empty() {
-        fail web_cap.Error.Network("empty HTTP response head")
-    }
-    let status = parse_http_status_code(lines[0])?
-    let hdrs: Vec<(str, str)> = []
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { break }
-        if (try line.find(":")).ok() is .Some(colon) {
-            let k_v: view str = line[0u64..colon]
-            let v_v: view str = line[(colon + 1u64)..]
-            hdrs.push((web_cap.to_ascii_lower(k_v.to_owned().trim()), v_v.to_owned().trim()))
-        }
-    }
-    (status, move hdrs)
-}
-
-
-
-priv fn header_tokens_contain(val: str, target_lower: str) -> bool {
-    for tok in val.split(",") {
-        if web_cap.eq_ignore_ascii_case(tok.trim(), target_lower) {
-            return true
-        }
-    }
-    false
-}
-
-/// Verify an HTTP/1.1 101 WebSocket handshake response using `http.websocket_accept_key`.
-/// Returns `(negotiated_protocol, extensions)`.
-pub fn verify_ws_upgrade_response(
-    raw_head: str,
-    expected_client_key: str,
-    requested_protocols: Vec<str>,
-) -> (str, str) fails { web_cap.Error } {
-    let (status, hdrs) = parse_head_headers(raw_head)?
-    if status != 101u16 {
-        fail web_cap.Error.Network("WebSocket handshake rejected with HTTP $status")
-    }
-    let upg = vixen.net_ipc.header_get(hdrs, "upgrade") ?? ""
-    if !web_cap.eq_ignore_ascii_case(upg, "websocket") {
-        fail web_cap.Error.Network("WebSocket 101 missing Upgrade: websocket")
-    }
-    let conn = vixen.net_ipc.header_get(hdrs, "connection") ?? ""
-    if !header_tokens_contain(conn, "upgrade") {
-        fail web_cap.Error.Network("WebSocket 101 missing Connection: Upgrade")
-    }
-    let want_accept = http.websocket_accept_key(expected_client_key)
-    if want_accept.is_empty() {
-        fail web_cap.Error.Network("invalid local Sec-WebSocket-Key")
-    }
-    let got_accept = vixen.net_ipc.header_get(hdrs, "sec-websocket-accept") ?? ""
-    if got_accept != want_accept {
-        fail web_cap.Error.Network("Sec-WebSocket-Accept mismatch")
-    }
-    let proto = vixen.net_ipc.header_get(hdrs, "sec-websocket-protocol") ?? ""
-    if !proto.is_empty() {
-        let matched = for req_p in requested_protocols {
-            if req_p == proto { break true }
-        } else {
-            false
-        }
-        if !matched {
-            fail web_cap.Error.Network("server selected unrequested subprotocol: $proto")
-        }
-    }
-    let exts = vixen.net_ipc.header_get(hdrs, "sec-websocket-extensions") ?? ""
-    (proto, exts)
-}
-
-/// Pure RFC 6455 WebSocket session state machine with bounded receive queue, fragmented message
-/// reassembly, automatic Pong replies, and Close frame handshake handling.
-pub struct WsSessionState {
-    pub conn_id: u64
-    pub protocol: str = ""
-    pub extensions: str = ""
-    pub open: bool = true
-    pub close_sent: bool = false
-    pub close_received: bool = false
-    pub close_code: u16 = 0u16
-    pub close_reason: str = ""
-    pub queue_overflow: bool = false
-    priv rx_buf: std.bytes.Bytes
-    priv tx_buf: std.bytes.Bytes
-    priv frag_opcode: Option<u8> = .None
-    priv frag_buf: std.bytes.Bytes
-    priv queue: Vec<vixen.net_ipc.WsFrameData>
-    priv queue_bytes: u64 = 0u64
-    priv max_queue_frames: u64 = MAX_WS_QUEUE_FRAMES
-    priv max_queue_bytes: u64 = MAX_WS_QUEUE_BYTES
-    priv max_frame_bytes: u64 = MAX_WS_FRAME_BYTES
-}
-
-/// Create a fresh open `WsSessionState` bounded by `policy`.
-pub fn WsSessionState.new(
-    conn_id: u64,
-    protocol: str,
-    extensions: str,
-    policy: BrokerPolicy,
-) -> WsSessionState {
-    WsSessionState {
-        conn_id
-        protocol: protocol.clone()
-        extensions: extensions.clone()
-        rx_buf: std.bytes.Bytes.new()
-        tx_buf: std.bytes.Bytes.new()
-        frag_buf: std.bytes.Bytes.new()
-        queue: []
-        max_queue_frames: if policy.max_queue_frames_ws() == 0u64 { MAX_WS_QUEUE_FRAMES } else { policy.max_queue_frames_ws() }
-        max_queue_bytes: if policy.max_ws_queue_bytes == 0u64 { MAX_WS_QUEUE_BYTES } else { policy.max_ws_queue_bytes }
-        max_frame_bytes: if policy.max_ws_frame_bytes == 0u64 { MAX_WS_FRAME_BYTES } else { policy.max_ws_frame_bytes }
-    }
-}
-
-priv fn BrokerPolicy.max_queue_frames_ws(p: BrokerPolicy) -> u64 {
-    p.max_ws_queue_frames
 }
 
 priv fn ws_frame_data_bytes(f: vixen.net_ipc.WsFrameData) -> u64 {
     f.text.len() + f.payload_b64.len() + f.close_reason.len() + 16u64
 }
 
-priv fn ws_enqueue_frame(mut st: WsSessionState, frame: vixen.net_ipc.WsFrameData) -> bool {
+priv fn ws_queue_enqueue(mut q: WsFrameQueue, frame: vixen.net_ipc.WsFrameData) {
     let cost = ws_frame_data_bytes(frame)
-    if st.queue.len() >= st.max_queue_frames || st.queue_bytes + cost > st.max_queue_bytes {
-        st.queue_overflow = true
-        return false
-    }
-    st.queue_bytes += cost
-    st.queue.push(frame.clone())
-    true
-}
-
-priv fn parse_close_payload(payload: [u8]) -> (u16, str) fails { web_cap.Error } {
-    if payload.len() == 0u64 {
-        return (1005u16, "")
-    }
-    if payload.len() == 1u64 || payload.len() > 125u64 {
-        fail web_cap.Error.Network("malformed WebSocket Close payload length ${payload.len()}")
-    }
-    let code = (payload[0].to_u16() << 8u16) | payload[1].to_u16()
-    if payload.len() == 2u64 {
-        return (code, "")
-    }
-    let reason = try { std.bytes.to_str(payload[2u64..payload.len()])? } catch {
-        _ => fail web_cap.Error.Network("WebSocket Close reason is not valid UTF-8")
-    }
-    (code, reason)
-}
-
-priv fn encode_close_payload(code: u16, reason: str) -> Vec<u8> fails { web_cap.Error } {
-    if code == 0u16 {
-        return []
-    }
-    if !http.WsClose.is_valid_send_code(code) {
-        fail web_cap.Error.Network("invalid WebSocket close status code: $code")
-    }
-    if reason.len() > 123u64 {
-        fail web_cap.Error.Network("WebSocket close reason exceeds 123 bytes")
-    }
-    let out = std.bytes.Bytes.with_capacity(2u64 + reason.len())
-    out.push_byte((code >> 8u16).to_u8())
-    out.push_byte((code & 0xFFu16).to_u8())
-    out.push_str(reason)
-    std.bytes.Bytes.into_vec(move out)
-}
-
-/// Encode one masked client-to-server RFC 6455 frame using `http.ws_encode_frame`.
-pub fn WsSessionState.encode_client_send(
-    mut st: WsSessionState,
-    opcode: vixen.net_ipc.WsOpcode,
-    payload: [u8],
-    mask: [u8; 4],
-) -> u64 fails { web_cap.Error } {
-    if !st.open || st.close_sent {
-        fail web_cap.Error.Network("WebSocket session ${st.conn_id} is closed")
-    }
-    let op_u8 = opcode.to_u8()
-    let is_ctrl = op_u8 >= 0x8u8
-    if is_ctrl && payload.len() > 125u64 {
-        fail web_cap.Error.Network("WebSocket control frame exceeds 125 bytes")
-    }
-    if payload.len() > st.max_frame_bytes {
-        fail web_cap.Error.Network("WebSocket payload exceeds max frame size")
-    }
-    let wire = http.ws_encode_frame(true, op_u8, payload, .Some(mask))
-    st.tx_buf.push_bytes(wire.view_of())
-    if opcode == .Close {
-        st.close_sent = true
-        st.open = false
-    }
-    st.tx_buf.len()
-}
-
-/// Encode a masked RFC 6455 Close control frame and transition the session to closing/closed.
-pub fn WsSessionState.encode_client_close(
-    mut st: WsSessionState,
-    code: u16,
-    reason: str,
-    mask: [u8; 4],
-) fails { web_cap.Error } {
-    if st.close_sent {
+    if q.queue.len() >= q.max_frames || q.queue_bytes + cost > q.max_bytes {
+        q.overflow = true
         return
     }
-    let payload = encode_close_payload(code, reason)?
-    let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload.view_of(), .Some(mask))
-    st.tx_buf.push_bytes(wire.view_of())
-    st.close_sent = true
-    st.close_code = code
-    st.close_reason = reason.clone()
-    st.open = false
+    q.queue_bytes += cost
+    q.queue.push(frame.clone())
 }
 
-priv fn ws_handle_control_frame(
-    mut st: WsSessionState,
-    frame: http.WsFrame,
-    pong_mask: [u8; 4],
-) fails { web_cap.Error } {
-    if !frame.fin || frame.payload.len() > 125u64 {
-        fail web_cap.Error.Network("invalid RFC 6455 control frame (fragmented or >125B)")
-    }
-    if frame.opcode == http.WS_OPCODE_PING {
-        // RFC 6455 §5.5.2: automatically queue a masked Pong echoing the Ping payload.
-        if !st.close_sent {
-            let pong_wire = http.ws_encode_frame(
-                true,
-                http.WS_OPCODE_PONG,
-                frame.payload.view_of(),
-                .Some(pong_mask),
-            )
-            st.tx_buf.push_bytes(pong_wire.view_of())
+priv fn ws_queue_push_event(mut q: WsFrameQueue, move ev: http.WsEvent) -> bool {
+    match move ev {
+        .Opened { .. } => false
+        .Message(.Text(text)) => { ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData { opcode: .Text, text }); false }
+        .Message(.Binary(bytes)) => {
+            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData {
+                opcode: .Binary, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
+            })
+            false
         }
-        let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-            fin: true
-            opcode: .Ping
-            payload_b64: browser_ipc.encode_base64(frame.payload.view_of())
-            is_binary: true
-        })
-        return
-    }
-    if frame.opcode == http.WS_OPCODE_PONG {
-        let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-            fin: true
-            opcode: .Pong
-            payload_b64: browser_ipc.encode_base64(frame.payload.view_of())
-            is_binary: true
-        })
-        return
-    }
-    if frame.opcode == http.WS_OPCODE_CLOSE {
-        let (code, reason) = parse_close_payload(frame.payload.view_of())?
-        st.close_received = true
-        st.close_code = code
-        st.close_reason = reason.clone()
-        st.open = false
-        if !st.close_sent {
-            let echo_code = if http.WsClose.is_valid_send_code(code) { code } else { 1000u16 }
-            let echo_payload = encode_close_payload(echo_code, "")?
-            let echo_wire = http.ws_encode_frame(
-                true,
-                http.WS_OPCODE_CLOSE,
-                echo_payload.view_of(),
-                .Some(pong_mask),
-            )
-            st.tx_buf.push_bytes(echo_wire.view_of())
-            st.close_sent = true
+        .Ping(bytes) => {
+            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData {
+                opcode: .Ping, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
+            })
+            false
         }
-        let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-            fin: true
-            opcode: .Close
-            close_code: code
-            close_reason: reason
-        })
-        return
-    }
-    fail web_cap.Error.Network("unsupported WebSocket control opcode ${frame.opcode}")
-}
-
-priv fn ws_emit_data_message(
-    mut st: WsSessionState,
-    op: u8,
-    payload: [u8],
-) fails { web_cap.Error } {
-    if op == http.WS_OPCODE_TEXT {
-        let text = try { std.bytes.to_str(payload)? } catch {
-            _ => fail web_cap.Error.Network("WebSocket text message is not valid UTF-8")
+        .Pong(bytes) => {
+            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData {
+                opcode: .Pong, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
+            })
+            false
         }
-        let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-            fin: true
-            opcode: .Text
-            text
-            is_binary: false
-        })
-        return
-    }
-    let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-        fin: true
-        opcode: .Binary
-        payload_b64: browser_ipc.encode_base64(payload)
-        is_binary: true
-    })
-}
-
-priv fn ws_handle_data_frame(mut st: WsSessionState, frame: http.WsFrame) fails { web_cap.Error } {
-    if frame.opcode == http.WS_OPCODE_CONTINUATION {
-        let .Some(orig_op) = st.frag_opcode else {
-            fail web_cap.Error.Network("unexpected WebSocket continuation frame")
+        .Closed(.Clean(.Status { code, reason })) => {
+            q.open = false
+            q.close_received = true
+            q.close_code = code
+            q.close_reason = reason.clone()
+            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData { opcode: .Close, close_code: code, close_reason: reason })
+            true
         }
-        if st.frag_buf.len() + frame.payload.len() > st.max_frame_bytes {
-            fail web_cap.Error.Network("reassembled WebSocket message exceeds max frame size")
+        .Closed(.Clean(.NoStatus)) => {
+            q.open = false
+            q.close_received = true
+            q.close_code = 1005u16
+            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData { opcode: .Close, close_code: 1005u16 })
+            true
         }
-        st.frag_buf.push_bytes(frame.payload.view_of())
-        if frame.fin {
-            st.frag_opcode = .None
-            let full = std.bytes.Bytes.into_vec(std.mem.replace(mut st.frag_buf, std.bytes.Bytes.new()))
-            ws_emit_data_message(mut st, orig_op, full.view_of())?
-        }
-        return
-    }
-    if frame.opcode != http.WS_OPCODE_TEXT && frame.opcode != http.WS_OPCODE_BINARY {
-        fail web_cap.Error.Network("unsupported WebSocket data opcode ${frame.opcode}")
-    }
-    if st.frag_opcode.is_some() {
-        fail web_cap.Error.Network("interleaved WebSocket data frame during fragmentation")
-    }
-    if frame.fin {
-        ws_emit_data_message(mut st, frame.opcode, frame.payload.view_of())?
-    } else {
-        st.frag_opcode = .Some(frame.opcode)
-        st.frag_buf.clear()
-        st.frag_buf.push_bytes(frame.payload.view_of())
-    }
-}
-
-/// Feed incoming server bytes into the RFC 6455 decoder (`http.ws_decode_frame`), enforcing
-/// unmasked server frames, reassembling fragments, auto-replying to Ping, and bounding queues.
-pub fn WsSessionState.feed_server_bytes(
-    mut st: WsSessionState,
-    raw: [u8],
-    pong_mask: [u8; 4],
-) fails { web_cap.Error } {
-    if !raw.is_empty() {
-        st.rx_buf.push_bytes(raw)
-    }
-    loop {
-        let decoded = http.ws_decode_frame(st.rx_buf.view_of(), st.max_frame_bytes)
-        match move decoded {
-            .Incomplete => break
-            .TooLarge { len, max } => {
-                st.open = false
-                fail web_cap.Error.Network("WebSocket frame too large ($len > $max)")
-            }
-            .Malformed => {
-                st.open = false
-                fail web_cap.Error.Network("malformed RFC 6455 WebSocket frame")
-            }
-            .Frame { frame, consumed } => {
-                st.rx_buf.consume(consumed)
-                if frame.masked {
-                    st.open = false
-                    fail web_cap.Error.Network("RFC 6455 violation: server sent masked frame")
-                }
-                if frame.opcode >= 0x8u8 {
-                    ws_handle_control_frame(mut st, frame, pong_mask)?
-                } else {
-                    ws_handle_data_frame(mut st, frame)?
-                }
-            }
+        .Closed(.Abnormal) => {
+            q.open = false
+            if q.close_code == 0u16 { q.close_code = 1006u16 }
+            true
         }
     }
 }
 
-/// Drain all pending outgoing client wire bytes (masked sends, auto-Pongs, Close echoes).
-pub fn WsSessionState.take_tx(mut st: WsSessionState) -> Vec<u8> {
-    let taken = std.mem.replace(mut st.tx_buf, std.bytes.Bytes.new())
-    std.bytes.Bytes.into_vec(move taken)
-}
-
-/// Drain up to `max_frames` queued received frames, updating queue byte accounting.
-pub fn WsSessionState.drain_frames(
-    mut st: WsSessionState,
-    max_frames: u32,
-) -> Vec<vixen.net_ipc.WsFrameData> {
-    let cap: u64 = if max_frames == 0u32 { 32u64 } else { max_frames.to_u64() }
-    let take_n = if st.queue.len() < cap { st.queue.len() } else { cap }
+priv fn ws_queue_drain(mut q: WsFrameQueue, max_frames: u32) -> Vec<vixen.net_ipc.WsFrameData> {
+    let cap: u64 = if max_frames == 0u32 { q.queue.len() } else { max_frames.to_u64() }
+    let take_n = if cap < q.queue.len() { cap } else { q.queue.len() }
+    let old = std.mem.replace(mut q.queue, [])
     let out: Vec<vixen.net_ipc.WsFrameData> = Vec.with_capacity(take_n)
-    let rest: Vec<vixen.net_ipc.WsFrameData> = Vec.with_capacity(st.queue.len() - take_n)
-    let rest_bytes: u64 = 0u64
-    for i in 0..st.queue.len() {
-        let item = st.queue[i].clone()
-        if i < take_n {
-            out.push(move item)
-        } else {
-            rest_bytes += ws_frame_data_bytes(item)
-            rest.push(move item)
-        }
+    let rem: Vec<vixen.net_ipc.WsFrameData> = Vec.with_capacity(old.len() - take_n)
+    let rem_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    for f in move old {
+        if i < take_n { out.push(move f) }
+        else { rem_bytes += ws_frame_data_bytes(f); rem.push(move f) }
+        i += 1u64
     }
-    st.queue = move rest
-    st.queue_bytes = rest_bytes
+    q.queue = move rem
+    q.queue_bytes = rem_bytes
     out
 }
 
-/// Current queued byte volume on this WebSocket session.
-pub fn WsSessionState.queue_bytes(st: WsSessionState) -> u64 {
-    st.queue_bytes
+
+
+// ============================================================================
+// Pure WHATWG Server-Sent Events (SSE) State Machine & Minimal HTTP Head Parser
+// ============================================================================
+
+priv fn host_header_for_url(url: web_cap.Url, def_port: u16) -> str {
+    let h = if url.host.contains(":") && !url.host.starts_with("[") { "[${url.host}]" } else { url.host.clone() }
+    match url.port { .Some(p) if p != def_port => "$h:$p", _ => h }
 }
 
-// ============================================================================
-// Pure WHATWG Server-Sent Events (SSE) Session State Machine
-// ============================================================================
+priv fn target_path_for_url(url: web_cap.Url) -> str {
+    let p = if url.path.is_empty() { "/" } else { url.path.clone() }
+    match url.query { .Some(q) => "$p?$q", .None => p }
+}
 
-/// Build an HTTP/1.1 SSE request (`Accept: text/event-stream`, optional `Last-Event-ID`).
 pub fn build_sse_http_request(
-    url: web_cap.Url,
-    last_event_id: str,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
+    url: web_cap.Url, last_event_id: str, headers: Vec<vixen.net_ipc.Header>, origin: str,
 ) -> str {
-    let is_https = web_cap.eq_ignore_ascii_case(url.scheme, "https")
-    let def_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let def_port: u16 = if web_cap.eq_ignore_ascii_case(url.scheme, "https") { 443u16 } else { 80u16 }
     let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_str("GET ")
-    out.push_str(target_path_for_url(url))
-    out.push_str(" HTTP/1.1\r\nHost: ")
-    out.push_str(host_header_for_url(url, def_port))
-    out.push_str("\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
-    if !last_event_id.is_empty() {
-        out.push_str("Last-Event-ID: ")
-        out.push_str(last_event_id)
-        out.push_str("\r\n")
-    }
-    if !origin.trim().is_empty() {
-        out.push_str("Origin: ")
-        out.push_str(origin.trim())
-        out.push_str("\r\n")
-    }
+    out.push_str("GET ${target_path_for_url(url)} HTTP/1.1\r\nHost: ${host_header_for_url(url, def_port)}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
+    if !last_event_id.is_empty() { out.push_str("Last-Event-ID: $last_event_id\r\n") }
+    if !origin.trim().is_empty() { out.push_str("Origin: ${origin.trim()}\r\n") }
     for h in headers {
         let k = h.key.trim()
         let lo = web_cap.to_ascii_lower(k)
         if !k.is_empty() && lo != "host" && lo != "accept" && lo != "connection" {
-            out.push_str(k)
-            out.push_str(": ")
-            out.push_str(h.value)
-            out.push_str("\r\n")
+            out.push_str("$k: ${h.value}\r\n")
         }
     }
     out.push_str("\r\n")
     out.to_str() ?? ""
 }
 
-/// Validate an SSE HTTP response head. Returns `(status, content_type, is_chunked)`.
 pub fn parse_sse_response_head(raw_head: str) -> (u16, str, bool) fails { web_cap.Error } {
-    let (status, hdrs) = parse_head_headers(raw_head)?
-    let ct = vixen.net_ipc.header_get(hdrs, "content-type") ?? ""
-    if status != 200u16 {
-        fail web_cap.Error.Network("SSE endpoint returned HTTP $status")
+    let lines = raw_head.split("\r\n")
+    if lines.is_empty() { fail web_cap.Error.Network("empty HTTP response head") }
+    let sl = lines[0].trim()
+    let sp = try { sl.find(" ")? } catch { _ => fail web_cap.Error.Network("malformed status line: $sl") }
+    let rest_v: view str = sl[(sp + 1u64)..]
+    let rest = rest_v.to_owned().trim()
+    if rest.len() < 3u64 { fail web_cap.Error.Network("short status line: $sl") }
+    let code_v: view str = rest[0u64..3u64]
+    let status = (try { std.num.parse_u64(code_v.to_owned())? } catch {
+        _ => fail web_cap.Error.Network("invalid status code: $sl")
+    }).to_u16()
+    if status != 200u16 { fail web_cap.Error.Network("SSE endpoint returned HTTP $status") }
+    let hdrs: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        if (try line.find(":")).ok() is .Some(c) {
+            let kv: view str = line[0u64..c]
+            let vv: view str = line[(c + 1u64)..]
+            hdrs.push((web_cap.to_ascii_lower(kv.to_owned().trim()), vv.to_owned().trim()))
+        }
     }
-    let ct_lower = web_cap.to_ascii_lower(ct.trim())
-    if !ct_lower.starts_with("text/event-stream") {
+    let ct = vixen.net_ipc.header_get(hdrs, "content-type") ?? ""
+    if !web_cap.to_ascii_lower(ct.trim()).starts_with("text/event-stream") {
         fail web_cap.Error.Network("SSE endpoint returned invalid Content-Type: $ct")
     }
     let te = vixen.net_ipc.header_get(hdrs, "transfer-encoding") ?? ""
-    let is_chunked = header_tokens_contain(te, "chunked")
+    let is_chunked = for tok in te.split(",") {
+        if web_cap.eq_ignore_ascii_case(tok.trim(), "chunked") { break true }
+    } else { false }
     (status, ct, is_chunked)
 }
 
-/// Pure WHATWG SSE session state machine backed by `http.SseParser` and `http.ChunkedDecoder`
-/// with bounded event queue accounting.
 pub struct SseSessionState {
     pub stream_id: u64
     pub status: u16 = 200u16
@@ -873,24 +325,14 @@ pub struct SseSessionState {
     priv max_queue_bytes: u64 = MAX_SSE_QUEUE_BYTES
 }
 
-/// Create a fresh `SseSessionState` bounded by `policy`.
 pub fn SseSessionState.new(
-    stream_id: u64,
-    status: u16,
-    content_type: str,
-    is_chunked: bool,
-    policy: BrokerPolicy,
+    stream_id: u64, status: u16, content_type: str, is_chunked: bool, policy: BrokerPolicy,
 ) -> SseSessionState {
     SseSessionState {
-        stream_id
-        status
-        content_type: content_type.clone()
-        is_chunked
-        chunked: http.ChunkedDecoder.new()
-        parser: http.SseParser.new()
-        queue: []
-        max_queue_events: if policy.max_sse_queue_events == 0u64 { MAX_SSE_QUEUE_EVENTS } else { policy.max_sse_queue_events }
-        max_queue_bytes: if policy.max_sse_queue_bytes == 0u64 { MAX_SSE_QUEUE_BYTES } else { policy.max_sse_queue_bytes }
+        stream_id, status, content_type: content_type.clone(), is_chunked,
+        chunked: http.ChunkedDecoder.new(), parser: http.SseParser.new(), queue: [],
+        max_queue_events: if policy.max_sse_queue_events == 0u64 { MAX_SSE_QUEUE_EVENTS } else { policy.max_sse_queue_events },
+        max_queue_bytes: if policy.max_sse_queue_bytes == 0u64 { MAX_SSE_QUEUE_BYTES } else { policy.max_sse_queue_bytes },
     }
 }
 
@@ -905,931 +347,394 @@ priv fn sse_feed_decoded(mut st: SseSessionState, decoded: [u8]) fails { web_cap
             http.BadReply { at: err_at } => fail web_cap.Error.Network("SSE parse error at byte $err_at")
         }
         let .Some(ev) = next else { break }
-        let item = vixen.net_ipc.SseEventData {
-            event: ev.event.clone()
-            data: ev.data.clone()
-            id: ev.id.clone()
-            retry: ev.retry
-        }
+        let item = vixen.net_ipc.SseEventData { event: ev.event, data: ev.data, id: ev.id, retry: ev.retry }
         let cost = sse_event_data_bytes(item)
         if st.queue.len() >= st.max_queue_events || st.queue_bytes + cost > st.max_queue_bytes {
             st.queue_overflow = true
-            st.parser.cancelled = true
-            break
+            continue
         }
         st.queue_bytes += cost
         st.queue.push(move item)
     }
 }
 
-/// Feed raw body bytes (handling chunked transfer decoding when `is_chunked` is true) into `http.SseParser`.
 pub fn SseSessionState.feed_bytes(mut st: SseSessionState, raw: [u8]) fails { web_cap.Error } {
-    if raw.is_empty() || st.closed {
+    if raw.is_empty() || st.closed { return }
+    if !st.is_chunked {
+        sse_feed_decoded(mut st, raw)?
         return
     }
-    if st.is_chunked {
-        let decoded = std.bytes.Bytes.new()
-        let pos: u64 = 0u64
-        while pos < raw.len() && !st.chunked.is_done() {
-            let used = try { st.chunked.feed_bounded(raw[pos..raw.len()], mut decoded, st.max_queue_bytes)? } catch {
-                http.BadReply { at: err_at } => fail web_cap.Error.Network("SSE chunked decode error at byte $err_at")
-                http.BodyTooLarge { len, max } => fail web_cap.Error.Network("SSE chunked body too large ($len > $max)")
-            }
-            if used == 0u64 { break }
-            pos += used
+    let decoded = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() && !st.chunked.is_done() {
+        let used = try { st.chunked.feed_bounded(raw[pos..raw.len()], mut decoded, st.max_queue_bytes)? } catch {
+            http.BadReply { at: err_at } => fail web_cap.Error.Network("SSE chunked decode error at byte $err_at")
+            http.BodyTooLarge { len, max } => fail web_cap.Error.Network("SSE chunked body too large ($len > $max)")
         }
-        if !decoded.is_empty() {
-            sse_feed_decoded(mut st, decoded.view_of())?
-        }
-        if st.chunked.is_done() {
-            st.closed = true
-        }
-        return
+        if used == 0u64 { break }
+        pos += used
     }
-    sse_feed_decoded(mut st, raw)?
+    if !decoded.is_empty() { sse_feed_decoded(mut st, decoded.view_of())? }
+    if st.chunked.is_done() { st.closed = true }
 }
 
-/// Drain up to `max_events` parsed SSE events from the bounded queue.
-pub fn SseSessionState.drain_events(
-    mut st: SseSessionState,
-    max_events: u32,
-) -> Vec<vixen.net_ipc.SseEventData> {
-    let cap: u64 = if max_events == 0u32 { 32u64 } else { max_events.to_u64() }
-    let take_n = if st.queue.len() < cap { st.queue.len() } else { cap }
+pub fn SseSessionState.drain_events(mut st: SseSessionState, max_events: u32) -> Vec<vixen.net_ipc.SseEventData> {
+    let cap: u64 = if max_events == 0u32 { st.queue.len() } else { max_events.to_u64() }
+    let take_n = if cap < st.queue.len() { cap } else { st.queue.len() }
+    let old = std.mem.replace(mut st.queue, [])
     let out: Vec<vixen.net_ipc.SseEventData> = Vec.with_capacity(take_n)
-    let rest: Vec<vixen.net_ipc.SseEventData> = Vec.with_capacity(st.queue.len() - take_n)
-    let rest_bytes: u64 = 0u64
-    for i in 0..st.queue.len() {
-        let item = st.queue[i].clone()
-        if i < take_n {
-            out.push(move item)
-        } else {
-            rest_bytes += sse_event_data_bytes(item)
-            rest.push(move item)
-        }
+    let rem: Vec<vixen.net_ipc.SseEventData> = Vec.with_capacity(old.len() - take_n)
+    let rem_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    for ev in move old {
+        if i < take_n { out.push(move ev) }
+        else { rem_bytes += sse_event_data_bytes(ev); rem.push(move ev) }
+        i += 1u64
     }
-    st.queue = move rest
-    st.queue_bytes = rest_bytes
+    st.queue = move rem
+    st.queue_bytes = rem_bytes
     out
 }
 
-pub fn SseSessionState.last_event_id(st: SseSessionState) -> str {
-    st.parser.last_id.clone()
-}
-
-pub fn SseSessionState.retry_ms(st: SseSessionState) -> Option<u64> {
-    st.parser.retry_ms
-}
+pub fn SseSessionState.last_event_id(st: SseSessionState) -> str { st.parser.last_id.clone() }
+pub fn SseSessionState.retry_ms(st: SseSessionState) -> Option<u64> { st.parser.retry_ms }
 
 // ============================================================================
-// Live Socket Helpers & Linear `NetBroker` (RAII Cleanup on Close/Shutdown)
+// Live Socket Helpers (for SSE & Loopback Tests) & Linear NetBroker
 // ============================================================================
-
-priv fn resolve_tcp_addr(
-    url: web_cap.Url,
-    default_port: u16,
-    policy: BrokerPolicy,
-) -> std.sys.SocketAddr needs { http.HostLookup } fails { web_cap.Error } {
-    let port = url.port ?? default_port
-    let resolved = try { http.HostLookup.resolve(url.host)? } catch {
-        fe => fail web_cap.Error.Network("DNS lookup failed for ${url.host}: ${std.text.show(fe)}")
-    }
-    for ip_str in resolved {
-        if !policy.allow_private_ips && is_ssrf_blocked_host(ip_str) {
-            fail web_cap.Error.Network("SSRF blocked resolved IP address: $ip_str")
-        }
-        let target = if ip_str.contains(":") { "[$ip_str]:$port" } else { "$ip_str:$port" }
-        if (try std.sys.SocketAddr.parse(target)).ok() is .Some(addr) {
-            return addr
-        }
-    }
-    fail web_cap.Error.Network("no usable socket address for ${url.host}:$port")
-}
-
-priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
-    if buf.len() < 4u64 {
-        return .None
-    }
-    for i in 0..(buf.len() - 3u64) {
-        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
-            return .Some(i)
-        }
-    }
-    .None
-}
 
 priv fn read_http_head_from_fd(
-    fd: std.os.Fd,
-    timeout_ms: u64,
+    fd: std.os.Fd, timeout_ms: u64,
 ) -> (str, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { web_cap.Error } {
-    let deadline_ns = http.read_deadline(std.sys.Clock.now(), timeout_ms)
-    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
     loop {
-        if find_crlf_crlf(buf.view_of()) is .Some(sep) {
-            let head_str = try { std.bytes.to_str(buf.view_of()[0u64..sep])? } catch {
-                _ => fail web_cap.Error.Network("invalid UTF-8 in HTTP handshake head")
+        let v = buf.view_of()
+        let end_idx: Option<u64> = for i in 0..(if v.len() >= 4u64 { v.len() - 3u64 } else { 0u64 }) {
+            if v[i] == '\r' && v[i + 1u64] == '\n' && v[i + 2u64] == '\r' && v[i + 3u64] == '\n' {
+                break .Some(i)
             }
-            let body_start = sep + 4u64
-            let rem: Vec<u8> = Vec.with_capacity(buf.len() - body_start)
-            for i in body_start..buf.len() {
-                rem.push(buf.view_of()[i])
+        } else { .None }
+        if end_idx is .Some(e) {
+            let head_str = try { std.bytes.to_str(v[0u64..e])? } catch {
+                _ => fail web_cap.Error.Network("invalid UTF-8 in HTTP response head")
             }
-            return (head_str, move rem)
+            let tail: Vec<u8> = Vec.with_capacity(v.len() - (e + 4u64))
+            for b in v[(e + 4u64)..v.len()] { tail.push(b) }
+            return (head_str, move tail)
         }
-        if buf.len() >= MAX_HANDSHAKE_HEAD_BYTES {
-            fail web_cap.Error.Network("HTTP handshake response head exceeded $MAX_HANDSHAKE_HEAD_BYTES bytes")
-        }
+        if buf.len() >= MAX_HANDSHAKE_HEAD_BYTES { fail web_cap.Error.Network("HTTP response head exceeds 16 KiB") }
         let now = std.sys.Clock.now()
-        if now >= deadline_ns {
-            fail web_cap.Error.Network("HTTP handshake timed out")
-        }
-        let wait_ns = deadline_ns - now
-        let poller = try { std.sys.Poll.open()? } catch {
-            e => fail web_cap.Error.Network("poll open failed: ${e.kind.message()}")
-        }
+        if now >= deadline { fail web_cap.Error.Network("timed out waiting for HTTP response head") }
+        let poller = try { std.sys.Poll.open()? } catch { e => fail web_cap.Error.Network("poll open: ${e.kind.message()}") }
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let tok = std.sys.Token { raw: 1u64 }
         try { std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))? } catch {
-            e => fail web_cap.Error.Network("poll register failed: ${e.kind.message()}")
+            e => fail web_cap.Error.Network("poll register: ${e.kind.message()}")
         }
-        let st = try { poll_fd_readiness(mut poller, tok, .Some(wait_ns))? } catch {
-            e => fail web_cap.Error.Network("poll wait failed: ${e.kind.message()}")
+        let st = try { poll_fd_readiness(mut poller, tok, .Some(deadline - now))? } catch {
+            e => fail web_cap.Error.Network("poll wait: ${e.kind.message()}")
         }
-        if st == .TimedOut {
-            fail web_cap.Error.Network("HTTP handshake timed out")
-        }
+        if st == .TimedOut { fail web_cap.Error.Network("timed out waiting for HTTP response head") }
         let n = try { std.sys.Net.recv(fd, mut buf)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue
-            e => fail web_cap.Error.Network("handshake recv failed: ${e.kind.message()}")
+            e => fail web_cap.Error.Network("socket recv failed: ${e.kind.message()}")
         }
-        if n == 0u64 {
-            fail web_cap.Error.Network("peer closed connection during HTTP handshake")
-        }
+        if n == 0u64 { fail web_cap.Error.Network("EOF before HTTP response head completed") }
     }
 }
 
 priv fn drain_fd_nonblocking(fd: std.os.Fd, max_reads: u32) -> (Vec<u8>, bool) needs { std.sys.Net } {
     let out = std.bytes.Bytes.new()
-    let eof = false
     for _ in 0..max_reads {
-        let before = out.len()
         match try std.sys.Net.recv(fd, mut out) {
-            .Ok(0u64) => {
-                eof = true
-                break
-            }
-            .Ok(_) => {
-                if out.len() - before < 512u64 {
-                    break
-                }
-            }
-            .Err(std.sys.IoError { kind: .WouldBlock | .TimedOut, .. }) => break
-            .Err(_) => {
-                eof = true
-                break
-            }
+            .Ok(0u64) => return (std.bytes.Bytes.into_vec(move out), true)
+            .Ok(_) => ()
+            .Err(_) => break
         }
     }
-    (std.bytes.Bytes.into_vec(move out), eof)
+    (std.bytes.Bytes.into_vec(move out), false)
 }
 
-priv fn send_all_nonblocking(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { web_cap.Error } {
-    if data.is_empty() {
-        return
-    }
-    try { std.sys.Net.send(fd, data)? } catch {
-        e => fail web_cap.Error.Network("socket send failed: ${e.kind.message()}")
-    }
-}
-
-priv struct WsLiveSlot {
+priv linear struct WsLiveSlot {
     conn_id: u64
-    state: WsSessionState
-    fd: Option<std.os.Fd>
-    tls_ws: Option<http.WsConn>
+    conn: Option<http.WsConn>
+    q: WsFrameQueue
 }
 
-priv struct SseLiveSlot {
+priv linear struct SseLiveSlot {
     stream_id: u64
     state: SseSessionState
     fd: Option<std.os.Fd>
 }
 
-/// Linear broker owning active WebSocket and Server-Sent Events sessions with bounded
-/// capacity, SSRF/origin enforcement, and guaranteed linear socket teardown via `close_all`.
+/// Structurally linear live broker managing bounded WebSocket (`http.WsConn`) & SSE sessions with RAII teardown.
 pub linear struct NetBroker {
-    priv ws_slots: Vec<WsLiveSlot>
-    priv sse_slots: Vec<SseLiveSlot>
-    priv next_id: u64
     pub policy: BrokerPolicy
+    pub next_id: u64 = 1u64
+    priv ws_slots: Vec<WsLiveSlot> = []
+    priv sse_slots: Vec<SseLiveSlot> = []
 }
 
-/// Construct a fresh `NetBroker` enforcing `policy`.
-pub fn NetBroker.new(policy: BrokerPolicy) -> NetBroker {
-    NetBroker {
-        ws_slots: []
-        sse_slots: []
-        next_id: 1u64
-        policy: policy.clone()
-    }
+pub fn NetBroker.new(policy: BrokerPolicy) -> NetBroker { NetBroker { policy: policy.clone() } }
+
+priv fn abort_opt_ws(move opt: Option<http.WsConn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if move opt is .Some(c) { http.WsConn.abort(move c) }
 }
 
-priv fn drop_opt_tls_ws(
-    move tls_opt: Option<http.WsConn>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if move tls_opt is .Some(conn) {
-        http.WsConn.abort(move conn)
-    }
+priv fn close_ws_slot(move s: WsLiveSlot) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let WsLiveSlot { conn, .. } = move s
+    abort_opt_ws(move conn)
 }
 
-priv fn close_ws_slot_resources(
-    move fd_opt: Option<std.os.Fd>,
-    move tls_opt: Option<http.WsConn>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if move fd_opt is .Some(fd) {
-        std.sys.Net.close_quiet(move fd)
-    }
-    drop_opt_tls_ws(move tls_opt)
+priv fn close_sse_slot(move s: SseLiveSlot) needs { std.sys.Net } {
+    let SseLiveSlot { fd, .. } = move s
+    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
 }
 
-/// Linear destructor closing every active WebSocket and SSE socket cleanly on shutdown.
-pub fn NetBroker.close_all(
-    move b: NetBroker,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let NetBroker { ws_slots, sse_slots, .. } = move b
-    for slot in move ws_slots {
-        let WsLiveSlot { fd, tls_ws, .. } = move slot
-        close_ws_slot_resources(move fd, move tls_ws)
-    }
-    for slot in move sse_slots {
-        let SseLiveSlot { fd, .. } = move slot
-        if move fd is .Some(f) {
-            std.sys.Net.close_quiet(move f)
-        }
-    }
+pub fn NetBroker.close_all(move broker: NetBroker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let NetBroker { ws_slots, sse_slots, .. } = move broker
+    for w in move ws_slots { close_ws_slot(move w) }
+    for s in move sse_slots { close_sse_slot(move s) }
 }
 
 priv fn NetBroker.find_ws_idx(b: NetBroker, conn_id: u64) -> Option<u64> {
     for i in 0..b.ws_slots.len() {
-        if b.ws_slots[i].conn_id == conn_id {
-            return .Some(i)
-        }
+        if b.ws_slots[i].conn_id == conn_id { return .Some(i) }
     }
     .None
 }
 
 priv fn NetBroker.find_sse_idx(b: NetBroker, stream_id: u64) -> Option<u64> {
     for i in 0..b.sse_slots.len() {
-        if b.sse_slots[i].stream_id == stream_id {
-            return .Some(i)
-        }
+        if b.sse_slots[i].stream_id == stream_id { return .Some(i) }
     }
     .None
 }
 
-priv fn NetBroker.open_ws_clear(
-    mut b: NetBroker,
-    id: u64,
-    parsed: web_cap.Url,
-    protocols: Vec<str>,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    http.HostLookup,
-} {
-    let addr = match try resolve_tcp_addr(parsed, 80u16, b.policy) {
-        .Ok(a) => a
-        .Err(e) => return vixen.net_ipc.Response.WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
+pub fn NetBroker.handle_ws_open(
+    mut b: NetBroker, id: u64, url: str, protocols: Vec<str>, headers: Vec<vixen.net_ipc.Header>, origin: str,
+) -> vixen.net_ipc.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    if b.ws_slots.len() >= b.policy.max_ws_sessions {
+        return .WsOpened { id, ok: false, conn_id: 0u64, error: "WebSocket session cap reached (${b.policy.max_ws_sessions})" }
     }
-    let timeout_ns = b.policy.connect_timeout_ms * 1_000_000u64
-    let fd = match connect_nonblocking_with_poll(addr, .Some(timeout_ns)) {
-        .Ok((f, _)) => move f
-        .Err(e) => return vixen.net_ipc.Response.WsOpened {
-            id
-            ok: false
-            conn_id: 0u64
-            error: "WebSocket TCP connect failed: ${e.kind.message()}"
-        }
+    let parsed = match try validate_ws_open(url, protocols, headers, origin, b.policy) {
+        .Ok(u) => move u
+        .Err(e) => return .WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
     }
-    let key = generate_ws_client_key()
-    let req_txt = build_ws_upgrade_request(parsed, key, protocols, headers, origin)
-    if (try send_all_nonblocking(fd, std.bytes.of_str(req_txt).view_of())) is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        return vixen.net_ipc.Response.WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
-    }
-    let (head_str, trailing) = match try read_http_head_from_fd(fd, b.policy.connect_timeout_ms) {
-        .Ok(pair) => move pair
-        .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
-            return vixen.net_ipc.Response.WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
-        }
-    }
-    let (proto, exts) = match try verify_ws_upgrade_response(head_str, key, protocols) {
-        .Ok(pair) => move pair
-        .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
-            return vixen.net_ipc.Response.WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
-        }
-    }
-    let conn_id = b.next_id
-    b.next_id += 1u64
-    let state = WsSessionState.new(conn_id, proto, exts, b.policy)
-    if !trailing.is_empty() {
-        if (try state.feed_server_bytes(trailing.view_of(), generate_ws_mask())).is_err() {
-            state.open = false
-        }
-        let tx = state.take_tx()
-        if !tx.is_empty() {
-            if (try send_all_nonblocking(fd, tx.view_of())).is_err() {
-                state.open = false
-            }
-        }
-    }
-    b.ws_slots.push(WsLiveSlot {
-        conn_id
-        state: move state
-        fd: .Some(move fd)
-        tls_ws: .None
-    })
-    vixen.net_ipc.Response.WsOpened {
-        id
-        ok: true
-        conn_id
-        protocol: proto
-        extensions: exts
-    }
-}
-
-priv fn NetBroker.open_ws_tls(
-    mut b: NetBroker,
-    id: u64,
-    url: str,
-    protocols: Vec<str>,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    http.HostLookup,
-    tls.Tls,
-} {
     let extra: Vec<(str, str)> = Vec.with_capacity(headers.len() + 1u64)
-    if !origin.trim().is_empty() {
-        extra.push(("Origin", origin.trim()))
-    }
-    for h in headers {
-        extra.push((h.key.clone(), h.value.clone()))
-    }
+    if !origin.trim().is_empty() { extra.push(("Origin", origin.trim())) }
+    for h in headers { extra.push((h.key.clone(), h.value.clone())) }
     let proto_opt: Option<str> = if protocols.is_empty() { .None } else { .Some(protocols[0].clone()) }
+    let is_wss = web_cap.eq_ignore_ascii_case(parsed.scheme, "wss")
     let dial_cfg = http.WsDialConfig {
-        allow_insecure: false
-        allow_private_ips: b.policy.allow_private_ips
-        connect_timeout_ms: b.policy.connect_timeout_ms
+        allow_insecure: !is_wss,
+        allow_private_ips: b.policy.allow_private_ips,
+        connect_timeout_ms: b.policy.connect_timeout_ms,
         client: http.WsClientConfig {
-            max_frame_bytes: b.policy.max_ws_frame_bytes
-            max_message_bytes: b.policy.max_ws_queue_bytes
-        }
+            max_frame_bytes: b.policy.max_ws_frame_bytes,
+            max_message_bytes: b.policy.max_ws_queue_bytes,
+        },
     }
     let conn = match try http.WsConn.connect(url, extra.view_of(), proto_opt, dial_cfg) {
         .Ok(c) => move c
-        .Err(e) => return vixen.net_ipc.Response.WsOpened {
-            id
-            ok: false
-            conn_id: 0u64
-            error: "WSS connect failed: ${std.text.show(e)}"
-        }
+        .Err(e) => return .WsOpened { id, ok: false, conn_id: 0u64, error: "WS connect failed: ${std.text.show(e)}" }
     }
     let negotiated = conn.protocol_cloned() ?? ""
     let conn_id = b.next_id
     b.next_id += 1u64
-    let state = WsSessionState.new(conn_id, negotiated, "", b.policy)
-    b.ws_slots.push(WsLiveSlot {
-        conn_id
-        state: move state
-        fd: .None
-        tls_ws: .Some(move conn)
-    })
-    vixen.net_ipc.Response.WsOpened {
-        id
-        ok: true
-        conn_id
-        protocol: negotiated
-    }
+    b.ws_slots.push(WsLiveSlot { conn_id, conn: .Some(move conn), q: ws_frame_queue_from_policy(b.policy) })
+    .WsOpened { id, ok: true, conn_id, protocol: negotiated }
 }
 
-/// Handle `Request.WsOpen`: validate URL/SSRF/Origin/protocols, enforce session cap, and dial.
-pub fn NetBroker.handle_ws_open(
-    mut b: NetBroker,
-    id: u64,
-    url: str,
-    protocols: Vec<str>,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    http.HostLookup,
-    tls.Tls,
-} {
-    if b.ws_slots.len() >= b.policy.max_ws_sessions {
-        return vixen.net_ipc.Response.WsOpened {
-            id
-            ok: false
-            conn_id: 0u64
-            error: "WebSocket session cap reached (${b.policy.max_ws_sessions})"
-        }
-    }
-    let parsed = match try validate_ws_open(url, protocols, headers, origin, b.policy) {
-        .Ok(u) => move u
-        .Err(e) => return vixen.net_ipc.Response.WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
-    }
-    if web_cap.eq_ignore_ascii_case(parsed.scheme, "wss") {
-        b.open_ws_tls(id, url, protocols, headers, origin)
-    } else {
-        b.open_ws_clear(id, parsed, protocols, headers, origin)
-    }
-}
-
-/// Handle `Request.WsSend`: mask and transmit a client WebSocket frame on `conn_id`.
 pub fn NetBroker.handle_ws_send(
-    mut b: NetBroker,
-    id: u64,
-    conn_id: u64,
-    opcode: vixen.net_ipc.WsOpcode,
-    text: str,
-    payload_b64: str,
-    is_binary: bool,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    tls.Tls,
-} {
+    mut b: NetBroker, id: u64, conn_id: u64, opcode: vixen.net_ipc.WsOpcode,
+    text: str, payload_b64: str, is_binary: bool,
+) -> vixen.net_ipc.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let .Some(idx) = b.find_ws_idx(conn_id) else {
-        return vixen.net_ipc.Response.WsAck { id, ok: false, conn_id, error: "unknown WebSocket conn_id $conn_id" }
+        return .WsAck { id, ok: false, conn_id, error: "unknown WebSocket conn_id $conn_id" }
     }
     let payload: Vec<u8> = if is_binary || opcode == .Binary {
         match try browser_ipc.decode_base64(payload_b64) {
             .Ok(bytes) => move bytes
-            .Err(e) => return vixen.net_ipc.Response.WsAck { id, ok: false, conn_id, error: e.message() }
+            .Err(e) => return .WsAck { id, ok: false, conn_id, error: e.message() }
         }
-    } else {
-        std.bytes.of_str(text)
+    } else { std.bytes.of_str(text) }
+    let .Some(conn) = std.mem.replace(mut b.ws_slots[idx].conn, .None) else {
+        return .WsAck { id, ok: false, conn_id, error: "WebSocket transport closed" }
     }
-    if b.ws_slots[idx].fd is .Some(fd) {
-        let mask = generate_ws_mask()
-        if (try b.ws_slots[idx].state.encode_client_send(opcode, payload.view_of(), mask)) is .Err(e) {
-            return vixen.net_ipc.Response.WsAck { id, ok: false, conn_id, error: e.message() }
-        }
-        let wire = b.ws_slots[idx].state.take_tx()
-        if (try send_all_nonblocking(fd, wire.view_of())) is .Err(e) {
-            b.ws_slots[idx].state.open = false
-            return vixen.net_ipc.Response.WsAck { id, ok: false, conn_id, error: e.message() }
-        }
-        return vixen.net_ipc.Response.WsAck { id, ok: true, conn_id, buffered_bytes: 0u64 }
+    let deadline = http.read_deadline(std.sys.Clock.now(), b.policy.connect_timeout_ms)
+    let send_res = match opcode {
+        .Binary => try conn.send_binary(payload.view_of(), deadline)
+        .Ping => try conn.send_ping(payload.view_of(), deadline)
+        .Pong => try conn.send_pong(payload.view_of(), deadline)
+        _ => try conn.send_text(text, deadline)
     }
-    let tls_opt = std.mem.replace(mut b.ws_slots[idx].tls_ws, .None)
-    if move tls_opt is .Some(conn) {
-        let deadline = http.read_deadline(std.sys.Clock.now(), b.policy.connect_timeout_ms)
-        let send_res = match opcode {
-            .Binary => try conn.send_binary(payload.view_of(), deadline)
-            .Ping => try conn.send_ping(payload.view_of(), deadline)
-            .Pong => try conn.send_pong(payload.view_of(), deadline)
-            _ => try conn.send_text(text, deadline)
-        }
-        drop_opt_tls_ws(std.mem.replace(mut b.ws_slots[idx].tls_ws, .Some(move conn)))
-        return match move send_res {
-            .Ok(_) => vixen.net_ipc.Response.WsAck { id, ok: true, conn_id, buffered_bytes: 0u64 }
-            .Err(e) => vixen.net_ipc.Response.WsAck { id, ok: false, conn_id, error: "WSS send failed: ${std.text.show(e)}" }
-        }
-    }
-    vixen.net_ipc.Response.WsAck { id, ok: false, conn_id, error: "WebSocket transport closed" }
-}
-
-priv fn poll_tls_ws_events(
-    mut conn: http.WsConn,
-    mut st: WsSessionState,
-    max_events: u32,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
-    let cap = if max_events == 0u32 { 8u32 } else { max_events }
-    for _ in 0..cap {
-        let deadline = http.read_deadline(std.sys.Clock.now(), 1u64)
-        let ev = match try conn.next_event(deadline) {
-            .Ok(.Some(e)) => move e
-            .Ok(.None) => {
-                st.open = false
-                break
-            }
-            .Err(_) => break
-        }
-        match move ev {
-            .Message(.Text(t)) => {
-                let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-                    fin: true
-                    opcode: .Text
-                    text: t
-                })
-            }
-            .Message(.Binary(bytes)) => {
-                let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-                    fin: true
-                    opcode: .Binary
-                    payload_b64: browser_ipc.encode_base64(bytes.view_of())
-                    is_binary: true
-                })
-            }
-            .Ping(bytes) => {
-                let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-                    fin: true
-                    opcode: .Ping
-                    payload_b64: browser_ipc.encode_base64(bytes.view_of())
-                    is_binary: true
-                })
-            }
-            .Pong(bytes) => {
-                let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-                    fin: true
-                    opcode: .Pong
-                    payload_b64: browser_ipc.encode_base64(bytes.view_of())
-                    is_binary: true
-                })
-            }
-            .Closed(.Clean(.Status { code, reason })) => {
-                st.open = false
-                st.close_received = true
-                st.close_code = code
-                st.close_reason = reason.clone()
-                let _ = ws_enqueue_frame(mut st, vixen.net_ipc.WsFrameData {
-                    fin: true
-                    opcode: .Close
-                    close_code: code
-                    close_reason: reason
-                })
-                break
-            }
-            .Closed(_) => {
-                st.open = false
-                st.close_code = 1006u16
-                break
-            }
-            .Opened { .. } => ()
-        }
+    abort_opt_ws(std.mem.replace(mut b.ws_slots[idx].conn, .Some(move conn)))
+    match move send_res {
+        .Ok(_) => .WsAck { id, ok: true, conn_id, buffered_bytes: 0u64 }
+        .Err(e) => .WsAck { id, ok: false, conn_id, error: "WS send failed: ${std.text.show(e)}" }
     }
 }
 
-/// Handle `Request.WsPoll`: non-blockingly read pending bytes, auto-reply Pongs, and drain up to `max_frames`.
 pub fn NetBroker.handle_ws_poll(
-    mut b: NetBroker,
-    id: u64,
-    conn_id: u64,
-    max_frames: u32,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    tls.Tls,
-} {
+    mut b: NetBroker, id: u64, conn_id: u64, max_frames: u32,
+) -> vixen.net_ipc.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let .Some(idx) = b.find_ws_idx(conn_id) else {
-        return vixen.net_ipc.Response.WsFrames { id, ok: false, conn_id, closed: true, error: "unknown WebSocket conn_id $conn_id" }
+        return .WsFrames { id, ok: false, conn_id, closed: true, error: "unknown WebSocket conn_id $conn_id" }
     }
-    let err_msg = ""
-    if b.ws_slots[idx].fd is .Some(fd) {
-        let (chunk, eof) = drain_fd_nonblocking(fd, 8u32)
-        if !chunk.is_empty() {
-            if (try b.ws_slots[idx].state.feed_server_bytes(chunk.view_of(), generate_ws_mask())) is .Err(e) {
-                err_msg = e.message()
-            }
-            let tx = b.ws_slots[idx].state.take_tx()
-            if !tx.is_empty() {
-                if (try send_all_nonblocking(fd, tx.view_of())).is_err() {
-                    b.ws_slots[idx].state.open = false
+    if std.mem.replace(mut b.ws_slots[idx].conn, .None) is .Some(conn) {
+        let cap = if max_frames == 0u32 { 8u32 } else { max_frames }
+        for _ in 0..cap {
+            let deadline = http.read_deadline(std.sys.Clock.now(), 1u64)
+            match try conn.next_event(deadline) {
+                .Ok(.Some(ev)) => {
+                    if ws_queue_push_event(mut b.ws_slots[idx].q, move ev) { break }
                 }
+                .Ok(.None) => { b.ws_slots[idx].q.open = false; break }
+                .Err(_) => break
             }
         }
-        if eof {
-            b.ws_slots[idx].state.open = false
-            if b.ws_slots[idx].state.close_code == 0u16 {
-                b.ws_slots[idx].state.close_code = 1006u16
-            }
-        }
-    } else {
-        let tls_opt = std.mem.replace(mut b.ws_slots[idx].tls_ws, .None)
-        if move tls_opt is .Some(conn) {
-            poll_tls_ws_events(mut conn, mut b.ws_slots[idx].state, max_frames)
-            drop_opt_tls_ws(std.mem.replace(mut b.ws_slots[idx].tls_ws, .Some(move conn)))
-        }
+        abort_opt_ws(std.mem.replace(mut b.ws_slots[idx].conn, .Some(move conn)))
     }
-    let frames = b.ws_slots[idx].state.drain_frames(max_frames)
-    let closed = !b.ws_slots[idx].state.open
-    let close_code = b.ws_slots[idx].state.close_code
-    let close_reason = b.ws_slots[idx].state.close_reason.clone()
-    vixen.net_ipc.Response.WsFrames {
-        id
-        ok: err_msg.is_empty()
-        conn_id
-        frames
-        closed
-        close_code
-        close_reason
-        error: err_msg
+    let frames = ws_queue_drain(mut b.ws_slots[idx].q, max_frames)
+    .WsFrames {
+        id, ok: true, conn_id, frames, closed: !b.ws_slots[idx].q.open,
+        close_code: b.ws_slots[idx].q.close_code, close_reason: b.ws_slots[idx].q.close_reason.clone(),
     }
 }
 
-priv fn close_ws_slot_entry(
-    move s: WsLiveSlot,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let WsLiveSlot { fd, tls_ws, .. } = move s
-    close_ws_slot_resources(move fd, move tls_ws)
-}
-
-priv fn remove_ws_slot(
-    mut slots: Vec<WsLiveSlot>,
-    idx: u64,
-) -> Option<WsLiveSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let cur = std.mem.replace(mut slots, [])
-    let kept: Vec<WsLiveSlot> = Vec.with_capacity(cur.len())
+pub fn NetBroker.handle_ws_close(
+    mut b: NetBroker, id: u64, conn_id: u64, code: u16, reason: str,
+) -> vixen.net_ipc.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let .Some(idx) = b.find_ws_idx(conn_id) else {
+        return .WsClosed { id, ok: false, conn_id, code, reason: reason.clone(), error: "unknown WebSocket conn_id $conn_id" }
+    }
+    let cur = std.mem.replace(mut b.ws_slots, [])
     let picked: Option<WsLiveSlot> = .None
     let i: u64 = 0u64
     for s in move cur {
         if i == idx {
-            if std.mem.replace(mut picked, .Some(move s)) is .Some(dup) {
-                close_ws_slot_entry(move dup)
-            }
-        } else {
-            kept.push(move s)
-        }
+            if std.mem.replace(mut picked, .Some(move s)) is .Some(d) { close_ws_slot(move d) }
+        } else { b.ws_slots.push(move s) }
         i += 1u64
     }
-    let rem = std.mem.replace(mut slots, move kept)
-    for extra in move rem {
-        close_ws_slot_entry(move extra)
-    }
-    picked
-}
-
-/// Handle `Request.WsClose`: send masked Close frame and release the underlying socket immediately.
-pub fn NetBroker.handle_ws_close(
-    mut b: NetBroker,
-    id: u64,
-    conn_id: u64,
-    code: u16,
-    reason: str,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    tls.Tls,
-} {
-    let .Some(idx) = b.find_ws_idx(conn_id) else {
-        return vixen.net_ipc.Response.WsClosed { id, ok: false, conn_id, code, reason: reason.clone(), error: "unknown WebSocket conn_id $conn_id" }
-    }
-    let .Some(slot) = remove_ws_slot(mut b.ws_slots, idx) else {
-        return vixen.net_ipc.Response.WsClosed { id, ok: false, conn_id, code, reason: reason.clone(), error: "unknown WebSocket conn_id $conn_id" }
-    }
-    let WsLiveSlot { state, fd, tls_ws, .. } = move slot
-    let eff_code = if code == 0u16 { 1000u16 } else { code }
-    if move fd is .Some(f) {
-        if (try state.encode_client_close(eff_code, reason, generate_ws_mask())).is_ok() {
-            let wire = state.take_tx()
-            if (try send_all_nonblocking(f, wire.view_of())).is_err() {
-                state.open = false
-            }
+    if move picked is .Some(slot) {
+        let WsLiveSlot { conn, .. } = move slot
+        if move conn is .Some(c) {
+            let ws_close = (try http.WsClose.try_new(code, reason)).ok() ?? http.WsClose.normal()
+            http.WsConn.close(move c, ws_close, 200u64)
         }
-        std.sys.Net.close_quiet(move f)
     }
-    if move tls_ws is .Some(conn) {
-        let close_val = (try http.WsClose.try_new(eff_code, reason)).ok() ?? http.WsClose.normal()
-        http.WsConn.close(move conn, close_val, 500u64)
-    }
-    vixen.net_ipc.Response.WsClosed { id, ok: true, conn_id, code: eff_code, reason: reason.clone() }
+    .WsClosed { id, ok: true, conn_id, code, reason: reason.clone() }
 }
 
-/// Handle `Request.SseOpen`: validate URL/SSRF/headers, enforce session cap, open stream, parse head.
 pub fn NetBroker.handle_sse_open(
-    mut b: NetBroker,
-    id: u64,
-    url: str,
-    last_event_id: str,
-    headers: Vec<vixen.net_ipc.Header>,
-    origin: str,
-) -> vixen.net_ipc.Response needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-} {
+    mut b: NetBroker, id: u64, url: str, last_event_id: str, headers: Vec<vixen.net_ipc.Header>, origin: str,
+) -> vixen.net_ipc.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     if b.sse_slots.len() >= b.policy.max_sse_sessions {
-        return vixen.net_ipc.Response.SseOpened {
-            id
-            ok: false
-            stream_id: 0u64
-            error: "SSE session cap reached (${b.policy.max_sse_sessions})"
-        }
+        return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSE session cap reached (${b.policy.max_sse_sessions})" }
     }
     let parsed = match try validate_sse_open(url, last_event_id, headers, origin, b.policy) {
         .Ok(u) => move u
-        .Err(e) => return vixen.net_ipc.Response.SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
+        .Err(e) => return .SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
     }
     if web_cap.eq_ignore_ascii_case(parsed.scheme, "https") {
-        return vixen.net_ipc.Response.SseOpened {
-            id
-            ok: false
-            stream_id: 0u64
-            error: "HTTPS SSE streaming requires TLS stream transport"
-        }
+        return .SseOpened { id, ok: false, stream_id: 0u64, error: "live TLS SSE streaming requires cleartext http:// loopback or bridge" }
     }
-    let addr = match try resolve_tcp_addr(parsed, 80u16, b.policy) {
+    let port = parsed.port ?? 80u16
+    let addrs = match try http.HostLookup.resolve(parsed.host) {
+        .Ok(a) if !a.is_empty() => a
+        _ => return .SseOpened { id, ok: false, stream_id: 0u64, error: "failed to resolve host ${parsed.host}" }
+    }
+    if !b.policy.allow_private_ips && is_ssrf_blocked_host(addrs[0]) {
+        return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSRF blocked resolved IP ${addrs[0]}" }
+    }
+    let addr_s = if addrs[0].contains(":") { "[${addrs[0]}]:$port" } else { "${addrs[0]}:$port" }
+    let sa = match try std.sys.SocketAddr.parse(addr_s) {
         .Ok(a) => a
-        .Err(e) => return vixen.net_ipc.Response.SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
+        .Err(_) => return .SseOpened { id, ok: false, stream_id: 0u64, error: "invalid socket addr $addr_s" }
     }
-    let timeout_ns = b.policy.connect_timeout_ms * 1_000_000u64
-    let fd = match connect_nonblocking_with_poll(addr, .Some(timeout_ns)) {
+    let conn_res = connect_nonblocking_with_poll(sa, .Some(b.policy.connect_timeout_ms * 1_000_000u64))
+    let fd = match move conn_res {
         .Ok((f, _)) => move f
-        .Err(e) => return vixen.net_ipc.Response.SseOpened {
-            id
-            ok: false
-            stream_id: 0u64
-            error: "SSE TCP connect failed: ${e.kind.message()}"
-        }
+        .Err(e) => return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSE connect failed: ${e.kind.message()}" }
     }
-    let req_txt = build_sse_http_request(parsed, last_event_id, headers, origin)
-    if (try send_all_nonblocking(fd, std.bytes.of_str(req_txt).view_of())) is .Err(e) {
+    let req_raw = std.bytes.of_str(build_sse_http_request(parsed, last_event_id, headers, origin))
+    if (try std.sys.Net.send(fd, req_raw.view_of())).is_err() {
         std.sys.Net.close_quiet(move fd)
-        return vixen.net_ipc.Response.SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
+        return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSE request send failed" }
     }
     let (head_str, trailing) = match try read_http_head_from_fd(fd, b.policy.connect_timeout_ms) {
         .Ok(pair) => move pair
-        .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
-            return vixen.net_ipc.Response.SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
-        }
+        .Err(e) => { std.sys.Net.close_quiet(move fd); return .SseOpened { id, ok: false, stream_id: 0u64, error: e.message() } }
     }
     let (status, ct, is_chunked) = match try parse_sse_response_head(head_str) {
-        .Ok(triple) => move triple
-        .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
-            return vixen.net_ipc.Response.SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
-        }
+        .Ok(t) => move t
+        .Err(e) => { std.sys.Net.close_quiet(move fd); return .SseOpened { id, ok: false, stream_id: 0u64, error: e.message() } }
     }
     let stream_id = b.next_id
     b.next_id += 1u64
     let state = SseSessionState.new(stream_id, status, ct, is_chunked, b.policy)
     if !trailing.is_empty() {
-        if (try state.feed_bytes(trailing.view_of())).is_err() {
-            state.closed = true
-        }
+        if (try state.feed_bytes(trailing.view_of())) is .Err(_) { state.closed = true }
     }
-    b.sse_slots.push(SseLiveSlot {
-        stream_id
-        state: move state
-        fd: .Some(move fd)
-    })
-    vixen.net_ipc.Response.SseOpened {
-        id
-        ok: true
-        stream_id
-        status
-        content_type: ct
-    }
+    b.sse_slots.push(SseLiveSlot { stream_id, state: move state, fd: .Some(move fd) })
+    .SseOpened { id, ok: true, stream_id, status, content_type: ct }
 }
 
-/// Handle `Request.SsePoll`: non-blockingly pull new stream bytes through `http.SseParser` and drain events.
 pub fn NetBroker.handle_sse_poll(
-    mut b: NetBroker,
-    id: u64,
-    stream_id: u64,
-    max_events: u32,
+    mut b: NetBroker, id: u64, stream_id: u64, max_events: u32,
 ) -> vixen.net_ipc.Response needs { std.sys.Net } {
     let .Some(idx) = b.find_sse_idx(stream_id) else {
-        return vixen.net_ipc.Response.SseEvents { id, ok: false, stream_id, closed: true, error: "unknown SSE stream_id $stream_id" }
+        return .SseEvents { id, ok: false, stream_id, closed: true, error: "unknown SSE stream_id $stream_id" }
     }
     let err_msg = ""
     if b.sse_slots[idx].fd is .Some(fd) {
         let (chunk, eof) = drain_fd_nonblocking(fd, 8u32)
         if !chunk.is_empty() {
-            if (try b.sse_slots[idx].state.feed_bytes(chunk.view_of())) is .Err(e) {
-                err_msg = e.message()
-            }
+            if (try b.sse_slots[idx].state.feed_bytes(chunk.view_of())) is .Err(e) { err_msg = e.message() }
         }
-        if eof {
-            b.sse_slots[idx].state.closed = true
-        }
+        if eof { b.sse_slots[idx].state.closed = true }
     }
     let events = b.sse_slots[idx].state.drain_events(max_events)
-    let closed = b.sse_slots[idx].state.closed
-    let last_event_id = b.sse_slots[idx].state.last_event_id()
-    let retry_ms = b.sse_slots[idx].state.retry_ms()
-    vixen.net_ipc.Response.SseEvents {
-        id
-        ok: err_msg.is_empty()
-        stream_id
-        events
-        closed
-        last_event_id
-        retry_ms
-        error: err_msg
+    .SseEvents {
+        id, ok: err_msg.is_empty(), stream_id, events, closed: b.sse_slots[idx].state.closed,
+        last_event_id: b.sse_slots[idx].state.last_event_id(), retry_ms: b.sse_slots[idx].state.retry_ms(),
+        error: err_msg,
     }
 }
 
-priv fn close_sse_slot_entry(move s: SseLiveSlot) needs { std.sys.Net } {
-    let SseLiveSlot { fd, .. } = move s
-    if move fd is .Some(f) {
-        std.sys.Net.close_quiet(move f)
-    }
-}
-
-priv fn remove_sse_slot(
-    mut slots: Vec<SseLiveSlot>,
-    idx: u64,
-) -> Option<SseLiveSlot> needs { std.sys.Net } {
-    let cur = std.mem.replace(mut slots, [])
-    let kept: Vec<SseLiveSlot> = Vec.with_capacity(cur.len())
-    let picked: Option<SseLiveSlot> = .None
-    let i: u64 = 0u64
-    for s in move cur {
-        if i == idx {
-            if std.mem.replace(mut picked, .Some(move s)) is .Some(dup) {
-                close_sse_slot_entry(move dup)
-            }
-        } else {
-            kept.push(move s)
-        }
-        i += 1u64
-    }
-    let rem = std.mem.replace(mut slots, move kept)
-    for extra in move rem {
-        close_sse_slot_entry(move extra)
-    }
-    picked
-}
-
-/// Handle `Request.SseClose`: immediately close and release the underlying SSE socket.
 pub fn NetBroker.handle_sse_close(
-    mut b: NetBroker,
-    id: u64,
-    stream_id: u64,
+    mut b: NetBroker, id: u64, stream_id: u64,
 ) -> vixen.net_ipc.Response needs { std.sys.Net } {
     let .Some(idx) = b.find_sse_idx(stream_id) else {
-        return vixen.net_ipc.Response.SseClosed { id, ok: false, stream_id, error: "unknown SSE stream_id $stream_id" }
+        return .SseClosed { id, ok: false, stream_id, error: "unknown SSE stream_id $stream_id" }
     }
-    let .Some(slot) = remove_sse_slot(mut b.sse_slots, idx) else {
-        return vixen.net_ipc.Response.SseClosed { id, ok: false, stream_id, error: "unknown SSE stream_id $stream_id" }
+    let cur = std.mem.replace(mut b.sse_slots, [])
+    let i: u64 = 0u64
+    for s in move cur {
+        if i == idx { close_sse_slot(move s) } else { b.sse_slots.push(move s) }
+        i += 1u64
     }
-    let SseLiveSlot { fd, .. } = move slot
-    if move fd is .Some(f) {
-        std.sys.Net.close_quiet(move f)
-    }
-    vixen.net_ipc.Response.SseClosed { id, ok: true, stream_id }
+    .SseClosed { id, ok: true, stream_id }
 }
 
-/// Dispatch any WebSocket or SSE IPC `Request` through `NetBroker`; returns `.None` for HTTP/control requests.
 pub fn NetBroker.handle_request(
-    mut b: NetBroker,
-    req: vixen.net_ipc.Request,
-) -> Option<vixen.net_ipc.Response> needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    http.HostLookup,
-    tls.Tls,
-} {
+    mut b: NetBroker, req: vixen.net_ipc.Request,
+) -> Option<vixen.net_ipc.Response>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
     match req {
-        .WsOpen { id, url, protocols, headers, origin } => {
-            .Some(b.handle_ws_open(id, url, protocols, headers, origin))
-        }
-        .WsSend { id, conn_id, opcode, text, payload_b64, is_binary } => {
-            .Some(b.handle_ws_send(id, conn_id, opcode, text, payload_b64, is_binary))
-        }
-        .WsPoll { id, conn_id, max_frames } => {
-            .Some(b.handle_ws_poll(id, conn_id, max_frames))
-        }
-        .WsClose { id, conn_id, code, reason } => {
-            .Some(b.handle_ws_close(id, conn_id, code, reason))
-        }
-        .SseOpen { id, url, last_event_id, headers, origin } => {
-            .Some(b.handle_sse_open(id, url, last_event_id, headers, origin))
-        }
-        .SsePoll { id, stream_id, max_events } => {
-            .Some(b.handle_sse_poll(id, stream_id, max_events))
-        }
-        .SseClose { id, stream_id } => {
-            .Some(b.handle_sse_close(id, stream_id))
-        }
+        .WsOpen { id, url, protocols, headers, origin } => .Some(b.handle_ws_open(id, url, protocols, headers, origin))
+        .WsSend { id, conn_id, opcode, text, payload_b64, is_binary } => .Some(b.handle_ws_send(id, conn_id, opcode, text, payload_b64, is_binary))
+        .WsPoll { id, conn_id, max_frames } => .Some(b.handle_ws_poll(id, conn_id, max_frames))
+        .WsClose { id, conn_id, code, reason } => .Some(b.handle_ws_close(id, conn_id, code, reason))
+        .SseOpen { id, url, last_event_id, headers, origin } => .Some(b.handle_sse_open(id, url, last_event_id, headers, origin))
+        .SsePoll { id, stream_id, max_events } => .Some(b.handle_sse_poll(id, stream_id, max_events))
+        .SseClose { id, stream_id } => .Some(b.handle_sse_close(id, stream_id))
         _ => .None
     }
 }
