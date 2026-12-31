@@ -176,7 +176,7 @@ priv fn resolve_line_style(
     start: u64,
     end: u64,
 ) -> LineTextStyle {
-    if runs.len() == 1 {
+    if runs.len() == 1 && runs[0].end > start && runs[0].start < end {
         let r = runs[0]
         return LineTextStyle {
             color: r.color
@@ -847,6 +847,61 @@ priv fn intersect_rects(a: layout.Rect, b: layout.Rect) -> layout.Rect {
         width: nonneg_f32(x1 - x0)
         height: nonneg_f32(y1 - y0)
     }
+}
+
+priv fn compute_overflow_clip_rect_and_radius(rect: layout.Rect, radius: f32, st: css.ComputedStyle) -> (layout.Rect, f32) {
+    if st.overflow == .Visible {
+        return (rect, radius)
+    }
+    let u = nonneg_f32(st.border_width)
+    let bl = if st.border_left_width > 0.0 { st.border_left_width } else { u }
+    let bt = if st.border_top_width > 0.0 { st.border_top_width } else { u }
+    let br = if st.border_right_width > 0.0 { st.border_right_width } else { u }
+    let bb = if st.border_bottom_width > 0.0 { st.border_bottom_width } else { u }
+    let pl = nonneg_f32(st.padding.left)
+    let pt = nonneg_f32(st.padding.top)
+    let pr = nonneg_f32(st.padding.right)
+    let pb = nonneg_f32(st.padding.bottom)
+    let pad_box = layout.Rect {
+        x: rect.x + bl
+        y: rect.y + bt
+        width: nonneg_f32(rect.width - bl - br)
+        height: nonneg_f32(rect.height - bt - bb)
+    }
+    let content_box = layout.Rect {
+        x: pad_box.x + pl
+        y: pad_box.y + pt
+        width: nonneg_f32(pad_box.width - pl - pr)
+        height: nonneg_f32(pad_box.height - pt - pb)
+    }
+    if st.is_overflow_clip {
+        let m = nonneg_f32(st.overflow_clip_margin)
+        let base_r = match st.overflow_clip_margin_box {
+            1u8 => content_box
+            2u8 => rect
+            _ => pad_box
+        }
+        let exp_r = layout.Rect {
+            x: base_r.x - m
+            y: base_r.y - m
+            width: base_r.width + m * 2.0
+            height: base_r.height + m * 2.0
+        }
+        let inset_r = match st.overflow_clip_margin_box {
+            1u8 => f32_max(bl + pl, bt + pt)
+            2u8 => 0.0
+            _ => f32_max(bl, bt)
+        }
+        let eff_rad = if radius > 0.0 { nonneg_f32(radius - inset_r + m) } else { 0.0 }
+        return (exp_r, eff_rad)
+    }
+    // Scroll container (hidden / scroll / auto): content-box may shrink clip, otherwise padding-box
+    if st.overflow_clip_margin_box == 1u8 && st.overflow_clip_margin == 0.0 {
+        let eff_rad = if radius > 0.0 { nonneg_f32(radius - f32_max(bl + pl, bt + pt)) } else { 0.0 }
+        return (content_box, eff_rad)
+    }
+    let eff_rad = if radius > 0.0 { nonneg_f32(radius - f32_max(bl, bt)) } else { 0.0 }
+    (pad_box, eff_rad)
 }
 
 priv fn clamp_clip_to_viewport(r: layout.Rect) -> layout.Rect {
@@ -1861,6 +1916,43 @@ priv fn emit_replaced_block(
                 rect
                 control: fc.clone()
             })
+            if fc.tag == "textarea" && st.text_overflow_mode > 0u8 && st.nowrap && !fc.value.is_empty() {
+                let inner_r = inset_rect(rect, st.padding)
+                let cw = st.font_size * 0.6
+                let line_h = st.font_size * 1.2
+                let max_chars = if cw > 0.0 { inner_r.width / cw } else { 0.0 }
+                let li: u64 = 0
+                let ls: u64 = 0
+                let vn = fc.value.len()
+                for bi in 0..(vn + 1) {
+                    if bi == vn || fc.value.byte(bi) == '\n' {
+                        let llen = bi - ls
+                        if llen.to_f32() > max_chars + 0.5 {
+                            let ell_w = f32_min(inner_r.width, cw * 5.0)
+                            let ell_y = inner_r.y + li.to_f32() * line_h
+                            if ell_y < inner_r.y + inner_r.height && ell_w > 0.5 {
+                                ops.push(.Text {
+                                    rect: layout.Rect {
+                                        x: inner_r.x + f32_max(inner_r.width - ell_w, 0.0)
+                                        y: ell_y
+                                        width: ell_w
+                                        height: f32_min(line_h, inner_r.y + inner_r.height - ell_y)
+                                    }
+                                    text: "..."
+                                    color: st.color
+                                    font_size: st.font_size
+                                    bold: false
+                                    italic: false
+                                    monospace: true
+                                    font_family: st.font_family.clone()
+                                })
+                            }
+                        }
+                        li += 1
+                        ls = bi + 1
+                    }
+                }
+            }
         } else {
             let cmds: Vec<CanvasDrawCmd> = if canvas_cmds.is_empty() {
                 []
@@ -2079,6 +2171,8 @@ priv struct ParagraphScrollClip {
     content_h: f32
     is_scrollable: bool
     clipped: bool
+    clip_rect: layout.Rect
+    clip_radius: f32
     child_clip: layout.Rect
     skip_sr_box: bool
 }
@@ -2101,9 +2195,10 @@ priv fn compute_paragraph_scroll_clip(
     let is_scrollable = scroll_overflow && rect.height > 2.0 && content_h > rect.height + 1.0
     let clipped = st.overflow != .Visible
         || (radius > 0.0 && (st.background.is_some() || has_any_border(st) || has_dec))
-    let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+    let (clip_rect, clip_radius) = if clipped { compute_overflow_clip_rect_and_radius(rect, radius, st) } else { (rect, radius) }
+    let child_clip = if clipped { narrow_clip(active_clip, clip_rect) } else { rect }
     let skip_sr_box = clipped && is_degenerate_clip(child_clip)
-    ParagraphScrollClip { content_h, is_scrollable, clipped, child_clip, skip_sr_box }
+    ParagraphScrollClip { content_h, is_scrollable, clipped, clip_rect, clip_radius, child_clip, skip_sr_box }
 }
 
 @derive(Copy)
@@ -2112,6 +2207,8 @@ priv struct ContainerScrollClip {
     scroll_content_h: f32
     is_scrollable: bool
     clipped: bool
+    clip_rect: layout.Rect
+    clip_radius: f32
     child_clip: layout.Rect
     skip_clipped_subtree: bool
 }
@@ -2140,13 +2237,16 @@ priv fn compute_container_scroll_clip(
     }
     let is_scrollable = scroll_overflow && rect.height > 2.0 && scroll_content_h > rect.height + 1.0
     let clipped = radius > 0.0 || st.overflow != .Visible
-    let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+    let (clip_rect, clip_radius) = if clipped { compute_overflow_clip_rect_and_radius(rect, radius, st) } else { (rect, radius) }
+    let child_clip = if clipped { narrow_clip(active_clip, clip_rect) } else { rect }
     let skip_clipped_subtree = clipped && (is_degenerate_clip(child_clip) || is_offscreen_culled(child_clip, vp_w))
     ContainerScrollClip {
         child_flex_or_grid
         scroll_content_h
         is_scrollable
         clipped
+        clip_rect
+        clip_radius
         child_clip
         skip_clipped_subtree
     }
@@ -2243,7 +2343,7 @@ priv fn emit_paragraph_block_fast(
             sc.child_clip, doc.font_metrics, vp_w, mut ops,
         )
     } else if sc.clipped {
-        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+        ops.push(.PushClip { rect: clamp_clip_to_viewport(sc.clip_rect), radius: sc.clip_radius })
         emit_paragraph_text(node, text, runs, links, list_marker, doc.font_metrics, .Some(sc.child_clip), vp_w, mut ops)
         ops.push(.PopClip)
     } else {
@@ -2337,7 +2437,7 @@ priv fn emit_container_block_fast(
             )
         } else {
             emit_clipped_container_children_fast(
-                doc, children, sc.child_flex_or_grid, rect, radius, sc.clipped, sc.child_clip,
+                doc, children, sc.child_flex_or_grid, sc.clip_rect, sc.clip_radius, sc.clipped, sc.child_clip,
                 active_clip, subtree_has_any_pos, local_sc_has_pos, use_stacking, flags, palette,
                 canvas_cmds, mut ops, mut svg_count, mut image_count,
             )
@@ -2441,7 +2541,7 @@ priv fn emit_paragraph_block(
         emit_box_background(rect, st, radius, dec_opt, mut ops)
     }
     let next_clip = push_scroll_or_clip_scope(
-        rect, radius, node.dom_id.raw, sc.is_scrollable, sc.content_h,
+        sc.clip_rect, sc.clip_radius, node.dom_id.raw, sc.is_scrollable, sc.content_h,
         sc.clipped, sc.child_clip, active_clip, mut ops,
     )
     emit_paragraph_text(node, text, runs, links, list_marker, doc.font_metrics, next_clip, vp_w, mut ops)
@@ -2488,7 +2588,7 @@ priv fn emit_container_block(
     }
     if !sc.skip_clipped_subtree {
         let next_clip = push_scroll_or_clip_scope(
-            rect, radius, node.dom_id.raw, sc.is_scrollable, sc.scroll_content_h,
+            sc.clip_rect, sc.clip_radius, node.dom_id.raw, sc.is_scrollable, sc.scroll_content_h,
             sc.clipped, sc.child_clip, active_clip, mut ops,
         )
         let (subtree_has_any_pos, use_stacking) = resolve_subtree_pos_flags(

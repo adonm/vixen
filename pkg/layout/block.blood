@@ -687,6 +687,227 @@ priv fn find_clamped_block_end(
     }
 }
 
+priv fn strip_trailing_ellipsis_spaces(text: str, line_start: u64, end_in: u64) -> u64 {
+    let e = end_in
+    while e > line_start {
+        let b = text.byte(e - 1)
+        if b == ' ' || b == '\t' {
+            e -= 1
+            continue
+        }
+        // U+1680 OGHAM SPACE MARK (UTF-8: E1 9A 80)
+        if e >= line_start + 3 && text.byte(e - 3) == 0xE1u8 && text.byte(e - 2) == 0x9Au8 && b == 0x80u8 {
+            e -= 3
+            continue
+        }
+        break
+    }
+    e
+}
+
+priv fn append_ellipsis_to_paragraph_last_line(
+    mut blocks: Vec<BlockNode>,
+    bid: BlockId,
+    metrics: FontMetricsSpec,
+    mut measurer: TextMeasurer,
+) {
+    let idx = bid.index()
+    if idx >= blocks.len() || blocks[idx].lines.is_empty() { return }
+    let li = blocks[idx].lines.len() - 1
+    let line_start = blocks[idx].lines[li].start
+    let line_end = blocks[idx].lines[li].end
+    let st = blocks[idx].style
+    let base_style = TextMeasureStyle {
+        font_size: st.font_size
+        bold: st.font_weight == .Bold
+        italic: st.italic
+        monospace: st.monospace
+        ahem: st.ahem
+        font_family: st.font_family.clone()
+    }
+    let taken = std.mem.replace(mut blocks[idx].kind, BlockKind.Rule)
+    match move taken {
+        .Paragraph { text, runs, links, list_marker } => {
+            let raw_end = if line_end <= text.len() && text.is_char_boundary(line_end) { line_end } else { text.len() }
+            let already_ell = raw_end >= line_start + 3
+                && text.byte(raw_end - 3) == 0xE2u8 && text.byte(raw_end - 2) == 0x80u8 && text.byte(raw_end - 1) == 0xA6u8
+            if already_ell {
+                blocks[idx].kind = .Paragraph {
+                    text: move text
+                    runs: move runs
+                    links: move links
+                    list_marker: move list_marker
+                }
+                return
+            }
+            let safe_end = strip_trailing_ellipsis_spaces(text, line_start, raw_end)
+            let prefix: view str = text[0..safe_end]
+            let new_text = "${prefix.to_owned()}…"
+            let lead_w: f32 = if li == 0 {
+                match list_marker {
+                    .Some(m) if !m.is_empty() => measure_text_width_with(mut measurer, "$m ", base_style, metrics)
+                    _ => 0.0
+                }
+            } else {
+                0.0
+            }
+            let line_body_w = if safe_end > line_start {
+                measure_runs_range_width_with(mut measurer, text, runs, line_start, safe_end, base_style, metrics)
+            } else {
+                0.0
+            }
+            let ell_w = measure_text_width_with(mut measurer, "…", base_style, metrics)
+            let clamped_runs: Vec<TextRun> = []
+            for r in runs {
+                if r.start < safe_end {
+                    let cr = r.clone()
+                    if cr.end > safe_end { cr.end = safe_end }
+                    if cr.end > cr.start { clamped_runs.push(move cr) }
+                }
+            }
+            blocks[idx].lines[li].end = safe_end + 3
+            blocks[idx].lines[li].width = lead_w + line_body_w + ell_w
+            blocks[idx].kind = .Paragraph {
+                text: move new_text
+                runs: move clamped_runs
+                links: move links
+                list_marker: move list_marker
+            }
+        }
+        other => { blocks[idx].kind = move other }
+    }
+}
+
+priv fn hide_clamped_inflow_subtree(mut blocks: Vec<BlockNode>, bid: BlockId) {
+    let idx = bid.index()
+    if idx >= blocks.len() { return }
+    let pos = blocks[idx].style.position
+    if pos == .Absolute || pos == .Fixed { return }
+    blocks[idx].style.clip_zero = true
+    blocks[idx].lines = []
+    blocks[idx].link_boxes = []
+    blocks[idx].inline_bg_boxes = []
+    let kids: Vec<BlockId> = match blocks[idx].kind {
+        .Container { children } | .FlexRow { children } => children.clone()
+        _ => []
+    }
+    for c in kids {
+        hide_clamped_inflow_subtree(mut blocks, c)
+    }
+}
+
+priv fn apply_horiz_line_clamp_walk(
+    mut blocks: Vec<BlockNode>,
+    bid: BlockId,
+    is_root: bool,
+    mut rem: u32,
+    mut did_clamp: bool,
+    mut last_para: Option<BlockId>,
+) -> Option<f32> {
+    let idx = bid.index()
+    if idx >= blocks.len() { return .None }
+    if !is_root {
+        let pos = blocks[idx].style.position
+        if pos == .Absolute || pos == .Fixed { return .None }
+    }
+    if rem == 0 {
+        if !is_root {
+            hide_clamped_inflow_subtree(mut blocks, bid)
+            did_clamp = true
+        }
+        return .None
+    }
+    match blocks[idx].kind {
+        .Paragraph { .. } => {
+            let nlines = blocks[idx].lines.len().to_u32()
+            if nlines == 0 { return .None }
+            last_para = .Some(bid)
+            if nlines <= rem {
+                rem -= nlines
+                let last_ln = blocks[idx].lines[(nlines - 1).to_u64()]
+                return .Some(last_ln.y + last_ln.height)
+            }
+            let take = rem
+            rem = 0
+            did_clamp = true
+            blocks[idx].lines.truncate(take.to_u64())
+            let last_ln = blocks[idx].lines[(take - 1).to_u64()]
+            let end_y = last_ln.y + last_ln.height
+            if !is_root {
+                let st = blocks[idx].style
+                let b_extra = style_border_bottom(st) + f32_max(st.padding.bottom, 0.0)
+                blocks[idx].rect.height = f32_max(end_y - blocks[idx].rect.y + b_extra, 0.0)
+                return .Some(blocks[idx].rect.y + blocks[idx].rect.height)
+            }
+            .Some(end_y)
+        }
+        .Container { children } | .FlexRow { children } => {
+            if !is_root && blocks[idx].tag == "__inline_row" {
+                rem -= 1
+                let r = blocks[idx].rect
+                return .Some(r.y + r.height)
+            }
+            let kids = children.clone()
+            let last_end: Option<f32> = .None
+            for c in kids {
+                let cidx = c.index()
+                if cidx >= blocks.len() { continue }
+                let cp = blocks[cidx].style.position
+                if cp == .Absolute || cp == .Fixed { continue }
+                if rem == 0 {
+                    hide_clamped_inflow_subtree(mut blocks, c)
+                    did_clamp = true
+                    continue
+                }
+                if apply_horiz_line_clamp_walk(mut blocks, c, false, mut rem, mut did_clamp, mut last_para) is .Some(v) {
+                    last_end = .Some(v)
+                }
+            }
+            if !is_root && did_clamp {
+                if last_end is .Some(ey) {
+                    let st = blocks[idx].style
+                    let b_extra = style_border_bottom(st) + f32_max(st.padding.bottom, 0.0)
+                    blocks[idx].rect.height = f32_max(ey - blocks[idx].rect.y + b_extra, 0.0)
+                    return .Some(blocks[idx].rect.y + blocks[idx].rect.height)
+                }
+            }
+            last_end
+        }
+        _ => {
+            let r = blocks[idx].rect
+            .Some(r.y + r.height)
+        }
+    }
+}
+
+priv fn apply_horiz_line_clamp(
+    mut blocks: Vec<BlockNode>,
+    bid: BlockId,
+    line_clamp: u32,
+    no_ellipsis: bool,
+    content_y: f32,
+    cur_h: f32,
+    metrics: FontMetricsSpec,
+    mut measurer: TextMeasurer,
+) -> f32 {
+    let rem = line_clamp
+    let did_clamp = false
+    let last_para: Option<BlockId> = .None
+    let end_opt = apply_horiz_line_clamp_walk(mut blocks, bid, true, mut rem, mut did_clamp, mut last_para)
+    if did_clamp && !no_ellipsis {
+        if last_para is .Some(pbid) {
+            append_ellipsis_to_paragraph_last_line(mut blocks, pbid, metrics, mut measurer)
+        }
+    }
+    if did_clamp {
+        if end_opt is .Some(cend) {
+            let clamped_h = f32_max(cend - content_y, 0.0)
+            if clamped_h < cur_h { return clamped_h }
+        }
+    }
+    cur_h
+}
+
 priv fn collapse_sr_only_subtree(
     mut blocks: Vec<BlockNode>,
     bid: BlockId,
@@ -863,10 +1084,10 @@ priv fn resolve_block_style_edges(
         cb_w
     }
     let fs = st.font_size
-    st.margin.left = resolve_block_edge_val(extras, ex_slot, 11, opt_or_f32(hints.margin_left_pct, extra.margin_left_pct), cb_w, fs, st.margin.left, false)
-    st.margin.right = resolve_block_edge_val(extras, ex_slot, 9, opt_or_f32(hints.margin_right_pct, extra.margin_right_pct), cb_w, fs, st.margin.right, false)
-    st.margin.top = resolve_block_edge_val(extras, ex_slot, 8, opt_or_f32(hints.margin_top_pct, extra.margin_top_pct), cb_w, fs, st.margin.top, false)
-    st.margin.bottom = resolve_block_edge_val(extras, ex_slot, 10, opt_or_f32(hints.margin_bottom_pct, extra.margin_bottom_pct), cb_w, fs, st.margin.bottom, false)
+    st.margin.left = resolve_block_edge_val(extras, ex_slot, 11, opt_or_f32(hints.margin_left_pct, extra.margin_left_pct), pad_pct_base, fs, st.margin.left, false)
+    st.margin.right = resolve_block_edge_val(extras, ex_slot, 9, opt_or_f32(hints.margin_right_pct, extra.margin_right_pct), pad_pct_base, fs, st.margin.right, false)
+    st.margin.top = resolve_block_edge_val(extras, ex_slot, 8, opt_or_f32(hints.margin_top_pct, extra.margin_top_pct), pad_pct_base, fs, st.margin.top, false)
+    st.margin.bottom = resolve_block_edge_val(extras, ex_slot, 10, opt_or_f32(hints.margin_bottom_pct, extra.margin_bottom_pct), pad_pct_base, fs, st.margin.bottom, false)
     st.padding.left = resolve_block_edge_val(extras, ex_slot, 15, extra.padding_left_pct, pad_pct_base, fs, st.padding.left, true)
     st.padding.right = resolve_block_edge_val(extras, ex_slot, 13, extra.padding_right_pct, pad_pct_base, fs, st.padding.right, true)
     st.padding.top = resolve_block_edge_val(extras, ex_slot, 12, extra.padding_top_pct, pad_pct_base, fs, st.padding.top, true)
@@ -1404,11 +1625,19 @@ priv fn clamp_image_explicit_side_bounds(
         if eff_min_height_px is .Some(mnh) && mnh >= 0.0 {
             draw_h = f32_max(draw_h, f32_max(resolve_box_h_fast(is_bb, v_extras, mnh) - v_extras, 0.0))
         }
-        if !has_exp_w_img && img_has_ar && img.height > 0.0 && (eff_max_height_px.is_some() || eff_min_height_px.is_some()) {
+        if !has_exp_w_img && (eff_max_height_px.is_some() || eff_min_height_px.is_some()) {
+            if st.aspect_ratio is .Some(ar) && ar > 0.0 {
+                draw_w = draw_h * ar
+            } else if img_has_ar && img.height > 0.0 {
+                draw_w = img.width * (draw_h / img.height)
+            }
+        }
+    } else if !has_exp_w_img {
+        if st.aspect_ratio is .Some(ar) && ar > 0.0 {
+            draw_w = draw_h * ar
+        } else if img_has_ar && img.height > 0.0 {
             draw_w = img.width * (draw_h / img.height)
         }
-    } else if !has_exp_w_img && img_has_ar && img.height > 0.0 {
-        draw_w = img.width * (draw_h / img.height)
     }
     if !has_exp_w_img {
         clamp_image_auto_width_bounds(img_has_ar, has_exp_h_img, st, sz, is_bb, h_extras, mut draw_w, mut draw_h)
@@ -2661,11 +2890,7 @@ priv fn layout_block_container_children(
     }
     blocks[idx].kind = .Container { children: move kids_cur }
     if extra.line_clamp > 0 && !ctx.is_inline_row && st.writing_mode == .HorizontalTb {
-        let rem_h = extra.line_clamp
-        if find_clamped_block_end(blocks, ctx.bid, mut rem_h, false) is .Some(cend) {
-            let clamped_h = f32_max(cend - ctx.content_y, 0.0)
-            if clamped_h < ch { ch = clamped_h }
-        }
+        ch = apply_horiz_line_clamp(mut blocks, ctx.bid, extra.line_clamp, extra.line_clamp_no_ellipsis, ctx.content_y, ch, metrics, mut cache.measurer)
     }
     ch
 }
@@ -3180,9 +3405,13 @@ priv fn solve_block_at_opts_core(
         blocks, dom, extras, bid, dom_id, st, extra, hints, sz, is_table, is_button, is_bb,
         h_extras, avail_width, max_box_w, forced_width, cb_w, metrics, mut cache,
     )
-    let inner_w = f32_max(box_w - h_extras, 0.0)
+    let sb_gutter: f32 = if st.scrollbar_gutter > 0u8 && !st.scrollbar_width_none && st.overflow_y_scroll_container {
+        if st.scrollbar_gutter == 2u8 { 30.0 } else { 15.0 }
+    } else { 0.0 }
+    let inner_w = f32_max(box_w - h_extras - sb_gutter, 0.0)
     let box_x = compute_block_box_x(x, st.margin.left, forced_width.is_none(), sz.auto_ml, sz.auto_mr, max_box_w, box_w)
-    let content_x = box_x + f32_max(st.padding.left, 0.0) + bl
+    let sb_gutter_l: f32 = if sb_gutter > 15.5 { 15.0 } else { 0.0 }
+    let content_x = box_x + f32_max(st.padding.left, 0.0) + bl + sb_gutter_l
     let content_y = box_y + f32_max(st.padding.top, 0.0) + bt
 
     let img_opt: Option<ImageMeta> = if blocks[idx].image.is_some() { blocks[idx].image.clone() } else { .None }
@@ -3255,10 +3484,15 @@ priv fn solve_block_at_opts_core(
     } else if fc_opt is .Some(fc) {
         layout_form_control_block(dom, dom_id, fc, st, blocks[idx].kind, sz, h_extras, max_box_w, forced_width, metrics, mut cache.measurer, mut box_w)
     } else if blocks[idx].kind is .Paragraph { .. } {
-        layout_paragraph_block(
+        let ph = layout_paragraph_block(
             mut blocks, idx, st, is_bold_el, has_def_width_spec, sz.eff_max_w_math, sz.eff_min_w_math,
             is_bb, h_extras, content_x, content_y, metrics, mut cache.measurer, mut box_w, mut inner_w,
         )
+        if extra.line_clamp > 0 && st.writing_mode == .HorizontalTb {
+            apply_horiz_line_clamp(mut blocks, bid, extra.line_clamp, extra.line_clamp_no_ellipsis, content_y, ph, metrics, mut cache.measurer)
+        } else {
+            ph
+        }
     } else if is_fixed_cb {
         layout_block_non_para_kind(
             mut blocks, dom, extras, cctx, st, extra, hints, sz, metrics, mut cache, mut local_abs, mut local_fixed,
