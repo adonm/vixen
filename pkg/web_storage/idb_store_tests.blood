@@ -1,0 +1,224 @@
+namespace web_storage
+
+test "w4 IdbStore persists databases, stores, indexes, auto-increment keys, and records across reopen" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vixen-idb-persist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "indexeddb.sqlite")
+
+        let origin = "https://notes.example.test"
+        {
+            let store = IdbStore.open_file(db_path)?
+            defer IdbStore.close(move store)
+
+            let db = store.open_database(origin, "notes_db", 1u64)?
+            assert db.version == 1u64
+            assert db.origin == origin
+
+            let st = store.create_store(db.id, "notes", "id", true)?
+            assert st.auto_increment
+            assert st.next_key == 1u64
+
+            let idx1 = store.create_index(st.id, "by_title", "title", IdbIndexOptions { unique_flag: true })?
+            let idx2 = store.create_index(st.id, "by_tags", "tags", IdbIndexOptions { multi_entry: true })?
+            assert idx1.unique_flag && !idx1.multi_entry
+            assert !idx2.unique_flag && idx2.multi_entry
+
+            let (k1, b1) = store.put_auto_record(st.id, "{\"title\":\"First\",\"tags\":[\"a\"]}")?
+            let (k2, b2) = store.put_auto_record(st.id, "{\"title\":\"Second\",\"tags\":[\"b\"]}")?
+            assert k1 == 1u64 && k2 == 2u64
+            assert IdbStore.decode_auto_key(b1.view_of()) == .Some(1u64)
+            assert IdbStore.decode_auto_key(b2.view_of()) == .Some(2u64)
+
+            // Upgrade to v2 and add an explicit-key metadata store
+            let upgraded = store.upgrade_database_atomic(
+                origin,
+                "notes_db",
+                2u64,
+                [IdbStoreSpec { name: "meta", key_path: "", auto_increment: false }],
+                [],
+                [IdbIndexSpec { store_name: "meta", name: "by_kind", key_path: "kind", unique_flag: false, multi_entry: false }],
+                [],
+            )?
+            assert upgraded.version == 2u64
+            let .Some(meta_st) = store.get_store(upgraded.id, "meta")? else {
+                assert false
+                return
+            }
+            let _ = store.put_record(meta_st.id, std.bytes.of_str("cfg:theme").view_of(), "\"dark\"", false)?
+        }
+
+        // Reopen from disk and verify everything persisted cleanly
+        let reopened = IdbStore.open_file(db_path)?
+        defer IdbStore.close(move reopened)
+
+        let .Some(db2) = reopened.get_database(origin, "notes_db")? else {
+            assert false
+            return
+        }
+        assert db2.version == 2u64
+        let stores = reopened.list_stores(db2.id)?
+        assert stores.len() == 2u64
+        assert stores[0].name == "meta"
+        assert stores[1].name == "notes"
+        assert stores[1].auto_increment && stores[1].next_key == 3u64
+
+        let idxs = reopened.list_indexes(stores[1].id)?
+        assert idxs.len() == 2u64
+        assert idxs[0].name == "by_tags" && idxs[0].multi_entry
+        assert idxs[1].name == "by_title" && idxs[1].unique_flag
+
+        // Auto-increment continues from 3 after reopen
+        let (k3, _) = reopened.put_auto_record(stores[1].id, "{\"title\":\"Third\"}")?
+        assert k3 == 3u64
+        assert reopened.count_records(stores[1].id)? == 3u64
+        let key1 = IdbStore.encode_auto_key(1u64)
+        assert reopened.get_record(stores[1].id, key1.view_of())? == .Some("{\"title\":\"First\",\"tags\":[\"a\"]}")
+        assert reopened.get_record(stores[0].id, std.bytes.of_str("cfg:theme").view_of())? == .Some("\"dark\"")
+    }
+}
+
+test "w4 IdbStore enforces atomic rollback on upgrade failure, duplicate key, and quota overflow" {
+    provide { std.sys.Host } {
+        let store = IdbStore.open_memory()?
+        defer IdbStore.close(move store)
+
+        let origin = "https://atomic.example.test"
+        let db = store.open_database(origin, "tx_db", 1u64)?
+        let st = store.create_store(db.id, "items", "", false)?
+
+        // 1. Version downgrade is rejected
+        assert (try store.open_database(origin, "tx_db", 0u64)).is_ok()
+        let db_v2 = store.open_database(origin, "tx_db", 2u64)?
+        assert db_v2.version == 2u64
+        assert (try store.open_database(origin, "tx_db", 1u64)).is_err()
+
+        // 2. Atomic version upgrade rolls back version + store creation if index creation fails
+        let bad_upgrade = try store.upgrade_database_atomic(
+            origin,
+            "tx_db",
+            3u64,
+            [IdbStoreSpec { name: "should_rollback", key_path: "", auto_increment: false }],
+            [],
+            [IdbIndexSpec { store_name: "nonexistent_store", name: "bad_idx", key_path: "x" }],
+            [],
+        )
+        assert bad_upgrade.is_err()
+        let .Some(after_fail) = store.get_database(origin, "tx_db")? else {
+            assert false
+            return
+        }
+        assert after_fail.version == 2u64
+        assert store.get_store(after_fail.id, "should_rollback")?.is_none()
+
+        // 3. put_batch rolls back completely on no_overwrite collision
+        let _ = store.put_record(st.id, std.bytes.of_str("k2").view_of(), "\"existing\"", true)?
+        let batch_dup = try store.put_batch(
+            st.id,
+            [
+                IdbRecord { key_blob: std.bytes.of_str("k1"), value_json: "\"one\"" },
+                IdbRecord { key_blob: std.bytes.of_str("k2"), value_json: "\"collide\"" },
+                IdbRecord { key_blob: std.bytes.of_str("k3"), value_json: "\"three\"" },
+            ],
+            true,
+        )
+        assert batch_dup.is_err()
+        assert store.get_record(st.id, std.bytes.of_str("k1").view_of())?.is_none()
+        assert store.get_record(st.id, std.bytes.of_str("k2").view_of())? == .Some("\"existing\"")
+        assert store.get_record(st.id, std.bytes.of_str("k3").view_of())?.is_none()
+
+        // 4. Per-origin quota rejects overshooting writes and rolls back batches atomically
+        store.set_origin_quota(40u64)
+        assert store.origin_quota() == 40u64
+        let usage_before = store.origin_usage_bytes(origin)?
+        let batch_quota = try store.put_batch(
+            st.id,
+            [
+                IdbRecord { key_blob: std.bytes.of_str("q1"), value_json: "\"1234567890\"" },
+                IdbRecord { key_blob: std.bytes.of_str("q2"), value_json: "\"123456789012345678901234567890\"" },
+            ],
+            false,
+        )
+        assert batch_quota.is_err()
+        assert store.origin_usage_bytes(origin)? == usage_before
+        assert store.get_record(st.id, std.bytes.of_str("q1").view_of())?.is_none()
+    }
+}
+
+test "w4 IdbStore enforces origin isolation, range/prefix scans, delete/clear, and snapshot sync" {
+    provide { std.sys.Host } {
+        let store = IdbStore.open_memory()?
+        defer IdbStore.close(move store)
+
+        let orig_a = "https://alpha.example.test"
+        let orig_b = "https://beta.example.test"
+        let db_a = store.open_database(orig_a, "shared_name", 1u64)?
+        let db_b = store.open_database(orig_b, "shared_name", 4u64)?
+        let st_a = store.create_store(db_a.id, "kv", "", false)?
+        let st_b = store.create_store(db_b.id, "kv", "", false)?
+        let _ = store.create_index(st_a.id, "by_ts", "ts", IdbIndexOptions {})?
+
+        store.put_batch(
+            st_a.id,
+            [
+                IdbRecord { key_blob: std.bytes.of_str("user:001"), value_json: "\"alice\"" },
+                IdbRecord { key_blob: std.bytes.of_str("user:002"), value_json: "\"bob\"" },
+                IdbRecord { key_blob: std.bytes.of_str("user:003"), value_json: "\"carol\"" },
+                IdbRecord { key_blob: std.bytes.of_str("post:001"), value_json: "\"hello\"" },
+            ],
+            false,
+        )?
+        let _ = store.put_record(st_b.id, std.bytes.of_str("user:001").view_of(), "\"beta-only\"", false)?
+
+        // Prefix scan returns only "user:" keys in ascending order
+        let users = store.scan_prefix(st_a.id, std.bytes.of_str("user:").view_of(), 0u64)?
+        assert users.len() == 3u64
+        assert users[0].value_json == "\"alice\""
+        assert users[1].value_json == "\"bob\""
+        assert users[2].value_json == "\"carol\""
+
+        // Range scan with open lower bound and closed upper bound
+        let ranged = store.scan_range(
+            st_a.id,
+            IdbKeyRange {
+                lower: .Some(std.bytes.of_str("user:001"))
+                upper: .Some(std.bytes.of_str("user:003"))
+                lower_open: true
+                upper_open: false
+            },
+            0u64,
+        )?
+        assert ranged.len() == 2u64
+        assert ranged[0].value_json == "\"bob\""
+        assert ranged[1].value_json == "\"carol\""
+
+        // Snapshot export/import syncs origin A into a second store while isolating origin B
+        let snap_a = store.export_origin_snapshot(orig_a)?
+        assert snap_a.origin == orig_a
+        assert snap_a.databases.len() == 1u64
+        assert snap_a.databases[0].stores[0].indexes.len() == 1u64
+        assert snap_a.databases[0].stores[0].records.len() == 4u64
+
+        let store2 = IdbStore.open_memory()?
+        defer IdbStore.close(move store2)
+        let other_db = store2.open_database(orig_b, "keep_me", 7u64)?
+        let other_st = store2.create_store(other_db.id, "box", "", false)?
+        let _ = store2.put_record(other_st.id, std.bytes.of_str("k").view_of(), "\"v\"", false)?
+
+        store2.import_origin_snapshot(snap_a)?
+        assert store2.export_origin_snapshot(orig_a)? == snap_a
+        assert store2.get_database(orig_b, "keep_me")?.is_some()
+        assert store2.get_record(other_st.id, std.bytes.of_str("k").view_of())? == .Some("\"v\"")
+
+        // Deleting origin A's database leaves origin B completely intact
+        assert store.delete_record(st_a.id, std.bytes.of_str("post:001").view_of())?
+        assert store.clear_store(st_a.id)? == 3u64
+        assert store.count_records(st_a.id)? == 0u64
+        assert store.delete_index(st_a.id, "by_ts")?
+        assert store.delete_store(db_a.id, "kv")?
+        assert store.delete_database(orig_a, "shared_name")?
+        assert store.list_databases(orig_a)?.is_empty()
+        assert store.list_databases(orig_b)?.len() == 1u64
+        assert store.get_record(st_b.id, std.bytes.of_str("user:001").view_of())? == .Some("\"beta-only\"")
+    }
+}

@@ -1,0 +1,464 @@
+namespace vixen_net
+
+/// Default per-exchange deadline (ms) for HTTP/2 ALPN negotiation and response delivery.
+pub const DEFAULT_H2_TIMEOUT_MS: u64 = 15_000u64
+
+/// Successful HTTP/2 exchange result carrying the normalized response and negotiated protocol label.
+pub struct H2FetchResult {
+    pub resp: http.ClientResponse
+    pub protocol: str
+}
+
+/// Outcome of attempting HTTP/2 before falling back to HTTP/1.1.
+pub enum H2Attempt {
+    Handled(H2FetchResult)
+    FallbackHttp1
+}
+
+/// Runtime policy for `H2Transport.Live`.
+@derive(Copy, Eq, Show)
+pub struct H2TransportConfig {
+    pub allow_http_prior_knowledge: bool = false
+    pub allow_private_ips: bool = true
+    pub timeout_ms: u64 = DEFAULT_H2_TIMEOUT_MS
+    pub max_streams: u32 = 128u32
+}
+
+/// One same-origin request queued inside `execute_h2_multiplexed_origin`.
+pub struct H2BatchItem {
+    pub method: http.Method
+    pub url: web_cap.Url
+    pub headers: Vec<vixen.net_ipc.Header> = []
+    pub body: Vec<u8> = []
+    pub accept_text: bool = true
+    pub cookie_hdr: Option<str> = .None
+    pub origin: str = ""
+}
+
+/// Shareable HTTP/2 transport seam with a fail-over `Disabled` default so stubbed HTTP/1.1
+/// tests work untouched while `vixen-net`'s `main()` wires `H2Transport.Live`.
+pub shareable service H2Transport default H2Transport.Disabled {
+    fn try_exchange(
+        url: web_cap.Url,
+        method: http.Method,
+        headers: Vec<vixen.net_ipc.Header>,
+        body: Vec<u8>,
+        accept_text: bool,
+        cookie_hdr: Option<str>,
+        origin: str,
+        max_response_bytes: u64,
+        allow_http_prior_knowledge: bool,
+    ) -> H2Attempt fails { web_cap.Error }
+}
+
+/// Default no-op layer that always delegates to the HTTP/1.1 `http.Client` stack.
+pub layer H2Transport.Disabled: H2Transport {
+    fn try_exchange(
+        _url: web_cap.Url,
+        _method: http.Method,
+        _headers: Vec<vixen.net_ipc.Header>,
+        _body: Vec<u8>,
+        _accept_text: bool,
+        _cookie_hdr: Option<str>,
+        _origin: str,
+        _max_response_bytes: u64,
+        _allow_http_prior_knowledge: bool,
+    ) -> H2Attempt fails { web_cap.Error } {
+        .FallbackHttp1
+    }
+}
+
+/// Live HTTP/2 layer backed by Blood's pure-Blood `http.H2Socket` (ALPN `"h2"` on HTTPS,
+/// optional prior-knowledge h2c on HTTP) with graceful fallback to HTTP/1.1.
+pub layer H2Transport.Live(cfg: H2TransportConfig): H2Transport
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+        tls.Tls,
+    }
+{
+    fn try_exchange(
+        url: web_cap.Url,
+        method: http.Method,
+        headers: Vec<vixen.net_ipc.Header>,
+        body: Vec<u8>,
+        accept_text: bool,
+        cookie_hdr: Option<str>,
+        origin: str,
+        max_response_bytes: u64,
+        allow_http_prior_knowledge: bool,
+    ) -> H2Attempt fails { web_cap.Error } {
+        let eff_cfg = H2TransportConfig {
+            allow_http_prior_knowledge: cfg.allow_http_prior_knowledge || allow_http_prior_knowledge
+            allow_private_ips: cfg.allow_private_ips
+            timeout_ms: cfg.timeout_ms
+            max_streams: cfg.max_streams
+        }
+        execute_h2_single(
+            url,
+            method,
+            headers,
+            body,
+            accept_text,
+            cookie_hdr,
+            origin,
+            max_response_bytes,
+            eff_cfg,
+        )?
+    }
+}
+
+/// Map `http.Method` to its uppercase RFC 9113 `:method` pseudo-header token.
+pub fn h2_method_name(m: http.Method) -> str {
+    std.Name.name(m)
+}
+
+/// Return `true` for HTTP/1.1 connection-specific headers forbidden on HTTP/2 (RFC 9113 §8.2.2).
+pub fn h2_is_forbidden_header(name_lower: str, value: str) -> bool {
+    if name_lower.is_empty() || name_lower.starts_with(":") {
+        return true
+    }
+    if name_lower == "connection"
+        || name_lower == "keep-alive"
+        || name_lower == "proxy-connection"
+        || name_lower == "transfer-encoding"
+        || name_lower == "upgrade"
+        || name_lower == "host"
+    {
+        return true
+    }
+    if name_lower == "te" {
+        return !web_cap.eq_ignore_ascii_case(value.trim(), "trailers")
+    }
+    false
+}
+
+priv fn h2_authority_for_url(url: web_cap.Url) -> str {
+    let is_https = web_cap.eq_ignore_ascii_case(url.scheme, "https")
+    let def_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let host_txt = if url.host.contains(":") && !url.host.starts_with("[") {
+        "[${url.host}]"
+    } else {
+        url.host.clone()
+    }
+    match url.port {
+        .Some(p) if p != def_port => "$host_txt:$p"
+        _ => host_txt
+    }
+}
+
+
+
+priv fn push_h2_field(mut out: Vec<http.H2Field>, name: str, value: str) {
+    out.push(http.H2Field {
+        name: std.bytes.of_str(name)
+        value: std.bytes.of_str(value)
+        never_index: web_cap.eq_ignore_ascii_case(name, "authorization")
+            || web_cap.eq_ignore_ascii_case(name, "cookie")
+    })
+}
+
+/// Build an RFC 9113 `http.H2Message` request from Vixen URL, method, headers, and body.
+pub fn build_h2_request_message(
+    url: web_cap.Url,
+    method: http.Method,
+    headers: Vec<vixen.net_ipc.Header>,
+    body: Vec<u8>,
+    accept_text: bool,
+    cookie_hdr: Option<str>,
+    origin: str,
+) -> http.H2Message {
+    let fields: Vec<http.H2Field> = Vec.with_capacity(headers.len() + 8u64)
+    let scheme = web_cap.to_ascii_lower(url.scheme)
+    push_h2_field(mut fields, ":method", h2_method_name(method))
+    push_h2_field(mut fields, ":scheme", scheme)
+    push_h2_field(mut fields, ":authority", h2_authority_for_url(url))
+    push_h2_field(mut fields, ":path", target_path_for_url(url))
+
+    let has_accept = false
+    let has_accept_enc = false
+    let has_cookie = false
+    let has_origin = false
+    for h in headers {
+        let lower = web_cap.to_ascii_lower(h.key.trim())
+        if h2_is_forbidden_header(lower, h.value) {
+            continue
+        }
+        if lower == "accept" { has_accept = true }
+        if lower == "accept-encoding" { has_accept_enc = true }
+        if lower == "cookie" { has_cookie = true }
+        if lower == "origin" { has_origin = true }
+        push_h2_field(mut fields, lower, h.value)
+    }
+    if accept_text && !has_accept {
+        push_h2_field(mut fields, "accept", vixen.net_ipc.DEFAULT_ACCEPT)
+    }
+    if accept_text && !has_accept_enc {
+        push_h2_field(mut fields, "accept-encoding", vixen.net_ipc.DEFAULT_ACCEPT_ENCODING)
+    }
+    if !has_cookie {
+        if cookie_hdr is .Some(cv) {
+            if !cv.trim().is_empty() {
+                push_h2_field(mut fields, "cookie", cv)
+            }
+        }
+    }
+    if !has_origin && !origin.trim().is_empty() {
+        push_h2_field(mut fields, "origin", origin.trim())
+    }
+    http.H2Message {
+        headers: move fields
+        body: body.clone()
+        trailers: []
+    }
+}
+
+/// Convert a received HTTP/2 `http.H2Message` into a normalized `http.ClientResponse`.
+pub fn h2_message_to_client_response(
+    msg: http.H2Message,
+    method: http.Method,
+    url_str: str,
+) -> http.ClientResponse fails { web_cap.Error } {
+    let status_txt = try { http.h2_text(msg.headers, ":status")? } catch {
+        _ => fail web_cap.Error.Network("HTTP/2 response missing :status pseudo-header")
+    }
+    let status_u64 = try { std.num.parse_u64(status_txt.trim())? } catch {
+        _ => fail web_cap.Error.Network("HTTP/2 response has invalid :status: $status_txt")
+    }
+    if status_u64 < 100u64 || status_u64 > 599u64 {
+        fail web_cap.Error.Network("HTTP/2 response :status out of range: $status_txt")
+    }
+    let out_hdrs = http.ClientHeaders.new()
+    for f in msg.headers {
+        let name = std.bytes.to_str(f.name.view_of()) ?? ""
+        if name.is_empty() || name.starts_with(":") {
+            continue
+        }
+        if (try out_hdrs.append_bytes(name, f.value.view_of())).is_err() {
+            continue
+        }
+    }
+    http.ClientResponse {
+        status: status_u64.to_u16()
+        headers: move out_hdrs
+        body: msg.body.clone()
+        method
+        url: url_str.clone()
+    }
+}
+
+/// Classify whether an `http.FetchError` during HTTP/2 connect/ALPN should gracefully fall back
+/// to HTTP/1.1 rather than failing the request outright.
+pub fn h2_fetch_error_allows_h1_fallback(err: http.FetchError) -> bool {
+    match err {
+        .BadUrl { .. } | .Insecure { .. } | .PrivateAddress { .. } => false
+        _ => true
+    }
+}
+
+priv fn load_h2_trust_store(is_https: bool) -> tls.TrustStore needs { std.sys.TlsRoots } {
+    if !is_https {
+        return tls.TrustStore.new()
+    }
+    (try tls.TrustStore.system()).ok() ?? tls.TrustStore.new()
+}
+
+priv fn make_h2_config(max_response_bytes: u64, max_streams: u32) -> http.H2Config {
+    let cap = if max_response_bytes == 0u64 {
+        vixen.net_ipc.MAX_RESPONSE_BYTES
+    } else {
+        max_response_bytes
+    }
+    http.H2Config {
+        max_streams: if max_streams == 0u32 { 64u32 } else { max_streams }
+        max_body: cap
+        max_buffered: cap
+        initial_stream_window: 262_144u32
+        connection_window: 1_048_576u32
+    }
+}
+
+priv fn h2_read_single_response(
+    mut sock: http.H2Socket,
+    stream_id: u32,
+    method: http.Method,
+    url_str: str,
+    deadline: u64,
+) -> H2Attempt needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { web_cap.Error } {
+    loop {
+        let next_opt: Option<Option<http.H2Event>> = try sock.next(deadline)
+        let ev = match move next_opt {
+            .Some(.Some(e)) => move e
+            .Some(.None) | .None => return .FallbackHttp1
+        }
+        match move ev {
+            .Message { stream, message } if stream == stream_id => {
+                let resp = h2_message_to_client_response(message, method, url_str)?
+                return .Handled(H2FetchResult {
+                    resp
+                    protocol: vixen.net_ipc.PROTOCOL_H2
+                })
+            }
+            .Informational { .. } => continue
+            .Reset { stream, .. } if stream == stream_id => return .FallbackHttp1
+            .GoAway { .. } => return .FallbackHttp1
+            _ => continue
+        }
+    }
+}
+
+/// Execute a single HTTP/2 request over `http.H2Socket` (ALPN `"h2"` for `https://`, or
+/// opt-in prior-knowledge `h2c` for `http://`). Returns `.FallbackHttp1` when the server
+/// does not speak HTTP/2 so the caller transparently retries over HTTP/1.1.
+pub fn execute_h2_single(
+    url: web_cap.Url,
+    method: http.Method,
+    headers: Vec<vixen.net_ipc.Header>,
+    body: Vec<u8>,
+    accept_text: bool,
+    cookie_hdr: Option<str>,
+    origin: str,
+    max_response_bytes: u64,
+    cfg: H2TransportConfig,
+) -> H2Attempt needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    tls.Tls,
+} fails { web_cap.Error } {
+    let is_https = web_cap.eq_ignore_ascii_case(url.scheme, "https")
+    if !is_https && !cfg.allow_http_prior_knowledge {
+        return .FallbackHttp1
+    }
+    let url_str = url.to_string()
+    let parsed_http_url = match try http.parse_url(url_str) {
+        .Ok(u) => move u
+        .Err(_) => return .FallbackHttp1
+    }
+    let policy = http.H2Policy {
+        allow_http: cfg.allow_http_prior_knowledge
+        allow_private_ips: cfg.allow_private_ips
+    }
+    let roots = load_h2_trust_store(is_https)
+    let h2_cfg = make_h2_config(max_response_bytes, cfg.max_streams)
+    let deadline = http.read_deadline(std.sys.Clock.now(), cfg.timeout_ms)
+    let sock = match try http.H2Socket.connect(parsed_http_url, policy, roots, h2_cfg, deadline) {
+        .Ok(s) => move s
+        .Err(fe) => {
+            if h2_fetch_error_allows_h1_fallback(fe) {
+                return .FallbackHttp1
+            }
+            fail web_cap.Error.Network("HTTP/2 connect blocked for $url_str: ${std.text.show(fe)}")
+        }
+    }
+    defer http.H2Socket.close(move sock)
+
+    let msg = build_h2_request_message(url, method, headers, body, accept_text, cookie_hdr, origin)
+    let stream_id = match try sock.request(move msg) {
+        .Ok(id) => id
+        .Err(_) => return .FallbackHttp1
+    }
+    h2_read_single_response(mut sock, stream_id, method, url_str, deadline)?
+}
+
+/// Execute a burst of same-origin requests multiplexed on a single `http.H2Socket` connection.
+/// Queues every stream before flushing and matches responses back to input order by stream ID.
+pub fn execute_h2_multiplexed_origin(
+    origin_url: web_cap.Url,
+    items: Vec<H2BatchItem>,
+    max_response_bytes: u64,
+    cfg: H2TransportConfig,
+) -> Vec<Result<H2FetchResult, str>> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    tls.Tls,
+} fails { web_cap.Error } {
+    if items.is_empty() {
+        return []
+    }
+    let is_https = web_cap.eq_ignore_ascii_case(origin_url.scheme, "https")
+    let parsed_origin = try { http.parse_url(origin_url.to_string())? } catch {
+        _ => fail web_cap.Error.InvalidUrl(origin_url.to_string())
+    }
+    let policy = http.H2Policy {
+        allow_http: cfg.allow_http_prior_knowledge
+        allow_private_ips: cfg.allow_private_ips
+    }
+    let roots = load_h2_trust_store(is_https)
+    let h2_cfg = make_h2_config(max_response_bytes, cfg.max_streams)
+    let deadline = http.read_deadline(std.sys.Clock.now(), cfg.timeout_ms)
+    let sock = try { http.H2Socket.connect(parsed_origin, policy, roots, h2_cfg, deadline)? } catch {
+        fe => fail web_cap.Error.Network("HTTP/2 multiplexed connect failed: ${std.text.show(fe)}")
+    }
+    defer http.H2Socket.close(move sock)
+
+    let stream_to_idx: Map<u32, u64> = Map.new()
+    let out: Vec<Result<H2FetchResult, str>> = Vec.with_capacity(items.len())
+    let pending: u64 = 0u64
+
+    for i in 0..items.len() {
+        out.push(.Err("HTTP/2 stream incomplete"))
+        let item = items[i]
+        let msg = build_h2_request_message(
+            item.url,
+            item.method,
+            item.headers,
+            item.body,
+            item.accept_text,
+            item.cookie_hdr,
+            item.origin,
+        )
+        match try sock.request(move msg) {
+            .Ok(sid) => {
+                stream_to_idx.insert(sid, i)
+                pending += 1u64
+            }
+            .Err(he) => {
+                out[i] = .Err("HTTP/2 stream queue error: ${std.text.show(he)}")
+            }
+        }
+    }
+
+    while pending > 0u64 {
+        let next_opt: Option<Option<http.H2Event>> = try sock.next(deadline)
+        let ev = match move next_opt {
+            .Some(.Some(e)) => move e
+            .Some(.None) | .None => break
+        }
+        match move ev {
+            .Message { stream, message } => {
+                if stream_to_idx.get_cloned(stream) is .Some(idx) {
+                    let it = items[idx]
+                    out[idx] = match try h2_message_to_client_response(message, it.method, it.url.to_string()) {
+                        .Ok(resp) => .Ok(H2FetchResult {
+                            resp
+                            protocol: vixen.net_ipc.PROTOCOL_H2
+                        })
+                        .Err(e) => .Err(e.message())
+                    }
+                    pending -= 1u64
+                }
+            }
+            .Reset { stream, code } => {
+                if stream_to_idx.get_cloned(stream) is .Some(idx) {
+                    out[idx] = .Err("HTTP/2 stream $stream reset (code=$code)")
+                    pending -= 1u64
+                }
+            }
+            .GoAway { .. } => break
+            .Informational { .. } => continue
+        }
+    }
+    out
+}

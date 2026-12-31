@@ -232,12 +232,28 @@ pub struct NetService {
     pub http_cache_dir: Option<str> = .None
     pub http_cache_max_bytes: u64 = web_storage.DEFAULT_DISK_CACHE_MAX_BYTES
     pub binary_framing: bool = false
+    pub h2_enabled: bool = true
+    pub h2_prior_knowledge_http: bool = false
+    pub broker_policy: BrokerPolicy = BrokerPolicy {}
+    pub origin_protocols: std.SecureMap<str, str> = std.SecureMap.with_key(default_net_sip_key())
     pub last_db_error: str = ""
     pub last_cache_error: str = ""
     pub max_redirects: u32 = vixen.net_ipc.MAX_REDIRECTS
     pub max_response_bytes: u64 = vixen.net_ipc.MAX_RESPONSE_BYTES
     pub max_decoded_bytes: u64 = vixen.net_ipc.MAX_DECODED_BYTES
     pub sip_key: std.crypto.SipKey = default_net_sip_key()
+}
+
+/// Record the negotiated wire protocol (`"h2"` or `"http/1.1"`) observed for `origin`.
+pub fn NetService.record_origin_protocol(mut svc: NetService, origin: str, protocol: str) {
+    if !origin.is_empty() && !protocol.is_empty() {
+        svc.origin_protocols.insert(origin.clone(), protocol.clone())
+    }
+}
+
+/// Look up the last negotiated wire protocol observed for `origin`.
+pub fn NetService.cached_origin_protocol(svc: NetService, origin: str) -> Option<str> {
+    svc.origin_protocols.get_cloned_str(origin)
 }
 
 /// Reseed `svc.sip_key` from host CSPRNG entropy so production `std.SecureMap` tables use a random key.
@@ -699,6 +715,7 @@ priv fn store_single_cookie(
 priv struct RedirectOutcome {
     resp: http.ClientResponse
     final_url: web_cap.Url
+    protocol: str = vixen.net_ipc.PROTOCOL_HTTP11
     had_cookie: bool
     saw_set_cookie: bool
     persisted_cookies: Vec<web_storage.Cookie>
@@ -814,6 +831,60 @@ priv fn redirect_location_header(resp: http.ClientResponse) -> Option<str> {
 
 /// Execute an HTTP(S) request with cookie-aware redirects against a synchronized `CookieJar`.
 /// Safe to invoke concurrently across `std.tasks.PoolTasks` worker threads.
+priv fn req_body_to_bytes(body: ReqBody) -> Vec<u8> {
+    match body {
+        .Empty => []
+        .Text { data } => std.bytes.of_str(data)
+        .Bytes { data } => data.clone()
+    }
+}
+
+priv fn execute_hop_with_h2_fallback(
+    cur_url: web_cap.Url,
+    cur_method: http.Method,
+    cur_headers: Vec<vixen.net_ipc.Header>,
+    cur_body: ReqBody,
+    cur_origin: str,
+    accept_text: bool,
+    cookie_hdr: Option<str>,
+    max_response_bytes: u64,
+    h2_enabled: bool,
+    h2_prior_knowledge_http: bool,
+) -> (http.ClientResponse, str) needs { http.Client, H2Transport } fails { web_cap.Error } {
+    let try_h2 = h2_enabled
+        && (web_cap.eq_ignore_ascii_case(cur_url.scheme, "https") || h2_prior_knowledge_http)
+    if try_h2 {
+        let body_bytes = req_body_to_bytes(cur_body)
+        if H2Transport.try_exchange(
+            cur_url,
+            cur_method,
+            cur_headers,
+            body_bytes,
+            accept_text,
+            cookie_hdr,
+            cur_origin,
+            max_response_bytes,
+            h2_prior_knowledge_http,
+        )? is .Handled(h2_res) {
+            return (h2_res.resp, h2_res.protocol)
+        }
+    }
+    let req = build_http_request_body(
+        cur_url.to_string(),
+        cur_method,
+        cur_headers,
+        cur_body.clone(),
+        cur_origin,
+        accept_text,
+        cookie_hdr,
+        max_response_bytes,
+    )
+    let r = try { http.Client.execute(req)? } catch {
+        e => fail web_cap.Error.Network(vixen.net_ipc.format_http_error(e))
+    }
+    (r, vixen.net_ipc.PROTOCOL_HTTP11)
+}
+
 priv fn execute_redirects_locked(
     start_url: web_cap.Url,
     method: http.Method,
@@ -824,8 +895,10 @@ priv fn execute_redirects_locked(
     now_ms: u64,
     max_redirects: u32,
     max_response_bytes: u64,
+    h2_enabled: bool,
+    h2_prior_knowledge_http: bool,
     cookie_lock: view std.sync.Mutex<web_storage.CookieJar>,
-) -> RedirectOutcome needs { http.Client } fails { web_cap.Error } {
+) -> RedirectOutcome needs { http.Client, H2Transport } fails { web_cap.Error } {
     let cur_url = start_url.clone()
     let cur_method = method
     let cur_headers = headers.clone()
@@ -836,24 +909,25 @@ priv fn execute_redirects_locked(
     let persisted: Vec<web_storage.Cookie> = []
     let redirect_set_cookies: Vec<str> = []
     let hop: u32 = 0u32
+    let last_proto: str = vixen.net_ipc.PROTOCOL_HTTP11
 
     let resp: http.ClientResponse = loop {
         let cookie_hdr = resolve_hop_cookie_header(cur_url, cur_method, cur_origin, now_ms, cookie_lock)
         if cookie_hdr.is_some() { had_cookie = true }
 
-        let req = build_http_request_body(
-            cur_url.to_string(),
+        let (r, hop_proto) = execute_hop_with_h2_fallback(
+            cur_url,
             cur_method,
             cur_headers,
-            cur_body.clone(),
+            cur_body,
             cur_origin,
             accept_text,
             cookie_hdr,
             max_response_bytes,
-        )
-        let r = try { http.Client.execute(req)? } catch {
-            e => fail web_cap.Error.Network(vixen.net_ipc.format_http_error(e))
-        }
+            h2_enabled,
+            h2_prior_knowledge_http,
+        )?
+        last_proto = hop_proto
         if apply_hop_set_cookies(r.headers, cur_url, now_ms, cookie_lock, mut persisted) {
             saw_set_cookie = true
         }
@@ -888,6 +962,7 @@ priv fn execute_redirects_locked(
     RedirectOutcome {
         resp
         final_url
+        protocol: last_proto
         had_cookie
         saw_set_cookie
         persisted_cookies: move persisted
@@ -920,7 +995,7 @@ priv fn execute_with_cookie_redirects(
     accept_text: bool,
     now_ms: u64,
     mut svc: NetService,
-) -> RedirectOutcome needs { http.Client, std.sys.Fs } fails { web_cap.Error } {
+) -> RedirectOutcome needs { http.Client, H2Transport, std.sys.Fs } fails { web_cap.Error } {
     let jar_lock = std.sync.Mutex.new(std.mem.replace(mut svc.cookies, web_storage.CookieJar.new()))
     let res = try execute_redirects_locked(
         start_url,
@@ -932,6 +1007,8 @@ priv fn execute_with_cookie_redirects(
         now_ms,
         svc.max_redirects,
         svc.max_response_bytes,
+        svc.h2_enabled,
+        svc.h2_prior_knowledge_http,
         jar_lock,
     )
     svc.cookies = std.sync.Mutex.into_inner(move jar_lock)
@@ -1326,7 +1403,9 @@ priv fn fresh_wire_response(
     move decoded: Vec<u8>,
     binary_response: bool,
     binary_framing: bool,
+    protocol: str,
 ) -> vixen.net_ipc.WireResponse {
+    let eff_proto = if protocol.is_empty() { vixen.net_ipc.PROTOCOL_HTTP11 } else { protocol.clone() }
     if binary_response {
         if binary_framing {
             return .RawBytes(vixen.net_ipc.RawBytesResult {
@@ -1337,6 +1416,7 @@ priv fn fresh_wire_response(
                 headers: out_headers.clone()
                 body: move decoded
                 error: ""
+                protocol: eff_proto
             })
         }
         let out_b64 = browser_ipc.encode_base64(decoded.view_of())
@@ -1348,6 +1428,7 @@ priv fn fresh_wire_response(
             headers: out_headers.clone()
             body_b64: out_b64
             error: ""
+            protocol: eff_proto
         })
     }
     let text_body = web_cap.decode_text_with_charset(decoded.view_of(), content_type)
@@ -1360,6 +1441,7 @@ priv fn fresh_wire_response(
         headers: out_headers.clone()
         body: text_body
         error: ""
+        protocol: eff_proto
     })
 }
 
@@ -1408,6 +1490,7 @@ priv fn cached_wire_response(
         move decoded,
         binary_response,
         binary_framing,
+        vixen.net_ipc.PROTOCOL_HTTP11,
     )
 }
 
@@ -1573,6 +1656,7 @@ priv fn finalize_fetch_outcome(
         now_ms,
     )
 
+    svc.record_origin_protocol(outcome.final_url.origin(), outcome.protocol)
     let _ = url
     fresh_wire_response(
         id,
@@ -1583,6 +1667,7 @@ priv fn finalize_fetch_outcome(
         move decoded,
         binary_response,
         binary_framing,
+        outcome.protocol,
     )
 }
 
@@ -1799,7 +1884,7 @@ priv fn execute_planned_single(
     now_ms: u64,
     mut svc: NetService,
     mut adc: ActiveDiskCache,
-) -> vixen.net_ipc.WireResponse needs { http.Client, std.sys.Fs } {
+) -> vixen.net_ipc.WireResponse needs { http.Client, H2Transport, std.sys.Fs } {
     let outcome = try {
         execute_with_cookie_redirects(
             plan.parsed_url,
@@ -1848,7 +1933,7 @@ priv fn handle_fetch_wire_core(
     now_ms: u64,
     mut svc: NetService,
     mut adc: ActiveDiskCache,
-) -> vixen.net_ipc.WireResponse needs { http.Client, std.sys.Fs } {
+) -> vixen.net_ipc.WireResponse needs { http.Client, H2Transport, std.sys.Fs } {
     match plan_fetch_spec(0u64, spec, now_ms, mut svc, mut adc) {
         .Ready { resp, .. } => resp
         .Swr { immediate, reval } => {
@@ -1977,7 +2062,9 @@ priv fn run_one_scheduled_fetch(
     now_ms: u64,
     max_redirects: u32,
     max_response_bytes: u64,
-) -> Option<CompletedFetch> needs { http.Client } {
+    h2_enabled: bool,
+    h2_prior_knowledge_http: bool,
+) -> Option<CompletedFetch> needs { http.Client, H2Transport } {
     loop {
         match claim_next_fetch(sched, wake_ch) {
             .Done => return .None
@@ -1998,6 +2085,8 @@ priv fn run_one_scheduled_fetch(
                     now_ms,
                     max_redirects,
                     max_response_bytes,
+                    h2_enabled,
+                    h2_prior_knowledge_http,
                     cookie_lock,
                 ) {
                     .Ok(out) => .Ok(move out)
@@ -2087,7 +2176,7 @@ priv fn handle_fetch_batch_internal(
     mut svc: NetService,
     mut adc: ActiveDiskCache,
     limits: BatchLimits,
-) -> (vixen.net_ipc.WireResponse, BatchStats) needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+) -> (vixen.net_ipc.WireResponse, BatchStats) needs { http.Client, H2Transport, std.sys.Fs, std.tasks.Tasks } {
     let n = requests.len()
     let stats = BatchStats { total_requests: n }
     if n == 0u64 {
@@ -2141,9 +2230,11 @@ priv fn handle_fetch_batch_internal(
         )
         let max_red = svc.max_redirects
         let max_bytes = svc.max_response_bytes
+        let h2_on = svc.h2_enabled
+        let h2_pk = svc.h2_prior_knowledge_http
 
         let completed = std.tasks.for_n_bounded(pending_count, workers) { _ =>
-            run_one_scheduled_fetch(sched, wake_ch, cookie_lock, now_ms, max_red, max_bytes)
+            run_one_scheduled_fetch(sched, wake_ch, cookie_lock, now_ms, max_red, max_bytes, h2_on, h2_pk)
         }
 
         svc.cookies = std.sync.Mutex.into_inner(move cookie_lock)
@@ -2180,7 +2271,7 @@ priv fn handle_non_batch_wire_with_disk(
     now_ms: u64,
     mut svc: NetService,
     mut adc: ActiveDiskCache,
-) -> Option<vixen.net_ipc.WireResponse> needs { http.Client, std.sys.Fs } {
+) -> Option<vixen.net_ipc.WireResponse> needs { http.Client, H2Transport, std.sys.Fs } {
     match req {
         .Ping { id } => .Some(.Json(vixen.net_ipc.Response.Pong { id, role: ROLE, caps: CAPS_LABEL }))
         .NegotiateBinary { id, enabled } => {
@@ -2222,7 +2313,14 @@ priv fn handle_non_batch_wire_with_disk(
             }
             .Some(handle_fetch_wire_core(spec, now_ms, mut svc, mut adc))
         }
-        .FetchBatch { .. } => .None
+        .FetchBatch { .. }
+        | .WsOpen { .. }
+        | .WsSend { .. }
+        | .WsPoll { .. }
+        | .WsClose { .. }
+        | .SseOpen { .. }
+        | .SsePoll { .. }
+        | .SseClose { .. } => .None
         .Shutdown => .Some(.Json(vixen.net_ipc.Response.Ack { id: 0, ok: true })),
     }
 }
@@ -2232,7 +2330,7 @@ priv fn handle_ipc_req_wire_with_disk(
     now_ms: u64,
     mut svc: NetService,
     mut adc: ActiveDiskCache,
-) -> vixen.net_ipc.WireResponse needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+) -> vixen.net_ipc.WireResponse needs { http.Client, H2Transport, std.sys.Fs, std.tasks.Tasks } {
     if handle_non_batch_wire_with_disk(req, now_ms, mut svc, mut adc) is .Some(wire) {
         return wire
     }
@@ -2247,7 +2345,7 @@ priv fn handle_ipc_req_wire_with_disk(
         )
         return wire
     }
-    .Json(vixen.net_ipc.Response.Ack { id: 0, ok: true })
+    .Json(vixen.net_ipc.Response.Error { id: 0, message: "live WebSocket/SSE broker unavailable in offline loop" })
 }
 
 @cold
@@ -2273,11 +2371,10 @@ priv fn write_ipc_wire_resp(resp: vixen.net_ipc.WireResponse) -> bool needs { st
     }
 }
 
-/// Stream length-prefixed JSON `net_ipc.Request` frames from stdin and emit JSON or `VNB\x01`
-/// binary `WireResponse` frames to stdout until `.Shutdown` or EOF.
-pub fn run_ipc_loop(
+priv fn run_ipc_loop_core(
     mut svc: NetService,
-) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    dispatch_broker: |vixen.net_ipc.Request| -> Option<vixen.net_ipc.Response>,
+) -> u8 needs { http.Client, H2Transport, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let adc = open_active_disk_cache(mut svc)
     defer close_active_disk_cache(move adc)
 
@@ -2326,8 +2423,13 @@ pub fn run_ipc_loop(
                         done = true
                         break
                     }
-                    let now_ms = std.sys.Clock.now() / 1_000_000
-                    let wire_resp = handle_ipc_req_wire_with_disk(req, now_ms, mut svc, mut adc)
+                    let wire_resp = match dispatch_broker(req) {
+                        .Some(broker_resp) => vixen.net_ipc.WireResponse.Json(move broker_resp)
+                        .None => {
+                            let now_ms = std.sys.Clock.now() / 1_000_000
+                            handle_ipc_req_wire_with_disk(req, now_ms, mut svc, mut adc)
+                        }
+                    }
                     if !write_ipc_wire_resp(wire_resp) {
                         return 1u8
                     }
@@ -2336,6 +2438,39 @@ pub fn run_ipc_loop(
         }
     }
     0u8
+}
+
+/// Stream length-prefixed JSON `net_ipc.Request` frames from stdin and emit JSON or `VNB\x01`
+/// binary `WireResponse` frames to stdout until `.Shutdown` or EOF (offline/stub-compatible).
+pub fn run_ipc_loop(
+    mut svc: NetService,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { H2Transport.Disabled } {
+        run_ipc_loop_core(mut svc) { _ => .None }
+    }
+}
+
+/// Live IPC loop with an active linear `NetBroker` serving WebSocket (`Ws*`) and SSE (`Sse*`)
+/// sessions alongside HTTP/2 + HTTP/1.1 fetches, guaranteeing socket teardown on exit.
+pub fn run_ipc_loop_live(
+    mut svc: NetService,
+) -> u8 needs {
+    http.Client,
+    H2Transport,
+    http.HostLookup,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let broker = NetBroker.new(svc.broker_policy)
+    defer NetBroker.close_all(move broker)
+    run_ipc_loop_core(mut svc) { req => broker.handle_request(req) }
 }
 
 priv fn resolve_probe_tcp_arg(args: [str]) -> Option<str> {
@@ -2358,12 +2493,17 @@ pub fn main() -> u8 {
     let config = http.ClientReactorConfig.default()
         .with_allow_http(true)
         .with_allow_private_ips(true)
+    let h2_cfg = H2TransportConfig {
+        allow_http_prior_knowledge: false
+        allow_private_ips: true
+    }
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
         tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(config),
+        H2Transport.Live(h2_cfg),
     } {
         let args = std.os.args()
         if resolve_probe_tcp_arg(args.view_of()) is .Some(raw_addr) {
@@ -2391,6 +2531,6 @@ pub fn main() -> u8 {
             log_ipc_error("stdin IPC descriptor reported poll error")
             return 1u8
         }
-        run_ipc_loop(mut svc)
+        run_ipc_loop_live(mut svc)
     }
 }
