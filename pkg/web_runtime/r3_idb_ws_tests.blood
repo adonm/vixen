@@ -1,0 +1,178 @@
+namespace web_runtime
+
+// ============================================================================
+// Wave 3 Round 3 Shard A Unit Tests:
+// IndexedDB, BroadcastChannel, WebSocket, EventSource, Window/WebIDL.
+// ============================================================================
+
+priv fn r3_run_to_idle(mut rt: WebRuntime, mut dom: web_html.Arena) {
+    for _step in 0..40 {
+        if !rt.has_pending_work() { break }
+        let _ = rt.tick(mut dom, 10)
+    }
+}
+
+test "r3_idb_key_ordering_and_keyrange" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    let script = """
+        const cmpOk =
+            indexedDB.cmp(1, 2) === -1 &&
+            indexedDB.cmp(2, 2) === 0 &&
+            indexedDB.cmp(new Date(100), 100) === 1 &&
+            indexedDB.cmp("a", new Date(100)) === 1 &&
+            indexedDB.cmp(new Uint8Array([1]), "z") === 1 &&
+            indexedDB.cmp([1], new Uint8Array([9])) === 1 &&
+            indexedDB.cmp([1, "a"], [1, "b"]) === -1;
+        let nanThrew = false;
+        try { indexedDB.cmp(NaN, 1); } catch (e) { nanThrew = e.name === "DataError"; }
+        let invalidDateThrew = false;
+        try { indexedDB.cmp(new Date(NaN), 1); } catch (e) { invalidDateThrew = e.name === "DataError"; }
+        const r = IDBKeyRange.bound(10, 20, false, true);
+        const rangeOk =
+            r.lower === 10 && r.upper === 20 &&
+            r.lowerOpen === false && r.upperOpen === true &&
+            r.includes(10) === true && r.includes(15) === true &&
+            r.includes(20) === false && r.includes(9) === false &&
+            IDBKeyRange.only("x").includes("x") === true &&
+            IDBKeyRange.lowerBound(5, true).includes(5) === false &&
+            IDBKeyRange.upperBound(5, false).includes(5) === true;
+        cmpOk + "|" + nanThrew + "|" + invalidDateThrew + "|" + rangeOk;
+    """
+    let res = (try rt.eval(script, mut dom)).ok() ?? .Undefined
+    assert res.to_display(rt.vm.heap) == "true|true|true|true"
+}
+
+test "r3_idb_crud_indexes_cursors_and_abort_rollback" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    let script = """
+        const log = [];
+        const openReq = indexedDB.open("vixen-test-db", 1);
+        openReq.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            const store = db.createObjectStore("users", { keyPath: "id", autoIncrement: true });
+            store.createIndex("by_name", "name", { unique: true });
+            store.createIndex("by_tag", "tags", { multiEntry: true });
+            store.add({ name: "alice", tags: ["dev", "ops"] });
+            store.add({ name: "bob", tags: ["dev"] });
+            store.add({ name: "carol", tags: ["qa", "ops"] });
+        };
+        openReq.onsuccess = (e) => {
+            const db = e.target.result;
+            const tx = db.transaction("users", "readwrite");
+            const store = tx.objectStore("users");
+            const idx = store.index("by_tag");
+            idx.getAllKeys("dev").onsuccess = (ev) => {
+                log.push("dev:" + ev.target.result.join(","));
+            };
+            const curItems = [];
+            store.openCursor(null, "prev").onsuccess = (ev) => {
+                const c = ev.target.result;
+                if (c) {
+                    curItems.push(c.key + ":" + c.value.name);
+                    c.continue();
+                } else {
+                    log.push("cur:" + curItems.join(";"));
+                }
+            };
+            tx.oncomplete = () => {
+                // Verify readwrite abort rolls back mutation
+                const tx2 = db.transaction("users", "readwrite");
+                tx2.objectStore("users").delete(1);
+                tx2.abort();
+                tx2.onabort = () => {
+                    const tx3 = db.transaction("users", "readonly");
+                    tx3.objectStore("users").count().onsuccess = (ev) => {
+                        log.push("countAfterAbort:" + ev.target.result);
+                    };
+                };
+            };
+        };
+    """
+    let _ = try rt.eval(script, mut dom)
+    r3_run_to_idle(mut rt, mut dom)
+    let out = (try rt.eval("log.join('|')", mut dom)).ok() ?? .Undefined
+    assert out.to_display(rt.vm.heap) == "dev:1,2|cur:3:carol;2:bob;1:alice|countAfterAbort:3"
+}
+
+test "r3_idb_abort_in_initial_upgradeneeded" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    let script = """
+        let result = "";
+        const req = indexedDB.open("abort-init-db", 2);
+        req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            e.target.transaction.abort();
+            result += "v1:" + db.version;
+        };
+        req.onerror = (e) => {
+            result += "|err:" + e.target.error.name + "|tx:" + e.target.transaction;
+            indexedDB.databases().then((dbs) => {
+                result += "|dbs:" + dbs.length;
+            });
+        };
+    """
+    let _ = try rt.eval(script, mut dom)
+    r3_run_to_idle(mut rt, mut dom)
+    let out = (try rt.eval("result", mut dom)).ok() ?? .Undefined
+    assert out.to_display(rt.vm.heap) == "v1:0|err:AbortError|tx:null|dbs:0"
+}
+
+test "r3_broadcast_channel_delivery_and_close" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    let script = """
+        const received = [];
+        const c1 = new BroadcastChannel("room-1");
+        const c2 = new BroadcastChannel("room-1");
+        const c3 = new BroadcastChannel("room-2");
+        c1.onmessage = (e) => received.push("c1:" + e.data.msg);
+        c2.onmessage = (e) => received.push("c2:" + e.data.msg);
+        c3.onmessage = (e) => received.push("c3:" + e.data.msg);
+        c1.postMessage({ msg: "hello" });
+        c2.close();
+        let closedThrew = false;
+        try { c2.postMessage("nope"); } catch (e) { closedThrew = e.name === "InvalidStateError"; }
+        c1.name + "|" + closedThrew + "|" + (c1 instanceof EventTarget);
+    """
+    let init_v = (try rt.eval(script, mut dom)).ok() ?? .Undefined
+    assert init_v.to_display(rt.vm.heap) == "room-1|true|true"
+    r3_run_to_idle(mut rt, mut dom)
+    // c2 was closed before delivery task ran, so received stays empty; test open receiver:
+    let _ = try rt.eval("const c4 = new BroadcastChannel('room-1'); c4.onmessage = (e) => received.push('c4:' + e.data.msg); c1.postMessage({ msg: 'world' });", mut dom)
+    r3_run_to_idle(mut rt, mut dom)
+    let out = (try rt.eval("received.join(',')", mut dom)).ok() ?? .Undefined
+    assert out.to_display(rt.vm.heap) == "c4:world"
+}
+
+test "r3_websocket_eventsource_and_window_webidl" {
+    let dom = web_html.parse_html("<html><body></body></html>")
+    let rt = WebRuntime.new()
+    let script = """
+        let badProto = false;
+        try { new WebSocket("ws://example.com/a", "ec ho"); } catch (e) { badProto = e.name === "SyntaxError"; }
+        let dupProto = false;
+        try { new WebSocket("ws://example.com/a", ["p1", "p1"]); } catch (e) { dupProto = e.name === "SyntaxError"; }
+        const ws = new WebSocket("ws://example.com/a");
+        let badCode = false;
+        try { ws.close(0x10000 + 1000); } catch (e) { badCode = e.name === "InvalidAccessError"; }
+        let badReason = false;
+        try { ws.close(1000, "x".repeat(124)); } catch (e) { badReason = e.name === "SyntaxError"; }
+        ws.onopen = 42;
+        const ehNull = ws.onopen === null;
+        ws.readyState = 99;
+        const rsReadonly = ws.readyState === 0;
+        let badEsUrl = false;
+        try { new EventSource("http://example.com:eighty/"); } catch (e) { badEsUrl = e.name === "SyntaxError"; }
+        const winOk =
+            (window instanceof Window) &&
+            Object.getPrototypeOf(Window.prototype)[Symbol.toStringTag] === "WindowProperties" &&
+            typeof NodeFilter === "function" &&
+            (location instanceof Location);
+        [badProto, dupProto, badCode, badReason, ehNull, rsReadonly, badEsUrl, winOk].join("|");
+    """
+    let res = (try rt.eval(script, mut dom)).ok() ?? .Undefined
+    assert res.to_display(rt.vm.heap) == "true|true|true|true|true|true|true|true"
+}
