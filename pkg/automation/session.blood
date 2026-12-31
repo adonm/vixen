@@ -203,6 +203,9 @@ pub struct SessionPool {
     priv bidi_intercepts: Vec<BidiInterceptRule> = []
     priv next_bidi_intercept_id: u64 = 1u64
     priv bidi_global_cache_behavior: str = "default"
+    pub js_startup_snapshot: Vec<u8> = []
+    pub js_startup_snapshot_ready: bool = false
+    pub sandbox_config: web_js.SandboxConfig = web_runtime.default_tab_sandbox_config()
     priv next_id: u64 = 1
     priv next_context_id: u64 = 1
 }
@@ -210,6 +213,30 @@ pub struct SessionPool {
 /// Create a new empty `SessionPool`.
 pub fn SessionPool.new() -> SessionPool {
     SessionPool {}
+}
+
+priv fn ensure_pool_startup_snapshot(mut pool: SessionPool) {
+    if !pool.js_startup_snapshot_ready {
+        pool.js_startup_snapshot_ready = true
+        if web_runtime.build_web_startup_snapshot() is .Ok(bytes) {
+            pool.js_startup_snapshot = move bytes
+        }
+    }
+}
+
+priv fn sync_page_origin_storage(mut pool: SessionPool, idx: u64, vm: web_runtime.WebRuntime) {
+    let origin = pool.pages[idx].state.tabs[0].url.origin()
+    if vm.web.storage.is_empty() && pool.pages[idx].state.origin_storage.lookup(origin).is_none() {
+        return
+    }
+    if pool.pages[idx].state.policy.check(origin, .LocalStorage, 0) != .Allow {
+        return
+    }
+    if vm.web.storage.is_empty() {
+        let _ = pool.pages[idx].state.origin_storage.remove(origin)
+    } else {
+        pool.pages[idx].state.origin_storage.insert(origin, vm.web.storage.clone())
+    }
 }
 
 priv fn parse_or_blank_url(raw: str) -> web_cap.Url {
@@ -374,7 +401,11 @@ pub fn SessionPool.create_page_with_viewport(
     let eff_h = std.f32.clamp(height, 200.0, 8192.0)
     let sid = "page-${pool.next_id}"
     pool.next_id += 1
+    ensure_pool_startup_snapshot(mut pool)
     let state = browser.State.new_headless(eff_w, false)
+    state.js_startup_snapshot = pool.js_startup_snapshot.clone()
+    state.js_startup_snapshot_ready = true
+    state.sandbox_config = pool.sandbox_config
     let parsed_url = parse_or_blank_url(url)
     let initial_html = if url.starts_with("data:text/html,") {
         let raw_v: view str = url[15..url.len()]
@@ -771,7 +802,13 @@ priv fn eval_js_inner_with_fetch_ex(
 
     let vm = match std.mem.replace(mut pool.pages[idx].state.tabs[0].vm, .None) {
         .Some(v) => move v
-        .None => web_runtime.WebRuntime.new()
+        .None => {
+            ensure_pool_startup_snapshot(mut pool)
+            web_runtime.WebRuntime.from_cached_snapshot(
+                pool.js_startup_snapshot.view_of(),
+                .Some(pool.sandbox_config),
+            )
+        }
     }
     let dom = std.mem.replace(mut pool.pages[idx].state.tabs[0].dom, web_html.Arena.new())
     let bind_names: Vec<str> = Vec.with_capacity(bindings.len())
@@ -829,7 +866,7 @@ priv fn eval_js_inner_with_fetch_ex(
             }
         }
         .Err(err) => {
-            let msg = err.message()
+            let msg = vm.format_error(err)
             pool.pages[idx].state.tabs[0].metrics.js_errors.push(msg.clone())
             EvalOutcome {
                 ok: false
@@ -842,6 +879,7 @@ priv fn eval_js_inner_with_fetch_ex(
         }
     }
 
+    sync_page_origin_storage(mut pool, idx, vm)
     let new_hash = hash_dom_quick(dom)
     let dom_changed = new_hash != pool.pages[idx].last_dom_hash
     pool.pages[idx].last_dom_hash = new_hash
@@ -2299,6 +2337,7 @@ priv fn finish_vm_dom_step(
     }
     pool.pages[idx].state.tabs[0].metrics.js_instructions = vm.vm.instructions
     pool.pages[idx].state.tabs[0].metrics.js_logs = vm.vm.console_logs.clone()
+    sync_page_origin_storage(mut pool, idx, vm)
     let new_hash = hash_dom_quick(dom)
     let dom_changed = dom_mutated || new_hash != pool.pages[idx].last_dom_hash
     pool.pages[idx].last_dom_hash = new_hash

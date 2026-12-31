@@ -773,3 +773,353 @@ test "DriverState identity flows into /json/version Host authority and exact Con
         _ => assert false
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5. Live Loopback `thirtyfour.protocol` WebDriver BiDi Integration Suite
+// ---------------------------------------------------------------------------
+
+priv fn test_pump_live_driver(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut next_token: u64,
+    rounds: u64,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
+    for _ in 0..rounds {
+        let ready = (try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))).ok() ?? 0u64
+        if ready == 0u64 { break }
+        for ev in events {
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_pending_conns(listener, mut poller, mut conns, mut next_token)
+            } else if find_conn_index(conns, ev.token.raw) is .Some(idx) {
+                handle_client_poll_event(mut state, mut poller, mut conns, idx, ev)
+            }
+        }
+    }
+}
+
+priv fn test_encode_masked_client_ws_text(text: str) -> std.bytes.Bytes {
+    let payload: [u8] = text
+    let mask0: u8 = 0x37u8
+    let mask1: u8 = 0xFAu8
+    let mask2: u8 = 0x21u8
+    let mask3: u8 = 0x3Du8
+    let out = std.bytes.Bytes.with_capacity(payload.len + 14u64)
+    out.push_byte(0x81u8) // FIN + text opcode
+    if payload.len < 126u64 {
+        out.push_byte((0x80u64 | payload.len).to_u8())
+    } else if payload.len <= 65535u64 {
+        out.push_byte(0xFEu8)
+        out.push_u16_be(payload.len.to_u16())
+    } else {
+        out.push_byte(0xFFu8)
+        out.push_u64_be(payload.len)
+    }
+    out.push_byte(mask0)
+    out.push_byte(mask1)
+    out.push_byte(mask2)
+    out.push_byte(mask3)
+    for i in 0..payload.len {
+        let mb = match i % 4u64 {
+            0u64 => mask0
+            1u64 => mask1
+            2u64 => mask2
+            _ => mask3
+        }
+        out.push_byte(payload[i] ^ mb)
+    }
+    out
+}
+
+priv fn test_live_http_roundtrip(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut next_token: u64,
+    addr: std.sys.SocketAddr,
+    host_hdr: str,
+    method: str,
+    path: str,
+    body: str,
+) -> (u16, str) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
+    let cfd = match (try std.sys.Net.connect(addr, .None)).ok() {
+        .Some(fd) => move fd
+        .None => return (0u16, "")
+    }
+    let _ = (try std.sys.Net.set_nonblocking(cfd, true)).ok()
+    let req_path = if path.starts_with("/") { path } else { "/$path" }
+    let raw_req = std.bytes.Bytes.new()
+    raw_req.push_str("$method $req_path HTTP/1.1\r\nHost: $host_hdr\r\nConnection: close\r\n")
+    if !body.is_empty() {
+        raw_req.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    }
+    raw_req.push_str("\r\n")
+    if !body.is_empty() {
+        raw_req.push_str(body)
+    }
+    let _ = (try std.sys.Net.send(cfd, raw_req.view_of())).ok()
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0..40 {
+        test_pump_live_driver(mut state, listener, mut poller, mut conns, mut next_token, 4u64)
+        match try std.sys.Net.recv_upto(cfd, mut rx, 65536u64) {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        let s = (try std.text.from_utf8_slice(rx.view_of())).ok() ?? ""
+        if (try s.find("\r\n\r\n")).ok() is .Some(hend) {
+            let body_v: view str = s[hend + 4u64..s.len()]
+            let hdr_v: view str = s[0u64..hend]
+            if hdr_v.contains("Content-Length:") {
+                if !body_v.is_empty() || hdr_v.contains("Content-Length: 0") {
+                    // Drain any remaining bytes on one more pump
+                    test_pump_live_driver(mut state, listener, mut poller, mut conns, mut next_token, 2u64)
+                    let _ = (try std.sys.Net.recv_upto(cfd, mut rx, 65536u64)).ok()
+                    break
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move cfd)
+
+    let wire = (try std.text.from_utf8_slice(rx.view_of())).ok() ?? ""
+    let hend = (try wire.find("\r\n\r\n")).ok() ?? wire.len()
+    let status_end = (try wire.find("\r\n")).ok() ?? hend
+    let status_line_v: view str = wire[0u64..status_end]
+    let status_line = status_line_v.to_owned()
+    let status_code: u16 = if status_line.contains(" 200 ") {
+        200u16
+    } else if status_line.contains(" 404 ") {
+        404u16
+    } else if status_line.contains(" 101 ") {
+        101u16
+    } else {
+        0u16
+    }
+    let resp_body = if hend + 4u64 <= wire.len() {
+        let bv: view str = wire[hend + 4u64..wire.len()]
+        bv.to_owned()
+    } else {
+        ""
+    }
+    (status_code, move resp_body)
+}
+
+priv fn test_live_ws_send_and_collect(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut next_token: u64,
+    ws_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    text: str,
+    want_id_marker: str,
+) -> Vec<str> needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
+    let frame = test_encode_masked_client_ws_text(text)
+    let _ = (try std.sys.Net.send(ws_fd, frame.view_of())).ok()
+    let msgs: Vec<str> = []
+    let saw_reply = false
+    for _ in 0..40 {
+        test_pump_live_driver(mut state, listener, mut poller, mut conns, mut next_token, 4u64)
+        while true {
+            match try std.sys.Net.recv_upto(ws_fd, mut rx, 65536u64) {
+                .Ok(n) if n > 0u64 => ()
+                _ => break
+            }
+        }
+        while rx.len() > 0u64 {
+            match decode_ws_frame(rx.view_of()) {
+                .Frame { frame: f, consumed } => {
+                    let msg = (try std.text.from_utf8_slice(f.payload.view_of())).ok() ?? ""
+                    if msg.contains(want_id_marker) { saw_reply = true }
+                    msgs.push(move msg)
+                    consume_prefix(mut rx, consumed)
+                }
+                _ => break
+            }
+        }
+        if saw_reply { break }
+    }
+    msgs
+}
+
+test "W3 live loopback thirtyfour.protocol WebDriver BiDi integration suite" {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Stdio.Capture } {
+        let status_cmd = thirtyfour.protocol.Command.Status.format_request(thirtyfour.protocol.SessionId.null())?
+        let caps = thirtyfour.protocol.Capabilities.new()
+        caps.enable_bidi()
+        let new_cmd = thirtyfour.protocol.Command.NewSession { capabilities: caps.to_json() }
+            .format_request(thirtyfour.protocol.SessionId.null())?
+        let new_body = match new_cmd.body {
+            .Some(v) => v.encode()
+            .None => ""
+        }
+
+        let listener = match open_driver_listener("127.0.0.1", 0u16) {
+            .Ok(fd) => move fd
+            .Err(_) => { assert false; return }
+        }
+        let poller = match open_driver_poller(listener) {
+            .Ok(p) => move p
+            .Err(_) => { std.sys.Net.close_quiet(move listener); assert false; return }
+        }
+        let port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+        assert port > 0u16
+        let state = DriverState.new("127.0.0.1", port)
+        let conns: Vec<ClientConn> = []
+        let next_token: u64 = 1u64
+        let addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.LOCALHOST
+            port
+        }
+        let host_hdr = "127.0.0.1:$port"
+
+        // 1. Live TCP GET /status via thirtyfour.protocol.Command.Status
+        let (st_code, st_body) = test_live_http_roundtrip(
+            mut state, listener, mut poller, mut conns, mut next_token,
+            addr, host_hdr, status_cmd.method.as_str(), status_cmd.uri, "",
+        )
+        assert st_code == 200u16
+        let st_json = parse_json_assert(st_body)
+        let status_ready = false
+        if st_json.get_view("value") is .Some(v) {
+            if (try thirtyfour.protocol.WebDriverStatus.from_json(v.clone())).ok() is .Some(parsed_status) {
+                status_ready = parsed_status.ready
+            }
+        }
+        assert status_ready
+
+        // 2. Live TCP POST /session via thirtyfour.protocol.Command.NewSession (BiDi enabled)
+        let (ns_code, ns_body) = test_live_http_roundtrip(
+            mut state, listener, mut poller, mut conns, mut next_token,
+            addr, host_hdr, new_cmd.method.as_str(), "/${new_cmd.uri}", new_body,
+        )
+        assert ns_code == 200u16
+        let ns_json = parse_json_assert(ns_body)
+        let session_id = ""
+        if ns_json.get_view("value") is .Some(val) {
+            if val.get_view("sessionId") is .Some(sv) {
+                session_id = sv.as_str() ?? ""
+            }
+        }
+        assert !session_id.is_empty()
+        assert ns_body.contains("ws://127.0.0.1:$port/session/$session_id")
+
+        // 3. Live RFC 6455 WebSocket upgrade to /session/<id> and BiDi round-trips over loopback TCP
+        let ws_connected = false
+        if (try std.sys.Net.connect(addr, .None)).ok() is .Some(ws_fd) {
+            ws_connected = true
+            let _ = (try std.sys.Net.set_nonblocking(ws_fd, true)).ok()
+            let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+            let upgrade_req = "GET /session/$session_id HTTP/1.1\r\nHost: $host_hdr\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            let _ = (try std.sys.Net.send(ws_fd, std.bytes.of_str(upgrade_req).view_of())).ok()
+
+            let ws_rx = std.bytes.Bytes.with_capacity(4096u64)
+            let handshake_done = false
+            for _ in 0..40 {
+                test_pump_live_driver(mut state, listener, mut poller, mut conns, mut next_token, 4u64)
+                let _ = (try std.sys.Net.recv_upto(ws_fd, mut ws_rx, 65536u64)).ok()
+                let hs = (try std.text.from_utf8_slice(ws_rx.view_of())).ok() ?? ""
+                if (try hs.find("\r\n\r\n")).ok() is .Some(hend) {
+                    assert hs.contains("HTTP/1.1 101 Switching Protocols")
+                    assert hs.contains(compute_ws_accept(ws_key))
+                    consume_prefix(mut ws_rx, hend + 4u64)
+                    handshake_done = true
+                    break
+                }
+            }
+            assert handshake_done
+
+            // 3a. BiDi session.status + session.subscribe
+            let m_status = test_live_ws_send_and_collect(
+                mut state, listener, mut poller, mut conns, mut next_token, ws_fd, mut ws_rx,
+                "{\"id\":1,\"method\":\"session.status\",\"params\":{}}",
+                "\"id\":1",
+            )
+            assert m_status.len() >= 1u64
+            assert m_status[0].contains("\"ready\":true")
+
+            let m_sub = test_live_ws_send_and_collect(
+                mut state, listener, mut poller, mut conns, mut next_token, ws_fd, mut ws_rx,
+                "{\"id\":2,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"browsingContext\",\"log\"]}}",
+                "\"id\":2",
+            )
+            assert m_sub.len() >= 1u64
+            assert m_sub[0].contains("\"type\":\"success\"")
+
+            // 3b. BiDi browsingContext.navigate -> verifies response + live pushed events over TCP WS
+            let nav_url = "data:text/html,<title>LiveThirtyfour</title><h1 id=hdr>Init</h1><script>console.log('tf-live-ok');document.getElementById('hdr').textContent='Live:'+(6*7);</script>"
+            let m_nav = test_live_ws_send_and_collect(
+                mut state, listener, mut poller, mut conns, mut next_token, ws_fd, mut ws_rx,
+                "{\"id\":3,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$session_id\",\"url\":\"$nav_url\"}}",
+                "\"id\":3",
+            )
+            let saw_nav_ok = false
+            let saw_load_ev = false
+            let saw_log_ev = false
+            for m in m_nav {
+                if m.contains("\"id\":3") && m.contains("\"type\":\"success\"") { saw_nav_ok = true }
+                if m.contains("browsingContext.load") { saw_load_ev = true }
+                if m.contains("log.entryAdded") && m.contains("tf-live-ok") { saw_log_ev = true }
+            }
+            assert saw_nav_ok && saw_load_ev && saw_log_ev
+
+            // 3c. BiDi script.evaluate -> verifies DOM mutation from navigated script
+            let m_eval = test_live_ws_send_and_collect(
+                mut state, listener, mut poller, mut conns, mut next_token, ws_fd, mut ws_rx,
+                "{\"id\":4,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$session_id\"},\"expression\":\"document.getElementById('hdr').textContent\"}}",
+                "\"id\":4",
+            )
+            assert m_eval.len() >= 1u64
+            assert m_eval[0].contains("Live:42")
+
+            // 3d. BiDi browsingContext.captureScreenshot -> verifies PNG payload over live WS
+            let m_shot = test_live_ws_send_and_collect(
+                mut state, listener, mut poller, mut conns, mut next_token, ws_fd, mut ws_rx,
+                "{\"id\":5,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$session_id\",\"clip\":{\"type\":\"box\",\"x\":0,\"y\":0,\"width\":32,\"height\":24}}}",
+                "\"id\":5",
+            )
+            assert m_shot.len() >= 1u64
+            assert m_shot[0].contains("iVBORw0KGgo")
+
+            std.sys.Net.close_quiet(move ws_fd)
+        }
+        assert ws_connected
+
+        // 4. Live TCP DELETE /session/<id> via thirtyfour.protocol.Command.DeleteSession (200 then 404)
+        let del_ok = false
+        if (try thirtyfour.protocol.Command.DeleteSession.format_request(thirtyfour.protocol.SessionId.new(session_id))).ok() is .Some(del_cmd) {
+            let (d1_code, d1_body) = test_live_http_roundtrip(
+                mut state, listener, mut poller, mut conns, mut next_token,
+                addr, host_hdr, del_cmd.method.as_str(), "/${del_cmd.uri}", "",
+            )
+            assert d1_code == 200u16
+            assert d1_body == "{\"value\":null}"
+
+            let (d2_code, d2_body) = test_live_http_roundtrip(
+                mut state, listener, mut poller, mut conns, mut next_token,
+                addr, host_hdr, del_cmd.method.as_str(), "/${del_cmd.uri}", "",
+            )
+            assert d2_code == 404u16
+            let wd_err = thirtyfour.protocol.WebDriverError.parse(d2_code, d2_body)
+            assert wd_err is .InvalidSessionId { .. }
+            del_ok = true
+        }
+        assert del_ok
+
+        // Clean up server connections, poller, and listener
+        for conn in move conns {
+            let _ = (try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())).ok()
+            let ClientConn { fd, .. } = move conn
+            std.sys.Net.close_quiet(move fd)
+        }
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+        std.sys.Net.close_quiet(move listener)
+    }
+}
