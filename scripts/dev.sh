@@ -47,6 +47,9 @@ Commands:
   appimage           Build Linux AppImage (scripts/build-appimage.sh)
   install-appimage   Build and install Vixen.AppImage locally
   release-package    Build and package release tarball/AppImage (scripts/package-release.sh)
+  docs-check         Validate in-repo Bloody docs site (docs/ via bloody check --strict)
+  docs-build         Build in-repo Bloody docs site into docs/out/
+  docs-dev           Serve live-reloading Bloody docs site from docs/
   test-install       End-to-end installer and uninstaller smoke test against packaged release
 EOF
 }
@@ -412,6 +415,15 @@ case "$cmd" in
     ;;
   release-package)
     bash scripts/package-release.sh "$@"
+    ;;
+  docs-check)
+    (cd docs && bloody check --strict "$@")
+    ;;
+  docs-build)
+    (cd docs && bloody build "$@")
+    ;;
+  docs-dev)
+    (cd docs && bloody dev "$@")
     ;;
   test-install)
     cmd_test_install

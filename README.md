@@ -6,20 +6,20 @@
 
 <p align="center">
   A minimal, zero-<code>unsafe</code>, capability-gated web browser written <strong>100% in <a href="https://github.com/anomalyco/blood">Blood</a></strong>.<br/>
-  Unified zero-<code>unsafe</code> Blood web engine + thin 3-binary multi-process shell (<code>300.8k</code> LOC in-repo; external <code>js</code>/<code>js-blood-aot</code>/<code>wasm</code> pinned from <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web@v0.14.0</code></a> pending standalone extraction) · Links solely against <code>libc</code> and <code>libm</code> on Linux.
+  Unified zero-<code>unsafe</code> Blood web engine + thin 3-binary multi-process shell (<code>334.4k</code> LOC across <code>22</code> workspace packages; standalone JS/Wasm from <a href="https://github.com/adonm/blood-js"><code>adonm/blood-js</code></a>) · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
-> **Pre-alpha (`v0.14.0` on Blood `0.0.26` via [Thorn](https://github.com/anomalyco/thorn)):** `0.x` tracks active web-conformance and performance sprints (`1.0.0` is reserved for Firefox parity in daily-driver browsing). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
+> **Pre-alpha (`v0.14.0` + Wave 2 on `main`, Blood `0.0.28`):** `0.x` tracks active web-conformance, performance, and Blood-alignment waves (`1.0.0` is reserved for daily-driver parity). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
 
 ---
 
 ## Design Principles
 
-1. **Zero `unsafe` in the web engine:** All 11 unified engine packages in `pkg/*` (8 pure `caps: []`; `web_storage`, `browser`, `automation` capability-gated), all shell packages, and `vixen-tab` contain zero `unsafe`; native platform FFI is isolated to the outer desktop window host and opt-in Tier-2 AOT tooling (`js-blood-aot`, external, never linked into Vixen binaries).
-2. **Compile-time capability isolation:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system. `vixen-tab` declares `caps: [.Stdio]` **only** — the compiler proves untrusted web content cannot open sockets, read files, spawn processes, or inspect environment variables.
-3. **Flat arenas, zero pointer cycles:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `@derive(Copy)` `u32` handles.
-4. **Minimal native footprint:** Pure-Blood HTML5, CSS, Layout, ES2025 VM, OpenType rasterizer, WOFF1/2 decoder, and Wayland `wl_shm` compositor — zero HarfBuzz, FreeType, Skia, or libwayland link dependencies.
-5. **Deterministic offline verification:** Every engine stage swaps live I/O for `Net.Offline`, `MemFs`, and `Clock.Fixed` via `provide {}`, enabling fast, reproducible unit and WPT verification.
+1. **Zero `unsafe` in the web engine:** All `15` workspace packages under `pkg/*` (`11` pure `caps: []`; `4` capability-gated), both worker binaries (`bin/vixen-tab`, `bin/vixen-net`), `tools/*`, and external `blood-js` (`web_js`, `wasm_js`) contain zero `unsafe` and zero `extern`/`ffi`. Native windowing FFI is isolated strictly to the outer desktop host in `app/` (`ui` and `wayland_shm`) plus opt-in `js_aot_dl` in `tools/js-bench`.
+2. **Compile-time capability isolation:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system, per-package `caps` manifests, root `workspace.blood` transitive `Grant`s, and `bandage.toml` architectural boundaries. `vixen-tab` declares `caps: [.Stdio]` **only** — the compiler proves untrusted web content cannot open sockets, read files, spawn processes, or inspect environment variables.
+3. **Flat arenas, zero pointer cycles, linear resources:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`, `FragmentTree`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `@derive(Copy)` `u32` handles, with `linear` types (`ShmRing`, `BrowserDb`, `DiskHttpCache`, `ClientConn`) enforcing deterministic cleanup.
+4. **Minimal native footprint, Blood-first ecosystem:** Pure-Blood HTML5, CSS, Layout, ES2025/Wasm VM, OpenType/CFF/COLR rasterizer, WOFF1/2 decoder, and Wayland `wl_shm` tiled compositor — built on `22` official Blood `.Blood` packages with zero HarfBuzz, FreeType, Skia, or libwayland link dependencies.
+5. **Deterministic offline verification + lean binaries:** Unit tests swap live I/O for `Net.Offline`, `http.Client.Stub`, `MemFs`, and `Clock.Fixed` via `provide {}` (and run pure packages on Blood's VM lane with `BLOOD_TEST_VM=1`), while `app/` routes offline CLI paths through closed-channel `IpcHttpClient` to avoid duplicate service monomorphizations.
 
 ---
 
@@ -33,14 +33,14 @@
   <img src="assets/diagrams/multiprocess-isolation.svg" alt="Vixen Multi-Process Capability-Enforced Site Isolation" />
 </p>
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capability boundaries, IPC wire protocol, and package-by-package design.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the Blood-native design principles, 4-tier ecosystem, `bandage.toml` layer boundaries, binary IPC (`VNB\x01`/`VTB\x01`, `ShmRing`, `BlobRef`), flat-arena rendering & typography pipeline, and Blood alignment matrix.
 
 ---
 
-## Conformance & Performance (`v0.14.0`)
+## Conformance & Verification (`main` / Wave 2)
 
 <p align="center">
-  <img src="assets/diagrams/conformance-overview.svg" alt="Vixen v0.14.0 Official Spec Conformance Scoreboard" />
+  <img src="assets/diagrams/conformance-overview.svg" alt="Vixen Official Spec Conformance Scoreboard" />
 </p>
 
 | Suite | Result | Highlights |
@@ -48,19 +48,20 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the staged data pipeline, capabilit
 | Built-in Conformance (`--conformance`) | **433 / 433 (100%)** | WHATWG URL, HTML5, CSS3, Layout, ECMA-262, Web APIs, Kernel Sandbox & SHM IPC |
 | Official `html5lib-tests` (57 `.dat`) | **1,792 / 1,792 (100.0%)** | Full tree builder & adoption agency at `125.6 MB/s` |
 | Official WPT URL (`urltestdata.json`) | **987 / 987 (100.0%)** | Full WHATWG URL standard |
-| Official WPT Expanded (`1,145` files) | **1,136 / 1,145 (99.2%)** · **79,543 / 79,552 (100.0%)** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url/core`, `url/searchparams`, `fetch/headers`, `dom/ranges`, `html/atob`, `html/tabular-data` |
-| Official WPT Round 2 (`2,280` files) | **2,245 / 2,280 (98.5%)** · **59,648 / 59,756 (99.8%)** subtests | `100%` on `css-position`, `css-tables`, `dom/events`, `html/innertext`, `html/structured-clone`, `html/timers`, `shadow-dom`, `urlpattern`, and `webcrypto` (133/133) |
-| **All 3,425 Official WPT Files** | **3,381 / 3,425 (98.7%)** | **139,191 / 139,308 (99.9%)** subtests |
-| Official TC39 Test262 (`ES2025 core`, 40,839 tests) | **40,839 / 40,839 (100.0%)** | Bytecode VM + Shapes/ICs, ES2025 core (non-Intl/non-AnnexB/non-proposal); raw full corpus incl. Intl/Temporal/Atomics/staging: `43,445/53,234 (81.6%)` |
+| Official WPT Expanded (`1,145` files) | **1,136+ / 1,145 (99.2%+)** · **79,543+ / 79,552 (100.0%)** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url/core`, `url/searchparams`, `fetch/headers`, `dom/ranges`, `html/atob`, `html/tabular-data` |
+| Official WPT Round 2 (`2,280` files) | **2,245+ / 2,280 (98.5%+)** · **59,648+ / 59,756 (99.8%)** subtests | Wave 2 pushed `css-container-queries` to **207/207 (100%)** and gained **+26** DOM/Fetch/Streams/Encoding subtests (`0` regressions); real-testharness CI canary **42/42** (`2,232/2,232` subtests) |
+| Official WPT Round 3 SPA Baseline (`1,818` files) | **125 / 1,818** all-pass · **12,248 / 22,649 (54.1%)** subtests | 16 SPA suites (`forms`, `history`, `browsing-the-web`, `subgrid`, `anchor-position`, `overflow`, `pointerevents`, `uievents`, `selection`, `fetch`, `websockets`, `eventsource`, `webstorage`, `indexeddb`, `canvas`, `webidl`) |
+| Official TC39 Test262 (via `adonm/blood-js`) | **100%** across all tracked suites | `es2025-core` (`40,839`), `Temporal` (`4,628`), `intl402` (`3,436`), `annexB` (`1,074`), `module-code` (`601`), `atomics-sab` (`511`), `shadow-realm` (`61`), `hashbang` (`29`) |
+| Headless Automation E2E | **100% PASS** | `scripts/bidi-e2e.mjs` (**7/7** WebDriver BiDi scenarios) + `scripts/bloodwright-e2e.mjs` (**4/4** SPAs + live 18-tool MCP over HTTP & stdio) |
 
-| Performance Metric (Linux `x86_64`) | Measured |
+| Workspace & Performance Metric (Linux `x86_64`) | Measured |
 |---|---|
+| Workspace test & bench suite | `831` `test` blocks · `86` `blood bench` functions · `0` lint findings · `0` new Bandage findings · `15/15` `audit-safety` PASS |
 | Cold CLI startup | `~2.1 ms` |
 | HTML5 parse (`html5lib`) / CSS parse (1,000 rules) | `125.6 MB/s` · `0.77 ms` |
-| Paint `DisplayList` (1,500 blocks) | `75.1 µs` |
-| `1220×820` Wayland SHM hot frame / dirty-rect hover | `0.90–1.34 ms` (`748–1,112 FPS`) · `64 µs` |
-| Stripped binaries (`libc.so.6` + `libm.so.6` only) | `vixen` `30.6 MB` · `vixen-tab` `16.7 MB` · `vixen-net` `7.2 MB` |
-| Workspace verification (`blood-web` + `vixen`) | `799/799` + `81/81` tests · `0` lint findings · `0` bandage errors |
+| Paint `DisplayList` (1,500 blocks) / Typography drift | `75.1 µs` · `<0.02 px` layout-vs-paint drift (`100%` repeat-pass `GlyphCache` hit) |
+| Direct tiled compositor (`64×64` `TileCache` + Wayland `wl_shm`) | `0.90–1.34 ms` hot frame (`748–1,112 FPS`) · `64 µs` dirty-rect hover · `dom10k` layout **~3.6×** faster in Wave 2 |
+| Dynamic link surface (`ldd`) | `libc.so.6` + `libm.so.6` only across `vixen`, `vixen-tab`, `vixen-net` |
 
 ---
 
@@ -92,57 +93,59 @@ Every `v*` tag ships binaries for `linux-x86_64`, `linux-aarch64`, `macos-arm64`
 
 ## Build & Run from Source
 
-Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`project.js`, `thorn/blood.js`, `thorn.lock` pinning Blood `0.0.26`) and `scripts/dev.sh`, shared identically between local dev and GitHub Actions:
+`workspace.blood` pins Blood **`0.0.26`** (install via the [Blood installer](https://github.com/anomalyco/blood/releases) / `blood toolchain install 0.0.26`, or optionally via [Thorn](https://github.com/anomalyco/thorn) using `thorn install` and `thorn run -- ...`). `scripts/dev.sh` delegates workspace tasks to pure-Blood `tools/dev`:
 
 ```sh
-thorn install                        # install locked Blood 0.0.26
-thorn run -- ./scripts/dev.sh fetch  # fetch locked Blood packages
-thorn run -- ./scripts/dev.sh verify # full check, lint, test, release build and CLI smoke gate
+./scripts/dev.sh fetch   # fetch locked Blood packages (package.lock)
+./scripts/dev.sh verify  # full check, lint, test, release build, and CLI smoke gate
 ```
 
-For the edit loop, pass a Blood file or test selector instead of running the full gate:
+For fast inner-loop Blood iteration:
 
 ```sh
-thorn run -- ./scripts/dev.sh test-focused pkg/css/style_tests.blood -k 'cascades specificity'
-thorn run -- ./scripts/dev.sh build-dev vixen-tab  # rebuild just the tab worker
-thorn run -- ./scripts/dev.sh smoke                # run CLI checks on the existing three binaries
+./scripts/dev.sh test-fast                                    # pure caps:[] packages on Blood's VM lane
+./scripts/dev.sh test-focused pkg/css/style_tests.blood -k 'cascades specificity'
+./scripts/dev.sh audit-safety                                 # verify 0 unsafe / 0 extern / capability ceilings
+./scripts/dev.sh quality                                      # run bandage against bandage.toml + baseline
+./scripts/dev.sh build-dev vixen-tab                          # rebuild one dev worker (omit target for all three)
+./scripts/dev.sh smoke                                        # CLI smoke checks on existing .tmp/ binaries
+node scripts/bidi-e2e.mjs ./.tmp/vixen                        # live WebDriver BiDi E2E (7 scenarios)
+node scripts/bloodwright-e2e.mjs ./.tmp/vixen                 # live Bloodwright CDP + 18-tool MCP E2E
+blood bench                                                   # run statistical blood bench suite
 ```
-
-`test-focused` prefers the Blood VM and lets Blood reuse valid test verdicts.
-`build-dev` with no targets builds all three binaries. `smoke` uses the binaries
-already in `.tmp/`; build first to test source changes.
 
 Common CLI modes once built (`.tmp/vixen`, `.tmp/vixen-net`, `.tmp/vixen-tab`):
 
 ```sh
-.tmp/vixen https://example.com              # native desktop window
-.tmp/vixen --isolated text corpus/script.html  # render inside caps:[.Stdio] vixen-tab
-.tmp/vixen --processes                      # multi-process isolation + sandbox/SHM diagnostics
-.tmp/vixen --extract markdown corpus/article.html # AI-ready Markdown / a11y / json / audit
-.tmp/vixen --mcp                            # stdio MCP 2025-11-25 browser automation server
-.tmp/vixen --dump text corpus/article.html  # headless deterministic layout dump
-.tmp/vixen --paint vixen://canvas-demo      # flat GPU DisplayList JSON
-.tmp/vixen --conformance                    # 433-case 6-suite scoreboard
-.tmp/vixen --js '[1,2,3,4].map(x => x*x)'   # run Blood ES2025 JS VM directly
+.tmp/vixen https://example.com                       # native desktop window
+.tmp/vixen --isolated text corpus/script.html        # render inside caps:[.Stdio] vixen-tab
+.tmp/vixen --processes                               # multi-process isolation + sandbox/SHM diagnostics
+.tmp/vixen --extract markdown corpus/article.html    # AI-ready Markdown / a11y / json / audit
+.tmp/vixen --mcp                                     # stdio MCP 2025-11-25 server (18 live browser tools)
+.tmp/vixen serve --cdp --port 9222                   # Chrome DevTools Protocol server
+.tmp/vixen serve --bidi --port 4444                  # WebDriver BiDi server
+.tmp/vixen --dump text corpus/article.html           # headless deterministic layout dump
+.tmp/vixen --paint vixen://canvas-demo               # flat GPU DisplayList JSON
+.tmp/vixen --conformance                             # 433-case 6-suite scoreboard
+.tmp/vixen --js '[1,2,3,4].map(x => x*x)'            # run standalone blood-js ES2025 VM directly
 ```
 
 ### Bloodwright over CDP
 
-When [Bloodwright](https://github.com/raihankhan-rk/bloodwright) launches Vixen, pass
-`engine: 'blood'` and `executablePath` pointing to the Vixen binary. For the CLI,
-set `BLOODWRIGHT_BROWSER_PATH` to the binary and pass `--engine blood` to `open`.
-Bloodwright's `auto` mode treats a binary named `vixen` as Chromium and passes
-unsupported flags. To attach to `vixen serve --cdp`, set
-`cdpUrl: 'http://127.0.0.1:9222'` (CLI: `--cdp-url http://127.0.0.1:9222`).
+When [Bloodwright](https://github.com/raihankhan-rk/bloodwright) launches Vixen, pass `engine: 'blood'` and `executablePath` pointing to the Vixen binary. For the CLI, set `BLOODWRIGHT_BROWSER_PATH` to the binary and pass `--engine blood` to `open`. Bloodwright's `auto` mode treats a binary named `vixen` as Chromium and passes unsupported flags. To attach to `vixen serve --cdp`, set `cdpUrl: 'http://127.0.0.1:9222'` (CLI: `--cdp-url http://127.0.0.1:9222`).
 
 ---
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — design principles, 3-tier ecosystem, multi-process capability boundaries, flat-arena pipeline, and package map.
-- [`ROADMAP.md`](ROADMAP.md) — completed milestones (`v0.1`–`v0.11`) and upcoming engineering roadmap (modularization, fast-swarm testing, engine perf, real-web APIs).
-- [`BLOOD_PORT.md`](BLOOD_PORT.md) — historical Rust + Rune → 100% Blood migration record.
+- [`docs/`](docs/) — In-repo documentation site built with [Bloody](https://bloodydocs.com) (`cd docs && bloody dev` / `bloody check --strict` / `bloody build`).
+
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Blood-native design principles, 4-tier ecosystem, `bandage.toml` boundaries, multi-process binary IPC, flat-arena rendering & typography pipeline, workspace map, and Blood alignment matrix.
+- [`ROADMAP.md`](ROADMAP.md) — shipped history (`v0.1`–`v0.14.0` + Wave 1 & Wave 2 tracks V1–V11) and Wave 3 Blood-alignment, unification, and daily-driver parity roadmap.
+- [`BLOOD_PORT.md`](BLOOD_PORT.md) — historical record of the `v0.0.19` Rust+Rune → 100% Blood migration.
+
+---
 
 ## License
 
-Apache-2.0 — see [`LICENSE`](LICENSE).
+MIT

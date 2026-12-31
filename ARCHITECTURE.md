@@ -1,75 +1,124 @@
 # Vixen Architecture
 
-Vixen is a **100% Blood, capability-gated, multi-process web browser** and unified web-engine monorepo (`300.8k` LOC in-repo: 13 `pkg/*` packages, 4 `tools/*`, 5 shell packages, 3 binaries) integrating **Tier 2** engine packages directly under `pkg/*`, external JS/Wasm runtimes pinned to [`adonm/blood-web@v0.14.0`](https://github.com/adonm/blood-web), and **Tier 1** standalone leaf platform crates.
+Vixen is a **100% Blood, capability-gated, multi-process web browser** and unified web-engine workspace (`334.4k` LOC across `220` `.blood` files and `22` workspace packages) built on **Blood `0.0.28`**:
+
+- **15 `pkg/*` engine & protocol packages** (`291.6k` LOC, `11/15` pure `caps: []`, `0` `unsafe`, `0` `extern`/`ffi` — verified by `./scripts/dev.sh audit-safety`)
+- **3 OS binaries** (`app/` `vixen`, `bin/vixen-net`, `bin/vixen-tab`) + **4 pure-Blood `tools/*`** (`dev`, `wpt-runner`, `js-bench`, `blood-headless`)
+- **External standalone [`adonm/blood-js`](https://github.com/adonm/blood-js)** (`web_js`, `wasm_js`; opt-in `js_blood_aot`/`js_aot_dl` in `tools/js-bench` only)
+- **Tier-1 pure-Blood leaf crates** (`blood-woff`, `blood-font-raster`, `blood-wayland-shm`) + **23 official Blood first-party packages** (`source: .Blood`)
 
 ---
 
-## 1. Core Design Principles
+## 1. Core Blood-Native Design Principles
 
-1. **Zero `unsafe` in the web engine:** Every local engine package under `pkg/*` (`web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `web_storage`, `web_runtime`, `browser`, `automation`), external `js`/`wasm`, and the renderer binary (`bin/vixen-tab`) contain zero `unsafe`. Native windowing FFI is quarantined in `app/` and `blood-wayland-shm`; external `js-blood-aot`'s single audited `dl_loader` FFI is opt-in tooling and is never linked into Vixen binaries.
-2. **Compile-time capability enforcement:** Blood's `service` / `layer` / `needs` / `fails` system and per-package `caps` manifests turn trust boundaries into type-checked invariants. A renderer that declares `caps: [.Stdio]` cannot link or invoke `.Net`, `.Fs`, `.Process`, `.Env`, or FFI.
-3. **Flat arenas over pointer graphs:** DOM trees, computed styles, layout boxes, display lists, JS ASTs, and JS heap values live in contiguous `Vec` arenas indexed by `@derive(Copy)` `u32` handles (`NodeId`, `BlockId`, `ObjId`, `StrId`, `FnId`). No `Rc`, no reference cycles, predictable cache locality.
-4. **Explicit effect injection for deterministic testing:** Engine stages declare empty `needs` (or explicit `needs { Net, Fs, Clock }`). Production installs live layers; tests swap in `Net.Offline`, `http.Client.Stub`, `MemFs`, and `Clock.Fixed` via `provide {}`.
-5. **Minimal link surface:** On Linux `x86_64`, all three binaries link solely against `libc.so.6` and `libm.so.6` — typography (`blood-woff`, `blood-font-raster`), 2D compositing (`blood-wayland-shm`), and crypto (`web_crypto*`) are pure Blood.
+1. **Zero `unsafe` in the web engine:** All `15` workspace packages under `pkg/*`, both worker binaries (`bin/vixen-tab`, `bin/vixen-net`), `tools/*`, and external `blood-js` (`web_js`, `wasm_js`, `wasm`, `js_aot_core`) contain zero `unsafe` and zero `extern`/`ffi`. Native FFI is quarantined strictly to the desktop window host in `app/` (`ui` with `allow_callbacks: ["blood_ui_live_relayout_cb"]` and `wayland_shm` with `caps: [.Fs, .Clock]`) plus opt-in `js_aot_dl` in `tools/js-bench` (never linked into Vixen browser binaries).
+2. **Compile-time capability enforcement & layered boundaries:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system (`web_cap.Net`, `web_cap.AssetNet`, `web_runtime.Fetch`, `automation.PageNavigator`, `automation.PageCapture`), per-package `caps` / `test_caps`, root `workspace.blood` transitive `Grant`s (`["http", "schedule"]`, `["http", "tls.io"]` with `source: .Blood`), and `bandage.toml` top-down `layers` + `[[boundary]]` + `new-access = "error"`. `bin/vixen-tab` declares `caps: [.Stdio]` **only** — the compiler refuses any `.Net`, `.Fs`, `.Process`, `.Env`, or FFI call inside the renderer.
+3. **Flat arenas, `@derive(Copy)` handles, and zero-RC ownership:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`, `FragmentTree`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `u32` handles. Blood has no GC or hidden reference counting: engine APIs borrow by default (`view`, `get_view`), mark mutation/ownership explicitly (`mut`/`move`), and use `linear` types (`ShmRing`, `BrowserDb`, `DiskHttpCache`, `ActiveDiskCache`, `ClientConn`, `IpcNetMsg`) with `defer`/`errdefer` for deterministic resource release.
+4. **Effect injection for tests + single-monomorphization discipline in `app/`:**
+   - **Unit & WPT tests** swap live I/O via `provide { web_cap.Net.Offline, http.Client.Stub, std.sys.MemFs, std.sys.Clock.Fixed, ... }` for fast, deterministic execution (and VM-lane testing via `BLOOD_TEST_VM=1` on pure `caps: []` packages).
+   - **Production `app/`** routes offline CLI paths (`--dump`, `--extract`, `--conformance`, `--isolated`) through a closed-channel `IpcHttpClient` + `BrowserJsFetch` + `LiveNet` rather than `*.Offline` / `*.None` layers — avoiding duplicate monomorphizations of the DOM/JS runtime inside the `vixen` binary.
+5. **Minimal link surface & Blood-first ecosystem:** On Linux `x86_64`, all three binaries link solely against `libc.so.6` and `libm.so.6` — HTML5, CSS, Layout, ES2025 VM, OpenType/CFF/COLR rasterization, WOFF1/2, Wayland `wl_shm` compositing, TLS/HTTP, SQLite, SVG, PDF, and WebCrypto are 100% Blood.
 
 ---
 
-## 2. Three-Tier Ecosystem
+## 2. Ecosystem Tiers
 
 <p align="center">
   <img src="assets/diagrams/ecosystem-tiers.svg" alt="3-Tier Zero-Unsafe Blood Browser Stack" />
 </p>
 
-| Tier | Repository | Role | Trust / Capability Profile |
+| Tier | Source / Packages | Role | Trust / Capability Profile |
 |---|---|---|---|
-| **Tier 1** | `blood-woff`, `blood-font-raster@v0.2.2`, `blood-wayland-shm@v0.3.2` | Standalone font decoding, OpenType shaping/rasterization, Wayland `wl_shm` + SIMD BGRA8 compositor | Zero web-engine coupling; `dlopen` isolated to `wayland_shm` |
-| **Tier 2** | [`vixen` `pkg/*`](https://github.com/adonm/vixen) + external [`blood-web@v0.14.0`](https://github.com/adonm/blood-web) JS stack | 11 unified web-engine packages in-repo (`web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `web_storage`, `web_runtime`, `browser`, `automation`); external `js`, `js_blood_aot`, `wasm` pinned to `v0.14.0` | 8 engine packages `caps: []` (pure); `web_storage` uses `[.Clock, .Fs, .Stdio]`; `browser` & `automation` use `[.Clock, .Fs, .Stdio, .Scheduler]`; external `js`/`wasm` pure; `js_blood_aot` opt-in FFI `[.Env, .Fs, .Process]` |
-| **Tier 3** | [`adonm/vixen`](https://github.com/adonm/vixen) | 3-binary multi-process browser shell + `vixen://` UI + 433-case conformance gate + canonical Blood `tools/*` | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]` `vixen-tab` |
+| **Tier 0** | Blood `0.0.28` `std` + 23 `.Blood` packages (`html`, `http`, `tls`, `brotli`, `color`, `motion`, `svg`, `image`, `pdf`, `syntax`, `fuzzy`, `regex`, `xml`, `toml`, `config`, `time`, `bsqlite`, `jsonrpc`, `mcp`, `mcp.stdio`, `ui`, `ui.tokens`, `verify`) | Standard library, `std.tasks`, `std.simd`, `std.bytes`, `std.hash` (BLAKE3), codecs, storage, networking, MCP, desktop UI, and PBT/verification | Explicit `Dep { caps }` + root `workspace.blood` `Grant` chains; FFI restricted to `ui` |
+| **Tier 1** | `adonm/blood-woff` (`0.1.3`), `adonm/blood-font-raster` (`0.2.5`), `adonm/blood-wayland-shm` (`0.3.0`) | WOFF1/2 decoding; TrueType/CFF/CFF2/COLR v0+v1/CBDT shaping & rasterization + UAX#9 BiDi + clock-sweep LRU `GlyphCache`; HiDPI `wl_shm` + multi-rect damage + SIMD BGRA8/color compositor | `woff` and `font_raster` are pure `caps: []` (used directly inside `pkg/layout`); `dlopen` isolated to `wayland_shm` (`allow_ffi: true`) |
+| **Tier 2** | In-repo `pkg/*` (15 packages) + external [`adonm/blood-js`](https://github.com/adonm/blood-js) (`web_js`, `wasm_js`; opt-in `js_blood_aot`/`js_aot_dl` in `tools/js-bench`) | Unified pure-Blood web engine (`web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `tab_plan`, `web_runtime`, `web_storage`, `browser`, `automation`, `vixen_driver`, `conformance`, `net-ipc`) + standalone ES2025/Wasm engine | `11/15` in-repo `pkg/*` packages pure `caps: []` (`0` unsafe, `0` extern); `web_storage` `[.Clock, .Fs, .Random, .Stdio]`; `browser` & `automation` `[.Clock, .Fs, .Random, .Stdio, .Scheduler]`; `vixen_driver` adds `.Net`; `web_js`/`wasm_js` pure `caps: []` |
+| **Tier 3** | `app/` (`vixen`), `bin/vixen-net`, `bin/vixen-tab`, `tools/*` (`dev`, `wpt-runner`, `js-bench`, `blood-headless`) | 3-binary multi-process browser shell, tiled compositor, `vixen://` UI, 433-case conformance gate, and pure-Blood workspace/WPT/bench/headless CLIs | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]`-only `vixen-tab` |
 
 ---
 
-## 3. Multi-Process Site Isolation
+## 3. Architectural Layering & Bandage Boundaries
+
+`bandage.toml` enforces a top-down dependency DAG across all workspace namespaces (each namespace may depend only on namespaces listed below it), checked on every PR with `bandage audit --base main` (`new-access = "error"`, `boundary-violation = "error"`, `package-cycle = "error"`):
+
+1. **Workspace CLIs & product shell:** `dev`, `vixen`, `wpt_runner`, `js_bench`, `blood_headless`, `vixen.conformance`, `vixen_tab`, `vixen_net`, `vixen.net_ipc`
+2. **Driver & headless automation:** `vixen_driver` → `automation` (CDP / WebDriver BiDi / 18-tool MCP)
+3. **Browser integration & tab planning:** `browser` (I/O) → `tab_plan` (`caps: []`, shared by `browser` and `vixen-tab`)
+4. **DOM / CSSOM / Web APIs runtime:** `web_runtime` (`caps: []`, bridges `blood-js` `web_js`/`wasm_js` to DOM/CSSOM/WebIDL)
+5. **Core pure rendering engines:** `paint` → `layout` → `css` (all `caps: []`)
+6. **Storage & HTML5 parsing:** `web_storage` (I/O) / `web_html` (`caps: []`, over upstream Blood `pkg/html`)
+7. **Zero-dependency base layer:** `browser_ipc` → `webidl`, `web_cap` (all `caps: []`)
+
+Hard `[[boundary]]` rules prevent `web_cap` and `webidl` from depending upward on any engine layer, and restrict `web_storage` access strictly to `browser`, `vixen`, and `vixen_net`.
+
+---
+
+## 4. Multi-Process Site Isolation & Binary IPC
 
 <p align="center">
   <img src="assets/diagrams/multiprocess-isolation.svg" alt="Vixen Multi-Process Capability-Enforced Site Isolation" />
 </p>
 
-Vixen splits browsing into three OS processes communicating over length-prefixed JSON IPC (`pkg/browser-ipc`, `caps: []`) on standard pipes (`std.sys.PipeChild`):
+Vixen splits browsing into three OS processes communicating over `std.sys.PipeChild` using negotiated length-prefixed binary (`VNB\x01` / `VTB\x01`) and JSON IPC frames (`pkg/browser_ipc`, `caps: []`):
 
-| Binary | Size (Linux `x86_64`) | Granted Capabilities | Responsibilities |
-|---|---:|---|---|
-| **`vixen`** (`app/`) | `29.5 MB` | UI/Window FFI + Process Supervisor | Native Wayland SHM / GPU chrome, `ProcessSupervisor`, `PermissionPolicy` audit log, strict origin routing (`site_key_for_url`), `IpcHttpClient` brokering |
-| **`vixen-net`** (`bin/vixen-net`) | `7.2 MB` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Only process allowed to open network sockets; TLS, HTTP/1.1, Brotli/Gzip/Zstd decompression, RFC 6265bis `CookieJar`, HTTP cache. Zero UI, JS, DOM, CSS, or Paint. |
-| **`vixen-tab`** (`bin/vixen-tab`) | `15.8 MB` | **`[.Stdio]` ONLY** | One process per origin. Runs HTML5 parser, DOM, CSS, Layout, ES2025 JS VM, and Paint; emits compact binary `DisplayList` (`display_list_bin`) over stdio with opt-in debug dumps. Subresource `fetch()` calls are brokered via `IpcTabFetch` → `vixen` → `vixen-net`. |
+| Binary | Granted Capabilities | Responsibilities |
+|---|---|---|
+| **`vixen`** (`app/`) | UI/Window FFI (`ui`, `wayland_shm`) + Process Supervisor | Direct tiled `DisplayList` compositor, `ProcessSupervisor` (per-origin spawn, crash containment & transparent respawn), `PermissionPolicy` audit trail, strict origin routing (`site_key_for_url`), `IpcHttpClient` + `SubFetch` SSRF enforcement |
+| **`vixen-net`** (`bin/vixen-net`) | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (zero FFI) | Sole process permitted to open network sockets. Concurrent `PoolTasks` multiplexed fetcher (`FetchBatch`), TLS + HTTP/1.1 + Brotli/Gzip/Zstd, intermediate `3xx` `Set-Cookie` forwarding, RFC 6265bis `CookieJar`, persistent `bsqlite` + blob RFC 9111 `DiskHttpCache` (ETag/Vary/SWR/LRU), zero-base64 `VNB\x01` binary responses. Zero UI, JS, DOM, CSS, or Paint. |
+| **`vixen-tab`** (`bin/vixen-tab`) | **`[.Stdio]` ONLY** (zero FFI) | One OS process per origin. Runs HTML5 parser, DOM, CSS, Layout, `blood-js` ES2025 VM, `web_runtime`, and Paint; emits `VTB\x01` raw binary `DisplayList` envelopes with BLAKE3 digests over stdio. Subresource `fetch()` calls are brokered via `SubFetchReq` → `vixen` (SSRF-checked) → `vixen-net`. |
+
+**IPC & Sandbox Primitives (`pkg/browser_ipc`, `caps: []`):**
+- **`VNB\x01` / `VTB\x01` binary wire framing:** Eliminates JSON/base64 overhead for network payloads and `DisplayList` frames while verifying integrity with BLAKE3 digests.
+- **Authenticated `linear struct ShmRing` & sealed `BlobRef`:** Aligned SPSC ring with CRC32C + BLAKE3 keyed MAC + epoch/monotonic sequence binding to authenticate origin/PID tokens and reject bit corruption or replay; sealed `memfd` (`F_SEAL_SEAL|SHRINK|GROW|WRITE`) bounds checks for zero-copy frame/display-list handoff.
+- **`SandboxPlan` (compile-time vs. OS-kernel boundary):** Today, Blood enforces `vixen-tab`'s `caps: [.Stdio]` at **compile time**, and `SandboxPlan` builds, validates, evaluates, and attests Landlock ABI v4–v6 deny-all rulesets + seccomp-BPF filters in pure Blood (`vixen://processes`). Live OS-kernel installation (`PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self` + `seccomp(SECCOMP_SET_MODE_FILTER)` at `PipeChild` spawn) is tracked in [`ROADMAP.md`](ROADMAP.md) (Track E2).
 
 ---
 
-## 4. Flat-Arena Rendering & Script Pipeline
+## 5. Flat-Arena Rendering, Typography & Script Pipeline
 
 <p align="center">
   <img src="assets/diagrams/engine-pipeline.svg" alt="Flat-Arena Rendering and Script Pipeline" />
 </p>
 
-Every stage consumes borrowed slices or mutates one owned arena and produces an explicit value:
+Every engine stage consumes borrowed slices or mutates one owned arena and produces an explicit value:
 
-1. **Fetch & Policy (`web_cap`):** WHATWG `Url` parsing (100% WPT), charset decoding, decompression, and `PermissionPolicy` (`origin × SiteCapability`) gating.
-2. **HTML5 Parse (`html`):** 21-mode WHATWG tree builder (`125.6 MB/s`, 100% `html5lib`) writing into a flat `Arena { nodes: Vec<Node> }` addressed by `NodeId(u32)`.
-3. **Script Execution (`js`):** Register bytecode compiler + VM with Shapes/ICs (`99.934%` Test262-full), zero-`unsafe` handle GC (`ObjId`/`StrId`/`FnId`), DOM/Shadow DOM/Observers/Custom Elements v1/CSSOM/Web Animations/Streams/Fetch/WebCrypto, and live event loop.
-4. **Style Cascade (`css`):** Selectors L4, CSS Color 4/5, `@layer`/`@scope`/`@container`/`@supports`/`@function`/Nesting, and Bloom-filtered `RuleIndex` producing `Tree { styles: Vec<ComputedStyle> }` parallel to `Arena.nodes`.
-5. **Layout (`layout`):** Pure `DisplayDoc` builder (BFC margin collapsing, Flexbox, 2D Grid, Tables, Floats, Positioned `sticky`/`fixed`/abspos, CSSOM geometry metrics) indexed by `BlockId(u32)`.
-6. **Paint & Composite (`paint` + Tier 1):** Flat GPU `DisplayList` (gradients, analytical SDF box-shadows, styled borders, outlines, transforms, SVG RGBA8, Canvas2D) rasterized via `blood-font-raster` and `blood-wayland-shm` (`0.90–1.34 ms` hot frame, `64 µs` dirty-rect hover).
+1. **Fetch & Cache (`web_cap` + `web_storage` + `vixen-net`):** WHATWG `Url` parsing (`100%` WPT), HTML charset sniffing, decompression, `PermissionPolicy` (`origin × SiteCapability`), concurrent `FetchBatch`, and persistent RFC 9111 `DiskHttpCache`.
+2. **HTML5 Parse (`web_html`):** Single-parse per navigation over upstream Blood `pkg/html` (WHATWG tree builder + adoption agency, `100%` `html5lib`), writing into a flat `Arena { nodes: Vec<Node> }` addressed by `NodeId(u32)`.
+3. **Script & Web APIs (`blood-js` + `web_runtime` + `webidl`):** External standalone `blood-js` (`web_js` NaN-boxed 3-address Register VM, 4-way `ChainIc`, lazy PreParser, incremental tri-color GC, `BJSS` v1 snapshots, `100%` Test262 across ES2025 core + Temporal + Intl402 + Annex B + Modules + SAB/Atomics + ShadowRealm; plus `wasm_js`) wired to in-repo `pkg/web_runtime` (DOM, Shadow DOM, Observers, Custom Elements v1, CSSOM, Web Animations, Fetch, Streams, Encoding, WebCrypto, realm-aware `postMessage`/iframe lifecycle) and the live `pkg/webidl/registry.blood` host bridge.
+4. **Style Cascade (`css` + `web_runtime`):** Selectors L4, CSS Color 4/5 (via Blood `pkg/color`), easing/animations (via Blood `pkg/motion`), `@layer`/`@scope`/`@container`/`@supports`/`@function`/Nesting, `font-family`/`font-display`, Bloom-filtered `RuleIndex`, `CssCqMemo` & `@scope` caches, producing `Tree { styles: Vec<ComputedStyle> }` parallel to `Arena.nodes`.
+5. **Layout & Unified Typography (`layout` + `font_raster`):** Pure `caps: []` `DisplayDoc` & incremental `FragmentTree` builder (BFC margin collapsing, Flexbox, 2D Grid, Tables, Floats, Positioned, containment, CSSOM geometry metrics) with `layout.TextMeasurer` backed directly by `blood-font-raster` `FaceSet` + clock-sweep LRU `GlyphCache` (`<0.02 px` layout-vs-paint drift, `100%` repeat-pass cache hit). Supports TrueType, CFF/CFF2 `.otf`, COLR v0/v1 + CBDT color emoji, UAX#9 BiDi, and concurrent `@font-face` (`std.tasks.par_map`) `font-display: swap` incremental relayout.
+6. **Direct Tiled Paint & Composite (`paint` + `app/render.blood` + `wayland_shm`):** Flat `DisplayList` (gradients, analytical SDF box-shadows, styled borders, outlines, transforms, opacity, SVG via Blood `pkg/svg`, Canvas2D) rendered directly into a viewport-culled `64×64` tiled `TileCache` surface (no per-op `ui.View` widget expansion), with RGBA color-glyph blitting and `wl_surface_damage_buffer` presentation.
+7. **Headless Automation (`automation` + `vixen_driver` + `blood-headless`):** Loopback CDP (Bloodwright Tier-A/B), full WebDriver BiDi (`session`, `browsingContext`, `network`, `storage`, `script`, `input`, `log`), 18-tool live MCP (`pkg/mcp` + `pkg/mcp.stdio` + `pkg/jsonrpc`), and AI-ready Markdown / a11y / JSON / layout-audit extraction.
 
 ---
 
-## 5. Workspace Layout (`vixen`)
+## 6. Workspace Layout & Verification
 
-| Path | Namespace | Role |
+| Path | Namespace | Caps | Role |
+|---|---|---|---|
+| `app/` | `vixen` | UI/Wayland FFI + Host | Desktop shell, direct tiled compositor, `ProcessSupervisor`, DevTools Console REPL, `vixen://` pages, CLI (`--extract`, `--mcp`, `serve --cdp/--bidi`, `--headless`, `--isolated`, `--processes`, `--dump`, `--paint`, `--screenshot`, `--conformance`, `--js`) |
+| `bin/vixen-net` | `vixen_net` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Multiplexed network, cookie, and persistent RFC 9111 disk-cache daemon |
+| `bin/vixen-tab` | `vixen_tab` | **`[.Stdio]`** | Compile-time sandboxed per-origin renderer (`VTB\x01` binary `DisplayList`) |
+| `pkg/web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `tab_plan`, `web_runtime`, `conformance`, `net-ipc` | engine namespaces | `caps: []` (pure, `0` unsafe) | Core pure-Blood web engine, IPC codecs, tab planner, and 433-case conformance gate |
+| `pkg/web_storage`, `browser`, `automation`, `vixen_driver` | I/O engine namespaces | Explicit `caps` (`0` unsafe) | Persistent `bsqlite` + disk HTTP cache, headless multi-tab engine, CDP/BiDi/MCP automation, loopback WS/HTTP driver |
+| `tools/dev`, `wpt-runner`, `js-bench`, `blood-headless` | tool namespaces | Explicit `caps` (`js-bench` opt-in AOT FFI) | Pure-Blood workspace CLI (`dev`), WPT runner (Round 2, Expanded, Round 3), JS/browser benchmarks, standalone headless server |
+| `workspace.blood` + `scripts/dev.sh` + `.github/workflows/ci.yml` | — | — | Pins Blood `0.0.28` + transitive `Grant`s; `scripts/dev.sh` delegates to `tools/dev` (`.tmp/vixen-dev`); CI runs Linux/macOS `verify`, real-testharness `wpt-canary` (`42/42`), and `bandage` |
+
+---
+
+## 7. Blood Alignment Matrix (Adopted vs. Planned)
+
+Vixen already leans heavily on Blood's type and capability system, and [`ROADMAP.md`](ROADMAP.md) (Wave 3, Tracks B1–B3) targets closing the remaining gaps between current usage and Blood `0.0.28`'s full toolkit:
+
+| Blood `0.0.28` Capability | Current State in Vixen | Wave 3 Target Alignment |
 |---|---|---|
-| `app/` | `vixen` | UI coordinator, `ProcessSupervisor`, `IpcHttpClient`, Wayland SHM / GPU host, DevTools Console REPL, `vixen://` built-in pages, CLI (`--extract`, `--mcp`, `--isolated`, `--processes`, `--dump`, `--paint`, `--screenshot`, `--conformance`, `--js`) |
-| `bin/vixen-net` | `vixen_net` | Isolated network, cookie, and cache daemon |
-| `bin/vixen-tab` | `vixen_tab` | Compile-time sandboxed per-origin renderer (`caps: [.Stdio]` only) |
-| `pkg/web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `web_storage`, `web_runtime`, `browser`, `automation` | engine namespaces | Unified Tier 2 web engine packages moved into this repo from `adonm/blood-web@v0.14.0` (external `js`, `js_blood_aot`, `wasm` remain pinned there pending standalone extraction) |
-| `pkg/conformance` | `vixen.conformance` | 433-case 6-suite built-in scoreboard (`--conformance`, `vixen://conformance`) |
-| `pkg/net-ipc` | `vixen.net_ipc` | Shared `vixen-net` ↔ `vixen` HTTP/bridge request/response wire codec and body decompression helpers |
-| `tools/dev`, `wpt-runner`, `js-bench`, `blood-headless` | tool namespaces | Canonical pure-Blood workspace CLI, WPT harness, JS/DOM benchmarks, and headless CDP/BiDi/MCP server |
-| `thorn/` + `project.js` + `scripts/dev.sh` | — | Thorn-locked Blood `0.0.26` toolchain; `scripts/dev.sh` is a thin wrapper delegating workspace operations to `tools/dev` (`.tmp/vixen-dev`), with swarm worktrees under `../.vixen-wt` |
+| `caps` / `test_caps` / `Grant` / `audit-safety` | `11/15` `pkg/*` pure `caps: []`; `bin/vixen-tab` `[.Stdio]` only; `workspace.blood` grants | Add explicit `caps` on `conformance`, `net-ipc`, and `app`; tighten `vixen_net_ipc` capability split |
+| `linear` types + `defer`/`errdefer` | `6` linear types (`ShmRing`, `BrowserDb`, `DiskHttpCache`, `ActiveDiskCache`, `ClientConn`, `IpcNetMsg`) | Promote `TabProcess`, `NetWorker`, `BlobRef` memfd leases, `WaylandSurface`/GPU textures, `CdpSession`/`BidiSession`, and `SandboxGuard` tokens to `linear` |
+| `std.SecureMap` (SipHash-1-3) | `0` uses (`std.Map` is unseeded) | Migrate all untrusted/network-keyed maps (HTTP headers, cookies, URL params, CSS vars/selectors, DOM IDs/attrs, CDP/BiDi JSON) to `std.SecureMap` |
+| `provide { std.mem.Arena }` scratch regions | `0` uses | Move per-frame cascade, layout, paint, and IPC decode scratch allocations into scoped `std.mem.Arena` blocks (compile-time `region_escape_return`) |
+| `@derive(std.SoA)` & `@cold` / `@inline(never)` | `0` `std.SoA` uses; `@inline` only | Evaluate `@derive(std.SoA)` on hot parallel-scan tables (`DisplayList`, `LayoutBox`, `TileCache`, `RuleIndex`); add `@cold` slow-path outlining |
+| `requires { }` / `ensures { }` contracts | `0` uses | Add checked invariants on arena handles, `ShmRing` head/tail/epoch, `BlobRef` bounds, `SandboxPlan` BPF, and layout geometry |
+| `@derive(bind.Pack)` + `Bytes.write_spare` | Partial (`51` `Pack` refs) | Consolidate `VTB\x01`/`VNB\x01` payloads and `DiskHttpCache` metadata headers onto `@derive(bind.Pack)` |
+| `std.sys.Poll` / `Uring` + `std.tasks` | `PoolTasks`/`par_map` used in `vixen-net`, `@font-face`, CSS | Non-blocking `Poll`/`Uring` + `Net.connect_start` in `vixen-net`/`vixen_driver`; `par_for_chunks_mut` + `CachePadded` for parallel style/tile raster; `Tasks.Deterministic` tests |
+| `pkg/verify` + `@budget` + `blood bench`/`profile` | `3` packages use `verify`; `26` `@budget` gates; `86` `bench_*` fns | Expand `pkg/verify` (state-machine + `verify.breaks`) to `layout`/`paint`/`web_runtime`/`web_storage`/`automation`; `@budget(max_heap_allocs: 0)` hot wrappers; `blood profile`/`bench --compare` CI |
+| `bandage` architectural & quality gate | `0` new findings; `585` baselined warnings (`1.3%` dup) | Ratchet `bandage-baseline.json` to `0`, tighten duplication threshold to `1.0%`, promote CI to `--fail-on warn` (matching `blood-js`) |
+| Toolchain & `.Blood` stdlib ecosystem | `22` `.Blood` packages; CI uses Blood directly while Thorn remains in-repo | Retire Thorn in favor of native `workspace.blood` + `blood toolchain`; evaluate `pkg/log`, `pkg/cache`, `pkg/pool`, `pkg/sketch`, `pkg/metrics`, and `pkg/crypto` (`crypto.awslc / tls.awslc`) |
