@@ -14,8 +14,8 @@ pub const DEFAULT_ACCEPT_ENCODING: str = "gzip, deflate, br, zstd"
 /// RFC 9111 heuristic freshness lifetime (seconds) for cacheable responses without explicit freshness.
 pub const DEFAULT_HEURISTIC_TTL_SECS: u64 = 300
 
-/// One HTTP header pair transferred over the Vixen network IPC bridge.
-@derive(Eq, Show, std.Json)
+/// One HTTP header pair transferred over the Vixen network IPC bridge (JSON and `bind.Pack`).
+@derive(Eq, Show, std.Json, bind.Pack)
 pub struct Header {
     pub key: str = ""
     pub value: str = ""
@@ -147,7 +147,14 @@ pub struct RawBytesResult {
     pub error: str
 }
 
-/// Header-only JSON metadata block paired with raw bytes in a `VNB\x01` binary frame.
+priv const VNB_ITEM_TEXT: u8 = 0x01u8
+priv const VNB_ITEM_BYTES: u8 = 0x02u8
+priv const VNB_ITEM_PONG: u8 = 0x03u8
+priv const VNB_ITEM_COOKIE: u8 = 0x04u8
+priv const VNB_ITEM_ACK: u8 = 0x05u8
+priv const VNB_ITEM_ERROR: u8 = 0x06u8
+
+/// Legacy JSON metadata block retained for backward-compatible decode of older `VNB\x01` frames.
 @derive(Eq, Show, std.Json)
 priv struct RawBytesMeta {
     id: u64
@@ -155,6 +162,35 @@ priv struct RawBytesMeta {
     status: u16
     content_type: str
     headers: Vec<Header>
+    error: str
+}
+
+/// Compact `@derive(bind.Pack)` header wire struct for `VNB\x01` raw-bytes frames.
+/// First byte is always `tag` (`BINARY_TAG_RAW_BYTES = 0x01`), never `'{'` (`0x7B`),
+/// enabling automatic fallback to legacy JSON `RawBytesMeta` headers on decode.
+@derive(Eq, Show, bind.Pack)
+priv struct VnbHeaderWire {
+    tag: u8
+    id: u64
+    ok: bool
+    status: u16
+    content_type: str
+    headers: Vec<Header>
+    error: str
+}
+
+/// Compact `@derive(bind.Pack)` wire struct for non-binary items inside `VNB\x01` `RawBatch` frames.
+/// First byte is always `kind` (`1..6`), never `'{'` (`0x7B`), preserving legacy JSON item fallback.
+@derive(Eq, Show, bind.Pack)
+priv struct VnbBatchItemWire {
+    kind: u8
+    id: u64
+    ok: bool
+    status: u16
+    final_url: str
+    content_type: str
+    headers: Vec<Header>
+    body: str
     error: str
 }
 
@@ -171,6 +207,7 @@ pub enum WireResponse {
 }
 
 /// Format an `http.ClientError` for user-visible diagnostics.
+@cold
 pub fn format_http_error(err: http.ClientError) -> str {
     match err {
         .Request { url, kind, .. } => "request to $url failed: ${std.text.show(kind)}"
@@ -261,6 +298,34 @@ pub fn has_header(pairs: Vec<(str, str)>, name: str) -> bool {
         }
     }
     false
+}
+
+priv fn default_header_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x76u8, 0x69u8, 0x78u8, 0x65u8, 0x6Eu8, 0x2Du8, 0x6Eu8, 0x65u8,
+        0x74u8, 0x2Du8, 0x68u8, 0x64u8, 0x72u8, 0x2Du8, 0x30u8, 0x31u8,
+    ])
+}
+
+/// Build a HashDoS-hardened ASCII-lowercased header lookup map keyed with `sip_key`.
+/// Duplicate header names preserve the first trimmed value (matching `header_get`).
+pub fn index_headers_with_key(
+    pairs: Vec<(str, str)>,
+    sip_key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> {
+    let map: std.SecureMap<str, str> = std.SecureMap.with_key_and_capacity(sip_key, pairs.len())
+    for pair in pairs {
+        let key = web_cap.to_ascii_lower(pair.0.trim())
+        if !key.is_empty() && !map.contains_str(key) {
+            map.insert(move key, pair.1.trim())
+        }
+    }
+    map
+}
+
+/// Build a deterministic SipHash-keyed ASCII-lowercased header lookup map for pure helpers.
+pub fn index_headers(pairs: Vec<(str, str)>) -> std.SecureMap<str, str> {
+    index_headers_with_key(pairs, default_header_sip_key())
 }
 
 /// Return true for response headers that must be stripped because the bridge body is already decoded.
@@ -388,9 +453,19 @@ pub fn is_binary_wire_payload(payload: [u8]) -> bool {
         && payload[3] == BINARY_FRAME_VERSION
 }
 
+@cold
+priv fn invalid_binary_frame(msg: str) -> browser_ipc.Error {
+    browser_ipc.Error.InvalidBinary(msg.clone())
+}
+
+@cold
+priv fn frame_too_large_error(len: u64) -> browser_ipc.Error {
+    browser_ipc.Error.FrameTooLarge(len)
+}
+
 priv fn read_u32_be(buf: [u8], pos: u64) -> u64 fails { browser_ipc.Error } {
     if pos + 4u64 > buf.len() {
-        fail browser_ipc.Error.InvalidJson("truncated binary IPC u32 at offset $pos")
+        fail invalid_binary_frame("truncated binary IPC u32 at offset $pos")
     }
     let b0 = buf[pos].to_u64()
     let b1 = buf[pos + 1u64].to_u64()
@@ -401,7 +476,7 @@ priv fn read_u32_be(buf: [u8], pos: u64) -> u64 fails { browser_ipc.Error } {
 
 priv fn read_u64_be(buf: [u8], pos: u64) -> u64 fails { browser_ipc.Error } {
     if pos + 8u64 > buf.len() {
-        fail browser_ipc.Error.InvalidJson("truncated binary IPC u64 at offset $pos")
+        fail invalid_binary_frame("truncated binary IPC u64 at offset $pos")
     }
     let hi = read_u32_be(buf, pos)?
     let lo = read_u32_be(buf, pos + 4u64)?
@@ -410,7 +485,7 @@ priv fn read_u64_be(buf: [u8], pos: u64) -> u64 fails { browser_ipc.Error } {
 
 priv fn copy_slice_vec(buf: [u8], start: u64, len: u64) -> Vec<u8> fails { browser_ipc.Error } {
     if start > buf.len() || len > buf.len() - start {
-        fail browser_ipc.Error.InvalidJson("truncated binary IPC slice ($len bytes at $start)")
+        fail invalid_binary_frame("truncated binary IPC slice ($len bytes at $start)")
     }
     let out: Vec<u8> = Vec.with_capacity(len)
     for i in start..(start + len) {
@@ -419,8 +494,22 @@ priv fn copy_slice_vec(buf: [u8], start: u64, len: u64) -> Vec<u8> fails { brows
     out
 }
 
+priv fn copy_slice_arena(
+    buf: [u8],
+    start: u64,
+    len: u64,
+) -> [u8] needs { std.mem.Arena } fails { browser_ipc.Error } {
+    if start > buf.len() || len > buf.len() - start {
+        fail invalid_binary_frame("truncated binary IPC slice ($len bytes at $start)")
+    }
+    let scratch = std.slice.new<u8>(len, 0u8)
+    let _ = std.slice.copy_bytes(mut scratch, buf[start..(start + len)])
+    scratch
+}
+
 priv fn append_raw_bytes_body(mut out: std.bytes.Bytes, raw: RawBytesResult) {
-    let meta = RawBytesMeta {
+    let wire = VnbHeaderWire {
+        tag: BINARY_TAG_RAW_BYTES
         id: raw.id
         ok: raw.ok
         status: raw.status
@@ -428,36 +517,253 @@ priv fn append_raw_bytes_body(mut out: std.bytes.Bytes, raw: RawBytesResult) {
         headers: raw.headers.clone()
         error: raw.error.clone()
     }
-    let meta_json = std.json.encode(meta)
-    let meta_bytes = std.bytes.of_str(meta_json)
-    out.push_u32_be(meta_bytes.len().to_u32())
-    out.push_bytes(meta_bytes.view_of())
+    let hdr_buf = std.buf.new<u8>()
+    bind.Pack.pack(wire, mut hdr_buf)
+    let hdr_slice = hdr_buf.view_of()
+    out.push_u32_be(hdr_slice.len().to_u32())
+    out.push_bytes(hdr_slice)
     out.push_u32_be(raw.body.len().to_u32())
     out.push_bytes(raw.body.view_of())
+}
+
+priv fn pack_batch_item_wire(resp: Response) -> Option<VnbBatchItemWire> {
+    match resp {
+        .TextResult { id, ok, status, final_url, content_type, headers, body, error } => {
+            .Some(VnbBatchItemWire {
+                kind: VNB_ITEM_TEXT
+                id
+                ok
+                status
+                final_url: final_url.clone()
+                content_type: content_type.clone()
+                headers: headers.clone()
+                body: body.clone()
+                error: error.clone()
+            })
+        }
+        .BytesResult { id, ok, status, content_type, headers, body_b64, error } => {
+            .Some(VnbBatchItemWire {
+                kind: VNB_ITEM_BYTES
+                id
+                ok
+                status
+                final_url: ""
+                content_type: content_type.clone()
+                headers: headers.clone()
+                body: body_b64.clone()
+                error: error.clone()
+            })
+        }
+        .Pong { id, role, caps } => {
+            .Some(VnbBatchItemWire {
+                kind: VNB_ITEM_PONG
+                id
+                ok: true
+                status: 0u16
+                final_url: role.clone()
+                content_type: caps.clone()
+                headers: []
+                body: ""
+                error: ""
+            })
+        }
+        .CookieHeader { id, header } => {
+            .Some(VnbBatchItemWire {
+                kind: VNB_ITEM_COOKIE
+                id
+                ok: true
+                status: 0u16
+                final_url: ""
+                content_type: ""
+                headers: []
+                body: header.clone()
+                error: ""
+            })
+        }
+        .Ack { id, ok } => {
+            .Some(VnbBatchItemWire {
+                kind: VNB_ITEM_ACK
+                id
+                ok
+                status: 0u16
+                final_url: ""
+                content_type: ""
+                headers: []
+                body: ""
+                error: ""
+            })
+        }
+        .Error { id, message } => {
+            .Some(VnbBatchItemWire {
+                kind: VNB_ITEM_ERROR
+                id
+                ok: false
+                status: 0u16
+                final_url: ""
+                content_type: ""
+                headers: []
+                body: ""
+                error: message.clone()
+            })
+        }
+        .BatchResult { .. } => .None
+    }
+}
+
+priv fn append_batch_response_item(mut out: std.bytes.Bytes, resp: Response) {
+    out.push_byte(BATCH_ITEM_JSON)
+    if pack_batch_item_wire(resp) is .Some(wire) {
+        let item_buf = std.buf.new<u8>()
+        bind.Pack.pack(wire, mut item_buf)
+        let slice = item_buf.view_of()
+        out.push_u32_be(slice.len().to_u32())
+        out.push_bytes(slice)
+        return
+    }
+    let jb = std.bytes.of_str(std.json.encode(resp))
+    out.push_u32_be(jb.len().to_u32())
+    out.push_bytes(jb.view_of())
+}
+
+priv fn unpack_raw_bytes_header(
+    hdr_bytes: [u8],
+    move body: Vec<u8>,
+) -> RawBytesResult fails { browser_ipc.Error } {
+    // Backward-compatible fallback for legacy VNB\x01 frames carrying a JSON RawBytesMeta header.
+    if hdr_bytes.len() > 0u64 && hdr_bytes[0] == '{' {
+        let meta = browser_ipc.decode_json_payload<RawBytesMeta>(hdr_bytes)?
+        return RawBytesResult {
+            id: meta.id
+            ok: meta.ok
+            status: meta.status
+            content_type: meta.content_type
+            headers: meta.headers
+            body: move body
+            error: meta.error
+        }
+    }
+    let r = try { bind.reader(hdr_bytes)? } catch {
+        _ => fail invalid_binary_frame("VNB packed header exceeds bind.MAX_PACK_BYTES")
+    }
+    let wire = try { bind.Pack.unpack<VnbHeaderWire>(hdr_bytes, mut r)? } catch {
+        _ => fail invalid_binary_frame("VNB packed header decode failed")
+    }
+    try { bind.finished(hdr_bytes, r)? } catch {
+        _ => fail invalid_binary_frame("trailing bytes in VNB packed header")
+    }
+    if wire.tag != BINARY_TAG_RAW_BYTES {
+        fail invalid_binary_frame("VNB packed header tag mismatch: ${wire.tag}")
+    }
+    RawBytesResult {
+        id: wire.id
+        ok: wire.ok
+        status: wire.status
+        content_type: wire.content_type
+        headers: wire.headers
+        body: move body
+        error: wire.error
+    }
+}
+
+priv fn unpack_batch_item_response(item_bytes: [u8]) -> Response fails { browser_ipc.Error } {
+    // Backward-compatible fallback for legacy JSON-encoded batch items (and nested BatchResult).
+    if item_bytes.len() > 0u64 && item_bytes[0] == '{' {
+        return browser_ipc.decode_json_payload<Response>(item_bytes)?
+    }
+    let r = try { bind.reader(item_bytes)? } catch {
+        _ => fail invalid_binary_frame("VNB packed batch item exceeds bind.MAX_PACK_BYTES")
+    }
+    let wire = try { bind.Pack.unpack<VnbBatchItemWire>(item_bytes, mut r)? } catch {
+        _ => fail invalid_binary_frame("VNB packed batch item decode failed")
+    }
+    try { bind.finished(item_bytes, r)? } catch {
+        _ => fail invalid_binary_frame("trailing bytes in VNB packed batch item")
+    }
+    if wire.kind == VNB_ITEM_TEXT {
+        return Response.TextResult {
+            id: wire.id
+            ok: wire.ok
+            status: wire.status
+            final_url: wire.final_url
+            content_type: wire.content_type
+            headers: wire.headers
+            body: wire.body
+            error: wire.error
+        }
+    }
+    if wire.kind == VNB_ITEM_BYTES {
+        return Response.BytesResult {
+            id: wire.id
+            ok: wire.ok
+            status: wire.status
+            content_type: wire.content_type
+            headers: wire.headers
+            body_b64: wire.body
+            error: wire.error
+        }
+    }
+    if wire.kind == VNB_ITEM_PONG {
+        return Response.Pong { id: wire.id, role: wire.final_url, caps: wire.content_type }
+    }
+    if wire.kind == VNB_ITEM_COOKIE {
+        return Response.CookieHeader { id: wire.id, header: wire.body }
+    }
+    if wire.kind == VNB_ITEM_ACK {
+        return Response.Ack { id: wire.id, ok: wire.ok }
+    }
+    if wire.kind == VNB_ITEM_ERROR {
+        return Response.Error { id: wire.id, message: wire.error }
+    }
+    fail invalid_binary_frame("unknown VNB packed batch item kind ${wire.kind}")
 }
 
 priv fn decode_raw_bytes_at(
     buf: [u8],
     start: u64,
-) -> (RawBytesResult, u64) fails { browser_ipc.Error } {
+) -> (RawBytesResult, u64) needs { std.mem.Arena } fails { browser_ipc.Error } {
     let meta_len = read_u32_be(buf, start)?
     let meta_start = start + 4u64
-    let meta_slice = copy_slice_vec(buf, meta_start, meta_len)?
-    let meta = browser_ipc.decode_json_payload<RawBytesMeta>(meta_slice.view_of())?
+    let meta_slice = copy_slice_arena(buf, meta_start, meta_len)?
     let body_len_pos = meta_start + meta_len
     let body_len = read_u32_be(buf, body_len_pos)?
     let body_start = body_len_pos + 4u64
     let body = copy_slice_vec(buf, body_start, body_len)?
-    let result = RawBytesResult {
-        id: meta.id
-        ok: meta.ok
-        status: meta.status
-        content_type: meta.content_type
-        headers: meta.headers
-        body: move body
-        error: meta.error
-    }
+    let result = unpack_raw_bytes_header(meta_slice, move body)?
     (move result, body_start + body_len)
+}
+
+priv fn decode_raw_batch_payload(
+    payload: [u8],
+) -> WireResponse needs { std.mem.Arena } fails { browser_ipc.Error } {
+    let batch_id = read_u64_be(payload, 5u64)?
+    let count = read_u32_be(payload, 13u64)?
+    let pos: u64 = 17u64
+    let items: Vec<WireResponse> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if pos >= payload.len() {
+            fail invalid_binary_frame("truncated binary RawBatch item header")
+        }
+        let kind = payload[pos]
+        pos += 1u64
+        if kind == BATCH_ITEM_JSON {
+            let item_len = read_u32_be(payload, pos)?
+            pos += 4u64
+            let scratch = copy_slice_arena(payload, pos, item_len)?
+            pos += item_len
+            let decoded_item = unpack_batch_item_response(scratch)?
+            items.push(.Json(move decoded_item))
+        } else if kind == BATCH_ITEM_RAW_BYTES {
+            let (raw, next_pos) = decode_raw_bytes_at(payload, pos)?
+            pos = next_pos
+            items.push(.RawBytes(move raw))
+        } else {
+            fail invalid_binary_frame("unknown binary RawBatch item kind $kind")
+        }
+    }
+    if pos != payload.len() {
+        fail invalid_binary_frame("trailing bytes in binary RawBatch frame")
+    }
+    .RawBatch { id: batch_id, items: move items }
 }
 
 /// Encode a `WireResponse` into its IPC frame payload (JSON bytes or `VNB\x01` binary payload).
@@ -489,25 +795,15 @@ pub fn encode_wire_payload(resp: WireResponse) -> Vec<u8> fails { browser_ipc.Er
                         out.push_byte(BATCH_ITEM_RAW_BYTES)
                         append_raw_bytes_body(mut out, raw)
                     }
-                    .Json(r) => {
-                        out.push_byte(BATCH_ITEM_JSON)
-                        let jb = std.bytes.of_str(std.json.encode(r))
-                        out.push_u32_be(jb.len().to_u32())
-                        out.push_bytes(jb.view_of())
-                    }
-                    nested => {
-                        out.push_byte(BATCH_ITEM_JSON)
-                        let jb = std.bytes.of_str(std.json.encode(wire_to_response(nested)))
-                        out.push_u32_be(jb.len().to_u32())
-                        out.push_bytes(jb.view_of())
-                    }
+                    .Json(r) => append_batch_response_item(mut out, r)
+                    nested => append_batch_response_item(mut out, wire_to_response(nested))
                 }
             }
             std.bytes.Bytes.into_vec(move out)
         }
     }
     if payload.len() > browser_ipc.MAX_FRAME_BYTES {
-        fail browser_ipc.Error.FrameTooLarge(payload.len())
+        fail frame_too_large_error(payload.len())
     }
     payload
 }
@@ -521,52 +817,30 @@ pub fn encode_wire_frame(resp: WireResponse) -> Vec<u8> fails { browser_ipc.Erro
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Decode a `vixen-net` IPC frame payload (auto-detecting JSON vs `VNB\x01` binary framing).
+/// Decode a `vixen-net` IPC frame payload (auto-detecting JSON vs `VNB\x01` binary framing,
+/// supporting both `bind.Pack` binary headers and legacy JSON-header `VNB\x01` frames).
 pub fn decode_wire_response(payload: [u8]) -> WireResponse fails { browser_ipc.Error } {
+    if payload.len() > browser_ipc.MAX_FRAME_BYTES {
+        fail frame_too_large_error(payload.len())
+    }
     if !is_binary_wire_payload(payload) {
         let json_resp = browser_ipc.decode_json_payload<Response>(payload)?
         return .Json(move json_resp)
     }
-    let tag = payload[4]
-    if tag == BINARY_TAG_RAW_BYTES {
-        let (raw, end_pos) = decode_raw_bytes_at(payload, 5u64)?
-        if end_pos != payload.len() {
-            fail browser_ipc.Error.InvalidJson("trailing bytes in binary RawBytes frame")
-        }
-        return .RawBytes(move raw)
-    }
-    if tag == BINARY_TAG_RAW_BATCH {
-        let batch_id = read_u64_be(payload, 5u64)?
-        let count = read_u32_be(payload, 13u64)?
-        let pos: u64 = 17u64
-        let items: Vec<WireResponse> = Vec.with_capacity(count)
-        for _ in 0..count {
-            if pos >= payload.len() {
-                fail browser_ipc.Error.InvalidJson("truncated binary RawBatch item header")
+    provide { std.mem.Arena } {
+        let tag = payload[4]
+        if tag == BINARY_TAG_RAW_BYTES {
+            let (raw, end_pos) = decode_raw_bytes_at(payload, 5u64)?
+            if end_pos != payload.len() {
+                fail invalid_binary_frame("trailing bytes in binary RawBytes frame")
             }
-            let kind = payload[pos]
-            pos += 1u64
-            if kind == BATCH_ITEM_JSON {
-                let item_len = read_u32_be(payload, pos)?
-                pos += 4u64
-                let slice = copy_slice_vec(payload, pos, item_len)?
-                pos += item_len
-                let decoded_item = browser_ipc.decode_json_payload<Response>(slice.view_of())?
-                items.push(.Json(move decoded_item))
-            } else if kind == BATCH_ITEM_RAW_BYTES {
-                let (raw, next_pos) = decode_raw_bytes_at(payload, pos)?
-                pos = next_pos
-                items.push(.RawBytes(move raw))
-            } else {
-                fail browser_ipc.Error.InvalidJson("unknown binary RawBatch item kind $kind")
-            }
+            return .RawBytes(move raw)
         }
-        if pos != payload.len() {
-            fail browser_ipc.Error.InvalidJson("trailing bytes in binary RawBatch frame")
+        if tag == BINARY_TAG_RAW_BATCH {
+            return decode_raw_batch_payload(payload)?
         }
-        return .RawBatch { id: batch_id, items: move items }
+        fail invalid_binary_frame("unknown binary IPC frame tag $tag")
     }
-    fail browser_ipc.Error.InvalidJson("unknown binary IPC frame tag $tag")
 }
 
 /// Convert any `WireResponse` into a standard JSON-compatible `Response` (encoding raw bytes to
