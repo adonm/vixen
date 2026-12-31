@@ -1,0 +1,388 @@
+namespace vixen
+
+// =========================================================================
+// Wave 3 E2 Tests: Linux OS Kernel Sandbox (Seccomp-BPF + Landlock +
+// PR_SET_NO_NEW_PRIVS via LD_PRELOAD) & GUI Multi-Process Tab Isolation
+// =========================================================================
+
+test "e2 parse_proc_status_sandbox parses NoNewPrivs, Seccomp, and Seccomp_filters" {
+    let enforced_text = """
+Name:	vixen-tab
+State:	S (sleeping)
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	1
+Threads:	2
+"""
+    let ks = parse_proc_status_sandbox(enforced_text)
+    assert ks.no_new_privs == 1u32
+    assert ks.seccomp_mode == 2u32
+    assert ks.seccomp_filters == 1u32
+    assert ks.is_enforced()
+    assert ks.format_summary() == "NoNewPrivs=1 Seccomp=2 Seccomp_filters=1 Landlock=inactive"
+
+    ks.preloaded = true
+    ks.landlock_active = true
+    assert ks.format_summary() == "NoNewPrivs=1 Seccomp=2 Seccomp_filters=1 Landlock=deny-all"
+    assert format_sandbox_badge(ks) == "Seccomp+Landlock"
+
+    let partial = KernelSandboxStatus {
+        preloaded: true
+        no_new_privs: 1u32
+        seccomp_mode: 0u32
+        seccomp_filters: 0u32
+        landlock_active: false
+    }
+    assert !partial.is_enforced()
+    assert format_sandbox_badge(partial) == "SandboxPartial"
+
+    let plain = KernelSandboxStatus {}
+    assert !plain.is_enforced()
+    assert format_sandbox_badge(plain) == "Isolated"
+}
+
+test "e2 build_sandbox_preload_env seals SandboxGuard and encodes BPF + Landlock env" {
+    let env_entries = build_sandbox_preload_env(
+        "https://example.test:443",
+        7u64,
+        .X86_64,
+        "/tmp/libvixen_sandbox.so",
+    )?
+    let has_preload = false
+    let has_bind_now = false
+    let has_required = false
+    let has_ll_fs = false
+    let has_ll_net = false
+    let has_nofile = false
+    let bpf_hex_len: u64 = 0u64
+
+    for e in env_entries {
+        if e == "LD_PRELOAD=/tmp/libvixen_sandbox.so" {
+            has_preload = true
+        } else if e == "LD_BIND_NOW=1" {
+            has_bind_now = true
+        } else if e == "VIXEN_SANDBOX_REQUIRED=1" {
+            has_required = true
+        } else if e.starts_with("VIXEN_SANDBOX_LL_FS=") {
+            has_ll_fs = true
+        } else if e.starts_with("VIXEN_SANDBOX_LL_NET=") {
+            has_ll_net = true
+        } else if e.starts_with("VIXEN_SANDBOX_NOFILE=") {
+            has_nofile = true
+        } else if e.starts_with("VIXEN_SANDBOX_BPF=") {
+            bpf_hex_len = e.len() - "VIXEN_SANDBOX_BPF=".len()
+        }
+    }
+
+    assert has_preload
+    assert has_bind_now
+    assert has_required
+    assert has_ll_fs
+    assert has_ll_net
+    assert has_nofile
+    // Each classic BPF sock_filter instruction is 8 bytes = 16 hex chars.
+    assert bpf_hex_len >= 64u64
+    assert (bpf_hex_len % 16u64) == 0u64
+}
+
+test "e2 split_global_process_flags and is_isolatable_tab_url" {
+    let (a1, ns1, sp1) = split_global_process_flags(["--no-sandbox", "--processes", "json"])
+    assert ns1
+    assert !sp1
+    assert a1 == ["--processes", "json"]
+
+    let (a2, ns2, sp2) = split_global_process_flags(["--single-process", "https://example.com"])
+    assert !ns2
+    assert sp2
+    assert a2 == ["https://example.com"]
+
+    let (a3, ns3, sp3) = split_global_process_flags(["--no-sandbox", "--single-process", "vixen://welcome"])
+    assert ns3
+    assert sp3
+    assert a3 == ["vixen://welcome"]
+
+    // Driver launch invocations pass flags through verbatim to CDP/BiDi parser
+    let (a4, ns4, sp4) = split_global_process_flags(["--headless=new", "--no-sandbox", "--remote-debugging-port=0"])
+    assert !ns4
+    assert !sp4
+    assert a4.len() == 3
+
+    let u_http = web_cap.Url.parse("http://example.test/")?
+    let u_https = web_cap.Url.parse("https://example.test/app")?
+    let u_file = web_cap.Url.parse("file:///tmp/index.html")?
+    let u_vixen = web_cap.Url.parse("vixen://processes")?
+    assert is_isolatable_tab_url(u_http)
+    assert is_isolatable_tab_url(u_https)
+    assert is_isolatable_tab_url(u_file)
+    assert !is_isolatable_tab_url(u_vixen)
+    provide { std.sys.Env.Test } {
+        assert !ipc_tab_disabled_from_env()
+    }
+}
+
+test "e2 commit_isolated_tab_render, apply_isolated_tab_frame, and crash isolation keep UI and sibling tabs alive" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), LiveNet, LiveAssetNet, std.sys.MemFs, std.sys.Clock.Fixed } {
+    let model = AppModel.new(.None, true)
+    model.isolated_tabs_enabled = true
+
+    // Tab 0 stays healthy on vixen://welcome; open Tab 1 for isolated origin
+    let tab0_id = model.browser.tabs[0].id
+    let tab1_id = model.browser.new_tab()
+    let tab1_idx = model.browser.tabs.len() - 1
+
+    let url1 = web_cap.Url.parse("https://isolated-one.test/page")?
+    let dl = paint.DisplayList {
+        viewport_width: 900.0
+        content_height: 420.0
+        background: css.Rgba.rgb(18u8, 22u8, 30u8)
+        ops: [
+            paint.Op.FillRect {
+                rect: layout.Rect { x: 0.0, y: 0.0, width: 900.0, height: 420.0 }
+                color: css.Rgba.rgb(18u8, 22u8, 30u8)
+                radius: 0.0
+            }
+        ]
+    }
+    let dl_bin = dl.to_binary()
+
+    let page = browser.FetchedPage {
+        final_url: url1.clone()
+        html: "<!doctype html><html><head><title>Isolated One</title></head><body><p>hi</p></body></html>"
+        external_sheets: []
+        external_scripts: Map.new()
+        load_ms: 14u64
+    }
+    let ok = GuiTabRenderOk {
+        site_key: browser_ipc.site_key_for_url(url1)
+        pid: 4242u32
+        title: "Isolated One"
+        dom_nodes: 12u64
+        layout_blocks: 5u64
+        js_instructions: 99u64
+        js_logs: ["hello from sandbox"]
+        js_errors: []
+        display_list_bin: dl_bin.clone()
+        kernel_sandbox: KernelSandboxStatus {
+            preloaded: true
+            no_new_privs: 1u32
+            seccomp_mode: 2u32
+            seccomp_filters: 1u32
+            landlock_active: true
+        }
+    }
+
+    assert commit_isolated_tab_render(mut model, tab1_id, move page, move ok, true)
+    assert model.tab_pids.lookup(tab1_id) == .Some(4242u32)
+    assert model.tab_crashes.lookup(tab1_id) is .None
+    assert model.tab_sandbox_summary == "Seccomp+Landlock"
+    assert model.browser.tabs[tab1_idx].title == "Isolated One"
+    // Zero untrusted JS VM in vixen-ui coordinator for isolated tabs
+    assert model.browser.tabs[tab1_idx].vm is .None
+    assert model.browser.tabs[tab1_idx].display_list.ops.len() == 1u64
+
+    // Incremental frame update from vixen-tab
+    let frame = GuiTabFrameOk {
+        pid: 4242u32
+        title: "Isolated One Updated"
+        dom_nodes: 14u64
+        layout_blocks: 6u64
+        js_instructions: 150u64
+        js_logs: ["clicked"]
+        js_errors: []
+        dirty: true
+        display_list_bin: dl_bin
+    }
+    assert apply_isolated_tab_frame(mut model, tab1_id, url1, move frame)
+    assert model.browser.tabs[tab1_idx].title == "Isolated One Updated"
+    assert model.browser.tabs[tab1_idx].metrics.js_instructions == 150u64
+
+    // Crash in tab 1 is isolated to tab 1; tab 0 remains completely unaffected
+    let crash = GuiTabCrashInfo {
+        origin: browser_ipc.site_key_for_url(url1)
+        pid: 4242u32
+        reason: "SIGKILL from kernel sandbox violation"
+    }
+    assert record_isolated_tab_crash(mut model, tab1_id, url1, crash)
+    assert model.tab_pids.lookup(tab1_id) is .None
+    assert model.tab_crashes.lookup(tab1_id) is .Some(c) && c.pid == 4242u32
+    assert model.browser.tabs[tab1_idx].title == "Tab Crashed"
+    assert model.tab_crashes.lookup(tab0_id) is .None
+    assert model.browser.tabs[0].error is .None
+
+    // Exercise handle_deferred_msg_with_tabs RespawnCrashedTab dispatch
+    let req_ch = std.sync.Channel.unbounded<NavRequest>()
+    let tab_ch = std.sync.Channel.unbounded<IpcTabMsg>()
+    tab_ch.close()
+    let cmds = ui.Cmds.new<Msg>()
+    model.browser.active_tab = tab1_idx
+    handle_deferred_msg_with_tabs(mut model, .RespawnCrashedTab, mut cmds, req_ch, tab_ch, true)
+    assert model.tab_crashes.lookup(tab1_id) is .None
+    req_ch.close()
+    std.sync.Channel.close_drain(move req_ch, { move _ => () })
+    std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
+    }
+}
+
+@tag("slow")
+test "e2 live Linux kernel sandbox enforces Seccomp+Landlock and GUI IpcTabMsg crash recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tab_bin = resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab")
+        assert !tab_bin.is_empty()
+        if !std.os.linux() || !(std.sys.Fs.exists(tab_bin) ?? false) {
+            return
+        }
+        let so_opt = resolve_sandbox_preload_so(tab_bin)
+        let .Some(so_path) = so_opt else {
+            return
+        }
+        let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+
+        // 1. Live kernel enforcement check: run /bin/sh trying to read /etc/passwd under libvixen_sandbox.so.
+        //    Seccomp-BPF + Landlock must block/terminate it with non-zero exit (never printing root:).
+        if std.sys.Fs.exists("/bin/sh") ?? false {
+            let probe_cmd = std.sys.command("/bin/sh")
+            probe_cmd.args = ["-c", "cat /etc/passwd"]
+            probe_cmd.stdout = .Capture
+            probe_cmd.stderr = .Capture
+            let sb_env = build_sandbox_preload_env("https://probe.test:443", 99u64, .X86_64, so_path)?
+            probe_cmd.env = .Some(move sb_env)
+            let out = std.sys.Process.run_status(probe_cmd)?
+            let succeeded = match out.status {
+                .Code { code: 0u8 } => true
+                _ => false
+            }
+            assert !succeeded
+            assert !out.stdout.contains("root:")
+        }
+
+        // 2. Live GUI IpcTabMsg worker bridge with real kernel-sandboxed vixen-tab processes
+        let url_a = web_cap.Url.parse("https://e2-alpha.test/index.html")?
+        let url_b = web_cap.Url.parse("https://e2-beta.test/index.html")?
+        let site_a = browser_ipc.site_key_for_url(url_a)
+        let tab_ch = std.sync.Channel.unbounded<IpcTabMsg>()
+
+        scope {
+            let worker = fork {
+                run_ipc_tab_bridge_worker(net_bin, tab_bin, .Some(so_path.clone()), false, tab_ch)
+            }
+
+            let html_a = """
+                <!doctype html>
+                <html>
+                  <head><title>E2 Alpha</title></head>
+                  <body>
+                    <button id="btn" onclick="document.getElementById('out').textContent='clicked-in-sandbox'">Go</button>
+                    <p id="out">init</p>
+                    <script>window.__tag = 'alpha-sandboxed';</script>
+                  </body>
+                </html>
+            """
+            let html_b = """
+                <!doctype html>
+                <html>
+                  <head><title>E2 Beta</title></head>
+                  <body><p>Beta</p><script>window.__tag = 'beta-sandboxed';</script></body>
+                </html>
+            """
+
+            let res_a = ipc_tab_render_sync(
+                tab_ch,
+                GuiTabRenderReq {
+                    tab_id: 1u64
+                    url: url_a.clone()
+                    html: html_a.clone()
+                    external_sheets: []
+                    external_scripts: []
+                    opts: IsolatedRenderOptions { viewport_width: 900.0, dark_mode: true }
+                },
+            )
+            let .Ok(ok_a) = move res_a else {
+                tab_ch.close()
+                let _ = std.tasks.Task.join_ok(move worker)
+                std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
+                assert false
+                return
+            }
+            let pid_a1 = ok_a.pid
+            assert pid_a1 > 0u32
+            assert ok_a.title == "E2 Alpha"
+            assert ok_a.kernel_sandbox.preloaded
+            assert ok_a.kernel_sandbox.no_new_privs == 1u32
+            assert ok_a.kernel_sandbox.seccomp_mode == 2u32
+            assert ok_a.kernel_sandbox.seccomp_filters >= 1u32
+            assert ok_a.kernel_sandbox.is_enforced()
+            assert ok_a.kernel_sandbox.landlock_active
+            assert (try paint.DisplayList.from_binary(ok_a.display_list_bin.view_of())).is_ok()
+
+            let res_b = ipc_tab_render_sync(
+                tab_ch,
+                GuiTabRenderReq {
+                    tab_id: 2u64
+                    url: url_b.clone()
+                    html: html_b
+                    external_sheets: []
+                    external_scripts: []
+                    opts: IsolatedRenderOptions { viewport_width: 900.0, dark_mode: true }
+                },
+            )
+            let .Ok(ok_b) = move res_b else {
+                tab_ch.close()
+                let _ = std.tasks.Task.join_ok(move worker)
+                std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
+                assert false
+                return
+            }
+            let pid_b1 = ok_b.pid
+            assert pid_b1 > 0u32
+            assert pid_b1 != pid_a1
+            assert ok_b.kernel_sandbox.is_enforced()
+
+            // REPL eval & DOM event dispatch inside sandboxed vixen-tab A
+            let ev_a = ipc_tab_eval_js_sync(tab_ch, url_a, "window.__tag")
+            assert ev_a is .Ok(eok) && eok.ok && eok.value == "alpha-sandboxed"
+            let ev_click = ipc_tab_dispatch_event_sync(tab_ch, url_a, 1u32, "click", "", "")
+            assert ev_click is .Ok(fok) && fok.pid == pid_a1
+
+            // ProcessTable snapshot exposes live PIDs + kernel sandbox attestation
+            let snap = ipc_tab_snapshot_table_sync(tab_ch)
+            assert snap is .Some(pt)
+                && pt.active_pid_for_site(site_a) == .Some(pid_a1)
+                && pt.sandbox_attestation.contains("NoNewPrivs=1")
+                && pt.sandbox_attestation.contains("Seccomp=2")
+
+            // Crash Origin A via SIGKILL -> Origin B stays alive on exact same PID;
+            // Origin A reports crash on eval and transparently respawns with a fresh enforced PID!
+            assert (try std.sys.Process.kill(pid_a1.to_u64(), 9i32)).is_ok()
+            let ev_b = ipc_tab_eval_js_sync(tab_ch, url_b, "window.__tag")
+            assert ev_b is .Ok(bok) && bok.ok && bok.value == "beta-sandboxed" && bok.pid == pid_b1
+
+            ipc_tab_respawn_site_async(tab_ch, site_a)
+            let res_a2 = ipc_tab_render_sync(
+                tab_ch,
+                GuiTabRenderReq {
+                    tab_id: 1u64
+                    url: url_a.clone()
+                    html: html_a
+                    external_sheets: []
+                    external_scripts: []
+                    opts: IsolatedRenderOptions { viewport_width: 900.0, dark_mode: true }
+                },
+            )
+            let .Ok(ok_a2) = move res_a2 else {
+                tab_ch.close()
+                let _ = std.tasks.Task.join_ok(move worker)
+                std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
+                assert false
+                return
+            }
+            assert ok_a2.pid != pid_a1
+            assert ok_a2.pid != pid_b1
+            assert ok_a2.kernel_sandbox.is_enforced()
+
+            ipc_tab_close_site_async(tab_ch, browser_ipc.site_key_for_url(url_b))
+            tab_ch.close()
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
+    }
+}

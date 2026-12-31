@@ -110,6 +110,27 @@ build_one_binary() {
   stage_binary "$staged" ".tmp/${bin_name}"
 }
 
+build_sandbox_preload() {
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    return 0
+  fi
+  if [[ ! -f c/vixen_sandbox_preload.c ]]; then
+    return 0
+  fi
+  mkdir -p .tmp
+  local out=".tmp/libvixen_sandbox.so"
+  if [[ -x "$out" && "$out" -nt c/vixen_sandbox_preload.c ]]; then
+    return 0
+  fi
+  local tmp_out="${out}.tmp.$$"
+  if ! cc -std=c23 -shared -fPIC -O2 -Wall -Wextra -Werror c/vixen_sandbox_preload.c -o "$tmp_out"; then
+    rm -f "$tmp_out"
+    return 1
+  fi
+  mv -f "$tmp_out" "$out"
+  ls -lh "$out"
+}
+
 build_main_binary() {
   configure_release_build_flags
   build_one_binary release vixen.main vixen
@@ -121,13 +142,18 @@ cmd_build_dev() {
     targets=(vixen-net vixen-tab vixen)
   fi
   local target
+  local want_sandbox=0
   for target in "${targets[@]}"; do
     case "$target" in
-      vixen|vixen-net|vixen-tab) ;;
+      vixen|vixen-net) ;;
+      vixen-tab) want_sandbox=1 ;;
       *) echo "error: unknown dev build target '$target'" >&2; return 2 ;;
     esac
   done
   mkdir -p .tmp/build/dev .tmp
+  if [[ "$want_sandbox" -eq 1 ]]; then
+    build_sandbox_preload
+  fi
   for target in "${targets[@]}"; do
     local staged=".tmp/build/dev/${target}"
     blood build --dev "${target//-/_}.main" -o "$staged"
@@ -217,6 +243,7 @@ cmd_build() {
     fi
   fi
 
+  build_sandbox_preload
   if [[ "$global_pgo_count" -eq 1 ]]; then
     build_one_binary release-pgo vixen_net.main vixen-net "${global_pgo_args[@]}"
     build_one_binary release-pgo vixen_tab.main vixen-tab "${global_pgo_args[@]}"

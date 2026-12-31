@@ -618,7 +618,26 @@ priv fn handle_chrome_msg(
             s.omnibox_suggestions.clear()
             if idx < s.browser.tabs.len() {
                 let closing_id = s.browser.tabs[idx].id
+                let closing_url = s.browser.tabs[idx].url.clone()
                 let _ = s.nav_tracker.cancel_tab(closing_id)
+                let _ = s.tab_pids.remove(closing_id)
+                let _ = s.tab_crashes.remove(closing_id)
+                if s.isolated_tabs_enabled && is_isolatable_tab_url(closing_url) {
+                    let closing_site = browser_ipc.site_key_for_url(closing_url)
+                    let shared = for ti in 0..s.browser.tabs.len() {
+                        if ti != idx
+                            && is_isolatable_tab_url(s.browser.tabs[ti].url)
+                            && browser_ipc.site_key_for_url(s.browser.tabs[ti].url) == closing_site
+                        {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !shared {
+                        s.closed_site_keys.push(move closing_site)
+                    }
+                }
             }
             s.browser.close_tab(idx)
             if !sync_assets {
@@ -749,6 +768,10 @@ pub fn dispatch_async_nav(
         target: target.clone()
         push_history
         allow_scripting: s.browser.policy.default_scripting
+        viewport_width: s.browser.viewport_width.to_f64()
+        dark_mode: s.browser.dark_mode
+        font_metrics: s.browser.font_metrics
+        isolate_in_tab_proc: s.isolated_tabs_enabled
     }
     match req_ch.try_send(move req) {
         .Ok(()) => true
@@ -785,6 +808,10 @@ pub fn dispatch_async_post(
         push_history
         allow_scripting: s.browser.policy.default_scripting
         post_submission: .Some(sub.clone())
+        viewport_width: s.browser.viewport_width.to_f64()
+        dark_mode: s.browser.dark_mode
+        font_metrics: s.browser.font_metrics
+        isolate_in_tab_proc: s.isolated_tabs_enabled
     }
     match req_ch.try_send(move req) {
         .Ok(()) => true
@@ -797,11 +824,174 @@ pub fn dispatch_async_post(
     }
 }
 
+/// Format a concise status-bar badge describing the active tab's OS kernel sandbox state.
+pub fn format_sandbox_badge(ks: KernelSandboxStatus) -> str {
+    if ks.is_enforced() {
+        if ks.landlock_active { "Seccomp+Landlock" } else { "Seccomp" }
+    } else if ks.preloaded {
+        "SandboxPartial"
+    } else {
+        "Isolated"
+    }
+}
+
+/// Record a sandboxed `vixen-tab` crash for `tab_id` without crashing `vixen-ui` or other tabs.
+pub fn record_isolated_tab_crash(
+    mut s: AppModel,
+    tab_id: browser.TabId,
+    url: web_cap.Url,
+    crash: GuiTabCrashInfo,
+) -> bool {
+    let .Some(idx) = s.browser.find_tab_index(tab_id) else { return false }
+    s.tab_crashes.insert(tab_id, crash.clone())
+    let _ = s.tab_pids.remove(tab_id)
+    s.browser.tabs[idx].url = url.clone()
+    s.browser.tabs[idx].title = "Tab Crashed"
+    s.browser.tabs[idx].loading = false
+    s.browser.tabs[idx].error = .Some(crash.reason.clone())
+    if s.browser.tabs[s.browser.active_tab].id == tab_id {
+        s.status_notice = "Tab crashed (PID ${crash.pid}): ${crash.reason}"
+    }
+    true
+}
+
+/// Commit a validated binary `DisplayList` rendered inside a sandboxed `vixen-tab` process
+/// into `tab_id` with zero untrusted JS execution inside the `vixen-ui` coordinator.
+pub fn commit_isolated_tab_render(
+    mut s: AppModel,
+    tab_id: browser.TabId,
+    move page: browser.FetchedPage,
+    move ok: GuiTabRenderOk,
+    push_history: bool,
+) -> bool {
+    let .Some(idx) = s.browser.find_tab_index(tab_id) else { return false }
+    let dl = match try paint.DisplayList.from_binary(ok.display_list_bin.view_of()) {
+        .Ok(decoded) => move decoded
+        .Err(e) => {
+            let crash = GuiTabCrashInfo {
+                origin: ok.site_key.clone()
+                pid: ok.pid
+                reason: "invalid display list from vixen-tab: ${std.text.show(e)}"
+            }
+            let _ = record_isolated_tab_crash(mut s, tab_id, page.final_url, crash)
+            return false
+        }
+    }
+    let resolved_title = if !ok.title.trim().is_empty() {
+        ok.title.clone()
+    } else {
+        page.final_url.to_string()
+    }
+    let empty_doc = layout.DisplayDoc {
+        url: page.final_url.to_std_url()
+        title: resolved_title.clone()
+        viewport_width: s.browser.viewport_width
+        content_height: dl.content_height
+        root_blocks: []
+        blocks: []
+        links: []
+        anchors: []
+        dom_nodes: ok.dom_nodes
+        font_metrics: s.browser.font_metrics
+    }
+    let final_url = page.final_url.clone()
+    let sheets_len = page.external_sheets.len()
+    let scripts_len = page.external_scripts.len()
+    s.browser.tabs[idx].title = move resolved_title
+    s.browser.tabs[idx].url = final_url.clone()
+    s.browser.tabs[idx].raw_html = move page.html
+    s.browser.tabs[idx].external_sheets = move page.external_sheets
+    s.browser.tabs[idx].external_scripts = move page.external_scripts
+    s.browser.tabs[idx].dom = web_html.Arena.new()
+    s.browser.tabs[idx].vm = .None
+    s.browser.tabs[idx].last_tick_ms = 0
+    s.browser.tabs[idx].doc = move empty_doc
+    s.browser.tabs[idx].display_list = move dl
+    s.browser.tabs[idx].canvas_cmds = []
+    s.browser.tabs[idx].forms = []
+    s.browser.tabs[idx].metrics = browser.PageMetrics {
+        dom_nodes: ok.dom_nodes
+        layout_blocks: ok.layout_blocks
+        stylesheets_loaded: sheets_len
+        scripts_loaded: scripts_len
+        js_instructions: ok.js_instructions
+        js_logs: move ok.js_logs
+        js_errors: move ok.js_errors
+        load_ms: page.load_ms
+    }
+    s.browser.tabs[idx].loading = false
+    s.browser.tabs[idx].error = .None
+
+    if push_history {
+        let keep = s.browser.tabs[idx].history_index + 1
+        if keep < s.browser.tabs[idx].history.len() {
+            s.browser.tabs[idx].history.truncate(keep)
+        }
+        let already_last = if s.browser.tabs[idx].history.is_empty() {
+            false
+        } else {
+            s.browser.tabs[idx].history[s.browser.tabs[idx].history.len() - 1] == final_url
+        }
+        if !already_last {
+            s.browser.tabs[idx].history.push(final_url)
+            s.browser.tabs[idx].history_index = s.browser.tabs[idx].history.len() - 1
+        }
+    }
+
+    s.tab_pids.insert(tab_id, ok.pid)
+    let _ = s.tab_crashes.remove(tab_id)
+    s.tab_sandbox_summary = format_sandbox_badge(ok.kernel_sandbox)
+    s.compositor.invalidate_all()
+    true
+}
+
+/// Apply one interactive `GuiTabFrameOk` display-list update from an origin-isolated `vixen-tab`.
+pub fn apply_isolated_tab_frame(
+    mut s: AppModel,
+    tab_id: browser.TabId,
+    url: web_cap.Url,
+    move frame: GuiTabFrameOk,
+) -> bool {
+    let .Some(idx) = s.browser.find_tab_index(tab_id) else { return false }
+    s.tab_pids.insert(tab_id, frame.pid)
+    let _ = s.tab_crashes.remove(tab_id)
+    if !frame.title.trim().is_empty() {
+        s.browser.tabs[idx].title = frame.title.clone()
+    }
+    s.browser.tabs[idx].metrics.dom_nodes = frame.dom_nodes
+    s.browser.tabs[idx].metrics.layout_blocks = frame.layout_blocks
+    s.browser.tabs[idx].metrics.js_instructions = frame.js_instructions
+    s.browser.tabs[idx].metrics.js_logs = move frame.js_logs
+    s.browser.tabs[idx].metrics.js_errors = move frame.js_errors
+    if frame.dirty && !frame.display_list_bin.is_empty() {
+        match try paint.DisplayList.from_binary(frame.display_list_bin.view_of()) {
+            .Ok(dl) => {
+                s.browser.tabs[idx].doc.content_height = dl.content_height
+                s.browser.tabs[idx].display_list = move dl
+                s.compositor.mark_display_dirty()
+            }
+            .Err(e) => {
+                let crash = GuiTabCrashInfo {
+                    origin: browser_ipc.site_key_for_url(url)
+                    pid: frame.pid
+                    reason: "invalid frame display list from vixen-tab: ${std.text.show(e)}"
+                }
+                let _ = record_isolated_tab_crash(mut s, tab_id, url, crash)
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// Apply one completed `NavResult` if its `NavTicket` is still live (ignores stale/cancelled tickets).
 pub fn apply_async_nav_result(
     mut s: AppModel,
     move res: NavResult,
 ) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if res.process_table_snapshot is .Some(pt) {
+        s.browser.process_table = move pt
+    }
     let ok = match res.outcome {
         .Loaded(_) => true
         .Failed { .. } => false
@@ -811,20 +1001,40 @@ pub fn apply_async_nav_result(
     }
     let err_msg = match move res.outcome {
         .Loaded(page) => {
-            if dynamic_builtin_page_for_state(
-                page.final_url,
-                s.browser.process_table,
-                s.browser.settings,
-                s.browser.tz_name,
-            ) is .Some(fresh_html) {
-                page.html = move fresh_html
+            if move res.isolated_render is .Some(iso_res) {
+                match move iso_res {
+                    .Ok(tab_ok) => {
+                        if !commit_isolated_tab_render(mut s, res.tab_id, move page, move tab_ok, res.push_history) {
+                            return false
+                        }
+                        ""
+                    }
+                    .Err(crash) => {
+                        let reason = crash.reason.clone()
+                        let _ = record_isolated_tab_crash(mut s, res.tab_id, page.final_url, crash)
+                        reason
+                    }
+                }
+            } else {
+                let _ = s.tab_pids.remove(res.tab_id)
+                let _ = s.tab_crashes.remove(res.tab_id)
+                if dynamic_builtin_page_for_state(
+                    page.final_url,
+                    s.browser.process_table,
+                    s.browser.settings,
+                    s.browser.tz_name,
+                ) is .Some(fresh_html) {
+                    page.html = move fresh_html
+                }
+                if !s.browser.commit_fetched_page_for_tab_live_parallel(res.tab_id, move page, res.push_history) {
+                    return false
+                }
+                ""
             }
-            if !s.browser.commit_fetched_page_for_tab_live_parallel(res.tab_id, move page, res.push_history) {
-                return false
-            }
-            ""
         }
         .Failed { url, error } => {
+            let _ = s.tab_pids.remove(res.tab_id)
+            let _ = s.tab_crashes.remove(res.tab_id)
             if !s.browser.commit_error_for_tab(res.tab_id, url, error) {
                 return false
             }
@@ -973,7 +1183,95 @@ pub fn handle_msg_live(
         .DomInput { dom_id, key, value } => {
             s.deferred_msgs.push(.DomInput { dom_id, key: move key, value: move value })
         }
+        .RespawnCrashedTab => {
+            s.deferred_msgs.push(.RespawnCrashedTab)
+        }
         _ => {}
+    }
+}
+
+/// Handle deferred GUI messages, routing active-tab REPL eval, DOM events, and crash respawn
+/// to the origin-isolated `vixen-tab` worker via `tab_ch` when active.
+pub fn handle_deferred_msg_with_tabs(
+    mut s: AppModel,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    req_ch: std.sync.Channel<NavRequest>,
+    tab_ch: std.sync.Channel<IpcTabMsg>,
+    use_isolated_tabs: bool,
+) needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Fs, std.sys.Clock } {
+    if !use_isolated_tabs || s.browser.tabs.is_empty() {
+        handle_msg(mut s, move msg, mut cmds)
+        return
+    }
+    let idx = s.browser.active_tab
+    let tab_id = s.browser.tabs[idx].id
+    let tab_url = s.browser.tabs[idx].url.clone()
+    let is_iso_tab = s.tab_pids.lookup(tab_id).is_some() || s.tab_crashes.lookup(tab_id).is_some()
+    if !is_iso_tab {
+        handle_msg(mut s, move msg, mut cmds)
+        return
+    }
+    match move msg {
+        .RespawnCrashedTab => {
+            let site_key = browser_ipc.site_key_for_url(tab_url)
+            let _ = s.tab_crashes.remove(tab_id)
+            let _ = s.tab_pids.remove(tab_id)
+            ipc_tab_respawn_site_async(tab_ch, site_key)
+            let cur = tab_url.to_string()
+            if !dispatch_async_nav(mut s, cur, false, req_ch) {
+                s.status_notice = "Respawn reload unavailable"
+            }
+        }
+        .ReplEval => {
+            let expr = s.repl_input.trim()
+            if expr.is_empty() { return }
+            if !s.browser.policy.default_scripting {
+                s.status_notice = "Scripting blocked (enable JS to use REPL)"
+                return
+            }
+            s.browser.tabs[idx].metrics.js_logs.push("> $expr")
+            match ipc_tab_eval_js_sync(tab_ch, tab_url, expr) {
+                .Ok(ev) => {
+                    s.tab_pids.insert(tab_id, ev.pid)
+                    if ev.ok {
+                        s.browser.tabs[idx].metrics.js_logs.push("= ${ev.value}")
+                        s.status_notice = ""
+                    } else {
+                        s.browser.tabs[idx].metrics.js_errors.push(ev.error.clone())
+                        s.status_notice = move ev.error
+                    }
+                    s.repl_input = ""
+                }
+                .Err(crash) => {
+                    let _ = record_isolated_tab_crash(mut s, tab_id, tab_url, crash)
+                }
+            }
+        }
+        .DomClick(dom_id) => {
+            match ipc_tab_dispatch_event_sync(tab_ch, tab_url, dom_id, "click", "", "") {
+                .Ok(frame) => {
+                    let _ = apply_isolated_tab_frame(mut s, tab_id, tab_url, move frame)
+                }
+                .Err(crash) => {
+                    let _ = record_isolated_tab_crash(mut s, tab_id, tab_url, crash)
+                }
+            }
+        }
+        .DomInput { dom_id, key, value } => {
+            s.form_inputs.insert(move key, value.clone())
+            if dom_id > 0u32 {
+                match ipc_tab_dispatch_event_sync(tab_ch, tab_url, dom_id, "input", "", value) {
+                    .Ok(frame) => {
+                        let _ = apply_isolated_tab_frame(mut s, tab_id, tab_url, move frame)
+                    }
+                    .Err(crash) => {
+                        let _ = record_isolated_tab_crash(mut s, tab_id, tab_url, crash)
+                    }
+                }
+            }
+        }
+        other => handle_msg(mut s, move other, mut cmds),
     }
 }
 
@@ -1106,6 +1404,12 @@ pub fn handle_msg(
                 sync_active_tab_local(mut s, false)
             }
         }
+        .RespawnCrashedTab => {
+            let active_id = s.browser.tabs[s.browser.active_tab].id
+            let _ = s.tab_crashes.remove(active_id)
+            let cur = s.browser.tabs[s.browser.active_tab].url.to_string()
+            navigate_model(mut s, cur, false)
+        }
         _ => {}
     }
 }
@@ -1129,6 +1433,61 @@ priv fn truncate_label(s: str, max_bytes: u64) -> str {
 }
 
 /// Top-level Blood `pkg/ui` declarative browser chrome (Oat / GNOME Adwaita) + document renderer.
+priv fn draw_tab_crash_overlay(
+    crash: GuiTabCrashInfo,
+    palette: css.Palette,
+    muted_st: ui.StyleId,
+    ghost_btn_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let crash_card_st = v.style(ui.Style {
+        pad: ui.Insets.all(24.0)
+        radius: 10.0
+        border_w: 1.0
+        bg: .Some(to_ui_color(palette.card))
+        border: .Some(to_ui_color(palette.danger))
+    })
+    let crash_title_st = v.style(ui.Style {
+        color: .Some(to_ui_color(palette.danger))
+        font: ui.Font.sized(18.0, ui.FACE_BOLD)
+    })
+    let crash_body_st = v.style(ui.Style {
+        color: .Some(to_ui_color(palette.text))
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+    })
+    let crash_btn_st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 8.0)
+        radius: 6.0
+        border_w: 1.0
+        bg: .Some(to_ui_color(palette.primary))
+        hover_bg: .Some(to_ui_color(palette.link))
+        border: .Some(to_ui_color(palette.primary))
+        color: .Some(to_ui_color(palette.bg))
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    v.scroll("crash-viewport", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets.xy(48.0, 48.0)
+    }, { mut v =>
+        v.col("crash-card", ui.Box { w: .Fill, max_w: 620.0, gap: 12.0, style: crash_card_st }, { mut v =>
+            v.text("crash-h", "Sandboxed Tab Process Crashed", crash_title_st)
+            v.text_box(
+                "crash-msg",
+                "The isolated vixen-tab process (PID ${crash.pid}) for ${crash.origin} stopped unexpectedly. Other tabs and the Vixen browser UI remain unaffected.",
+                .Fill,
+                .Hug,
+                crash_body_st,
+            )
+            v.text_box("crash-reason", "Reason: ${crash.reason}", .Fill, .Hug, muted_st)
+            v.row("crash-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, { mut v =>
+                v.button_styled("crash-respawn", "Respawn & Reload Tab", crash_btn_st, .RespawnCrashedTab)
+                v.button_styled("crash-procs", "Inspect vixen://processes", ghost_btn_st, .Navigate("vixen://processes"))
+            })
+        })
+    })
+}
+
 pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
     let palette = s.browser.palette()
     let tab = s.browser.tabs[s.browser.active_tab]
@@ -1458,7 +1817,9 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
 
         // 5. Main content viewport + optional inspector sidebar
         v.row("content", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            if s.render_compositor {
+            if s.tab_crashes.lookup(tab.id) is .Some(crash) {
+                draw_tab_crash_overlay(crash, palette, muted_st, ghost_btn_st, mut v)
+            } else if s.render_compositor {
                 draw_display_list_composited(
                     tab.display_list,
                     tab.doc,
@@ -1503,13 +1864,23 @@ pub fn draw_app(s: AppModel, mut v: ui.View<Msg>) {
         v.rect("div-status", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
         let m = tab.metrics
         let mode_tag = format_render_mode_tag(s)
+        let proc_tag = if s.tab_pids.lookup(tab.id) is .Some(tpid) {
+            let sb = if !s.tab_sandbox_summary.is_empty() { s.tab_sandbox_summary.clone() } else { "Isolated" }
+            " • Tab PID $tpid ($sb)"
+        } else if s.tab_crashes.lookup(tab.id).is_some() {
+            " • Tab Crashed"
+        } else if s.isolated_tabs_enabled {
+            " • Coordinator"
+        } else {
+            ""
+        }
         let left_status = "DOM ${m.dom_nodes} • Blocks ${m.layout_blocks} • CSS ${m.stylesheets_loaded} • JS ${m.scripts_loaded} ext/${m.js_instructions} ops (GC -${m.js_reclaimed_objects}) • IMG ${m.images_found} (${s.gpu_images.len()} GPU) • ${m.load_ms}ms"
         let right_status = if tab.loading {
             if !s.status_notice.is_empty() { s.status_notice.clone() } else { "Loading..." }
         } else if !s.status_notice.is_empty() {
             s.status_notice.clone()
         } else {
-            "100% Blood • $mode_tag • Async Net"
+            "100% Blood • $mode_tag$proc_tag • Async Net"
         }
         v.row("status", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 12.0, align: .Center, style: status_st }, { mut v =>
             v.text("metrics", left_status, muted_st)
@@ -1662,6 +2033,17 @@ priv fn draw_inspector(s: AppModel, palette: css.Palette, mut v: ui.View<Msg>) {
             v.text_box("p-vp", "Viewport: ${s.browser.viewport_width.to_u64()}px  DOM: ${m.dom_nodes}  Blocks: ${m.layout_blocks}", .Fill, .Hug, muted_st)
             v.text_box("p-res", "Links: ${m.links}  CSS: ${m.stylesheets_loaded}  Scripts: ${m.scripts_loaded}  Imgs: ${m.images_found}", .Fill, .Hug, muted_st)
             v.text_box("p-inc", format_render_stats_line(tab.last_render_stats), .Fill, .Hug, muted_st)
+            let proc_line = if s.tab_pids.lookup(tab.id) is .Some(tpid) {
+                let sb = if !s.tab_sandbox_summary.is_empty() { s.tab_sandbox_summary.clone() } else { "Isolated" }
+                "Process: vixen-tab PID $tpid ($sb)"
+            } else if s.tab_crashes.lookup(tab.id) is .Some(cr) {
+                "Process: vixen-tab CRASHED (PID ${cr.pid})"
+            } else if s.isolated_tabs_enabled {
+                "Process: vixen-ui coordinator"
+            } else {
+                "Process: single-process"
+            }
+            v.text_box("p-proc", proc_line, .Fill, .Hug, muted_st)
             v.text_box("p-tz", "Timezone: ${s.browser.tz_name}", .Fill, .Hug, muted_st)
         })
 
@@ -1741,6 +2123,8 @@ priv fn usage_text() -> str {
       vixen --processes [json]       Verify live OS multi-process isolation (vixen-net + vixen-tab)
       vixen --isolated [text|json|paint] <TARGET>
                                      Render target inside an origin-isolated vixen-tab ([.Stdio]) process
+      vixen --no-sandbox ...         Disable Linux Seccomp+Landlock kernel sandbox (or VIXEN_NO_SANDBOX=1)
+      vixen --single-process [URL]   Run GUI without per-origin vixen-tab workers (or VIXEN_SINGLE_PROCESS=1)
       vixen --webidl                 Parse core WHATWG WebIDL specs and print Blood bindings
       vixen --conformance [json]     Run WHATWG URL, HTML5, CSS3, Layout, Test262, Web APIs suite
       vixen --js <SOURCE>            Evaluate JS in Vixen's handle-based Blood bytecode VM
@@ -3172,12 +3556,41 @@ pub fn sync_gpu_window_frame(
 /// Run the native Linux Wayland `wl_shm` + pure-Blood `font_raster` + pure-Blood 2D compositor loop
 /// with live texture uploads, CSD controls, dynamic viewport reflow, live JS event loop, SQLite persistence, and async navigation.
 // bandage-ignore-next-line untested-change -- live Wayland display loop; per-frame sync tested via sync_gpu_window_frame
-priv fn run_gpu_window(
+priv fn should_defer_initial_nav(target_opt: Option<str>, isolated_tabs: bool) -> bool {
+    match target_opt {
+        .Some(ref_u) => {
+            if isolated_tabs {
+                match (try vixen_resolve_omnibox(ref_u)).ok() {
+                    .Some(u) => is_isolatable_tab_url(u)
+                    .None => ref_u.starts_with("http://") || ref_u.starts_with("https://")
+                }
+            } else {
+                ref_u.starts_with("http://") || ref_u.starts_with("https://")
+            }
+        }
+        .None => false
+    }
+}
+
+priv struct WindowBootstrap {
+    model: AppModel
+    target_opt: Option<str>
+    defer_async: bool
+    use_isolated_tabs: bool
+    net_bin: str
+    tab_bin: str
+    sandbox_so: Option<str>
+    initial_title: str
+}
+
+priv fn prepare_window_bootstrap(
     initial: Option<str>,
-) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, wayland_shm.WaylandShm } {
+    sandbox_disabled: bool,
+    single_process: bool,
+    mut db_opt: Option<web_storage.BrowserDb>,
+) -> WindowBootstrap needs { web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let cfg = load_settings_from(resolve_settings_path())
     let (tz_name, tz_offset) = detect_system_timezone()
-    let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
     let target_opt: Option<str> = match initial {
         .Some(u) => .Some(u.clone())
         .None => {
@@ -3189,14 +3602,25 @@ priv fn run_gpu_window(
             }
         }
     }
-    let defer_async = match target_opt {
-        .Some(ref_u) => ref_u.starts_with("http://") || ref_u.starts_with("https://")
-        .None => false
-    }
+    let use_isolated_tabs = !single_process
+    let net_bin = resolve_worker_bin("VIXEN_NET_BIN", "vixen-net")
+    let tab_bin = resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab")
+    let sandbox_so: Option<str> = if sandbox_disabled { .None } else { resolve_sandbox_preload_so(tab_bin) }
+    let defer_async = should_defer_initial_nav(target_opt, use_isolated_tabs)
     let model = AppModel.new(.None, cfg.dark_mode)
     model.browser.set_timezone(tz_name, tz_offset)
     vixen_apply_settings(mut model.browser, cfg)
     model.render_compositor = cfg.render_compositor
+    model.isolated_tabs_enabled = use_isolated_tabs
+    model.tab_sandbox_summary = if !use_isolated_tabs {
+        "SingleProc"
+    } else if sandbox_disabled {
+        "NoSandbox"
+    } else if sandbox_so.is_some() {
+        "Seccomp+Landlock"
+    } else {
+        "Isolated"
+    }
     seed_coordinator_process(mut model.browser)
     let cur_db = std.mem.replace(mut db_opt, .None)
     if move cur_db is .Some(db) {
@@ -3214,8 +3638,35 @@ priv fn run_gpu_window(
         }
     }
     seed_active_tab_csprng(mut model)
-
     let initial_title = format_window_title(model)
+    WindowBootstrap {
+        model
+        target_opt
+        defer_async
+        use_isolated_tabs
+        net_bin
+        tab_bin
+        sandbox_so
+        initial_title
+    }
+}
+
+priv fn run_gpu_window(
+    initial: Option<str>,
+    sandbox_disabled: bool,
+    single_process: bool,
+) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, wayland_shm.WaylandShm } {
+    let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
+    let WindowBootstrap {
+        model,
+        target_opt,
+        defer_async,
+        use_isolated_tabs,
+        net_bin,
+        tab_bin,
+        sandbox_so,
+        initial_title,
+    } = prepare_window_bootstrap(initial, sandbox_disabled, single_process, mut db_opt)
     let sh = wayland_shm.WaylandWindow.open(
         1220.0,
         820.0,
@@ -3258,12 +3709,23 @@ priv fn run_gpu_window(
     let scene = ui.Scene.open<Msg>(16384, init_w.to_f32(), init_h.to_f32())
     let req_ch = std.sync.Channel.unbounded<NavRequest>()
     let res_ch = std.sync.Channel.unbounded<NavResult>()
+    let tab_ch = std.sync.Channel.unbounded<IpcTabMsg>()
+    if !use_isolated_tabs {
+        tab_ch.close()
+    }
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
 
     scope {
+        let tab_worker = fork {
+            run_ipc_tab_bridge_worker(net_bin.clone(), tab_bin.clone(), sandbox_so.clone(), sandbox_disabled, tab_ch)
+        }
         let worker = fork {
-            run_nav_worker(req_ch, res_ch)
+            if use_isolated_tabs {
+                run_nav_worker_with_tabs(req_ch, res_ch, tab_ch)
+            } else {
+                run_nav_worker(req_ch, res_ch)
+            }
         }
         if defer_async {
             if target_opt is .Some(url_target) {
@@ -3389,11 +3851,25 @@ priv fn run_gpu_window(
                 }
             }
 
+            if use_isolated_tabs && !model.closed_site_keys.is_empty() {
+                let closed_sites = std.mem.replace(mut model.closed_site_keys, [])
+                for sk in move closed_sites {
+                    ipc_tab_close_site_async(tab_ch, sk)
+                }
+            }
+
             if !model.deferred_msgs.is_empty() {
                 let pending_msgs = std.mem.replace(mut model.deferred_msgs, [])
                 let fallback_cmds = ui.Cmds.new<Msg>()
                 for i in 0..pending_msgs.len() {
-                    handle_msg(mut model, pending_msgs[i].clone(), mut fallback_cmds)
+                    handle_deferred_msg_with_tabs(
+                        mut model,
+                        pending_msgs[i].clone(),
+                        mut fallback_cmds,
+                        req_ch,
+                        tab_ch,
+                        use_isolated_tabs,
+                    )
                 }
                 scene.invalidate()
             }
@@ -3401,10 +3877,13 @@ priv fn run_gpu_window(
 
         std.sync.Channel.close(req_ch)
         let _ = std.tasks.Task.join_ok(move worker)
+        tab_ch.close()
+        let _ = std.tasks.Task.join_ok(move tab_worker)
     }
 
     std.sync.Channel.release(move req_ch)
     std.sync.Channel.release(move res_ch)
+    std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
     let fin_db = std.mem.replace(mut db_opt, .None)
     if move fin_db is .Some(db) {
         let _ = try { save_browser_to_db(mut db, model.browser)?; true } catch {
@@ -3426,48 +3905,20 @@ priv fn run_gpu_window(
 /// Run the native `pkg/ui` GPU window loop (AppKit/Metal on macOS, Win32/D3D12 on Windows).
 priv fn run_native_ui_window(
     initial: Option<str>,
+    sandbox_disabled: bool,
+    single_process: bool,
 ) -> u8 needs { http.Client, web_cap.Net, web_cap.AssetNet, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
-    let cfg = load_settings_from(resolve_settings_path())
-    let (tz_name, tz_offset) = detect_system_timezone()
     let db_opt: Option<web_storage.BrowserDb> = open_configured_db()
-    let target_opt: Option<str> = match initial {
-        .Some(u) => .Some(u.clone())
-        .None => {
-            let hp = cfg.homepage.trim()
-            if !hp.is_empty() && hp != "vixen://welcome" {
-                .Some(move hp)
-            } else {
-                .None
-            }
-        }
-    }
-    let defer_async = match target_opt {
-        .Some(ref_u) => ref_u.starts_with("http://") || ref_u.starts_with("https://")
-        .None => false
-    }
-    let model = AppModel.new(.None, cfg.dark_mode)
-    model.browser.set_timezone(tz_name, tz_offset)
-    vixen_apply_settings(mut model.browser, cfg)
-    model.render_compositor = cfg.render_compositor
-    seed_coordinator_process(mut model.browser)
-    let cur_db = std.mem.replace(mut db_opt, .None)
-    if move cur_db is .Some(db) {
-        let _ = try { load_browser_from_db(mut db, mut model.browser)?; true } catch {
-            e => {
-                std.sys.Stdio.eprintln("vixen: db load failed: ${e.message()}")
-                false
-            }
-        }
-        close_optional_db(std.mem.replace(mut db_opt, .Some(move db)))
-    }
-    if !defer_async {
-        if target_opt is .Some(sync_target) {
-            navigate_model(mut model, sync_target, true)
-        }
-    }
-    seed_active_tab_csprng(mut model)
-
-    let initial_title = format_window_title(model)
+    let WindowBootstrap {
+        model,
+        target_opt,
+        defer_async,
+        use_isolated_tabs,
+        net_bin,
+        tab_bin,
+        sandbox_so,
+        initial_title,
+    } = prepare_window_bootstrap(initial, sandbox_disabled, single_process, mut db_opt)
     let sh = ui.Window.open(
         1220.0,
         820.0,
@@ -3501,13 +3952,24 @@ priv fn run_native_ui_window(
     let scene = ui.Scene.open<Msg>(16384, init_w.to_f32(), init_h.to_f32())
     let req_ch = std.sync.Channel.unbounded<NavRequest>()
     let res_ch = std.sync.Channel.unbounded<NavResult>()
+    let tab_ch = std.sync.Channel.unbounded<IpcTabMsg>()
+    if !use_isolated_tabs {
+        tab_ch.close()
+    }
     let text = ui.OutlineText {}
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
 
     scope {
+        let tab_worker = fork {
+            run_ipc_tab_bridge_worker(net_bin.clone(), tab_bin.clone(), sandbox_so.clone(), sandbox_disabled, tab_ch)
+        }
         let worker = fork {
-            run_nav_worker(req_ch, res_ch)
+            if use_isolated_tabs {
+                run_nav_worker_with_tabs(req_ch, res_ch, tab_ch)
+            } else {
+                run_nav_worker(req_ch, res_ch)
+            }
         }
         if defer_async {
             if target_opt is .Some(url_target) {
@@ -3612,11 +4074,25 @@ priv fn run_native_ui_window(
                 }
             }
 
+            if use_isolated_tabs && !model.closed_site_keys.is_empty() {
+                let closed_sites = std.mem.replace(mut model.closed_site_keys, [])
+                for sk in move closed_sites {
+                    ipc_tab_close_site_async(tab_ch, sk)
+                }
+            }
+
             if !model.deferred_msgs.is_empty() {
                 let pending_msgs = std.mem.replace(mut model.deferred_msgs, [])
                 let fallback_cmds = ui.Cmds.new<Msg>()
                 for i in 0..pending_msgs.len() {
-                    handle_msg(mut model, pending_msgs[i].clone(), mut fallback_cmds)
+                    handle_deferred_msg_with_tabs(
+                        mut model,
+                        pending_msgs[i].clone(),
+                        mut fallback_cmds,
+                        req_ch,
+                        tab_ch,
+                        use_isolated_tabs,
+                    )
                 }
                 scene.invalidate()
             }
@@ -3624,10 +4100,13 @@ priv fn run_native_ui_window(
 
         std.sync.Channel.close(req_ch)
         let _ = std.tasks.Task.join_ok(move worker)
+        tab_ch.close()
+        let _ = std.tasks.Task.join_ok(move tab_worker)
     }
 
     std.sync.Channel.release(move req_ch)
     std.sync.Channel.release(move res_ch)
+    std.sync.Channel.close_drain(move tab_ch, drop_ipc_tab_msg)
     let fin_db = std.mem.replace(mut db_opt, .None)
     if move fin_db is .Some(db) {
         let _ = try { save_browser_to_db(mut db, model.browser)?; true } catch {
@@ -3650,14 +4129,14 @@ priv enum LiveNetAction {
     Conformance { fmt: str }
     Js { source: str }
     JsFiles { paths: Vec<str> }
-    Isolated { format: str, target: str }
+    Isolated { format: str, target: str, no_sandbox: bool }
     Paint { target: str, light_mode: bool }
     Dump { fmt: str, target: str }
     Extract { mode: str, target: str }
     Mcp { initial: Option<str> }
     Serve { config: vixen_driver.ServeConfig }
     Screenshot { out_path: str, target: str }
-    Window { initial: Option<str> }
+    Window { initial: Option<str>, no_sandbox: bool, single_process: bool }
 }
 
 pub struct IpcNetWorkItem {
@@ -4111,10 +4590,47 @@ priv fn dispatch_automation_cli(
     .None
 }
 
+priv fn is_driver_launch_invocation(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    if args[0] == "serve" { return true }
+    for a in args {
+        if a == "--headless"
+            || a.starts_with("--headless=")
+            || a.starts_with("--remote-debugging-port")
+            || a.starts_with("--remote-debugging-address")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Strip global `--no-sandbox` and `--single-process` flags when not invoking CDP/BiDi driver launch mode.
+pub fn split_global_process_flags(raw_args: Vec<str>) -> (Vec<str>, bool, bool) {
+    if is_driver_launch_invocation(raw_args) {
+        return (raw_args.clone(), false, false)
+    }
+    let out: Vec<str> = []
+    let no_sandbox = false
+    let single_process = false
+    for a in raw_args {
+        if a == "--no-sandbox" {
+            no_sandbox = true
+        } else if a == "--single-process" {
+            single_process = true
+        } else {
+            out.push(a.clone())
+        }
+    }
+    (out, no_sandbox, single_process)
+}
+
 /// Entry point: dispatches CLI modes (`--help`, `--dump`, `--conformance`, `--js`) or opens native GPU window.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
+        let (args, cli_no_sandbox, cli_single_process) = split_global_process_flags(std.os.args())
+        let no_sandbox = cli_no_sandbox || sandbox_disabled_from_env()
+        let single_process = cli_single_process || ipc_tab_disabled_from_env()
         let action: LiveNetAction = if !args.is_empty() {
             let cmd = args[0]
             if cmd == "--help" || cmd == "-h" {
@@ -4131,12 +4647,12 @@ pub fn main() -> u8 {
             } else
             if cmd == "--processes" {
                 let fmt = if args.len() >= 2 { args[1] } else { "text" }
-                return run_processes_cli(fmt)
+                return run_processes_cli(fmt, no_sandbox)
             } else if cmd == "--isolated" {
                 if args.len() == 2 {
-                    .Isolated { format: "text", target: args[1].clone() }
+                    .Isolated { format: "text", target: args[1].clone(), no_sandbox }
                 } else if args.len() >= 3 {
-                    .Isolated { format: args[1].clone(), target: args[2].clone() }
+                    .Isolated { format: args[1].clone(), target: args[2].clone(), no_sandbox }
                 } else {
                     std.sys.Stdio.eprintln("vixen: --isolated requires [text|json|paint] <target>")
                     return 2u8
@@ -4193,10 +4709,10 @@ pub fn main() -> u8 {
                     }
                 }
             } else {
-                .Window { initial: .Some(args[0].clone()) }
+                .Window { initial: .Some(args[0].clone()), no_sandbox, single_process }
             }
         } else {
-            .Window { initial: .None }
+            .Window { initial: .None, no_sandbox, single_process }
         }
 
         // Offline CLI modes share the exact same LiveNet/BrowserJsFetch layer binding
@@ -4217,7 +4733,7 @@ pub fn main() -> u8 {
                     .Conformance { fmt } => run_conformance_cli(fmt)
                     .Js { source } => run_js_cli(source)
                     .JsFiles { paths } => run_js_files_cli(paths, (try std.sys.Random.bytes(32)).ok())
-                    .Isolated { format, target } => run_isolated_cli(format, target)
+                    .Isolated { format, target, no_sandbox } => run_isolated_cli(format, target, no_sandbox)
                     _ => 0u8
                 }
             }
@@ -4254,14 +4770,14 @@ pub fn main() -> u8 {
                         .Mcp { initial } => run_mcp_cli(initial)
                         .Serve { config } => run_serve_cli(config)
                         .Screenshot { out_path, target } => run_screenshot_cli(out_path, target)
-                        .Window { initial } => {
+                        .Window { initial, no_sandbox, single_process } => {
                             if std.os.linux() {
                                 provide { wayland_shm.WaylandShm } {
-                                    run_gpu_window(initial)
+                                    run_gpu_window(initial, no_sandbox, single_process)
                                 }
                             } else {
                                 provide { ui.WindowHost } {
-                                    run_native_ui_window(initial)
+                                    run_native_ui_window(initial, no_sandbox, single_process)
                                 }
                             }
                         }
