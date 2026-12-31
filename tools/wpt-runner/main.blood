@@ -11,7 +11,7 @@ priv fn virtual_base64_json() -> str {
 }
 
 priv fn usage_text() -> str {
-    "wpt_runner CLI:\n  --dump [text|json] [--wpt-root <dir>] [--doc-url <url>] <file>\n  --paint [--light] <file>\n  --stage <parse|style|layout|paint> <file>\n  --js-file <file...> [--js-prelude <path>] [--max-instructions <n>]"
+    "wpt_runner CLI:\n  --dump [text|json] [--wpt-root <dir>] [--doc-url <url>] <file>\n  --paint [--light] <file>\n  --reftest [--wpt-root <dir>] [--max-diff <n>] [--max-pixels <n>] <test> <ref> [match|mismatch]\n  --crashtest [--wpt-root <dir>] <file>\n  --stage <parse|style|layout|paint> <file>\n  --js-file <file...> [--js-prelude <path>] [--max-instructions <n>]"
 }
 
 priv fn strip_file_scheme(raw: str) -> str {
@@ -193,6 +193,23 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     res.ok()
 }
 
+priv fn resolve_sibling_wpt_path(wpt_root: str, rel: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if wpt_root.is_empty() || rel.is_empty() || rel.starts_with("..") || rel.contains("/../") {
+        return .None
+    }
+    let parent = std.path.parent(wpt_root) ?? return .None
+    for sib in ["wpt_round2", "wpt_ext", "wpt_css", "wpt_dom"] {
+        let sib_root = std.path.normalize(std.path.join(parent, sib))
+        let cand = std.path.normalize(std.path.join(sib_root, rel))
+        if cand.starts_with("$sib_root/") {
+            if read_text_opt(cand) is .Some(txt) {
+                return .Some((cand, move txt))
+            }
+        }
+    }
+    .None
+}
+
 priv fn resolve_local_url_path(url: web_cap.Url, wpt_root: str) -> Option<(str, str)> needs { std.sys.Fs } {
     if url.scheme != "file" { return .None }
     if !wpt_root.is_empty() && url.path.starts_with("/") && !url.path.starts_with(wpt_root) {
@@ -201,9 +218,18 @@ priv fn resolve_local_url_path(url: web_cap.Url, wpt_root: str) -> Option<(str, 
         if read_text_opt(cand) is .Some(txt) {
             return .Some((cand, move txt))
         }
+        if resolve_sibling_wpt_path(wpt_root, rel) is .Some(hit) {
+            return .Some(move hit)
+        }
     }
     if read_text_opt(url.path) is .Some(txt) {
         return .Some((url.path.clone(), move txt))
+    }
+    if !wpt_root.is_empty() && url.path.starts_with("$wpt_root/") {
+        let v: view str = url.path[(wpt_root.len() + 1u64)..url.path.len()]
+        if resolve_sibling_wpt_path(wpt_root, v.to_owned()) is .Some(hit) {
+            return .Some(move hit)
+        }
     }
     .None
 }
@@ -470,14 +496,33 @@ priv fn boot_wpt_runtime(max_instructions: u64) -> web_runtime.WebRuntime {
     vm
 }
 
-priv fn parse_and_run_document(
+priv struct RunDocResult {
+    dom: web_html.Arena
+    js_insns: u64
+    js_logs: Vec<str>
+    js_errors: Vec<str>
+    canvas_cmds: Map<u32, Vec<web_runtime.CanvasCmd>>
+}
+
+priv fn browser_lifecycle_js() -> str {
+    "try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (e) {} try { window.dispatchEvent(new Event('load')); } catch (e) {}"
+}
+
+priv fn parse_and_run_document_opts(
     markup: str,
     charset: str,
     url: web_cap.Url,
     wpt_root: str,
-) -> (web_html.Arena, u64, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    run_browser_lifecycle: bool,
+) -> RunDocResult needs { std.sys.Fs } {
     if !markup_needs_streaming_parse(markup) {
-        return (web_html.parse_html(markup), 0, [], [])
+        return RunDocResult {
+            dom: web_html.parse_html(markup)
+            js_insns: 0
+            js_logs: []
+            js_errors: []
+            canvas_cmds: Map.new()
+        }
     }
     let (m1, fixtures_js) = extract_harness_script(markup, "__wpt_fixtures__")
     let (m2, lifecycle_js) = extract_harness_script(m1, "__wpt_lifecycle__")
@@ -506,12 +551,31 @@ priv fn parse_and_run_document(
         if lifecycle_js is .Some(lcode) {
             eval_script_text_recording(mut vm, mut dom, lcode, mut js_errors)
             pump_post_load_timers(mut vm, mut dom, mut js_errors)
+        } else if run_browser_lifecycle {
+            eval_script_text_recording(mut vm, mut dom, browser_lifecycle_js(), mut js_errors)
+            pump_post_load_timers(mut vm, mut dom, mut js_errors)
         }
         if epilogue_js is .Some(ecode) {
             eval_script_text_recording(mut vm, mut dom, ecode, mut js_errors)
         }
     }
-    (move dom, vm.vm.instructions, vm.vm.console_logs.clone(), js_errors)
+    RunDocResult {
+        dom: move dom
+        js_insns: vm.vm.instructions
+        js_logs: vm.vm.console_logs.clone()
+        js_errors
+        canvas_cmds: vm.web.canvas_cmds.clone()
+    }
+}
+
+priv fn parse_and_run_document(
+    markup: str,
+    charset: str,
+    url: web_cap.Url,
+    wpt_root: str,
+) -> (web_html.Arena, u64, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let res = parse_and_run_document_opts(markup, charset, url, wpt_root, false)
+    (move res.dom, res.js_insns, res.js_logs, res.js_errors)
 }
 
 priv struct DumpCliOpts {
@@ -694,6 +758,203 @@ priv fn run_stage_cli(stage: str, target: str) -> u8 needs { std.sys.Fs, std.sys
     }
 }
 
+@derive(Copy, Eq, Show)
+priv struct ReftestCompare {
+    matched: bool
+    diff_pixels: u64
+    max_delta: u64
+    width: u32
+    height: u32
+}
+
+priv fn channel_abs_diff(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn compare_raster_buffers(
+    a: paint.RasterBuffer,
+    b: paint.RasterBuffer,
+    max_diff: u64,
+    max_pixels: u64,
+) -> ReftestCompare {
+    if a.width != b.width || a.height != b.height || a.rgba.len() != b.rgba.len() {
+        let total = std.num.max(a.width.to_u64() * a.height.to_u64(), b.width.to_u64() * b.height.to_u64())
+        return ReftestCompare {
+            matched: false
+            diff_pixels: total
+            max_delta: 255u64
+            width: a.width
+            height: a.height
+        }
+    }
+    let ab = a.rgba.view_of()
+    let bb = b.rgba.view_of()
+    let n = ab.len
+    let diff_pixels: u64 = 0
+    let max_delta: u64 = 0
+    let i: u64 = 0
+    while i + 3u64 < n {
+        let dr = channel_abs_diff(ab[i], bb[i])
+        let dg = channel_abs_diff(ab[i + 1u64], bb[i + 1u64])
+        let db = channel_abs_diff(ab[i + 2u64], bb[i + 2u64])
+        let da = channel_abs_diff(ab[i + 3u64], bb[i + 3u64])
+        let px_max = std.num.max(std.num.max(dr, dg), std.num.max(db, da))
+        if px_max > 0u64 {
+            diff_pixels += 1u64
+            if px_max > max_delta { max_delta = px_max }
+        }
+        i += 4u64
+    }
+    let matched = diff_pixels <= max_pixels && max_delta <= max_diff
+    ReftestCompare { matched, diff_pixels, max_delta, width: a.width, height: a.height }
+}
+
+priv fn preprocess_xhtml_cdata(path: str, markup: str) -> str {
+    let low = web_cap.to_ascii_lower(path)
+    if (low.ends_with(".xht") || low.ends_with(".xhtml")) && markup.contains("<![CDATA[") {
+        return markup.replace("<![CDATA[", "").replace("]]>", "")
+    }
+    markup.clone()
+}
+
+priv fn render_document_to_rgba(
+    target: str,
+    wpt_root: str,
+) -> Result<paint.RasterBuffer, str> needs { std.sys.Fs } {
+    let path = strip_file_scheme(target)
+    let raw_res: Result<Vec<u8>, str> = try { .Ok(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { .. } => .Err("wpt_runner: cannot read `$path`")
+    }
+    let bytes = raw_res?
+    let (raw_markup, charset) = web_runtime.decode_html_document_bytes(bytes)
+    let markup = preprocess_xhtml_cdata(path, raw_markup)
+    let url = target_url(target)
+    let res = parse_and_run_document_opts(markup, charset, url, wpt_root, true)
+    let sheets = load_local_stylesheets(url, wpt_root, res.dom)
+    let palette = css.Palette {
+        bg: css.Rgba.rgb(255, 255, 255)
+        text: css.Rgba.rgb(0, 0, 0)
+        ..css.Palette.light()
+    }
+    let media = css.MediaContext { viewport_width: 800.0, viewport_height: 600.0, dark_mode: false }
+    let styles = css.resolve_styles_with_context(res.dom, sheets, palette, media)
+    let doc = layout.build_display_doc_with_metrics(
+        res.dom,
+        styles,
+        url.to_std_url(),
+        800.0,
+        layout.FontMetricsSpec {},
+    )
+    let canvas_cmds = tab_plan.convert_canvas_cmds(res.canvas_cmds, palette)
+    let dl = paint.build_display_list_rich(res.dom, styles, doc, palette, canvas_cmds, false)
+    .Ok(paint.rasterize_display_list(dl, 800u32, 600u32))
+}
+
+priv struct ReftestCliOpts {
+    wpt_root: str
+    max_diff: u64
+    max_pixels: u64
+    test_target: str
+    ref_target: str
+    kind: str
+}
+
+priv fn parse_reftest_args(args: Vec<str>) -> Result<ReftestCliOpts, str> {
+    let wpt_root = ""
+    let max_diff: u64 = 0
+    let max_pixels: u64 = 0
+    let pos: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--wpt-root" {
+            if i + 1 >= args.len() { return .Err("missing value for --wpt-root") }
+            wpt_root = args[i + 1].clone()
+            i += 2
+        } else if a == "--max-diff" {
+            if i + 1 >= args.len() { return .Err("missing value for --max-diff") }
+            max_diff = (try std.text.parse_u64(args[i + 1])).ok() ?? return .Err("invalid --max-diff")
+            i += 2
+        } else if a == "--max-pixels" {
+            if i + 1 >= args.len() { return .Err("missing value for --max-pixels") }
+            max_pixels = (try std.text.parse_u64(args[i + 1])).ok() ?? return .Err("invalid --max-pixels")
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() < 2u64 { return .Err("expected <test_html> <ref_html> [match|mismatch]") }
+    let kind = if pos.len() >= 3u64 { web_cap.to_ascii_lower(pos[2]) } else { "match" }
+    if kind != "match" && kind != "mismatch" {
+        return .Err("reftest kind must be match or mismatch, got `$kind`")
+    }
+    .Ok(ReftestCliOpts {
+        wpt_root
+        max_diff
+        max_pixels
+        test_target: pos[0].clone()
+        ref_target: pos[1].clone()
+        kind
+    })
+}
+
+priv fn run_reftest_cli(opts: ReftestCliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let test_fb = match render_document_to_rgba(opts.test_target, opts.wpt_root) {
+        .Ok(fb) => fb
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let ref_fb = match render_document_to_rgba(opts.ref_target, opts.wpt_root) {
+        .Ok(fb) => fb
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let cmp = compare_raster_buffers(test_fb, ref_fb, opts.max_diff, opts.max_pixels)
+    let is_mismatch = opts.kind == "mismatch"
+    let pass = if is_mismatch { !cmp.matched } else { cmp.matched }
+    let msg = if pass {
+        ""
+    } else if is_mismatch {
+        "reftest mismatch failed: images matched (${cmp.diff_pixels} diff pixels, max delta ${cmp.max_delta})"
+    } else {
+        "reftest match failed: ${cmp.diff_pixels} differing pixels (max channel delta ${cmp.max_delta}, allowed diff<=${opts.max_diff}, pixels<=${opts.max_pixels})"
+    }
+    let pass_s = if pass { "true" } else { "false" }
+    let msg_json = std.json.encode(msg)
+    write_stdout("{\"pass\":${pass_s},\"kind\":\"${opts.kind}\",\"diff_pixels\":${cmp.diff_pixels},\"max_delta\":${cmp.max_delta},\"width\":${cmp.width},\"height\":${cmp.height},\"message\":${msg_json}}\n")
+    0u8
+}
+
+priv fn run_reftest_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_reftest_args(args) {
+        .Ok(opts) => run_reftest_cli(opts)
+        .Err(e) => { std.sys.Stdio.eprintln("wpt_runner --reftest: $e"); 2u8 }
+    }
+}
+
+priv fn run_crashtest_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let wpt_root = ""
+    let target = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--wpt-root" {
+            if i + 1 >= args.len() { return 2u8 }
+            wpt_root = args[i + 1].clone()
+            i += 2
+        } else {
+            target = args[i].clone()
+            i += 1
+        }
+    }
+    if target.is_empty() { return 2u8 }
+    match render_document_to_rgba(target, wpt_root) {
+        .Ok(fb) => {
+            write_stdout("{\"pass\":true,\"width\":${fb.width},\"height\":${fb.height},\"message\":\"\"}\n")
+            0u8
+        }
+        .Err(e) => { std.sys.Stdio.eprintln(e); 1u8 }
+    }
+}
+
 priv fn run_paint_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let light = false
     let target = ""
@@ -753,6 +1014,12 @@ pub fn main() -> u8 {
         }
         if cmd == "--paint" {
             return run_paint_args_cli(args)
+        }
+        if cmd == "--reftest" {
+            return run_reftest_args_cli(args)
+        }
+        if cmd == "--crashtest" {
+            return run_crashtest_args_cli(args)
         }
         if cmd == "--stage" {
             if args.len() < 3u64 { return 2u8 }
