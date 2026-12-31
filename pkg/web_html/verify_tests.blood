@@ -1,0 +1,191 @@
+namespace web_html
+
+// ============================================================================
+// `verify.breaks` Mutation Suites for `pkg/web_html`:
+// Proves our DOM tree, HTML serializer, and entity-decoding invariants
+// actually catch injected faults rather than passing vacuously.
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum HtmlTreeMutant {
+    Sound
+    CorruptChildParent
+    CorruptSiblingPrev
+    DropLastChild
+}
+
+@derive(Copy, Eq)
+priv enum HtmlSerializeMutant {
+    Sound
+    SkipTextEscape
+    SkipAttrEscape
+    EmitVoidCloseTag
+}
+
+@derive(Copy, Eq)
+priv enum HtmlEntityMutant {
+    Sound
+    SkipEntityDecode
+    DoubleDecodeEntity
+    BreakChunkedEntity
+}
+
+priv fn verify_dom_tree_invariants(dom: Arena) -> bool {
+    let n = dom.nodes.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let node = dom.nodes[i]
+        let expected_parent = NodeId { raw: i.to_u32() }
+        let prev: Option<NodeId> = .None
+        let cur = node.first_child
+        let seen: u64 = 0
+        while cur is .Some(cid) {
+            if cid.index() >= n { return false }
+            seen += 1
+            if seen > n { return false }
+            let child = dom.nodes[cid.index()]
+            if child.parent != .Some(expected_parent) { return false }
+            if child.prev_sibling != prev { return false }
+            prev = .Some(cid)
+            cur = child.next_sibling
+        }
+        if node.last_child != prev { return false }
+    }
+    true
+}
+
+priv fn apply_tree_mutant(mut dom: Arena, mutant: HtmlTreeMutant) {
+    if mutant is .Sound { return }
+    let n = dom.nodes.len()
+    for i in 0..n {
+        let node = dom.nodes[i]
+        if node.first_child is .Some(first) {
+            match mutant {
+                .CorruptChildParent => {
+                    dom.nodes[first.index()].parent = .None
+                    return
+                }
+                .CorruptSiblingPrev => {
+                    if dom.nodes[first.index()].next_sibling is .Some(second) {
+                        dom.nodes[second.index()].prev_sibling = .None
+                        return
+                    }
+                }
+                .DropLastChild => {
+                    dom.nodes[i].last_child = .None
+                    return
+                }
+                .Sound => return
+            }
+        }
+    }
+}
+
+priv fn check_tree_mutant(mutant: HtmlTreeMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "html_dom_tree_mut", seed: 7101u64, trials: 24u64, shrink_replays: 12u64 }) { mut t =>
+        let raw = pbt_gen_html_doc(mut t)
+        let dom = parse(raw)
+        apply_tree_mutant(mut dom, mutant)
+        verify_dom_tree_invariants(dom)
+    }
+}
+
+priv fn serialize_with_mutant(dom: Arena, mutant: HtmlSerializeMutant) -> str {
+    let html = dom.to_html()
+    match mutant {
+        .Sound => html
+        .SkipTextEscape => html.replace("&lt;", "<")
+        .SkipAttrEscape => html.replace("&quot;", "\"")
+        .EmitVoidCloseTag => html.replace("<br>", "<br></br>")
+    }
+}
+
+priv fn check_serialize_mutant(mutant: HtmlSerializeMutant) -> verify.Proof<()> {
+    let payloads: [str; 4] = [
+        "a < b & c > d",
+        "x\"y&amp;z",
+        "1 < 2 && 3 > 2",
+        "quote \"here\" and <tag>",
+    ]
+    verify.check(.{ name: "html_serialize_mut", seed: 7202u64, trials: 24u64, shrink_replays: 12u64 }) { mut t =>
+        let txt = payloads[t.pick(4u64)]
+        let dom = parse("<!doctype html><html><body><div id=\"box\"><br></div></body></html>")
+        let boxes = dom.query_selector_all("#box")
+        if boxes.is_empty() { return false }
+        let box_id = boxes[0]
+        dom.set_element_attr(box_id, "data-val", txt)
+        let tnode = dom.alloc(.Text(txt.clone()))
+        dom.append_child(box_id, tnode)
+
+        let out = serialize_with_mutant(dom, mutant)
+        let reparsed = parse(out)
+        let rboxes = reparsed.query_selector_all("#box")
+        if rboxes.is_empty() { return false }
+        let rbox = rboxes[0]
+        let attr_ok = reparsed.get_element_attr(rbox, "data-val") == .Some(txt.clone())
+        let br_count = reparsed.get_elements_by_tag_name(rbox, "br").len()
+        let text_ok = reparsed.text_content(rbox) == txt
+        attr_ok && br_count == 1 && text_ok
+    }
+}
+
+priv fn check_entity_mutant(mutant: HtmlEntityMutant) -> verify.Proof<()> {
+    let cases: [(str, str); 5] = [
+        ("&amp;lt;", "&lt;"),
+        ("&lt;b&gt;&amp;&quot;", "<b>&\""),
+        ("&#65;&#x42;&#x20AC;", "AB€"),
+        ("&mdash;&nbsp;&copy;", "—\u{00A0}©"),
+        ("a&amp;b&lt;c", "a&b<c"),
+    ]
+    verify.check(.{ name: "html_entity_mut", seed: 7303u64, trials: 24u64, shrink_replays: 12u64 }) { mut t =>
+        let idx = t.pick(5u64)
+        let (encoded, expected) = cases[idx]
+        let doc_html = "<!doctype html><html><body><p id=\"t\" data-v=\"$encoded\">$encoded</p></body></html>"
+        let dom = parse(doc_html)
+        let ps = dom.query_selector_all("#t")
+        if ps.is_empty() { return false }
+        let mut_text = dom.text_content(ps[0])
+        let mut_attr = dom.get_element_attr(ps[0], "data-v") ?? ""
+
+        let sp = StreamingParser.new()
+        let b: [u8] = doc_html
+        let split = t.uint_span(1u64, b.len - 1u64)
+        sp.push_bytes(b[0..split])
+        if !(mutant is .BreakChunkedEntity) {
+            sp.push_bytes(b[split..b.len])
+        } else {
+            sp.push_chunk(" ")
+            sp.push_bytes(b[split..b.len])
+        }
+        let sdom = sp.finish()
+        let sps = sdom.query_selector_all("#t")
+        if sps.is_empty() { return false }
+        let stream_text = sdom.text_content(sps[0])
+
+        let actual_text = match mutant {
+            .SkipEntityDecode => encoded.clone()
+            .DoubleDecodeEntity => mut_text.replace("&lt;", "<")
+            _ => mut_text
+        }
+        actual_text == expected && mut_attr == expected && stream_text == expected
+    }
+}
+
+test "verify.breaks proves DOM tree, serializer, and entity-decoding invariants catch faults" {
+    check_tree_mutant(.Sound).assert_ok()
+    check_serialize_mutant(.Sound).assert_ok()
+    check_entity_mutant(.Sound).assert_ok()
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("dom_corrupt_child_parent", check_tree_mutant(.CorruptChildParent), .{}),
+        verify.breaks("dom_corrupt_sibling_prev", check_tree_mutant(.CorruptSiblingPrev), .{}),
+        verify.breaks("dom_drop_last_child", check_tree_mutant(.DropLastChild), .{}),
+        verify.breaks("serialize_skip_text_escape", check_serialize_mutant(.SkipTextEscape), .{}),
+        verify.breaks("serialize_skip_attr_escape", check_serialize_mutant(.SkipAttrEscape), .{}),
+        verify.breaks("serialize_emit_void_close", check_serialize_mutant(.EmitVoidCloseTag), .{}),
+        verify.breaks("entity_skip_decode", check_entity_mutant(.SkipEntityDecode), .{}),
+        verify.breaks("entity_double_decode", check_entity_mutant(.DoubleDecodeEntity), .{}),
+        verify.breaks("entity_break_chunked_split", check_entity_mutant(.BreakChunkedEntity), .{}),
+    ]
+    verify.assert_all_break(checks)
+}
