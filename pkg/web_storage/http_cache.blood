@@ -43,8 +43,9 @@ pub struct DiskCacheStats {
     pub inline_entries: u64
 }
 
-/// JSON wire wrapper for header/vary pairs persisted in SQLite.
-@derive(Eq, Show, std.Json)
+/// Compact `bind.Pack` wire wrapper for header/vary pairs persisted in SQLite
+/// (retains `std.Json` solely for backward-compatible reads of legacy JSON text rows).
+@derive(Eq, Show, std.Json, bind.Pack)
 priv struct StoredPair {
     key: str = ""
     value: str = ""
@@ -151,7 +152,7 @@ priv fn blob_rel_path(blob_hash: str) -> str {
     std.path.join(std.path.join("blobs", prefix), "$blob_hash.blob")
 }
 
-priv fn encode_pairs_json(pairs: Vec<(str, str)>) -> str {
+priv fn encode_pairs_pack(pairs: Vec<(str, str)>) -> buf<u8> {
     let items: Vec<StoredPair> = Vec.with_capacity(pairs.len())
     for i in 0..pairs.len() {
         items.push(StoredPair {
@@ -159,10 +160,29 @@ priv fn encode_pairs_json(pairs: Vec<(str, str)>) -> str {
             value: pairs[i].1.clone()
         })
     }
-    std.json.encode(items)
+    let out = std.buf.new<u8>()
+    bind.Pack.pack(items, mut out)
+    out
 }
 
-priv fn decode_pairs_json(raw: str) -> Vec<(str, str)> fails { Error } {
+priv fn decode_pairs_pack(raw: [u8]) -> Vec<(str, str)> fails { Error } {
+    let r = try { bind.reader(raw)? } catch {
+        _ => fail .InvalidData("cache headers pack payload exceeds limit")
+    }
+    let items = try { bind.Pack.unpack<Vec<StoredPair>>(raw, mut r)? } catch {
+        _ => fail .InvalidData("corrupt cache headers pack bytes")
+    }
+    try { bind.finished(raw, r)? } catch {
+        _ => fail .InvalidData("trailing bytes in cache headers pack")
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push((item.key.clone(), item.value.clone()))
+    }
+    out
+}
+
+priv fn decode_pairs_legacy_json(raw: str) -> Vec<(str, str)> fails { Error } {
     let items = try { std.json.decode<Vec<StoredPair>>(raw)? } catch {
         e => fail .InvalidData("corrupt cache headers JSON: ${std.text.show(e)}")
     }
@@ -171,6 +191,19 @@ priv fn decode_pairs_json(raw: str) -> Vec<(str, str)> fails { Error } {
         out.push((item.key.clone(), item.value.clone()))
     }
     out
+}
+
+priv fn cell_pairs(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<(str, str)> fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail .InvalidData("missing cache headers column $col")
+    }
+    if cell.as_blob() is .Some(raw_bytes) {
+        return decode_pairs_pack(raw_bytes)?
+    }
+    if cell.as_str() is .Some(raw_text) {
+        return decode_pairs_legacy_json(raw_text)?
+    }
+    fail .InvalidData("expected blob or legacy JSON text in column $col")
 }
 
 priv fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { Error } {
@@ -236,8 +269,8 @@ priv fn parse_index_row(rows: bsqlite.RowSet, i: u64) -> CacheIndexRow fails { E
     let url_key = cell_str(rows, i, 0u64)?
     let vary_hash = cell_str(rows, i, 1u64)?
     let status = cell_u64(rows, i, 2u64)?.to_u16()
-    let headers = decode_pairs_json(cell_str(rows, i, 3u64)?)?
-    let vary_values = decode_pairs_json(cell_str(rows, i, 4u64)?)?
+    let headers = cell_pairs(rows, i, 3u64)?
+    let vary_values = cell_pairs(rows, i, 4u64)?
     let etag = cell_opt_str(rows, i, 5u64)?
     let stored_at_ms = cell_u64(rows, i, 6u64)?
     let expires_ms = cell_opt_u64(rows, i, 7u64)?
@@ -630,8 +663,8 @@ priv fn DiskHttpCache.upsert_entry(
         bsqlite.OwnedVal.text(entry.url),
         bsqlite.OwnedVal.text(vary_hash),
         bsqlite.OwnedVal.Int(entry.status.to_i64()),
-        bsqlite.OwnedVal.text(encode_pairs_json(entry.headers)),
-        bsqlite.OwnedVal.text(encode_pairs_json(entry.vary_values)),
+        bsqlite.OwnedVal.blob(encode_pairs_pack(entry.headers).view_of()),
+        bsqlite.OwnedVal.blob(encode_pairs_pack(entry.vary_values).view_of()),
         sql_opt_text(entry.etag),
         sql_opt_text(entry.last_modified),
         bsqlite.OwnedVal.Int(u64_to_sql_i64(now_ms)),

@@ -285,3 +285,75 @@ test "v8 DiskHttpCache enforces configurable LRU eviction and cleans up unrefere
         assert cache.stats()?.entry_count == 1u64
     }
 }
+
+test "http_cache persists headers via bind.Pack binary blobs and reads legacy JSON rows" {
+    let pairs: Vec<(str, str)> = [
+        ("Cache-Control", "max-age=600"),
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("ETag", "\"pack-v1\""),
+    ]
+    let packed = encode_pairs_pack(pairs)
+    assert decode_pairs_pack(packed.view_of())? == pairs
+
+    // Backward-compatible legacy JSON text decoding
+    let legacy_json = "[{\"key\":\"Cache-Control\",\"value\":\"max-age=300\"},{\"key\":\"Content-Type\",\"value\":\"text/plain\"}]"
+    let legacy_decoded = decode_pairs_legacy_json(legacy_json)?
+    assert legacy_decoded == [("Cache-Control", "max-age=300"), ("Content-Type", "text/plain")]
+
+    // Verify stored SQLite row stores headers as binary BLOB and legacy TEXT row still reads cleanly
+    provide { std.sys.MemFs } {
+        let cfg = DiskHttpCacheConfig {
+            max_bytes: 1_048_576u64
+            inline_threshold_bytes: 4096u64
+            is_shared: false
+        }
+        let cache = DiskHttpCache.open_dir_with_config("/cache-pack", cfg)?
+        defer DiskHttpCache.close(move cache)
+        let body = std.bytes.of_str("packed-body")
+        assert cache.store_with_expires(
+            "GET",
+            "https://pack.test/bin",
+            200u16,
+            [("Accept-Encoding", "gzip")],
+            [("Cache-Control", "max-age=600"), ("Vary", "Accept-Encoding")],
+            body,
+            1_000u64,
+            .None,
+        )?
+        // Confirm stored column is a binary BLOB (not JSON text)
+        let raw_rows = cache.inner.query("SELECT headers_json FROM http_cache_entries WHERE url_key = 'https://pack.test/bin'")?
+        assert raw_rows.len() == 1u64
+        let .Some(c) = raw_rows.cell(0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert c.as_blob().is_some()
+
+        // Inject a legacy JSON TEXT row and confirm lookup reads it transparently
+        let leg_hash = blake3_hex(std.bytes.of_str("legacy-body").view_of())
+        let leg_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text("https://pack.test/legacy"),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.Int(200i64),
+            bsqlite.OwnedVal.text(legacy_json),
+            bsqlite.OwnedVal.text("[]"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Int(1_000i64),
+            bsqlite.OwnedVal.Int(601_000i64),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text(leg_hash),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.blob(std.bytes.of_str("legacy-body").view_of()),
+            bsqlite.OwnedVal.Int(11i64),
+            bsqlite.OwnedVal.Int(1_000i64),
+            bsqlite.OwnedVal.Int(99i64),
+        ]
+        let _ = cache.inner.exec_params(
+            "INSERT INTO http_cache_entries (url_key, vary_hash, status, headers_json, vary_values_json, etag, last_modified, stored_at_ms, expires_ms, stale_while_revalidate_ms, blob_hash, body_path, inline_body, byte_size, last_accessed_ms, access_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            leg_params.view_of(),
+        )?
+        let hit = cache.lookup("GET", "https://pack.test/legacy", [], 2_000u64)?
+        assert hit is .Fresh(_)
+    }
+}

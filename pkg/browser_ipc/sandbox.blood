@@ -678,7 +678,10 @@ priv fn emit_plain_allowlist(mut prog: Vec<SockFilter>, plain: [u32], deny_actio
 }
 
 /// Build and statically validate a fail-closed Linux classic seccomp-BPF program for `plan`.
-pub fn SandboxPlan.build_seccomp_bpf(plan: SandboxPlan) -> Vec<SockFilter> fails { SandboxError } {
+pub fn SandboxPlan.build_seccomp_bpf(plan: SandboxPlan) -> Vec<SockFilter>
+    fails { SandboxError }
+    ensures { prog => prog.len() > 0u64 && prog.len() <= BPF_MAXINSNS }
+{
     if plan.validate() is .Some(err) {
         fail err
     }
@@ -756,7 +759,20 @@ priv fn is_valid_seccomp_ret(action_word: u32) -> bool {
     }
 }
 
-priv fn validate_bpf_insn(insn: SockFilter, pc: u64, n: u64) fails { SandboxError } {
+priv fn check_bpf_jump_target(pc: u64, delta: u64, n: u64) -> Option<u64>
+    requires pc < n && n <= BPF_MAXINSNS
+    ensures { r => match r { .Some(t) => t > pc && t < n, .None => true } }
+{
+    if delta >= n - 1u64 - pc {
+        return .None
+    }
+    .Some(pc + 1u64 + delta)
+}
+
+priv fn validate_bpf_insn(insn: SockFilter, pc: u64, n: u64)
+    fails { SandboxError }
+    requires pc < n && n <= BPF_MAXINSNS
+{
     match insn.code {
         BPF_LD_W_ABS => {
             if insn.jt != 0u8 || insn.jf != 0u8 {
@@ -778,15 +794,17 @@ priv fn validate_bpf_insn(insn: SockFilter, pc: u64, n: u64) fails { SandboxErro
             if insn.jt != 0u8 || insn.jf != 0u8 {
                 fail .InvalidBpfProgram("JMP_JA at pc $pc must have zero jt/jf")
             }
-            let target = pc + 1u64 + insn.k.to_u64()
-            if target >= n {
+            if check_bpf_jump_target(pc, insn.k.to_u64(), n).is_none() {
+                let target = pc + 1u64 + insn.k.to_u64()
                 fail .InvalidBpfProgram("JMP_JA at pc $pc jumps out of bounds to $target")
             }
         }
         BPF_JMP_JEQ_K | BPF_JMP_JGT_K | BPF_JMP_JGE_K | BPF_JMP_JSET_K => {
-            let t_target = pc + 1u64 + insn.jt.to_u64()
-            let f_target = pc + 1u64 + insn.jf.to_u64()
-            if t_target >= n || f_target >= n {
+            let t_ok = check_bpf_jump_target(pc, insn.jt.to_u64(), n)
+            let f_ok = check_bpf_jump_target(pc, insn.jf.to_u64(), n)
+            if t_ok.is_none() || f_ok.is_none() {
+                let t_target = pc + 1u64 + insn.jt.to_u64()
+                let f_target = pc + 1u64 + insn.jf.to_u64()
                 fail .InvalidBpfProgram("conditional jump at pc $pc out of bounds ($t_target, $f_target >= $n)")
             }
         }
@@ -849,7 +867,9 @@ pub fn validate_seccomp_bpf(insns: [SockFilter]) fails { SandboxError } {
 }
 
 /// Read a 4-byte aligned 32-bit word from `SeccompEvalInput` (matching Linux `struct seccomp_data`).
-priv fn seccomp_data_load_u32(input: SeccompEvalInput, offset: u32) -> u32 {
+priv fn seccomp_data_load_u32(input: SeccompEvalInput, offset: u32) -> u32
+    requires offset < SECCOMP_DATA_SIZE && (offset & 3u32) == 0u32
+{
     if offset == SECCOMP_DATA_NR_OFF { return input.nr }
     if offset == SECCOMP_DATA_ARCH_OFF { return input.arch }
     if offset == SECCOMP_DATA_IP_LO_OFF { return (input.ip & 0xFFFF_FFFFu64).to_u32() }
@@ -912,7 +932,9 @@ pub fn eval_seccomp_bpf(
 }
 
 /// Serialize a classic seccomp-BPF program into raw little-endian Linux `struct sock_filter` bytes.
-pub fn encode_seccomp_bpf_into(insns: [SockFilter], mut out: std.bytes.Bytes) {
+pub fn encode_seccomp_bpf_into(insns: [SockFilter], mut out: std.bytes.Bytes)
+    requires insns.len <= BPF_MAXINSNS
+{
     for insn in insns {
         out.push_u16_le(insn.code)
         out.push_byte(insn.jt)
@@ -959,24 +981,19 @@ priv fn sandbox_profile_label(profile: SandboxProfile) -> str {
     }
 }
 
-/// Validate `plan` and build its seccomp-BPF bytecode to produce a structured `SandboxAttestation`.
-pub fn SandboxPlan.attestation(plan: SandboxPlan) -> SandboxAttestation {
-    let policy_ok = plan.validate().is_none() && plan.allow_net_none && plan.strict_seccomp
-    let (verified, bpf_insns) = if policy_ok {
-        match try plan.build_seccomp_bpf() {
-            .Ok(prog) => (true, prog.len())
-            .Err(_) => (false, 0u64)
-        }
-    } else {
-        (false, 0u64)
-    }
+priv fn build_sandbox_attestation(
+    plan: SandboxPlan,
+    verified: bool,
+    bpf_insns: u64,
+) -> SandboxAttestation {
+    let ll = plan.landlock_ruleset
     SandboxAttestation {
         site_key: plan.site_key.clone()
         epoch: plan.epoch
         arch: sandbox_arch_label(plan.arch)
         profile: sandbox_profile_label(plan.profile)
         landlock_abi: plan.landlock_abi
-        landlock_deny_all: plan.landlock_ruleset.is_empty_deny_all()
+        landlock_deny_all: ll.is_empty_deny_all()
         allow_net_none: plan.allow_net_none
         strict_seccomp: plan.strict_seccomp
         seccomp_allow_count: plan.seccomp_allow.len()
@@ -989,7 +1006,70 @@ pub fn SandboxPlan.attestation(plan: SandboxPlan) -> SandboxAttestation {
     }
 }
 
-/// Encode `plan.attestation()` as compact JSON for machine-readable `--processes json` telemetry.
+/// Linear proof token wrapping a statically validated `SandboxPlan` attestation.
+/// Because it is a `linear struct`, callers cannot silently drop a verified sandbox
+/// launch proof without explicitly consuming it via `verify_and_consume(move guard, ...)`
+/// or `into_attestation(move guard)`.
+pub linear struct SandboxGuard {
+    priv attestation: SandboxAttestation
+}
+
+/// Validate `plan` (policy, fail-closed flags, and static seccomp-BPF verification) and mint
+/// a linear `SandboxGuard` proof token carrying its verified `SandboxAttestation`.
+pub fn SandboxGuard.seal(plan: SandboxPlan) -> SandboxGuard fails { SandboxError } {
+    if plan.validate() is .Some(err) {
+        fail err
+    }
+    if !plan.allow_net_none || !plan.strict_seccomp {
+        fail .InvalidPolicy("SandboxGuard requires allow_net_none and strict_seccomp")
+    }
+    let prog = plan.build_seccomp_bpf()?
+    validate_seccomp_bpf(prog.view_of())?
+    SandboxGuard {
+        attestation: build_sandbox_attestation(plan, true, prog.len())
+    }
+}
+
+/// Borrow/clone the sealed `SandboxAttestation` without consuming the linear guard.
+pub fn SandboxGuard.attestation(guard: SandboxGuard) -> SandboxAttestation {
+    guard.attestation.clone()
+}
+
+/// Verify that the linear `SandboxGuard` matches `expected_site_key` and `expected_epoch`,
+/// then consume the token and return its verified `SandboxAttestation`.
+pub fn SandboxGuard.verify_and_consume(
+    move guard: SandboxGuard,
+    expected_site_key: str,
+    expected_epoch: u64,
+) -> SandboxAttestation fails { SandboxError } {
+    let SandboxGuard { attestation } = move guard
+    if attestation.site_key != expected_site_key {
+        fail .InvalidPolicy("sandbox guard site_key mismatch: expected $expected_site_key, got ${attestation.site_key}")
+    }
+    if attestation.epoch != expected_epoch {
+        fail .InvalidPolicy("sandbox guard epoch mismatch: expected $expected_epoch, got ${attestation.epoch}")
+    }
+    if !attestation.verified {
+        fail .InvalidPolicy("sandbox guard attestation is not verified")
+    }
+    attestation
+}
+
+/// Consume the linear `SandboxGuard` unconditionally and extract its `SandboxAttestation`.
+pub fn SandboxGuard.into_attestation(move guard: SandboxGuard) -> SandboxAttestation {
+    let SandboxGuard { attestation } = move guard
+    attestation
+}
+
+/// Validate `plan` and build its seccomp-BPF bytecode to produce a structured `SandboxAttestation`.
+pub fn SandboxPlan.attestation(plan: SandboxPlan) -> SandboxAttestation {
+    match try SandboxGuard.seal(plan) {
+        .Ok(guard) => SandboxGuard.into_attestation(move guard)
+        .Err(_) => build_sandbox_attestation(plan, false, 0u64)
+    }
+}
+
+/// Encode `SandboxPlan.attestation()` as JSON for `vixen://processes` and IPC telemetry.
 pub fn SandboxPlan.attestation_json(plan: SandboxPlan) -> str {
     std.json.encode(plan.attestation())
 }
