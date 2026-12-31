@@ -23,6 +23,7 @@ Runs capability-bearing packages (`web_storage`, `browser`, `automation`, `vixen
 ./scripts/dev.sh test-io
 ./scripts/dev.sh test-changed
 ./scripts/dev.sh pbt           # pkg/verify property-based & model tests
+./scripts/dev.sh test-hardened # --guard, --asan, and --fuzz hardened lanes
 ```
 ::tab[Full Gate]
 Runs type-check, lint, test, release build, conformance, screenshot, and multi-process verification:

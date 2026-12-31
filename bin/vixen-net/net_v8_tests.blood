@@ -584,6 +584,55 @@ test "v8 std.sys.Poll readiness helpers classify events deterministically under 
     }
 }
 
+priv fn v8_setup_12_item_batch() -> Vec<vixen.net_ipc.FetchSpec> needs { http.ClientStubCtrl } {
+    let origins: Vec<str> = ["https://alpha.test", "https://beta.test", "https://gamma.test"]
+    let specs: Vec<vixen.net_ipc.FetchSpec> = []
+    for i in 0..12u64 {
+        let origin = origins[i % 3u64]
+        let is_bin = (i % 2u64) == 0u64
+        let url = "$origin/item-$i"
+        let body_bytes: Vec<u8> = if is_bin {
+            [0xAAu8, 0xBBu8, i.to_u8(), (i * 7u64).to_u8()]
+        } else {
+            std.bytes.of_str("payload-$i")
+        }
+        let ct = if is_bin { "application/octet-stream" } else { "text/plain" }
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get)
+            matcher: .Url { url: url.clone() }
+            reply: .Ok {
+                status: 200u16
+                headers: stub_hdrs([("Content-Type", ct), ("Cache-Control", "max-age=120")])
+                body: move body_bytes
+            }
+        })
+        let prio = if i == 11u64 {
+            vixen.net_ipc.FetchPriority.Document
+        } else if is_bin {
+            vixen.net_ipc.FetchPriority.Image
+        } else {
+            vixen.net_ipc.FetchPriority.Script
+        }
+        specs.push(vixen.net_ipc.FetchSpec {
+            id: 500u64 + i
+            url
+            binary_response: is_bin
+            priority: prio
+        })
+    }
+    specs
+}
+
+priv fn v8_run_12_item_batch() -> (Vec<u8>, BatchStats) needs { http.Client, http.ClientStubCtrl, std.sys.Fs, std.tasks.Tasks } fails { browser_ipc.Error } {
+    let specs = v8_setup_12_item_batch()
+    let svc = NetService.new(DEFAULT_CACHE_ENTRIES)
+    svc.binary_framing = true
+    let limits = BatchLimits { max_per_origin: 2u64, max_total: 4u64 }
+    let (wire, stats) = handle_fetch_batch_wire_at(700u64, specs, 10_000u64, mut svc, limits)
+    let payload = vixen.net_ipc.encode_wire_payload(wire)?
+    (payload, stats)
+}
+
 test "v8 FetchBatch for_n_bounded preserves deterministic order, bounds concurrency, and packs VNB headers" {
     provide {
         std.sys.Clock.Fixed,
@@ -591,46 +640,7 @@ test "v8 FetchBatch for_n_bounded preserves deterministic order, bounds concurre
         std.tasks.PoolTasks,
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
-        let origins: Vec<str> = ["https://alpha.test", "https://beta.test", "https://gamma.test"]
-        let specs: Vec<vixen.net_ipc.FetchSpec> = []
-        for i in 0..12u64 {
-            let origin = origins[i % 3u64]
-            let is_bin = (i % 2u64) == 0u64
-            let url = "$origin/item-$i"
-            let body_bytes: Vec<u8> = if is_bin {
-                [0xAAu8, 0xBBu8, i.to_u8(), (i * 7u64).to_u8()]
-            } else {
-                std.bytes.of_str("payload-$i")
-            }
-            let ct = if is_bin { "application/octet-stream" } else { "text/plain" }
-            http.ClientStubCtrl.add_route(http.StubRoute {
-                method: .Some(.Get)
-                matcher: .Url { url: url.clone() }
-                reply: .Ok {
-                    status: 200u16
-                    headers: stub_hdrs([("Content-Type", ct), ("Cache-Control", "max-age=120")])
-                    body: move body_bytes
-                }
-            })
-            let prio = if i == 11u64 {
-                vixen.net_ipc.FetchPriority.Document
-            } else if is_bin {
-                vixen.net_ipc.FetchPriority.Image
-            } else {
-                vixen.net_ipc.FetchPriority.Script
-            }
-            specs.push(vixen.net_ipc.FetchSpec {
-                id: 500u64 + i
-                url
-                binary_response: is_bin
-                priority: prio
-            })
-        }
-
-        let svc = NetService.new(DEFAULT_CACHE_ENTRIES)
-        svc.binary_framing = true
-        let limits = BatchLimits { max_per_origin: 2u64, max_total: 4u64 }
-        let (wire, stats) = handle_fetch_batch_wire_at(700u64, specs, 10_000u64, mut svc, limits)
+        let (payload, stats) = v8_run_12_item_batch()?
 
         assert stats.total_requests == 12u64
         assert stats.network_fetches == 12u64
@@ -642,7 +652,6 @@ test "v8 FetchBatch for_n_bounded preserves deterministic order, bounds concurre
         assert stats.dispatch_order[0] == 511u64
 
         // Verify VNB\x01 bind.Pack wire encoding (no JSON '{' header byte) and exact order preservation
-        let payload = vixen.net_ipc.encode_wire_payload(wire)?
         assert vixen.net_ipc.is_binary_wire_payload(payload.view_of())
         assert payload[4] == vixen.net_ipc.BINARY_TAG_RAW_BATCH
         // Byte 17 is first item kind (BATCH_ITEM_RAW_BYTES = 1), bytes 18..22 meta_len, byte 22 is VnbHeaderWire.tag (1 != '{')
@@ -675,4 +684,40 @@ test "v8 FetchBatch for_n_bounded preserves deterministic order, bounds concurre
             }
         }
     }
+}
+
+test "v8 FetchBatch under Tasks.Deterministic matches PoolTasks wire output and dispatch order bit-for-bit" {
+    let (det_payload_1, det_stats_1) = provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.tasks.Tasks.Deterministic,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        v8_run_12_item_batch()?
+    }
+    let (det_payload_2, det_stats_2) = provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.tasks.Tasks.Deterministic,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        v8_run_12_item_batch()?
+    }
+    let (pool_payload, pool_stats) = provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        v8_run_12_item_batch()?
+    }
+
+    assert det_payload_1 == det_payload_2
+    assert det_payload_1 == pool_payload
+    assert det_stats_1.total_requests == 12u64
+    assert det_stats_1.network_fetches == 12u64
+    assert det_stats_1.peak_per_origin_in_flight <= 2u64
+    assert det_stats_1.peak_total_in_flight <= 4u64
+    assert det_stats_1.dispatch_order == det_stats_2.dispatch_order
+    assert det_stats_1.dispatch_order == pool_stats.dispatch_order
 }
