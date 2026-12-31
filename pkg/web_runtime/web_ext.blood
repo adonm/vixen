@@ -927,8 +927,18 @@ priv fn structured_clone_val_ext(
                         vm.heap.set_prop(cloned_oid, "message", .Str(vm.heap.alloc_str(mv.to_display(vm.heap))))
                         vm.heap.set_prop_meta(cloned_oid, "message", web_js.PropMeta { writable: true, enumerable: false, configurable: true })
                     }
-                    if vm.heap.get_own_prop(oid, "code") is .Some(cv) && obj_proto == .Some(web.dom_exception_proto) {
-                        vm.heap.set_prop(cloned_oid, "code", cv)
+                    if obj_proto == .Some(web.dom_exception_proto) {
+                        vm.heap.set_prop(cloned_oid, "\0is_error", .Bool(true))
+                        vm.heap.set_prop(cloned_oid, "\0is_dom_exception", .Bool(true))
+                        if vm.heap.get_own_prop(oid, "\0domex_name") is .Some(nv) {
+                            vm.heap.set_prop(cloned_oid, "\0domex_name", .Str(vm.heap.alloc_str(nv.to_display(vm.heap))))
+                        }
+                        if vm.heap.get_own_prop(oid, "\0domex_message") is .Some(mv) {
+                            vm.heap.set_prop(cloned_oid, "\0domex_message", .Str(vm.heap.alloc_str(mv.to_display(vm.heap))))
+                        }
+                        if vm.heap.get_own_prop(oid, "\0domex_code") is .Some(cv) {
+                            vm.heap.set_prop(cloned_oid, "\0domex_code", cv)
+                        }
                     }
                     if vm.heap.get_own_prop(oid, "cause") is .Some(cause_v) {
                         let cc = structured_clone_val_ext(mut vm, mut web, mut dom, cause_v, mut seen, transfer_bufs, target_realm, depth + 1)?
@@ -1134,6 +1144,631 @@ priv fn structured_clone_val(
     structured_clone_val_ext(mut vm, mut web, mut dom, val, mut seen, Set.new(), .None, depth)?
 }
 
+
+// =========================================================================
+// Web Storage Helpers (localStorage + sessionStorage + Storage.prototype)
+// =========================================================================
+
+priv fn storage_is_obj(vm: web_js.Vm, oid: web_js.ObjId) -> bool {
+    vm.heap.get_own_prop(oid, "\0storage_kind") is .Some(.Str(_))
+}
+
+priv fn storage_is_named_key(prop: str) -> bool {
+    !prop.starts_with("\0sym:") && prop != "\0storage_kind" && prop != "\0storage_bucket"
+}
+
+priv fn storage_is_local(vm: web_js.Vm, oid: web_js.ObjId) -> bool {
+    match vm.heap.get_own_prop(oid, "\0storage_kind") {
+        .Some(.Str(s)) => vm.heap.get_str(s) == "local"
+        _ => false
+    }
+}
+
+priv const STORAGE_QUOTA_BYTES: u64 = 2097152u64
+
+priv fn storage_session_bucket(mut vm: web_js.Vm, oid: web_js.ObjId) -> web_js.ObjId {
+    if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        return b
+    }
+    if vm.heap.get_own_prop(vm.global_obj, "\0session_storage_bucket") is .Some(.Object(gb)) {
+        vm.heap.set_prop(oid, "\0storage_bucket", .Object(gb))
+        return gb
+    }
+    let fresh = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(oid, "\0storage_bucket", .Object(fresh))
+    fresh
+}
+
+priv fn storage_area_bytes(vm: web_js.Vm, web: WebState, oid: web_js.ObjId) -> u64 {
+    let total: u64 = 0
+    if storage_is_local(vm, oid) {
+        for k in web.storage.keys_view() {
+            total += k.len()
+            if web.storage.lookup(k) is .Some(v) {
+                total += v.len()
+            }
+        }
+        return total
+    }
+    if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        for rk in vm.heap.object_own_prop_names(b) {
+            if rk.starts_with("k:") {
+                total += rk.len() - 2
+                if vm.heap.get_own_prop(b, rk) is .Some(.Str(sid)) {
+                    total += vm.heap.get_str(sid).len()
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn storage_win_url(vm: web_js.Vm, web: WebState, win_oid: web_js.ObjId) -> str {
+    if win_oid == vm.global_obj {
+        return vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap)
+    }
+    if vm.heap.get_own_prop(win_oid, "location") is .Some(.Object(loc)) {
+        if vm.heap.get_own_prop(loc, "\0href_val") is .Some(.Str(s)) {
+            return vm.heap.get_str(s).clone()
+        }
+        let h = vm.heap.get_prop(loc, "href").to_display(vm.heap)
+        if !h.is_empty() { return h }
+    }
+    vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap)
+}
+
+priv fn storage_queue_event(
+    mut vm: web_js.Vm, mut web: WebState,
+    src_oid: web_js.ObjId,
+    is_local: bool,
+    key_opt: Option<str>,
+    old_opt: Option<str>,
+    new_opt: Option<str>,
+) {
+    let src_win: web_js.ObjId = match vm.heap.get_own_prop(src_oid, "\0storage_win") {
+        .Some(.Object(w)) => w
+        _ => vm.global_obj
+    }
+    let src_url = storage_win_url(vm, web, src_win)
+    let targets: Vec<web_js.ObjId> = []
+    if src_win != vm.global_obj {
+        targets.push(vm.global_obj)
+    }
+    for k in web.iframe_wins.keys_view() {
+        if web.iframe_wins.lookup(k) is .Some(iw) {
+            if iw != src_win && !targets.contains(iw) {
+                targets.push(iw)
+            }
+        }
+    }
+    if targets.is_empty() { return }
+    let key_v: web_js.Value = match key_opt { .Some(s) => .Str(vm.heap.alloc_str(s)), .None => .Null }
+    let old_v: web_js.Value = match old_opt { .Some(s) => .Str(vm.heap.alloc_str(s)), .None => .Null }
+    let new_v: web_js.Value = match new_opt { .Some(s) => .Str(vm.heap.alloc_str(s)), .None => .Null }
+    let url_v = web_js.Value.Str(vm.heap.alloc_str(src_url))
+    let kind_v = web_js.Value.Bool(is_local)
+    for tw in targets {
+        let cb = vm.heap.alloc_native_fn_meta(NAT_STORAGE_EVENT_DISPATCH_CB, "storageEvent", 0, false)
+        let id = web.next_timer_id
+        web.next_timer_id += 1
+        let ord = web.timer_seq
+        web.timer_seq += 1
+        web.timers.push(TimerTask {
+            id
+            delay_ms: 0
+            order: ord
+            callback: .Function(cb)
+            args: [.Object(tw), kind_v, key_v, old_v, new_v, url_v]
+            fire_at_ms: vm.now_ms
+        })
+    }
+}
+
+priv fn storage_fire_event_cb(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    args: [web_js.Value],
+) needs { web_js.HostBridge, WebHostSlot } {
+    if args.len() < 6 { return }
+    let .Object(tw) = args[0] else { return }
+    let is_local = args[1].is_truthy(vm.heap)
+    let area_prop = if is_local { "localStorage" } else { "sessionStorage" }
+    let area_v = vm.heap.get_own_prop(tw, area_prop) ?? .Null
+    let se_proto: Option<web_js.ObjId> = match lookup_global_ctor_proto(mut vm.heap, vm.global_env, "StorageEvent") {
+        .Some((_, _, p)) => .Some(p)
+        .None => .Some(web.event_proto)
+    }
+    let ev_oid = make_event_object(mut vm, mut web, "storage", false, false, false, false, .Undefined, true)
+    if se_proto is .Some(p) {
+        vm.heap.set_proto(ev_oid, .Some(p))
+    }
+    vm.heap.set_prop(ev_oid, "key", args[2])
+    vm.heap.set_prop(ev_oid, "oldValue", args[3])
+    vm.heap.set_prop(ev_oid, "newValue", args[4])
+    vm.heap.set_prop(ev_oid, "url", args[5])
+    vm.heap.set_prop(ev_oid, "storageArea", area_v)
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, tw, ev_oid, "storage")
+}
+
+priv fn storage_get_item(vm: web_js.Vm, web: WebState, oid: web_js.ObjId, k: str) -> Option<str> {
+    if storage_is_local(vm, oid) {
+        return web.storage.lookup(k)
+    }
+    if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        if vm.heap.get_own_prop(b, "k:$k") is .Some(.Str(sid)) {
+            return .Some(vm.heap.get_str(sid).clone())
+        }
+    }
+    .None
+}
+
+priv fn storage_set_item(
+    mut vm: web_js.Vm, mut web: WebState, oid: web_js.ObjId, k: str, v: str,
+) -> () fails { web_js.ExecError } {
+    let is_local = storage_is_local(vm, oid)
+    let old_opt = storage_get_item(vm, web, oid, k)
+    let cur_bytes = storage_area_bytes(vm, web, oid)
+    let prev_entry_bytes: u64 = match old_opt {
+        .Some(ov) => k.len() + ov.len()
+        .None => 0u64
+    }
+    let next_bytes = (if cur_bytes >= prev_entry_bytes { cur_bytes - prev_entry_bytes } else { 0u64 }) + k.len() + v.len()
+    if next_bytes > STORAGE_QUOTA_BYTES {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "QuotaExceededError", "The quota has been exceeded."))
+    }
+    let changed = match old_opt {
+        .Some(ov) => ov != v
+        .None => true
+    }
+    if is_local {
+        web.storage.insert(k.clone(), v.clone())
+    } else {
+        let b = storage_session_bucket(mut vm, oid)
+        vm.heap.set_prop(b, "k:$k", .Str(vm.heap.alloc_str(v)))
+    }
+    if changed {
+        storage_queue_event(mut vm, mut web, oid, is_local, .Some(k.clone()), old_opt, .Some(v.clone()))
+    }
+}
+
+priv fn storage_remove_item(mut vm: web_js.Vm, mut web: WebState, oid: web_js.ObjId, k: str) {
+    let is_local = storage_is_local(vm, oid)
+    let old_opt = storage_get_item(vm, web, oid, k)
+    if old_opt.is_none() { return }
+    if is_local {
+        let _ = web.storage.remove(k)
+    } else if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        let _ = vm.heap.delete_prop(b, "k:$k")
+    }
+    storage_queue_event(mut vm, mut web, oid, is_local, .Some(k.clone()), old_opt, .None)
+}
+
+priv fn storage_clear(mut vm: web_js.Vm, mut web: WebState, oid: web_js.ObjId) {
+    let is_local = storage_is_local(vm, oid)
+    let had_items = storage_len(vm, web, oid) > 0
+    if is_local {
+        web.storage = Map.new()
+    } else if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        let rkeys = vm.heap.object_own_prop_names(b)
+        for rk in rkeys {
+            let _ = vm.heap.delete_prop(b, rk)
+        }
+    }
+    if had_items {
+        storage_queue_event(mut vm, mut web, oid, is_local, .None, .None, .None)
+    }
+}
+
+priv fn storage_keys(vm: web_js.Vm, web: WebState, oid: web_js.ObjId) -> Vec<str> {
+    if storage_is_local(vm, oid) {
+        let out: Vec<str> = []
+        for k in web.storage.keys_view() {
+            out.push(k.clone())
+        }
+        return out
+    }
+    let out: Vec<str> = []
+    if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        for rk in vm.heap.object_own_prop_names(b) {
+            if rk.starts_with("k:") {
+                let tail: view str = rk[2..rk.len()]
+                out.push(tail.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv fn storage_len(vm: web_js.Vm, web: WebState, oid: web_js.ObjId) -> u64 {
+    if storage_is_local(vm, oid) {
+        return web.storage.len()
+    }
+    if vm.heap.get_own_prop(oid, "\0storage_bucket") is .Some(.Object(b)) {
+        return vm.heap.object_own_prop_names(b).len()
+    }
+    0u64
+}
+
+priv fn storage_dispatch_native(
+    mut vm: web_js.Vm, mut web: WebState,
+    native_id: u32,
+    receiver: web_js.Value,
+    args: [web_js.Value],
+    mut dom: web_html.Arena,
+) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_STORAGE_EVENT_DISPATCH_CB {
+        storage_fire_event_cb(mut vm, mut web, mut dom, args)
+        return .Some(.Undefined)
+    }
+    if native_id != NAT_STORAGE_LENGTH_GET
+        && native_id != NAT_LOCAL_STORAGE_GET
+        && native_id != NAT_LOCAL_STORAGE_SET
+        && native_id != NAT_LOCAL_STORAGE_REMOVE
+        && native_id != NAT_LOCAL_STORAGE_CLEAR
+        && native_id != NAT_LOCAL_STORAGE_KEY
+    {
+        return .None
+    }
+    let .Object(oid) = receiver else {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on Storage"))
+    }
+    if !storage_is_obj(vm, oid) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on Storage"))
+    }
+    if native_id == NAT_STORAGE_LENGTH_GET {
+        return .Some(.Number(storage_len(vm, web, oid).to_f64()))
+    }
+    if native_id == NAT_LOCAL_STORAGE_CLEAR {
+        storage_clear(mut vm, mut web, oid)
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_LOCAL_STORAGE_GET {
+        if args.is_empty() {
+            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Failed to execute 'getItem' on 'Storage': 1 argument required"))
+        }
+        let k = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        return .Some(match storage_get_item(vm, web, oid, k) {
+            .Some(v) => .Str(vm.heap.alloc_str(v))
+            .None => .Null
+        })
+    }
+    if native_id == NAT_LOCAL_STORAGE_SET {
+        if args.len() < 2 {
+            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Failed to execute 'setItem' on 'Storage': 2 arguments required"))
+        }
+        let k = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        let v = dom_to_string_vm(mut vm, mut web, mut dom, args[1])?
+        storage_set_item(mut vm, mut web, oid, k, v)?
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_LOCAL_STORAGE_REMOVE {
+        if args.is_empty() {
+            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Failed to execute 'removeItem' on 'Storage': 1 argument required"))
+        }
+        let k = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        storage_remove_item(mut vm, mut web, oid, k)
+        return .Some(.Undefined)
+    }
+    if args.is_empty() {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Failed to execute 'key' on 'Storage': 1 argument required"))
+    }
+    let idx = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64()
+    let keys = storage_keys(vm, web, oid)
+    if idx < keys.len() {
+        return .Some(.Str(vm.heap.alloc_str(keys[idx].clone())))
+    }
+    .Some(.Null)
+}
+
+// =========================================================================
+// HTML History Interface Helpers
+// =========================================================================
+
+priv fn history_require_obj(mut vm: web_js.Vm, receiver: web_js.Value) -> web_js.ObjId fails { web_js.ExecError } {
+    let .Object(oid) = receiver else {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on History"))
+    }
+    if vm.heap.get_own_prop(oid, "\0is_history") != .Some(.Bool(true)) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Illegal invocation on History"))
+    }
+    oid
+}
+
+priv fn history_doc_and_win(vm: web_js.Vm, web: WebState, h_oid: web_js.ObjId) -> (web_js.ObjId, web_js.ObjId) {
+    let doc_oid = match vm.heap.get_own_prop(h_oid, "\0hist_doc") {
+        .Some(.Object(d)) => d
+        _ => web.document_obj
+    }
+    let win_oid = match vm.heap.get_own_prop(h_oid, "\0hist_win") {
+        .Some(.Object(w)) => w
+        _ => vm.global_obj
+    }
+    (doc_oid, win_oid)
+}
+
+priv fn history_current_href(vm: web_js.Vm, web: WebState, h_oid: web_js.ObjId) -> str {
+    let (_, win_oid) = history_doc_and_win(vm, web, h_oid)
+    if win_oid == vm.global_obj {
+        return vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap)
+    }
+    if vm.heap.get_own_prop(win_oid, "location") is .Some(.Object(loc)) {
+        if vm.heap.get_own_prop(loc, "\0href_val") is .Some(.Str(s)) {
+            return vm.heap.get_str(s).clone()
+        }
+        return vm.heap.get_prop(loc, "href").to_display(vm.heap)
+    }
+    "about:blank"
+}
+
+priv fn history_ensure_init_url(mut vm: web_js.Vm, web: WebState, h_oid: web_js.ObjId) {
+    if vm.heap.get_own_prop(h_oid, "\0hist_init_synced") == .Some(.Bool(true)) {
+        return
+    }
+    let cur = history_current_href(vm, web, h_oid)
+    if vm.heap.get_own_prop(h_oid, "\0hist_entries") is .Some(.Array(aid)) && vm.heap.array_len(aid) > 0 {
+        if vm.heap.array_get(aid, 0) is .Object(e0) {
+            vm.heap.set_prop(e0, "url", .Str(vm.heap.alloc_str(cur)))
+        }
+    }
+    vm.heap.set_prop(h_oid, "\0hist_init_synced", .Bool(true))
+}
+
+priv fn history_apply_url(mut vm: web_js.Vm, mut web: WebState, h_oid: web_js.ObjId, new_url: str) {
+    let (doc_oid, win_oid) = history_doc_and_win(vm, web, h_oid)
+    let url_sid = vm.heap.alloc_str(new_url)
+    vm.heap.set_prop(doc_oid, "URL", .Str(url_sid))
+    vm.heap.set_prop(doc_oid, "documentURI", .Str(url_sid))
+    vm.heap.set_prop(doc_oid, "\0resolved_doc_url", .Str(url_sid))
+    if win_oid != vm.global_obj {
+        iframe_sync_location_obj(mut vm, mut web, win_oid, new_url)
+        return
+    }
+    if (try web_cap.Url.parse(new_url)).ok() is .Some(u) {
+        let port_str = match u.port {
+            .Some(p) => "$p"
+            .None => ""
+        }
+        let host_str = if port_str.is_empty() { u.host.clone() } else { "${u.host}:$port_str" }
+        let search_str = match u.query {
+            .Some(q) if !q.is_empty() => "?$q"
+            _ => ""
+        }
+        let hash_str = match u.fragment {
+            .Some(f) if !f.is_empty() => "#$f"
+            _ => ""
+        }
+        let origin_str = if u.scheme == "about" { "null" } else { u.origin() }
+        vm.heap.set_prop(web.location_obj, "href", .Str(vm.heap.alloc_str(u.to_string())))
+        vm.heap.set_prop(web.location_obj, "protocol", .Str(vm.heap.alloc_str("${u.scheme}:")))
+        vm.heap.set_prop(web.location_obj, "host", .Str(vm.heap.alloc_str(host_str)))
+        vm.heap.set_prop(web.location_obj, "hostname", .Str(vm.heap.alloc_str(u.host)))
+        vm.heap.set_prop(web.location_obj, "port", .Str(vm.heap.alloc_str(port_str)))
+        vm.heap.set_prop(web.location_obj, "pathname", .Str(vm.heap.alloc_str(u.path)))
+        vm.heap.set_prop(web.location_obj, "search", .Str(vm.heap.alloc_str(search_str)))
+        vm.heap.set_prop(web.location_obj, "hash", .Str(vm.heap.alloc_str(hash_str)))
+        vm.heap.set_prop(web.location_obj, "origin", .Str(vm.heap.alloc_str(origin_str)))
+    }
+}
+
+priv fn history_resolve_and_check_url(
+    mut vm: web_js.Vm, mut web: WebState, cur_href: str, raw_url: str,
+) -> str fails { web_js.ExecError } {
+    if raw_url.is_empty() {
+        return cur_href.clone()
+    }
+    let .Some(resolved) = s13_resolve_url_against(raw_url, cur_href) else {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SecurityError", "Invalid URL for History state update"))
+    }
+    let .Some(new_u) = (try web_cap.Url.parse(resolved)).ok() else {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SecurityError", "Failed to parse URL for History state update"))
+    }
+    let .Some(cur_u) = (try web_cap.Url.parse(cur_href)).ok() else {
+        return new_u.to_string()
+    }
+    if cur_u.scheme != new_u.scheme {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SecurityError", "Cross-origin URL in History state update"))
+    }
+    if cur_u.scheme == "about" {
+        if cur_u.path != new_u.path {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SecurityError", "Cannot change about: URL path in History state update"))
+        }
+        return new_u.to_string()
+    }
+    if cur_u.scheme == "http" || cur_u.scheme == "https" || cur_u.scheme == "ws" || cur_u.scheme == "wss" {
+        if cur_u.origin() != new_u.origin() || cur_u.username != new_u.username || cur_u.password != new_u.password {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SecurityError", "Cross-origin URL in History state update"))
+        }
+    }
+    new_u.to_string()
+}
+
+priv fn history_push_or_replace(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    h_oid: web_js.ObjId, args: [web_js.Value], is_replace: bool,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.len() < 2 {
+        let mname = if is_replace { "replaceState" } else { "pushState" }
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Failed to execute '$mname' on 'History': 2 arguments required"))
+    }
+    history_ensure_init_url(mut vm, web, h_oid)
+    let seen: Map<u64, web_js.Value> = Map.new()
+    let cloned = structured_clone_val(mut vm, mut web, mut dom, args[0], mut seen, 0)?
+    let cur_href = history_current_href(vm, web, h_oid)
+    let has_url_arg = args.len() >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null)
+    let target_url = if has_url_arg {
+        let raw = dom_to_string_vm(mut vm, mut web, mut dom, args[2])?
+        history_resolve_and_check_url(mut vm, mut web, cur_href, raw)?
+    } else {
+        cur_href.clone()
+    }
+    let entry = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(entry, "state", cloned)
+    vm.heap.set_prop(entry, "url", .Str(vm.heap.alloc_str(target_url)))
+    let cur_idx = (vm.heap.get_own_prop(h_oid, "\0hist_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
+    if vm.heap.get_own_prop(h_oid, "\0hist_entries") is .Some(.Array(aid)) {
+        if is_replace {
+            let _ = vm.heap.array_set(aid, cur_idx, .Object(entry))
+        } else {
+            vm.heap.array_set_len(aid, cur_idx + 1)
+            let _ = vm.heap.array_push(aid, .Object(entry))
+            vm.heap.set_prop(h_oid, "\0hist_idx", .Number((cur_idx + 1).to_f64()))
+        }
+    }
+    if has_url_arg {
+        history_apply_url(mut vm, mut web, h_oid, target_url)
+    }
+    .Undefined
+}
+
+priv fn history_split_hash(url: str) -> (str, str) {
+    if (try url.find("#")).ok() is .Some(hi) {
+        let base_v: view str = url[0..hi]
+        let frag_v: view str = url[hi..url.len()]
+        return (base_v.to_owned(), frag_v.to_owned())
+    }
+    (url.clone(), "")
+}
+
+priv fn history_fire_traverse(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    h_oid: web_js.ObjId, target_idx: u64,
+) needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(h_oid, "\0hist_entries") else { return }
+    if target_idx >= vm.heap.array_len(aid) { return }
+    let .Object(entry) = vm.heap.array_get(aid, target_idx) else { return }
+    let old_url = history_current_href(vm, web, h_oid)
+    let new_url = vm.heap.get_prop(entry, "url").to_display(vm.heap)
+    let state_v = vm.heap.get_own_prop(entry, "state") ?? .Null
+    vm.heap.set_prop(h_oid, "\0hist_idx", .Number(target_idx.to_f64()))
+    history_apply_url(mut vm, mut web, h_oid, new_url)
+    let (_, win_oid) = history_doc_and_win(vm, web, h_oid)
+    let pop_proto: Option<web_js.ObjId> = match lookup_global_ctor_proto(mut vm.heap, vm.global_env, "PopStateEvent") {
+        .Some((_, _, p)) => .Some(p)
+        .None => .Some(web.event_proto)
+    }
+    let pop_ev = vm.heap.alloc_object_with_proto(pop_proto)
+    vm.heap.set_prop(pop_ev, "type", .Str(vm.heap.alloc_str("popstate")))
+    vm.heap.set_prop(pop_ev, "bubbles", .Bool(false))
+    vm.heap.set_prop(pop_ev, "cancelable", .Bool(false))
+    vm.heap.set_prop(pop_ev, "state", state_v)
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, win_oid, pop_ev, "popstate")
+    let (old_base, old_frag) = history_split_hash(old_url)
+    let (new_base, new_frag) = history_split_hash(new_url)
+    if old_base == new_base && old_frag != new_frag {
+        let hc_proto: Option<web_js.ObjId> = match lookup_global_ctor_proto(mut vm.heap, vm.global_env, "HashChangeEvent") {
+            .Some((_, _, p)) => .Some(p)
+            .None => .Some(web.event_proto)
+        }
+        let hc_ev = vm.heap.alloc_object_with_proto(hc_proto)
+        vm.heap.set_prop(hc_ev, "type", .Str(vm.heap.alloc_str("hashchange")))
+        vm.heap.set_prop(hc_ev, "bubbles", .Bool(false))
+        vm.heap.set_prop(hc_ev, "cancelable", .Bool(false))
+        vm.heap.set_prop(hc_ev, "oldURL", .Str(vm.heap.alloc_str(old_url)))
+        vm.heap.set_prop(hc_ev, "newURL", .Str(vm.heap.alloc_str(new_url)))
+        let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, win_oid, hc_ev, "hashchange")
+    }
+}
+
+priv fn history_queue_go(
+    mut vm: web_js.Vm, mut web: WebState, h_oid: web_js.ObjId, delta: i32,
+) -> web_js.Value {
+    history_ensure_init_url(mut vm, web, h_oid)
+    if delta == 0 { return .Undefined }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(h_oid, "\0hist_entries") else { return .Undefined }
+    let cur_idx = (vm.heap.get_own_prop(h_oid, "\0hist_idx") ?? .Number(0.0)).to_number(vm.heap).to_i64()
+    let target = cur_idx + delta.to_i64()
+    if target < 0 || target.to_u64() >= vm.heap.array_len(aid) {
+        return .Undefined
+    }
+    let cb = vm.heap.alloc_native_fn_meta(NAT_HISTORY_TRAVERSE_CB, "historyTraverse", 0, false)
+    let id = web.next_timer_id
+    web.next_timer_id += 1
+    let ord = web.timer_seq
+    web.timer_seq += 1
+    web.timers.push(TimerTask {
+        id
+        delay_ms: 0
+        order: ord
+        callback: .Function(cb)
+        args: [.Object(h_oid), .Number(target.to_f64())]
+        fire_at_ms: vm.now_ms
+    })
+    .Undefined
+}
+
+priv fn history_dispatch_native(
+    mut vm: web_js.Vm, mut web: WebState,
+    native_id: u32,
+    receiver: web_js.Value,
+    args: [web_js.Value],
+    mut dom: web_html.Arena,
+) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_HISTORY_TRAVERSE_CB {
+        if args.len() >= 2 && args[0] is .Object(h_oid) {
+            let tidx = args[1].to_number(vm.heap).to_u64()
+            history_fire_traverse(mut vm, mut web, mut dom, h_oid, tidx)
+        }
+        return .Some(.Undefined)
+    }
+    if native_id != NAT_HISTORY_LENGTH_GET
+        && native_id != NAT_HISTORY_STATE_GET
+        && native_id != NAT_HISTORY_SCROLL_REST_GET
+        && native_id != NAT_HISTORY_SCROLL_REST_SET
+        && native_id != NAT_HISTORY_PUSH_STATE
+        && native_id != NAT_HISTORY_REPLACE_STATE
+        && native_id != NAT_HISTORY_GO
+        && native_id != NAT_HISTORY_BACK
+        && native_id != NAT_HISTORY_FORWARD
+    {
+        return .None
+    }
+    let h_oid = history_require_obj(mut vm, receiver)?
+    if native_id == NAT_HISTORY_LENGTH_GET {
+        let len = match vm.heap.get_own_prop(h_oid, "\0hist_entries") {
+            .Some(.Array(aid)) => vm.heap.array_len(aid)
+            _ => 1u64
+        }
+        return .Some(.Number(len.to_f64()))
+    }
+    if native_id == NAT_HISTORY_STATE_GET {
+        let cur_idx = (vm.heap.get_own_prop(h_oid, "\0hist_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
+        if vm.heap.get_own_prop(h_oid, "\0hist_entries") is .Some(.Array(aid)) && cur_idx < vm.heap.array_len(aid) {
+            if vm.heap.array_get(aid, cur_idx) is .Object(entry) {
+                return .Some(vm.heap.get_own_prop(entry, "state") ?? .Null)
+            }
+        }
+        return .Some(.Null)
+    }
+    if native_id == NAT_HISTORY_SCROLL_REST_GET {
+        return .Some(vm.heap.get_own_prop(h_oid, "\0hist_scroll_rest") ?? .Str(vm.heap.alloc_str("auto")))
+    }
+    if native_id == NAT_HISTORY_SCROLL_REST_SET {
+        if !args.is_empty() {
+            let v = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+            if v == "auto" || v == "manual" {
+                vm.heap.set_prop(h_oid, "\0hist_scroll_rest", .Str(vm.heap.alloc_str(v)))
+            }
+        }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_HISTORY_PUSH_STATE {
+        return .Some(history_push_or_replace(mut vm, mut web, mut dom, h_oid, args, false)?)
+    }
+    if native_id == NAT_HISTORY_REPLACE_STATE {
+        return .Some(history_push_or_replace(mut vm, mut web, mut dom, h_oid, args, true)?)
+    }
+    if native_id == NAT_HISTORY_BACK {
+        return .Some(history_queue_go(mut vm, mut web, h_oid, -1))
+    }
+    if native_id == NAT_HISTORY_FORWARD {
+        return .Some(history_queue_go(mut vm, mut web, h_oid, 1))
+    }
+    let delta = if args.is_empty() || args[0] is .Undefined {
+        0i32
+    } else {
+        dom_to_i32_vm(mut vm, mut web, mut dom, args[0])?
+    }
+    .Some(history_queue_go(mut vm, mut web, h_oid, delta))
+}
 // =========================================================================
 // Unified Dispatcher for Relocated Web Host Natives (`4300..4410`)
 // =========================================================================
@@ -1528,40 +2163,32 @@ priv fn call_web_ext_native(
         }
         return .Some(.Str(vm.heap.alloc_str("")))
     }
-    if native_id == NAT_LOCAL_STORAGE_GET {
-        if args.is_empty() { return .Some(.Null) }
-        let k = args[0].to_display(vm.heap)
-        return .Some(match web.storage.lookup(k) {
-            .Some(v) => .Str(vm.heap.alloc_str(v))
-            .None => .Null
-        })
+    if storage_dispatch_native(mut vm, mut web, native_id, receiver, args, mut dom)? is .Some(sv) {
+        return .Some(sv)
     }
-    if native_id == NAT_LOCAL_STORAGE_SET {
-        if args.len() >= 2 {
-            let k = args[0].to_display(vm.heap)
-            let v = args[1].to_display(vm.heap)
-            web.storage.insert(move k, move v)
+    if history_dispatch_native(mut vm, mut web, native_id, receiver, args, mut dom)? is .Some(hv) {
+        return .Some(hv)
+    }
+    if native_id == NAT_EL_FIRE_SELECT_CB {
+        if has_dom && !args.is_empty() && args[0] is .Number(raw_n) {
+            let tn = web_html.NodeId { raw: raw_n.to_u32() }
+            if tn.index() < dom.nodes.len() {
+                let ev_oid = make_event_object(mut vm, mut web, "select", true, false, false, false, .Undefined, true)
+                let _ = dom_dispatch_event(mut vm, mut web, tn, [.Object(ev_oid)], mut dom, has_dom)?
+            }
         }
         return .Some(.Undefined)
     }
-    if native_id == NAT_LOCAL_STORAGE_REMOVE {
-        if !args.is_empty() {
-            let k = args[0].to_display(vm.heap)
-            let _ = web.storage.remove(k)
-        }
-        return .Some(.Undefined)
-    }
-    if native_id == NAT_LOCAL_STORAGE_CLEAR {
-        web.storage = Map.new()
-        return .Some(.Undefined)
-    }
-    if native_id == NAT_LOCAL_STORAGE_KEY {
-        let idx = if args.is_empty() { 0u64 } else { web_js.clamp_nonneg_int(args[0].to_number(vm.heap), 1_000_000) }
-        let keys = web.storage.keys_view()
-        if idx < keys.len {
-            return .Some(.Str(vm.heap.alloc_str(keys[idx].clone())))
-        }
-        return .Some(.Null)
+    if native_id == NAT_DATA_TRANSFER_CTOR {
+        let dt_oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "DataTransfer"))
+        let fl_oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, web, "FileList"))
+        vm.heap.set_prop(fl_oid, "\0is_file_list", .Bool(true))
+        vm.heap.set_prop(fl_oid, "length", .Number(0.0))
+        vm.heap.set_prop(dt_oid, "files", .Object(fl_oid))
+        vm.heap.set_prop(dt_oid, "dropEffect", .Str(vm.heap.alloc_str("none")))
+        vm.heap.set_prop(dt_oid, "effectAllowed", .Str(vm.heap.alloc_str("uninitialized")))
+        vm.heap.set_prop(dt_oid, "types", .Array(vm.heap.alloc_array()))
+        return .Some(.Object(dt_oid))
     }
     if native_id == NAT_EVENT_CTOR || native_id == NAT_CUSTOM_EVENT_CTOR {
         fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Please use the 'new' operator, this DOM object constructor cannot be called as a function."))

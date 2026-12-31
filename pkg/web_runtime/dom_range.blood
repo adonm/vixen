@@ -578,6 +578,264 @@ priv fn sel_first_range(vm: web_js.Vm, web: WebState, sel_oid: web_js.ObjId) -> 
     .None
 }
 
+priv fn sel_node_in_doc(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    sel_oid: web_js.ObjId, node_val: web_js.Value,
+) -> bool {
+    let expected_doc: web_js.ObjId = match vm.heap.get_own_prop(sel_oid, "\0sel_doc") {
+        .Some(.Object(doid)) => doid
+        _ => web.document_obj
+    }
+    if is_attr_value(vm, web, node_val) { return false }
+    let .Some(nid) = js_value_to_dom_node(vm, web, node_val) else { return false }
+    let si_root = dom_get_root_node(vm, web, dom, nid, true)
+    dom_node_to_js_value(vm, web, si_root).strict_eq(.Object(expected_doc), vm.heap)
+}
+
+priv fn sel_lift_to_doc_bp(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    node_val: web_js.Value, off: u64,
+) -> (web_js.Value, u64, bool) {
+    let .Some(nid) = js_value_to_dom_node(vm, web, node_val) else { return (node_val, off, false) }
+    let cur = nid
+    let lifted = false
+    let guard: u32 = 0
+    while guard < 32 {
+        guard += 1
+        let tr = dom_get_root_node(vm, web, dom, cur, false)
+        if !dom_is_shadow_root_in(vm, web, dom, tr) { break }
+        let .Some(host) = dom_shadow_host_of(vm, web, dom, tr) else { break }
+        cur = host
+        lifted = true
+    }
+    if !lifted { return (node_val, off, false) }
+    if cur.index() < dom.nodes.len() {
+        if dom.nodes[cur.index()].parent is .Some(hp) {
+            let idx = dom_child_index(dom, hp, cur)
+            return (dom_node_to_js_value(vm, web, hp), idx, true)
+        }
+    }
+    (dom_node_to_js_value(vm, web, cur), 0u64, true)
+}
+
+priv fn sel_compare_shadow_including_bp(
+    vm: web_js.Vm, web: WebState, dom: web_html.Arena,
+    a_node: web_js.Value, a_off: u64,
+    b_node: web_js.Value, b_off: u64,
+) -> Option<i32> {
+    if range_compare_bp(vm, web, dom, a_node, a_off, b_node, b_off) is .Some(c) {
+        return .Some(c)
+    }
+    let (la_n, la_o, a_lifted) = sel_lift_to_doc_bp(vm, web, dom, a_node, a_off)
+    let (lb_n, lb_o, b_lifted) = sel_lift_to_doc_bp(vm, web, dom, b_node, b_off)
+    let .Some(c) = range_compare_bp(vm, web, dom, la_n, la_o, lb_n, lb_o) else { return .None }
+    if c != 0 { return .Some(c) }
+    // A lifted shadow node sits inside host (between index and index+1), so it is AFTER (parent, idx)
+    if a_lifted && !b_lifted { return .Some(1) }
+    if !a_lifted && b_lifted { return .Some(-1) }
+    .Some(0)
+}
+
+priv fn sel_node_child_count(vm: web_js.Vm, web: WebState, dom: web_html.Arena, node_val: web_js.Value) -> u64 {
+    if is_attr_value(vm, web, node_val) { return 0 }
+    let .Some(nid) = js_value_to_dom_node(vm, web, node_val) else { return 0 }
+    if nid.index() >= dom.nodes.len() { return 0 }
+    dom.children_ids(nid).len()
+}
+
+priv fn sel_replace_range(mut vm: web_js.Vm, sel_oid: web_js.ObjId, r: web_js.ObjId, dir: f64) {
+    if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
+        vm.heap.array_set_len(aid, 0)
+        let _ = vm.heap.array_push(aid, .Object(r))
+    }
+    vm.heap.set_prop(sel_oid, "\0dir", .Number(dir))
+}
+
+priv fn sel_op_add_range(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena,
+    has_dom: bool, sel_oid: web_js.ObjId, args: [web_js.Value],
+) -> web_js.Value fails { web_js.ExecError } {
+    if args.is_empty() {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "addRange requires 1 argument"))
+    }
+    let .Object(roid) = args[0] else {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Range'"))
+    }
+    if has_dom {
+        let sc = vm.heap.get_prop(roid, "startContainer")
+        let ec = vm.heap.get_prop(roid, "endContainer")
+        if !sel_node_in_doc(vm, web, dom, sel_oid, sc) || !sel_node_in_doc(vm, web, dom, sel_oid, ec) {
+            return .Undefined
+        }
+    }
+    if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
+        if vm.heap.array_len(aid) == 0 {
+            let _ = vm.heap.array_push(aid, .Object(roid))
+            vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
+        }
+    }
+    .Undefined
+}
+
+priv fn sel_op_collapse(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    has_dom: bool, sel_oid: web_js.ObjId, args: [web_js.Value],
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || args[0] is .Null {
+        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
+            vm.heap.array_set_len(aid, 0)
+        }
+        return .Undefined
+    }
+    if !range_node_is_valid(vm, web, args[0]) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Node'"))
+    }
+    let off = if args.len() >= 2 && !(args[1] is .Undefined) {
+        web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[1])?).to_u64()
+    } else {
+        0u64
+    }
+    if range_node_type(vm, web, dom, args[0]) == .Some(10) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidNodeTypeError", "Cannot collapse on DocumentType"))
+    }
+    if off > range_node_length(vm, web, dom, args[0]) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Offset exceeds node length"))
+    }
+    if has_dom && !sel_node_in_doc(vm, web, dom, sel_oid, args[0]) {
+        return .Undefined
+    }
+    let r = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
+    vm.heap.set_prop(r, "startContainer", args[0])
+    vm.heap.set_prop(r, "startOffset", .Number(off.to_f64()))
+    vm.heap.set_prop(r, "endContainer", args[0])
+    vm.heap.set_prop(r, "endOffset", .Number(off.to_f64()))
+    range_refresh_derived(mut vm, mut web, dom, r)
+    register_live_range(mut vm, mut web, r)
+    sel_replace_range(mut vm, sel_oid, r, 0.0)
+    .Undefined
+}
+
+priv fn sel_op_select_all_children(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena,
+    has_dom: bool, sel_oid: web_js.ObjId, args: [web_js.Value],
+) -> web_js.Value fails { web_js.ExecError } {
+    if args.is_empty() || !range_node_is_valid(vm, web, args[0]) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "selectAllChildren requires a Node"))
+    }
+    if range_node_type(vm, web, dom, args[0]) == .Some(10) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidNodeTypeError", "Cannot select DocumentType"))
+    }
+    if has_dom && !sel_node_in_doc(vm, web, dom, sel_oid, args[0]) {
+        return .Undefined
+    }
+    let end_off = sel_node_child_count(vm, web, dom, args[0])
+    let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
+    vm.heap.set_prop(nr, "startContainer", args[0])
+    vm.heap.set_prop(nr, "startOffset", .Number(0.0))
+    vm.heap.set_prop(nr, "endContainer", args[0])
+    vm.heap.set_prop(nr, "endOffset", .Number(end_off.to_f64()))
+    range_refresh_derived(mut vm, mut web, dom, nr)
+    register_live_range(mut vm, mut web, nr)
+    sel_replace_range(mut vm, sel_oid, nr, 0.0)
+    .Undefined
+}
+
+priv fn sel_op_set_base_and_extent(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    has_dom: bool, sel_oid: web_js.ObjId, args: [web_js.Value],
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.len() < 4 || !range_node_is_valid(vm, web, args[0]) || !range_node_is_valid(vm, web, args[2]) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "setBaseAndExtent requires 4 arguments"))
+    }
+    let ao = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[1])?).to_u64()
+    let fo = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[3])?).to_u64()
+    if ao > range_node_length(vm, web, dom, args[0]) || fo > range_node_length(vm, web, dom, args[2]) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Offset exceeds node length"))
+    }
+    if has_dom && (!sel_node_in_doc(vm, web, dom, sel_oid, args[0]) || !sel_node_in_doc(vm, web, dom, sel_oid, args[2])) {
+        return .Undefined
+    }
+    if range_node_type(vm, web, dom, args[0]) == .Some(10) || range_node_type(vm, web, dom, args[2]) == .Some(10) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidNodeTypeError", "Cannot select DocumentType"))
+    }
+    let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
+    let back = match sel_compare_shadow_including_bp(vm, web, dom, args[0], ao, args[2], fo) {
+        .Some(c) => c > 0
+        .None => false
+    }
+    if back {
+        vm.heap.set_prop(nr, "startContainer", args[2])
+        vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
+        vm.heap.set_prop(nr, "endContainer", args[0])
+        vm.heap.set_prop(nr, "endOffset", .Number(ao.to_f64()))
+    } else {
+        vm.heap.set_prop(nr, "startContainer", args[0])
+        vm.heap.set_prop(nr, "startOffset", .Number(ao.to_f64()))
+        vm.heap.set_prop(nr, "endContainer", args[2])
+        vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
+    }
+    range_refresh_derived(mut vm, mut web, dom, nr)
+    register_live_range(mut vm, mut web, nr)
+    sel_replace_range(mut vm, sel_oid, nr, if back { 1.0 } else { 0.0 })
+    .Undefined
+}
+
+priv fn sel_op_extend(
+    mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena,
+    has_dom: bool, sel_oid: web_js.ObjId, is_back: bool, args: [web_js.Value],
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || !range_node_is_valid(vm, web, args[0]) {
+        fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "extend requires a Node"))
+    }
+    let fo = if args.len() >= 2 && !(args[1] is .Undefined) {
+        web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[1])?).to_u64()
+    } else {
+        0u64
+    }
+    if has_dom && !sel_node_in_doc(vm, web, dom, sel_oid, args[0]) {
+        return .Undefined
+    }
+    let .Some(old_r) = sel_first_range(vm, web, sel_oid) else {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidStateError", "Selection is empty"))
+    }
+    if range_node_type(vm, web, dom, args[0]) == .Some(10) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidNodeTypeError", "Cannot extend to DocumentType"))
+    }
+    if fo > range_node_length(vm, web, dom, args[0]) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Offset exceeds node length"))
+    }
+    let anchor_n = vm.heap.get_prop(old_r, if is_back { "endContainer" } else { "startContainer" })
+    let anchor_o = vm.heap.get_prop(old_r, if is_back { "endOffset" } else { "startOffset" }).to_number(vm.heap).to_u64()
+    let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
+    let dir: f64 = match range_compare_bp(vm, web, dom, anchor_n, anchor_o, args[0], fo) {
+        .None => {
+            vm.heap.set_prop(nr, "startContainer", args[0])
+            vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
+            vm.heap.set_prop(nr, "endContainer", args[0])
+            vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
+            0.0
+        }
+        .Some(c) if c > 0 => {
+            vm.heap.set_prop(nr, "startContainer", args[0])
+            vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
+            vm.heap.set_prop(nr, "endContainer", anchor_n)
+            vm.heap.set_prop(nr, "endOffset", .Number(anchor_o.to_f64()))
+            1.0
+        }
+        .Some(_) => {
+            vm.heap.set_prop(nr, "startContainer", anchor_n)
+            vm.heap.set_prop(nr, "startOffset", .Number(anchor_o.to_f64()))
+            vm.heap.set_prop(nr, "endContainer", args[0])
+            vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
+            0.0
+        }
+    }
+    range_refresh_derived(mut vm, mut web, dom, nr)
+    register_live_range(mut vm, mut web, nr)
+    sel_replace_range(mut vm, sel_oid, nr, dir)
+    .Undefined
+}
+
 priv fn range_is_word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80u8
 }
@@ -898,6 +1156,13 @@ priv fn call_range_selection_native(
         let col = vm.heap.get_prop(r, "collapsed").is_truthy(vm.heap)
         return .Some(.Str(vm.heap.alloc_str(if col { "Caret" } else { "Range" })))
     }
+    if native_id == NAT_SEL_DIRECTION_GET {
+        if sel_first_range(vm, web, sel_oid).is_none() {
+            return .Some(.Str(vm.heap.alloc_str("none")))
+        }
+        let dir_s = if is_back { "backward" } else { "forward" }
+        return .Some(.Str(vm.heap.alloc_str(dir_s)))
+    }
     if native_id == NAT_SEL_GET_RANGE_AT {
         if args.is_empty() {
             fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "getRangeAt requires 1 argument"))
@@ -909,32 +1174,7 @@ priv fn call_range_selection_native(
         fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Index $idx is out of range"))
     }
     if native_id == NAT_SEL_ADD_RANGE {
-        if args.is_empty() {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "addRange requires 1 argument"))
-        }
-        let .Object(roid) = args[0] else {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Range'"))
-        }
-        if has_dom {
-            let sc = vm.heap.get_prop(roid, "startContainer")
-            if js_value_to_dom_node(vm, web, sc) is .Some(sc_nid) {
-                let sc_doc = dom_owner_doc_oid(vm, web, sc_nid)
-                let expected_doc: web_js.ObjId = match vm.heap.get_own_prop(sel_oid, "\0sel_doc") {
-                    .Some(.Object(doid)) => doid
-                    _ => web.document_obj
-                }
-                if sc_doc.raw != expected_doc.raw {
-                    return .Some(.Undefined)
-                }
-            }
-        }
-        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-            if vm.heap.array_len(aid) == 0 {
-                let _ = vm.heap.array_push(aid, .Object(roid))
-                vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
-            }
-        }
-        return .Some(.Undefined)
+        return .Some(sel_op_add_range(mut vm, mut web, dom, has_dom, sel_oid, args)?)
     }
     if native_id == NAT_SEL_REMOVE_RANGE {
         if args.is_empty() {
@@ -956,34 +1196,7 @@ priv fn call_range_selection_native(
         return .Some(.Undefined)
     }
     if native_id == NAT_SEL_COLLAPSE {
-        if args.is_empty() || args[0] is .Null {
-            if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-                vm.heap.array_set_len(aid, 0)
-            }
-            return .Some(.Undefined)
-        }
-        if !range_node_is_valid(vm, web, args[0]) {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Node'"))
-        }
-        let off = if args.len() >= 2 && !(args[1] is .Undefined) {
-            web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[1])?).to_u64()
-        } else {
-            0u64
-        }
-        let r = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
-        vm.heap.set_prop(r, "startContainer", args[0])
-        vm.heap.set_prop(r, "startOffset", .Number(0.0))
-        vm.heap.set_prop(r, "endContainer", args[0])
-        vm.heap.set_prop(r, "endOffset", .Number(0.0))
-        range_set_boundary(mut vm, mut web, dom, r, args[0], off, true)?
-        range_set_boundary(mut vm, mut web, dom, r, args[0], off, false)?
-        register_live_range(mut vm, mut web, r)
-        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-            vm.heap.array_set_len(aid, 0)
-            let _ = vm.heap.array_push(aid, .Object(r))
-        }
-        vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
-        return .Some(.Undefined)
+        return .Some(sel_op_collapse(mut vm, mut web, mut dom, has_dom, sel_oid, args)?)
     }
     if native_id == NAT_SEL_COLLAPSE_TO_START || native_id == NAT_SEL_COLLAPSE_TO_END {
         let .Some(r) = sel_first_range(vm, web, sel_oid) else {
@@ -1007,109 +1220,13 @@ priv fn call_range_selection_native(
         return .Some(.Undefined)
     }
     if native_id == NAT_SEL_SELECT_ALL_CHILDREN {
-        if args.is_empty() || !range_node_is_valid(vm, web, args[0]) {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "selectAllChildren requires a Node"))
-        }
-        if range_node_type(vm, web, dom, args[0]) == .Some(10) {
-            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidNodeTypeError", "Cannot select DocumentType"))
-        }
-        let end_off = range_node_length(vm, web, dom, args[0])
-        let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
-        vm.heap.set_prop(nr, "startContainer", args[0])
-        vm.heap.set_prop(nr, "startOffset", .Number(0.0))
-        vm.heap.set_prop(nr, "endContainer", args[0])
-        vm.heap.set_prop(nr, "endOffset", .Number(end_off.to_f64()))
-        range_refresh_derived(mut vm, mut web, dom, nr)
-        register_live_range(mut vm, mut web, nr)
-        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-            vm.heap.array_set_len(aid, 0)
-            let _ = vm.heap.array_push(aid, .Object(nr))
-        }
-        vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
-        return .Some(.Undefined)
+        return .Some(sel_op_select_all_children(mut vm, mut web, dom, has_dom, sel_oid, args)?)
     }
     if native_id == NAT_SEL_SET_BASE_AND_EXTENT {
-        if args.len() < 4 || !range_node_is_valid(vm, web, args[0]) || !range_node_is_valid(vm, web, args[2]) {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "setBaseAndExtent requires 4 arguments"))
-        }
-        let ao = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[1])?).to_u64()
-        let fo = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[3])?).to_u64()
-        if ao > range_node_length(vm, web, dom, args[0]) || fo > range_node_length(vm, web, dom, args[2]) {
-            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Offset exceeds node length"))
-        }
-        let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
-        let back = match range_compare_bp(vm, web, dom, args[0], ao, args[2], fo) {
-            .Some(c) => c > 0
-            .None => false
-        }
-        if back {
-            vm.heap.set_prop(nr, "startContainer", args[2])
-            vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
-            vm.heap.set_prop(nr, "endContainer", args[0])
-            vm.heap.set_prop(nr, "endOffset", .Number(ao.to_f64()))
-        } else {
-            vm.heap.set_prop(nr, "startContainer", args[0])
-            vm.heap.set_prop(nr, "startOffset", .Number(ao.to_f64()))
-            vm.heap.set_prop(nr, "endContainer", args[2])
-            vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
-        }
-        range_refresh_derived(mut vm, mut web, dom, nr)
-        register_live_range(mut vm, mut web, nr)
-        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-            vm.heap.array_set_len(aid, 0)
-            let _ = vm.heap.array_push(aid, .Object(nr))
-        }
-        vm.heap.set_prop(sel_oid, "\0dir", .Number(if back { 1.0 } else { 0.0 }))
-        return .Some(.Undefined)
+        return .Some(sel_op_set_base_and_extent(mut vm, mut web, mut dom, has_dom, sel_oid, args)?)
     }
     if native_id == NAT_SEL_EXTEND {
-        if args.is_empty() || !range_node_is_valid(vm, web, args[0]) {
-            fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "extend requires a Node"))
-        }
-        let .Some(old_r) = sel_first_range(vm, web, sel_oid) else {
-            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "InvalidStateError", "Selection is empty"))
-        }
-        let fo = if args.len() >= 2 && !(args[1] is .Undefined) {
-            web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[1])?).to_u64()
-        } else {
-            0u64
-        }
-        if fo > range_node_length(vm, web, dom, args[0]) {
-            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "IndexSizeError", "Offset exceeds node length"))
-        }
-        let anchor_n = vm.heap.get_prop(old_r, if is_back { "endContainer" } else { "startContainer" })
-        let anchor_o = vm.heap.get_prop(old_r, if is_back { "endOffset" } else { "startOffset" }).to_number(vm.heap).to_u64()
-        let nr = vm.heap.alloc_object_with_proto(.Some(web.range_proto))
-        match range_compare_bp(vm, web, dom, anchor_n, anchor_o, args[0], fo) {
-            .None => {
-                vm.heap.set_prop(nr, "startContainer", args[0])
-                vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
-                vm.heap.set_prop(nr, "endContainer", args[0])
-                vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
-                vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
-            }
-            .Some(c) if c > 0 => {
-                vm.heap.set_prop(nr, "startContainer", args[0])
-                vm.heap.set_prop(nr, "startOffset", .Number(fo.to_f64()))
-                vm.heap.set_prop(nr, "endContainer", anchor_n)
-                vm.heap.set_prop(nr, "endOffset", .Number(anchor_o.to_f64()))
-                vm.heap.set_prop(sel_oid, "\0dir", .Number(1.0))
-            }
-            .Some(_) => {
-                vm.heap.set_prop(nr, "startContainer", anchor_n)
-                vm.heap.set_prop(nr, "startOffset", .Number(anchor_o.to_f64()))
-                vm.heap.set_prop(nr, "endContainer", args[0])
-                vm.heap.set_prop(nr, "endOffset", .Number(fo.to_f64()))
-                vm.heap.set_prop(sel_oid, "\0dir", .Number(0.0))
-            }
-        }
-        range_refresh_derived(mut vm, mut web, dom, nr)
-        register_live_range(mut vm, mut web, nr)
-        if vm.heap.get_own_prop(sel_oid, "\0ranges") is .Some(.Array(aid)) {
-            vm.heap.array_set_len(aid, 0)
-            let _ = vm.heap.array_push(aid, .Object(nr))
-        }
-        return .Some(.Undefined)
+        return .Some(sel_op_extend(mut vm, mut web, mut dom, has_dom, sel_oid, is_back, args)?)
     }
     if native_id == NAT_SEL_CONTAINS_NODE {
         if args.is_empty() || !range_node_is_valid(vm, web, args[0]) {
