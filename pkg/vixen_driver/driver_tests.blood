@@ -1123,3 +1123,110 @@ test "W3 live loopback thirtyfour.protocol WebDriver BiDi integration suite" {
         std.sys.Net.close_quiet(move listener)
     }
 }
+
+test "w3-b2 driver selects Poll fallback cleanly under non-native SimNet layer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        match try_open_driver_uring(listener) {
+            .None => {}
+            .Some(ring) => {
+                std.sys.Uring.close(move ring)
+                assert false
+            }
+        }
+        assert probe_driver_mux_backend(listener) == .Poll
+    }
+}
+
+test "w3-b2 driver optional Linux Uring fast-path serves live loopback HTTP /status with connect_start client" {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Stdio.Capture } {
+        let listener = match open_driver_listener("127.0.0.1", 0u16) {
+            .Ok(fd) => move fd
+            .Err(_) => { assert false; return }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+        assert port > 0u16
+
+        match try_open_driver_uring(listener) {
+            .None => {
+                // Non-Linux or seccomp-restricted environment: fallback must report `.Poll`.
+                assert probe_driver_mux_backend(listener) == .Poll
+            }
+            .Some(ring) => {
+                let state = DriverState.new("127.0.0.1", port)
+                let conns: Vec<ClientConn> = []
+                let retiring: Vec<UringRetiringFd> = []
+                let next_token: u64 = 1u64
+                let accept_armed = false
+                let got_status = false
+
+                // Arm initial accept SQE before dialing so loopback connect completes immediately.
+                let armed_ok = pump_driver_uring_once(
+                    mut state, listener, mut ring, mut conns, mut retiring,
+                    mut next_token, mut accept_armed, .Some(0u64),
+                )
+
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+                if armed_ok {
+                    match try std.sys.Net.connect_start(addr) {
+                        .Err(_) => {}
+                        .Ok(started) => {
+                            let (cfd, in_prog) = match move started {
+                                .Connected { fd } => (move fd, false)
+                                .InProgress { fd } => (move fd, true)
+                            }
+                            let connected_ok = true
+                            if in_prog {
+                                connected_ok = false
+                                if (try std.sys.Poll.open()).ok() is .Some(cpoller) {
+                                    let ctok = std.sys.Token { raw: 1u64 }
+                                    if (try std.sys.Poll.register_fd(mut cpoller, cfd.borrow(), ctok, std.sys.Interest.of(.Writable))).ok().is_some() {
+                                        let cevs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+                                        for _ in 0..20 {
+                                            let _ = pump_driver_uring_once(
+                                                mut state, listener, mut ring, mut conns, mut retiring,
+                                                mut next_token, mut accept_armed, .Some(5_000_000u64),
+                                            )
+                                            if (try std.sys.Poll.wait(mut cpoller, mut cevs, .Some(10_000_000u64))).ok() is .Some(cnt) && cnt > 0u64 {
+                                                break
+                                            }
+                                        }
+                                        let _ = (try std.sys.Poll.deregister_fd(mut cpoller, cfd.borrow())).ok()
+                                        if (try std.sys.Net.connect_finish(cfd)).ok().is_some() {
+                                            connected_ok = true
+                                        }
+                                    }
+                                    let _ = (try std.sys.Poll.close(mut cpoller)).ok()
+                                }
+                            }
+                            if connected_ok {
+                                let req = "GET /status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+                                if (try std.sys.Net.send(cfd, std.bytes.of_str(req).view_of())).ok().is_some() {
+                                    let rx = std.bytes.Bytes.with_capacity(4096u64)
+                                    for _ in 0..40 {
+                                        let _ = pump_driver_uring_once(
+                                            mut state, listener, mut ring, mut conns, mut retiring,
+                                            mut next_token, mut accept_armed, .Some(5_000_000u64),
+                                        )
+                                        let _ = (try std.sys.Net.recv_upto(cfd, mut rx, 4096u64)).ok()
+                                        let text = (try std.text.from_utf8_slice(rx.view_of())).ok() ?? ""
+                                        if text.contains("HTTP/1.1 200") && text.contains("\"ready\":true") {
+                                            got_status = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            std.sys.Net.close_quiet(move cfd)
+                        }
+                    }
+                }
+                close_driver_uring_resources(move ring, move conns, move retiring)
+                assert armed_ok
+                assert got_status
+            }
+        }
+    }
+}

@@ -1,0 +1,118 @@
+namespace css
+
+/// Per-chunk cache-line-isolated telemetry recorded during parallel style cascade resolution.
+@derive(Copy, Eq, Show)
+pub struct ParStyleWorkerStats {
+    pub chunks_resolved: u64 = 0u64
+    pub nodes_styled: u64 = 0u64
+}
+
+/// Result of `resolve_styles_par_with_stats` / `resolve_styles_par_with_parsed_sheets`:
+/// holds the bit-exact resolved `Tree` together with parallel frontier execution telemetry.
+pub struct ParStyleResult {
+    pub tree: Tree
+    pub chunk_count: u64 = 0u64
+    pub nodes_styled_parallel: u64 = 0u64
+    pub used_parallel: bool = false
+}
+
+priv struct ParStyleSlot {
+    chunk_idx: u64
+    out: Vec<ChunkStyleOut>
+    stats: ParStyleWorkerStats = ParStyleWorkerStats {}
+}
+
+/// Resolve styles over pre-parsed stylesheets using `std.tasks.par_for_chunks_mut` and
+/// `std.sync.CachePadded` per-chunk slots (strictly pure `caps: []`, zero false sharing).
+/// Pass `width_override == 0` to auto-size from `std.tasks.Tasks.width()`, or a positive
+/// value (e.g. `4`) to force multi-chunk frontier batching under `Tasks.Deterministic`.
+/// Output `Tree` is 100% bit-for-bit identical to `resolve_styles_with_parsed_sheets` /
+/// `resolve_styles_with_index`.
+pub fn resolve_styles_par_with_parsed_sheets(
+    dom: web_html.Arena,
+    move parsed_sheets: Vec<Stylesheet>,
+    palette: Palette,
+    media: MediaContext,
+    width_override: u64,
+) -> ParStyleResult needs { std.tasks.Tasks } {
+    let width = if width_override > 0u64 { width_override } else { std.tasks.Tasks.width() }
+    match prepare_parallel_style_plan(dom, move parsed_sheets, palette, media, width) {
+        .Ready(tree) => ParStyleResult {
+            tree
+            chunk_count: 0u64
+            nodes_styled_parallel: 0u64
+            used_parallel: false
+        }
+        .Planned(plan) => {
+            let n_chunks = plan.chunk_count()
+            let slots: Vec<std.sync.CachePadded<ParStyleSlot>> = Vec.with_capacity(n_chunks)
+            for ci in 0..n_chunks {
+                slots.push(std.sync.CachePadded.new(ParStyleSlot {
+                    chunk_idx: ci
+                    out: []
+                }))
+            }
+            {
+                let slice: [std.sync.CachePadded<ParStyleSlot>] = slots.view_of_mut()
+                std.tasks.par_for_chunks_mut<std.sync.CachePadded<ParStyleSlot>>(
+                    mut slice,
+                    1u64,
+                    |_: u64, mut chunk: [std.sync.CachePadded<ParStyleSlot>]| -> () {
+                        for j in 0..chunk.len {
+                            let ci = chunk[j].value.chunk_idx
+                            let resolved = plan.resolve_chunk(dom, ci)
+                            let styled_n = resolved.len()
+                            chunk[j].value.out = move resolved
+                            chunk[j].value.stats.chunks_resolved += 1u64
+                            chunk[j].value.stats.nodes_styled += styled_n
+                        }
+                    },
+                )
+            }
+            let results: Vec<Vec<ChunkStyleOut>> = Vec.with_capacity(n_chunks)
+            let chunks_done: u64 = 0u64
+            let nodes_styled_parallel: u64 = 0u64
+            for slot in move slots {
+                let inner = std.sync.CachePadded.into_inner(move slot)
+                chunks_done += inner.stats.chunks_resolved
+                nodes_styled_parallel += inner.stats.nodes_styled
+                results.push(move inner.out)
+            }
+            let tree = plan.finish(move results)
+            ParStyleResult {
+                tree
+                chunk_count: chunks_done
+                nodes_styled_parallel
+                used_parallel: true
+            }
+        }
+    }
+}
+
+/// Parse `external_sheets` and resolve full DOM styles in parallel using
+/// `std.tasks.par_for_chunks_mut` + `std.sync.CachePadded` (strictly pure `caps: []`),
+/// returning both the bit-exact `Tree` and parallel batching telemetry.
+pub fn resolve_styles_par_with_stats(
+    dom: web_html.Arena,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+    width_override: u64,
+) -> ParStyleResult needs { std.tasks.Tasks } {
+    let parsed: Vec<Stylesheet> = Vec.with_capacity(external_sheets.len())
+    for raw in external_sheets {
+        parsed.push(parse_stylesheet_with_context(raw, media))
+    }
+    resolve_styles_par_with_parsed_sheets(dom, move parsed, palette, media, width_override)
+}
+
+/// Pure `caps: []` parallel style resolution entry point over `std.tasks.Tasks`.
+/// Matches `resolve_styles_with_context` / `resolve_styles` 100% bit-for-bit.
+pub fn resolve_styles_par(
+    dom: web_html.Arena,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+) -> Tree needs { std.tasks.Tasks } {
+    resolve_styles_par_with_stats(dom, external_sheets, palette, media, 0u64).tree
+}
