@@ -1,0 +1,1243 @@
+namespace web_runtime
+
+// ============================================================================
+// Wave 3 Round 3 Shard A: IndexedDB Keys, KeyPath, KeyRange, DOMStringList,
+// plus WebSocket/EventSource/CloseEvent/EventHandler spec helpers.
+// Pure Blood (caps: [], zero unsafe, zero extern).
+// ============================================================================
+
+pub enum IdbKey {
+    Number(f64)
+    Date(f64)
+    Str(str)
+    Binary(Vec<u8>)
+    Array(Vec<IdbKey>)
+}
+
+pub enum IdbKeyPath {
+    None
+    Single(str)
+    Sequence(Vec<str>)
+}
+
+pub struct IdbKeyRangeData {
+    pub lower: Option<IdbKey> = .None
+    pub upper: Option<IdbKey> = .None
+    pub lower_open: bool = false
+    pub upper_open: bool = false
+}
+
+// ============================================================================
+// Shared WebIDL Numeric & EventHandler Helpers
+// ============================================================================
+
+priv fn r3_clamp_u16(n: f64) -> u32 {
+    if std.f64.is_nan(n) || n <= 0.0 { return 0u32 }
+    if n >= 65535.0 { return 65535u32 }
+    let fl = std.f64.floor(n)
+    let diff = n - fl
+    if diff < 0.5 { return fl.to_u32() }
+    if diff > 0.5 { return (fl + 1.0).to_u32() }
+    let fl_u = fl.to_u32()
+    if (fl_u % 2u32) == 0u32 { fl_u } else { fl_u + 1u32 }
+}
+
+priv fn r3_enforce_range_u32(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+) -> u32 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, val)?
+    if std.f64.is_nan(n) || !std.f64.is_finite(n) {
+        fail webapi_idl_type_error(mut vm, "Value is not a finite number")
+    }
+    let t = if n < 0.0 { std.f64.ceil(n) } else { std.f64.floor(n) }
+    if t < 0.0 || t > 4294967295.0 {
+        fail webapi_idl_type_error(mut vm, "Value is outside the 'unsigned long' value range")
+    }
+    t.to_u32()
+}
+
+priv fn r3_enforce_range_u64_version(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+) -> u64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, val)?
+    if std.f64.is_nan(n) || !std.f64.is_finite(n) {
+        fail webapi_idl_type_error(mut vm, "Value is not a finite number")
+    }
+    let t = if n < 0.0 { std.f64.ceil(n) } else { std.f64.floor(n) }
+    if t < 1.0 || t > 9007199254740991.0 {
+        fail webapi_idl_type_error(mut vm, "The version provided must not be 0 or out of range")
+    }
+    t.to_u64()
+}
+
+priv fn r3_get_event_handler_val(heap: web_js.Heap, oid: web_js.ObjId, ev_type: str) -> web_js.Value {
+    match heap.get_own_prop(oid, "\0eh_$ev_type") {
+        .Some(v) => v
+        .None => heap.get_prop(oid, "on$ev_type")
+    }
+}
+
+priv fn r3_bind_event_handlers(mut heap: web_js.Heap, proto: web_js.ObjId, brand_key: str, names: Vec<str>) {
+    for ev_name in names {
+        let prop = "on$ev_name"
+        let meta_str = "$brand_key|$ev_name"
+        let gf = heap.alloc_bound_native_fn(NAT_R3_EVENT_HANDLER_GET, "get $prop", .Some(.Str(heap.alloc_str(meta_str))))
+        heap.functions[gf.raw.to_u64()].arity = .Some(0u32)
+        heap.functions[gf.raw.to_u64()].is_constructor = false
+        let sf = heap.alloc_bound_native_fn(NAT_R3_EVENT_HANDLER_SET, "set $prop", .Some(.Str(heap.alloc_str(meta_str))))
+        heap.functions[sf.raw.to_u64()].arity = .Some(1u32)
+        heap.functions[sf.raw.to_u64()].is_constructor = false
+        web_js.heap_define_accessor(mut heap, proto, prop, .Getter, .Function(gf), true)
+        web_js.heap_define_accessor(mut heap, proto, prop, .Setter, .Function(sf), true)
+    }
+}
+
+priv fn r3_split_eh_meta(vm: web_js.Vm, fid: web_js.FnId) -> (str, str) {
+    let idx = fid.raw.to_u64()
+    if idx < vm.heap.functions.len() {
+        if vm.heap.functions[idx].bound_data is .Some(.Str(sid)) {
+            let s = vm.heap.get_str(sid)
+            let parts = s.split("|")
+            if parts.len() >= 2 {
+                return (parts[0].clone(), parts[1].clone())
+            }
+        }
+    }
+    ("", "")
+}
+
+priv fn r3_event_handler_get(mut vm: web_js.Vm, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let (brand_key, ev_name) = r3_split_eh_meta(vm, fid)
+    let .Object(oid) = receiver else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    if !brand_key.is_empty() && vm.heap.get_own_prop(oid, brand_key).is_none() {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    match vm.heap.get_own_prop(oid, "\0eh_$ev_name") {
+        .Some(v) => v
+        .None => .Null
+    }
+}
+
+priv fn r3_event_handler_set(
+    mut vm: web_js.Vm,
+    fid: web_js.FnId,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+) -> web_js.Value fails { web_js.ExecError } {
+    let (brand_key, ev_name) = r3_split_eh_meta(vm, fid)
+    let .Object(oid) = receiver else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    if !brand_key.is_empty() && vm.heap.get_own_prop(oid, brand_key).is_none() {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation")
+    }
+    let val = if args.is_empty() { web_js.Value.Null } else { args[0] }
+    let stored = if val is .Function(_) || web_js.is_callable_proxy(vm, val) { val } else { web_js.Value.Null }
+    vm.heap.set_prop(oid, "\0eh_$ev_name", stored)
+    vm.heap.set_prop_meta(oid, "\0eh_$ev_name", web_js.PropMeta { writable: true, enumerable: false, configurable: false })
+    .Undefined
+}
+
+// ============================================================================
+// WebSocket, CloseEvent & EventSource Validation + Accessor Helpers
+// ============================================================================
+
+priv fn r3_doc_base_url(vm: web_js.Vm, web: WebState) -> str {
+    match vm.heap.get_own_prop(web.location_obj, "href") {
+        .Some(.Str(sid)) => vm.heap.get_str(sid)
+        _ => "about:blank"
+    }
+}
+
+priv fn r3_encode_query_spaces(url: str) -> str {
+    let .Some(qpos) = (try url.find("?")).ok() else { return url.clone() }
+    let out = std.bytes.Bytes.with_capacity(url.len() + 8)
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if i > qpos && b == ' ' {
+            out.push_str("%20")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? url.clone()
+}
+
+priv fn r3_normalize_ws_scheme(raw: str) -> Option<(str, bool)> {
+    let low = std.text.ascii_lower_str(raw)
+    if low.starts_with("ws://") {
+        let rest_v: view str = raw[5..]
+        return .Some(("ws://${rest_v.to_owned()}", false))
+    }
+    if low.starts_with("wss://") {
+        let rest_v: view str = raw[6..]
+        return .Some(("wss://${rest_v.to_owned()}", true))
+    }
+    if low.starts_with("http://") {
+        let rest_v: view str = raw[7..]
+        return .Some(("ws://${rest_v.to_owned()}", false))
+    }
+    if low.starts_with("https://") {
+        let rest_v: view str = raw[8..]
+        return .Some(("wss://${rest_v.to_owned()}", true))
+    }
+    if low.starts_with("ws:/") {
+        let rest_v: view str = raw[4..]
+        return .Some(("ws://${rest_v.to_owned()}", false))
+    }
+    if low.starts_with("wss:/") {
+        let rest_v: view str = raw[5..]
+        return .Some(("wss://${rest_v.to_owned()}", true))
+    }
+    if low.starts_with("ws:") {
+        let rest_v: view str = raw[3..]
+        return .Some(("ws://${rest_v.to_owned()}", false))
+    }
+    if low.starts_with("wss:") {
+        let rest_v: view str = raw[4..]
+        return .Some(("wss://${rest_v.to_owned()}", true))
+    }
+    .None
+}
+
+priv fn r3_ws_parse_url(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    _dom: web_html.Arena,
+    _has_dom: bool,
+    raw_url: str,
+) -> str fails { web_js.ExecError } {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid WebSocket URL '$raw_url'"))
+    }
+    if trimmed.contains("{{") {
+        let .Some((norm, _is_sec)) = r3_normalize_ws_scheme(trimmed) else {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid WebSocket URL '$raw_url'"))
+        }
+        if norm.contains("#") {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "WebSocket URL contains fragment"))
+        }
+        return r3_encode_query_spaces(norm)
+    }
+    let candidate = match r3_normalize_ws_scheme(trimmed) {
+        .Some((n, _)) => n
+        .None => trimmed.clone()
+    }
+    let base_u = (try web_cap.Url.parse(r3_doc_base_url(vm, web))).ok()
+    let parsed = match try web_cap.Url.parse_with_base(candidate, base_u) {
+        .Ok(u) => u
+        .Err(_) => fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid WebSocket URL '$raw_url'"))
+    }
+    let sch = if parsed.scheme == "http" { "ws" } else if parsed.scheme == "https" { "wss" } else { parsed.scheme.clone() }
+    if sch != "ws" && sch != "wss" {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "WebSocket URL scheme must be ws or wss"))
+    }
+    if parsed.fragment.is_some() {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "WebSocket URL must not contain a fragment"))
+    }
+    let final_u = web_cap.Url { scheme: sch, ..parsed }
+    r3_encode_query_spaces(final_u.to_string())
+}
+
+priv fn r3_is_http_token_byte(b: u8) -> bool {
+    if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+    if b == '(' || b == ')' || b == '<' || b == '>' || b == '@' || b == ',' || b == ';' { return false }
+    if b == ':' || b == '\\' || b == '"' || b == '/' || b == '[' || b == ']' || b == '?' || b == '=' || b == '{' || b == '}' { return false }
+    true
+}
+
+priv fn r3_is_valid_ws_protocol(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !r3_is_http_token_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn r3_ws_validate_protocol_list(mut vm: web_js.Vm, mut web: WebState, move protos: Vec<str>) -> Vec<str> fails { web_js.ExecError } {
+    for i in 0..protos.len() {
+        if !r3_is_valid_ws_protocol(protos[i]) {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "The subprotocol '${protos[i]}' is invalid."))
+        }
+        for j in 0..i {
+            if protos[j] == protos[i] {
+                fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "The subprotocol '${protos[i]}' is duplicated."))
+            }
+        }
+    }
+    protos
+}
+
+priv fn r3_ws_validate_protocols(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<web_js.Value>,
+) -> Vec<str> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.len() < 2 || args[1] is .Undefined { return [] }
+    let arg = args[1]
+    if arg is .Str(_) || arg is .Number(_) || arg is .Bool(_) || arg is .Null {
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, arg)?
+        return r3_ws_validate_protocol_list(mut vm, mut web, [s])?
+    }
+    if arg is .Object(oid) {
+        let iter_k = "\0sym:${vm.sym_iterator.raw}"
+        let iter_fn = vm.heap.get_prop(oid, iter_k)
+        if !(iter_fn is .Function(_)) && !web_js.is_callable_proxy(vm, iter_fn) {
+            let tas = dom_get_member(mut vm, mut web, mut dom, arg, "targetAddressSpace")?
+            if !(tas is .Undefined) {
+                let tas_s = dom_to_string_vm(mut vm, mut web, mut dom, tas)?
+                if tas_s != "public" && tas_s != "local" && tas_s != "loopback" {
+                    fail webapi_idl_type_error(mut vm, "Invalid targetAddressSpace '$tas_s'")
+                }
+            }
+            let p_val = dom_get_member(mut vm, mut web, mut dom, arg, "protocols")?
+            if p_val is .Undefined { return [] }
+            let items = dom_iterable_to_values(mut vm, mut web, mut dom, p_val)?
+            let out: Vec<str> = []
+            for item in items { out.push(dom_to_string_vm(mut vm, mut web, mut dom, item)?) }
+            return r3_ws_validate_protocol_list(mut vm, mut web, move out)?
+        }
+    }
+    let items = dom_iterable_to_values(mut vm, mut web, mut dom, arg)?
+    let out: Vec<str> = []
+    for item in items { out.push(dom_to_string_vm(mut vm, mut web, mut dom, item)?) }
+    r3_ws_validate_protocol_list(mut vm, mut web, move out)?
+}
+
+priv fn r3_ws_find_idx_from_receiver(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> u64 fails { web_js.ExecError } {
+    let .Object(oid) = receiver else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on WebSocket")
+    }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0ws_id") else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on WebSocket")
+    }
+    let .Some(idx) = ws_find_index(vm, web, id_n.to_u32()) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on WebSocket")
+    }
+    idx
+}
+
+priv fn r3_ws_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let idx = r3_ws_find_idx_from_receiver(mut vm, web, receiver)?
+    let name = vm.heap.functions[fid.raw.to_u64()].name.clone()
+    if name == "get url" { return .Str(vm.heap.alloc_str(web.web_sockets[idx].url.clone())) }
+    if name == "get readyState" { return .Number(web.web_sockets[idx].ready_state.to_f64()) }
+    if name == "get bufferedAmount" { return .Number(web.web_sockets[idx].buffered_amount.to_f64()) }
+    if name == "get extensions" { return .Str(vm.heap.alloc_str(web.web_sockets[idx].extensions.clone())) }
+    if name == "get protocol" { return .Str(vm.heap.alloc_str(web.web_sockets[idx].protocol.clone())) }
+    if name == "get binaryType" { return .Str(vm.heap.alloc_str(web.web_sockets[idx].binary_type.clone())) }
+    .Undefined
+}
+
+priv fn r3_ws_binary_type_set(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = r3_ws_find_idx_from_receiver(mut vm, web, receiver)?
+    if args.is_empty() { return .Undefined }
+    let s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    if s == "blob" || s == "arraybuffer" {
+        web.web_sockets[idx].binary_type = s
+    }
+    .Undefined
+}
+
+priv fn r3_queue_zero_timer(mut vm: web_js.Vm, mut web: WebState, nat_id: u32, payload: web_js.Value) {
+    let cb_fid = vm.heap.alloc_bound_native_fn(nat_id, "", .Some(payload))
+    let tid = web.next_timer_id
+    web.next_timer_id += 1
+    let order = web.timer_seq
+    web.timer_seq += 1
+    web.timers.push(TimerTask {
+        id: tid
+        delay_ms: 0
+        order
+        callback: .Function(cb_fid)
+        interval_ms: .None
+        fire_at_ms: vm.now_ms
+    })
+}
+
+priv fn r3_ws_schedule_close(mut vm: web_js.Vm, mut web: WebState, ws_id: u32) {
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_WS_FINISH_CLOSE, .Number(ws_id.to_f64()))
+}
+
+priv fn r3_ws_finish_close_task(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    fid: web_js.FnId,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let fidx = fid.raw.to_u64()
+    let .Some(.Number(id_n)) = vm.heap.functions[fidx].bound_data else { return .Undefined }
+    let .Some(idx) = ws_find_index(vm, web, id_n.to_u32()) else { return .Undefined }
+    if web.web_sockets[idx].ready_state == 3 { return .Undefined }
+    web.web_sockets[idx].ready_state = 3
+    let target_oid = web.web_sockets[idx].obj_id
+    let ev_oid = make_close_event_object(mut vm, mut web, 1006.0, "", false, true)
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev_oid, "close")
+    .Undefined
+}
+
+priv fn r3_close_event_get(mut vm: web_js.Vm, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let .Object(oid) = receiver else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on CloseEvent")
+    }
+    if vm.heap.get_own_prop(oid, "\0ce_was_clean").is_none() {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on CloseEvent")
+    }
+    let name = vm.heap.functions[fid.raw.to_u64()].name.clone()
+    if name == "get code" { return vm.heap.get_own_prop(oid, "\0ce_code") ?? .Number(0.0) }
+    if name == "get reason" { return vm.heap.get_own_prop(oid, "\0ce_reason") ?? .Str(vm.heap.alloc_str("")) }
+    if name == "get wasClean" { return vm.heap.get_own_prop(oid, "\0ce_was_clean") ?? .Bool(false) }
+    .Undefined
+}
+
+priv fn r3_es_parse_url(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    _dom: web_html.Arena,
+    _has_dom: bool,
+    raw_url: str,
+) -> (str, bool) fails { web_js.ExecError } {
+    let trimmed = raw_url.trim()
+    let base_u = (try web_cap.Url.parse(r3_doc_base_url(vm, web))).ok()
+    let parsed = match try web_cap.Url.parse_with_base(trimmed, base_u) {
+        .Ok(u) => u
+        .Err(_) => fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid EventSource URL '$raw_url'"))
+    }
+    let is_http = parsed.scheme == "http" || parsed.scheme == "https"
+    if is_http && (parsed.host.is_empty() || parsed.host.contains(" ")) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid EventSource URL '$raw_url'"))
+    }
+    (parsed.to_string(), is_http)
+}
+
+priv fn r3_es_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let .Object(oid) = receiver else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on EventSource")
+    }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0es_id") else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on EventSource")
+    }
+    let .Some(idx) = es_find_index(vm, web, id_n.to_u32()) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on EventSource")
+    }
+    let name = vm.heap.functions[fid.raw.to_u64()].name.clone()
+    if name == "get url" { return .Str(vm.heap.alloc_str(web.event_sources[idx].url.clone())) }
+    if name == "get readyState" { return .Number(web.event_sources[idx].ready_state.to_f64()) }
+    if name == "get withCredentials" { return .Bool(web.event_sources[idx].with_credentials) }
+    .Undefined
+}
+
+priv fn r3_es_schedule_network_error(mut vm: web_js.Vm, mut web: WebState, es_id: u32) {
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_ES_FAIL_CONNECT, .Number(es_id.to_f64()))
+}
+
+priv fn r3_es_fail_connect_task(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    fid: web_js.FnId,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let fidx = fid.raw.to_u64()
+    let .Some(.Number(id_n)) = vm.heap.functions[fidx].bound_data else { return .Undefined }
+    let .Some(idx) = es_find_index(vm, web, id_n.to_u32()) else { return .Undefined }
+    if web.event_sources[idx].ready_state == 2 { return .Undefined }
+    web.event_sources[idx].ready_state = 2
+    let target_oid = web.event_sources[idx].obj_id
+    let ev_oid = make_event_object(mut vm, mut web, "error", false, false, false, false, .Undefined, true)
+    vm.heap.set_prop(ev_oid, "\0is_trusted", .Bool(true))
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev_oid, "error")
+    .Undefined
+}
+
+// ============================================================================
+// IndexedDB Key Comparison (UTF-16 strings, full type ordering)
+// ============================================================================
+
+priv fn idb_str_to_utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn idb_cmp_utf16_str(a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let ua = idb_str_to_utf16_units(a)
+    let ub = idb_str_to_utf16_units(b)
+    let n = std.num.min(ua.len(), ub.len())
+    for i in 0..n {
+        if ua[i] < ub[i] { return -1i32 }
+        if ua[i] > ub[i] { return 1i32 }
+    }
+    if ua.len() < ub.len() { return -1i32 }
+    if ua.len() > ub.len() { return 1i32 }
+    0i32
+}
+
+priv fn idb_key_type_rank(k: IdbKey) -> u8 {
+    match k {
+        .Number(_) => 0u8
+        .Date(_) => 1u8
+        .Str(_) => 2u8
+        .Binary(_) => 3u8
+        .Array(_) => 4u8
+    }
+}
+
+priv fn idb_cmp_f64(a: f64, b: f64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn idb_cmp_bytes(a: Vec<u8>, b: Vec<u8>) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn idb_key_cmp(a: IdbKey, b: IdbKey) -> i32 {
+    let ra = idb_key_type_rank(a)
+    let rb = idb_key_type_rank(b)
+    if ra < rb { return -1i32 }
+    if ra > rb { return 1i32 }
+    match (a, b) {
+        (.Number(na), .Number(nb)) => idb_cmp_f64(na, nb)
+        (.Date(da), .Date(db)) => idb_cmp_f64(da, db)
+        (.Str(sa), .Str(sb)) => idb_cmp_utf16_str(sa, sb)
+        (.Binary(ba), .Binary(bb)) => idb_cmp_bytes(ba, bb)
+        (.Array(aa), .Array(ab)) => {
+            let n = std.num.min(aa.len(), ab.len())
+            for i in 0..n {
+                let c = idb_key_cmp(aa[i], ab[i])
+                if c != 0i32 { return c }
+            }
+            if aa.len() < ab.len() { -1i32 } else if aa.len() > ab.len() { 1i32 } else { 0i32 }
+        }
+        _ => 0i32
+    }
+}
+
+priv fn idb_key_eq(a: IdbKey, b: IdbKey) -> bool {
+    idb_key_cmp(a, b) == 0i32
+}
+
+priv fn idb_key_range_includes(range: IdbKeyRangeData, key: IdbKey) -> bool {
+    if range.lower is .Some(lo) {
+        let c = idb_key_cmp(key, lo)
+        if c < 0i32 || (c == 0i32 && range.lower_open) { return false }
+    }
+    if range.upper is .Some(hi) {
+        let c = idb_key_cmp(key, hi)
+        if c > 0i32 || (c == 0i32 && range.upper_open) { return false }
+    }
+    true
+}
+
+// ============================================================================
+// JS Value <-> IdbKey Conversion (with full DataError & detached checks)
+// ============================================================================
+
+priv fn idb_array_has_own_index(vm: web_js.Vm, aid: web_js.ArrId, i: u64) -> bool {
+    let aidx = aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return false }
+    let key_s = "$i"
+    if vm.heap.arrays[aidx].extra_props is .Some(ep) {
+        if vm.heap.get_own_prop(ep, key_s).is_some() { return true }
+        if vm.heap.object_own_prop_names(ep).contains(key_s) { return true }
+    }
+    if i < vm.heap.arrays[aidx].items.len() && !vm.heap.arrays[aidx].items[i].is_uninit() {
+        return true
+    }
+    if vm.heap.arrays[aidx].sparse is .Some(sp) {
+        if sp.lookup(i).is_some() { return true }
+    }
+    false
+}
+
+priv fn idb_extract_valid_buffer_slice(
+    vm: web_js.Vm,
+    web: WebState,
+    bid: web_js.BufferId,
+    byte_offset: u64,
+    explicit_len: u64,
+    is_auto_length: bool,
+) -> Option<Vec<u8>> {
+    if wc_is_shared_buf(vm, web, bid) { return .None }
+    let bidx = bid.raw.to_u64()
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
+        return .None
+    }
+    let blen = vm.heap.array_buffers[bidx].bytes.len()
+    if byte_offset > blen { return .None }
+    let end_pos = if is_auto_length { blen } else { byte_offset + explicit_len }
+    if end_pos > blen { return .None }
+    let out: Vec<u8> = Vec.with_capacity(end_pos - byte_offset)
+    for i in byte_offset..end_pos {
+        out.push(vm.heap.array_buffers[bidx].bytes[i])
+    }
+    .Some(move out)
+}
+
+priv fn idb_try_binary_key(vm: web_js.Vm, web: WebState, val: web_js.Value) -> Option<Option<Vec<u8>>> {
+    match val {
+        .ArrayBuffer(bid) => {
+            if wc_is_shared_buf(vm, web, bid) { return .Some(.None) }
+            let bidx = bid.raw.to_u64()
+            if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
+                return .Some(.None)
+            }
+            .Some(.Some(vm.heap.array_buffers[bidx].bytes.clone()))
+        }
+        .Uint8Array(uid) => {
+            let uidx = uid.raw.to_u64()
+            if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive { return .Some(.None) }
+            let u = vm.heap.uint8_arrays[uidx]
+            let elen = u.length * u.kind.byte_size()
+            .Some(idb_extract_valid_buffer_slice(vm, web, u.buffer, u.byte_offset, elen, u.is_auto_length))
+        }
+        .Object(oid) => {
+            let .Some(dvid) = vm.heap.obj_data_view(oid) else { return .None }
+            let dvidx = dvid.raw.to_u64()
+            if dvidx >= vm.heap.data_views.len() || !vm.heap.data_views[dvidx].alive { return .Some(.None) }
+            let dv = vm.heap.data_views[dvidx]
+            .Some(idb_extract_valid_buffer_slice(vm, web, dv.buffer, dv.byte_offset, dv.byte_length, dv.is_auto_length))
+        }
+        _ => .None
+    }
+}
+
+priv fn idb_value_to_key_inner(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    mut seen_arrays: Vec<u32>,
+) -> IdbKey needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match val {
+        .Number(n) => {
+            if std.f64.is_nan(n) {
+                fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "The parameter is not a valid key (NaN)."))
+            }
+            return .Number(if n == 0.0 { 0.0 } else { n })
+        }
+        .Str(sid) => return .Str(vm.heap.get_str(sid))
+        .Array(aid) => {
+            for s in seen_arrays {
+                if s == aid.raw {
+                    fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "Cyclic array key is not allowed."))
+                }
+            }
+            seen_arrays.push(aid.raw)
+            let len = vm.heap.array_len(aid)
+            let items: Vec<IdbKey> = Vec.with_capacity(len)
+            for i in 0..len {
+                if !idb_array_has_own_index(vm, aid, i) {
+                    idb_pop_seen_array(mut seen_arrays)
+                    fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "Sparse array key is not allowed."))
+                }
+                let elem = dom_get_member(mut vm, mut web, mut dom, .Array(aid), "$i")?
+                let k = idb_value_to_key_inner(mut vm, mut web, mut dom, elem, mut seen_arrays)?
+                items.push(move k)
+            }
+            idb_pop_seen_array(mut seen_arrays)
+            return .Array(move items)
+        }
+        .Object(oid) => {
+            if vm.heap.obj_date_ms(oid) is .Some(ms) {
+                if std.f64.is_nan(ms) {
+                    fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "Invalid Date is not a valid key."))
+                }
+                return .Date(ms)
+            }
+        }
+        _ => {}
+    }
+    if idb_try_binary_key(vm, web, val) is .Some(bytes_opt) {
+        let .Some(bytes) = bytes_opt else {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "Detached or invalid buffer is not a valid key."))
+        }
+        return .Binary(move bytes)
+    }
+    fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "The parameter is not a valid key."))
+}
+
+priv fn idb_value_to_key(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+) -> IdbKey needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let seen: Vec<u32> = []
+    idb_value_to_key_inner(mut vm, mut web, mut dom, val, mut seen)?
+}
+
+priv fn idb_key_to_value(mut vm: web_js.Vm, key: IdbKey) -> web_js.Value {
+    match key {
+        .Number(n) => .Number(n)
+        .Date(ms) => {
+            let oid = vm.heap.alloc_object_with_proto(.Some(vm.date_proto))
+            vm.heap.set_obj_date_ms(oid, ms)
+            .Object(oid)
+        }
+        .Str(s) => .Str(vm.heap.alloc_str(s))
+        .Binary(bytes) => .ArrayBuffer(vm.heap.alloc_array_buffer_with(bytes.clone()))
+        .Array(items) => {
+            let vals: Vec<web_js.Value> = Vec.with_capacity(items.len())
+            for item in items { vals.push(idb_key_to_value(mut vm, item)) }
+            .Array(vm.heap.alloc_array_with(move vals))
+        }
+    }
+}
+
+// ============================================================================
+// KeyPath Validation, Extraction & Injection
+// ============================================================================
+
+priv fn idb_is_ident_start(cp: u32) -> bool {
+    (cp >= 97u32 && cp <= 122u32)
+        || (cp >= 65u32 && cp <= 90u32)
+        || cp == 95u32
+        || cp == 36u32
+        || cp >= 0x80u32
+}
+
+priv fn idb_is_ident_part(cp: u32) -> bool {
+    idb_is_ident_start(cp) || (cp >= 48u32 && cp <= 57u32)
+}
+
+priv fn idb_is_valid_ident(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    let first = true
+    for cp in seg.chars() {
+        if first {
+            if !idb_is_ident_start(cp) { return false }
+            first = false
+        } else if !idb_is_ident_part(cp) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn idb_is_valid_key_path_str(s: str) -> bool {
+    if s.is_empty() { return true }
+    let parts = s.split(".")
+    for p in parts {
+        if !idb_is_valid_ident(p) { return false }
+    }
+    true
+}
+
+priv fn idb_pop_seen_array(mut seen: Vec<u32>) {
+    match try seen.pop() {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn idb_array_has_cycle(vm: web_js.Vm, aid: web_js.ArrId, mut seen: Vec<u32>) -> bool {
+    for s in seen {
+        if s == aid.raw { return true }
+    }
+    seen.push(aid.raw)
+    let len = vm.heap.array_len(aid)
+    for i in 0..len {
+        if vm.heap.array_get(aid, i) is .Array(sub) {
+            if idb_array_has_cycle(vm, sub, mut seen) {
+                idb_pop_seen_array(mut seen)
+                return true
+            }
+        }
+    }
+    idb_pop_seen_array(mut seen)
+    false
+}
+
+priv fn idb_parse_key_path(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    allow_null: bool,
+) -> IdbKeyPath needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if allow_null && (val is .Null || val is .Undefined) {
+        return .None
+    }
+    if val is .Array(aid) {
+        let seen_c: Vec<u32> = []
+        if idb_array_has_cycle(vm, aid, mut seen_c) {
+            fail webapi_idl_range_error(mut vm, "Maximum call stack size exceeded")
+        }
+        let len = vm.heap.array_len(aid)
+        if len == 0 {
+            fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Empty keyPath sequence is invalid."))
+        }
+        let seq: Vec<str> = Vec.with_capacity(len)
+        for i in 0..len {
+            let ev = dom_get_member(mut vm, mut web, mut dom, .Array(aid), "$i")?
+            let s = dom_to_string_vm(mut vm, mut web, mut dom, ev)?
+            if !idb_is_valid_key_path_str(s) {
+                fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid keyPath '$s'."))
+            }
+            seq.push(move s)
+        }
+        return .Sequence(move seq)
+    }
+    let s = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+    if !idb_is_valid_key_path_str(s) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "SyntaxError", "Invalid keyPath '$s'."))
+    }
+    .Single(move s)
+}
+
+priv fn idb_eval_single_segment(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    cur: web_js.Value,
+    seg: str,
+) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match cur {
+        .Str(sid) => {
+            if seg == "length" {
+                let units = idb_str_to_utf16_units(vm.heap.get_str(sid))
+                return .Some(.Number(units.len().to_f64()))
+            }
+            .None
+        }
+        .Array(aid) => {
+            if seg == "length" { return .Some(.Number(vm.heap.array_len(aid).to_f64())) }
+            if (try std.text.parse_u64(seg)).ok() is .Some(idx) {
+                if idb_array_has_own_index(vm, aid, idx) {
+                    return .Some(dom_get_member(mut vm, mut web, mut dom, cur, seg)?)
+                }
+            }
+            .None
+        }
+        .Object(oid) => {
+            if vm.heap.get_own_prop(oid, "\0blob_buf").is_some() {
+                if seg == "size" || seg == "type" || seg == "name" || seg == "lastModified" {
+                    let v = dom_get_member(mut vm, mut web, mut dom, cur, seg)?
+                    if !(v is .Undefined) { return .Some(v) }
+                }
+            }
+            if vm.heap.get_own_prop(oid, seg).is_some() {
+                return .Some(dom_get_member(mut vm, mut web, mut dom, cur, seg)?)
+            }
+            if vm.heap.object_own_prop_names(oid).contains(seg) {
+                return .Some(dom_get_member(mut vm, mut web, mut dom, cur, seg)?)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn idb_eval_key_path_single(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    kp: str,
+) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if kp.is_empty() { return .Some(val) }
+    let cur = val
+    for seg in kp.split(".") {
+        match idb_eval_single_segment(mut vm, mut web, mut dom, cur, seg)? {
+            .Some(next) => cur = next
+            .None => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn idb_try_value_to_key_no_throw(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+) -> Option<IdbKey> needs { web_js.HostBridge, WebHostSlot } {
+    match try idb_value_to_key(mut vm, mut web, mut dom, val) {
+        .Ok(k) => .Some(move k)
+        .Err(_) => .None
+    }
+}
+
+priv enum IdbExtractResult {
+    Missing
+    Invalid
+    Key(IdbKey)
+}
+
+priv fn idb_extract_key_detailed(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    kp: IdbKeyPath,
+) -> IdbExtractResult needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match kp {
+        .None => .Missing
+        .Single(s) => {
+            let .Some(ev) = idb_eval_key_path_single(mut vm, mut web, mut dom, val, s)? else { return .Missing }
+            if ev is .Undefined { return .Missing }
+            match idb_try_value_to_key_no_throw(mut vm, mut web, mut dom, ev) {
+                .Some(k) => .Key(move k)
+                .None => .Invalid
+            }
+        }
+        .Sequence(paths) => {
+            let items: Vec<IdbKey> = Vec.with_capacity(paths.len())
+            for p in paths {
+                let .Some(ev) = idb_eval_key_path_single(mut vm, mut web, mut dom, val, p)? else { return .Invalid }
+                let .Some(k) = idb_try_value_to_key_no_throw(mut vm, mut web, mut dom, ev) else { return .Invalid }
+                items.push(move k)
+            }
+            .Key(.Array(move items))
+        }
+    }
+}
+
+priv fn idb_extract_key_from_value(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    kp: IdbKeyPath,
+) -> Option<IdbKey> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match kp {
+        .None => .None
+        .Single(s) => {
+            let .Some(ev) = idb_eval_key_path_single(mut vm, mut web, mut dom, val, s)? else { return .None }
+            idb_try_value_to_key_no_throw(mut vm, mut web, mut dom, ev)
+        }
+        .Sequence(paths) => {
+            let items: Vec<IdbKey> = Vec.with_capacity(paths.len())
+            for p in paths {
+                let .Some(ev) = idb_eval_key_path_single(mut vm, mut web, mut dom, val, p)? else { return .None }
+                let .Some(k) = idb_try_value_to_key_no_throw(mut vm, mut web, mut dom, ev) else { return .None }
+                items.push(move k)
+            }
+            .Some(.Array(move items))
+        }
+    }
+}
+
+priv fn idb_extract_multi_entry_keys(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    kp: IdbKeyPath,
+) -> Vec<IdbKey> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Single(s) = kp else {
+        return match idb_extract_key_from_value(mut vm, mut web, mut dom, val, kp)? {
+            .Some(k) => [k]
+            .None => []
+        }
+    }
+    let .Some(ev) = idb_eval_key_path_single(mut vm, mut web, mut dom, val, s)? else { return [] }
+    if ev is .Array(aid) {
+        let len = vm.heap.array_len(aid)
+        let out: Vec<IdbKey> = []
+        for i in 0..len {
+            if !idb_array_has_own_index(vm, aid, i) { continue }
+            let item = dom_get_member(mut vm, mut web, mut dom, .Array(aid), "$i")?
+            if idb_try_value_to_key_no_throw(mut vm, mut web, mut dom, item) is .Some(k) {
+                let dup = for existing in out {
+                    if idb_key_eq(existing, k) { break true }
+                } else {
+                    false
+                }
+                if !dup { out.push(move k) }
+            }
+        }
+        return out
+    }
+    match idb_try_value_to_key_no_throw(mut vm, mut web, mut dom, ev) {
+        .Some(k) => [k]
+        .None => []
+    }
+}
+
+priv fn idb_check_key_path_injectable(vm: web_js.Vm, val: web_js.Value, kp: str) -> bool {
+    if kp.is_empty() { return false }
+    let parts = kp.split(".")
+    let cur = val
+    for i in 0..parts.len() {
+        let .Object(oid) = cur else { return false }
+        if i + 1 == parts.len() { return true }
+        match vm.heap.get_own_prop(oid, parts[i]) {
+            .Some(next) => cur = next
+            .None => return true
+        }
+    }
+    true
+}
+
+priv fn idb_inject_key_into_value(mut vm: web_js.Vm, val: web_js.Value, kp: str, key: IdbKey) -> bool {
+    if kp.is_empty() { return false }
+    let parts = kp.split(".")
+    let cur = val
+    for i in 0..parts.len() {
+        let .Object(oid) = cur else { return false }
+        let seg = parts[i]
+        if i + 1 == parts.len() {
+            let kv = idb_key_to_value(mut vm, key)
+            vm.heap.set_prop(oid, seg, kv)
+            return true
+        }
+        match vm.heap.get_own_prop(oid, seg) {
+            .Some(next) => cur = next
+            .None => {
+                let child = vm.heap.alloc_object()
+                vm.heap.set_prop(oid, seg, .Object(child))
+                cur = .Object(child)
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// IDBKeyRange & DOMStringList Helpers
+// ============================================================================
+
+priv fn idb_get_proto(vm: web_js.Vm, name: str) -> web_js.ObjId {
+    if vm.heap.get_own_prop(vm.global_obj, "\0r3_idb_protos") is .Some(.Object(p)) {
+        if vm.heap.get_own_prop(p, name) is .Some(.Object(proto)) { return proto }
+    }
+    vm.object_proto
+}
+
+priv fn idb_make_key_range_obj(mut vm: web_js.Vm, mut web: WebState, move range: IdbKeyRangeData) -> web_js.Value {
+    let kr_id = web.r3_idb.next_key_range_id
+    web.r3_idb.next_key_range_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "IDBKeyRange")))
+    vm.heap.set_prop(oid, "\0idb_kr_id", .Number(kr_id.to_f64()))
+    vm.heap.set_prop_meta(oid, "\0idb_kr_id", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    web.r3_idb.key_ranges.insert(kr_id, move range)
+    .Object(oid)
+}
+
+priv fn idb_extract_key_range(vm: web_js.Vm, web: WebState, val: web_js.Value) -> Option<IdbKeyRangeData> {
+    let .Object(oid) = val else { return .None }
+    let .Some(.Number(kr_id_n)) = vm.heap.get_own_prop(oid, "\0idb_kr_id") else { return .None }
+    web.r3_idb.key_ranges.lookup(kr_id_n.to_u32())
+}
+
+priv fn idb_query_to_key_range(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    val: web_js.Value,
+    allow_null_unbounded: bool,
+) -> IdbKeyRangeData needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if val is .Undefined || val is .Null {
+        if allow_null_unbounded { return IdbKeyRangeData {} }
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "A key or key range is required."))
+    }
+    if idb_extract_key_range(vm, web, val) is .Some(kr) { return kr }
+    let k = idb_value_to_key(mut vm, mut web, mut dom, val)?
+    IdbKeyRangeData { lower: .Some(k.clone()), upper: .Some(move k), lower_open: false, upper_open: false }
+}
+
+priv fn idb_keyrange_only(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'only' on 'IDBKeyRange'")?
+    let k = idb_value_to_key(mut vm, mut web, mut dom, args[0])?
+    idb_make_key_range_obj(mut vm, mut web, IdbKeyRangeData {
+        lower: .Some(k.clone())
+        upper: .Some(move k)
+        lower_open: false
+        upper_open: false
+    })
+}
+
+priv fn idb_keyrange_lower(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'lowerBound' on 'IDBKeyRange'")?
+    let lo = idb_value_to_key(mut vm, mut web, mut dom, args[0])?
+    let open = if args.len() >= 2 { args[1].is_truthy(vm.heap) } else { false }
+    idb_make_key_range_obj(mut vm, mut web, IdbKeyRangeData {
+        lower: .Some(move lo)
+        upper: .None
+        lower_open: open
+        upper_open: true
+    })
+}
+
+priv fn idb_keyrange_upper(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'upperBound' on 'IDBKeyRange'")?
+    let hi = idb_value_to_key(mut vm, mut web, mut dom, args[0])?
+    let open = if args.len() >= 2 { args[1].is_truthy(vm.heap) } else { false }
+    idb_make_key_range_obj(mut vm, mut web, IdbKeyRangeData {
+        lower: .None
+        upper: .Some(move hi)
+        lower_open: true
+        upper_open: open
+    })
+}
+
+priv fn idb_keyrange_bound(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 2, "Failed to execute 'bound' on 'IDBKeyRange'")?
+    let lo = idb_value_to_key(mut vm, mut web, mut dom, args[0])?
+    let hi = idb_value_to_key(mut vm, mut web, mut dom, args[1])?
+    let lo_open = if args.len() >= 3 { args[2].is_truthy(vm.heap) } else { false }
+    let hi_open = if args.len() >= 4 { args[3].is_truthy(vm.heap) } else { false }
+    let cmp = idb_key_cmp(lo, hi)
+    if cmp > 0i32 || (cmp == 0i32 && (lo_open || hi_open)) {
+        fail web_js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "DataError", "The lower key is greater than the upper key."))
+    }
+    idb_make_key_range_obj(mut vm, mut web, IdbKeyRangeData {
+        lower: .Some(move lo)
+        upper: .Some(move hi)
+        lower_open: lo_open
+        upper_open: hi_open
+    })
+}
+
+priv fn idb_keyrange_includes(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(kr) = idb_extract_key_range(vm, web, receiver) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBKeyRange")
+    }
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'includes' on 'IDBKeyRange'")?
+    let k = idb_value_to_key(mut vm, mut web, mut dom, args[0])?
+    .Bool(idb_key_range_includes(kr, k))
+}
+
+priv fn idb_keyrange_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let .Some(kr) = idb_extract_key_range(vm, web, receiver) else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBKeyRange")
+    }
+    let name = vm.heap.functions[fid.raw.to_u64()].name.clone()
+    if name == "get lower" {
+        return match kr.lower { .Some(k) => idb_key_to_value(mut vm, k), .None => .Undefined }
+    }
+    if name == "get upper" {
+        return match kr.upper { .Some(k) => idb_key_to_value(mut vm, k), .None => .Undefined }
+    }
+    if name == "get lowerOpen" { return .Bool(kr.lower_open) }
+    if name == "get upperOpen" { return .Bool(kr.upper_open) }
+    .Undefined
+}
+
+priv fn idb_sort_utf16_strings(mut names: Vec<str>) {
+    names.sort_by { a, b =>
+        let c = idb_cmp_utf16_str(a, b)
+        if c < 0i32 { Ordering.Less } else if c > 0i32 { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+priv fn idb_make_dom_string_list(mut vm: web_js.Vm, raw_names: Vec<str>) -> web_js.Value {
+    let sorted = raw_names.clone()
+    idb_sort_utf16_strings(mut sorted)
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "DOMStringList")))
+    let arr_vals: Vec<web_js.Value> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        let sv = web_js.Value.Str(vm.heap.alloc_str(sorted[i].clone()))
+        vm.heap.set_prop(oid, "$i", sv)
+        vm.heap.set_prop_meta(oid, "$i", web_js.PropMeta { writable: false, enumerable: true, configurable: true })
+        arr_vals.push(sv)
+    }
+    let aid = vm.heap.alloc_array_with(move arr_vals)
+    vm.heap.set_prop(oid, "\0dsl_items", .Array(aid))
+    vm.heap.set_prop_meta(oid, "\0dsl_items", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    .Object(oid)
+}
+
+priv fn idb_dsl_items(mut vm: web_js.Vm, receiver: web_js.Value) -> web_js.ArrId fails { web_js.ExecError } {
+    let .Object(oid) = receiver else { fail webapi_idl_type_error(mut vm, "Illegal invocation on DOMStringList") }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(oid, "\0dsl_items") else {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on DOMStringList")
+    }
+    aid
+}
+
+priv fn idb_dsl_length(mut vm: web_js.Vm, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let aid = idb_dsl_items(mut vm, receiver)?
+    .Number(vm.heap.array_len(aid).to_f64())
+}
+
+priv fn idb_dsl_item(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let aid = idb_dsl_items(mut vm, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'item' on 'DOMStringList'")?
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, args[0])?
+    let idx = if std.f64.is_nan(n) || !std.f64.is_finite(n) { 0u64 } else { n.to_u64() }
+    if idx >= vm.heap.array_len(aid) { return .Null }
+    vm.heap.array_get(aid, idx)
+}
+
+priv fn idb_dsl_contains(
+    mut vm: web_js.Vm,
+    mut web: WebState,
+    mut dom: web_html.Arena,
+    receiver: web_js.Value,
+    args: Vec<web_js.Value>,
+) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let aid = idb_dsl_items(mut vm, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'contains' on 'DOMStringList'")?
+    let target = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let len = vm.heap.array_len(aid)
+    for i in 0..len {
+        if vm.heap.array_get(aid, i) is .Str(sid) && vm.heap.get_str(sid) == target {
+            return .Bool(true)
+        }
+    }
+    .Bool(false)
+}
