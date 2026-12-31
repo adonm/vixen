@@ -34,8 +34,108 @@ pub struct BatchStats {
     pub dispatch_order: Vec<u64> = []
 }
 
+priv fn default_net_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x76u8, 0x69u8, 0x78u8, 0x65u8, 0x6Eu8, 0x2Du8, 0x6Eu8, 0x65u8,
+        0x74u8, 0x2Du8, 0x73u8, 0x69u8, 0x70u8, 0x2Du8, 0x30u8, 0x31u8,
+    ])
+}
+
+/// Non-blocking descriptor readiness classification returned by `poll_fd_readiness` and `probe_fd_readiness`.
+@derive(Copy, Eq, Show)
+pub enum ReadinessState {
+    Readable
+    Writable
+    ReadWrite
+    Hangup
+    Error
+    TimedOut
+}
+
+/// Classify a single `std.sys.PollEvent` into a `ReadinessState`.
+pub fn classify_poll_event(ev: std.sys.PollEvent) -> ReadinessState {
+    if ev.error {
+        return .Error
+    }
+    if ev.readable && ev.writable {
+        return .ReadWrite
+    }
+    if ev.readable {
+        return .Readable
+    }
+    if ev.writable {
+        return .Writable
+    }
+    if ev.hangup {
+        return .Hangup
+    }
+    .TimedOut
+}
+
+/// Poll an already-registered `std.sys.Poller` once for `target_token`, merging split read/write events.
+pub fn poll_fd_readiness(
+    mut p: std.sys.Poller,
+    target_token: std.sys.Token,
+    timeout_ns: Option<u64>,
+) -> ReadinessState needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let count = std.sys.Poll.wait(mut p, mut events, timeout_ns)?
+    if count == 0u64 {
+        return .TimedOut
+    }
+    let matched = false
+    let readable = false
+    let writable = false
+    let hangup = false
+    let failed = false
+    for ev in events {
+        if ev.token == target_token {
+            matched = true
+            if ev.readable { readable = true }
+            if ev.writable { writable = true }
+            if ev.hangup { hangup = true }
+            if ev.error { failed = true }
+        }
+    }
+    if !matched {
+        return .TimedOut
+    }
+    classify_poll_event(std.sys.PollEvent {
+        token: target_token
+        readable
+        writable
+        hangup
+        error: failed
+    })
+}
+
+/// Open a temporary `std.sys.Poll` queue, register `fd` for `interest`, and probe readiness once.
+pub fn probe_fd_readiness(
+    fd: i32,
+    interest: std.sys.Interest,
+    timeout_ns: Option<u64>,
+) -> ReadinessState needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let token = std.sys.Token { raw: 1u64 }
+    std.sys.Poll.register(mut poller, fd, token, interest)?
+    poll_fd_readiness(mut poller, token, timeout_ns)?
+}
+
+/// Non-blocking readiness check for stdin IPC (`fd = 0`, 0 ns timeout).
+/// Regular files or non-pollable descriptors (e.g. Linux `EPERM` on `epoll_ctl`) map to `.TimedOut`.
+priv fn probe_stdin_ipc_ready() -> ReadinessState needs { std.sys.Poll } {
+    let interest = std.sys.Interest.of(.Readable)
+    try { probe_fd_readiness(0i32, interest, .Some(0u64))? } catch {
+        std.sys.IoError { kind: .NotPermitted | .Invalid | .WouldBlock | .TimedOut, .. } => .TimedOut
+        std.sys.IoError { kind: .BrokenPipe | .UnexpectedEof, .. } => .Hangup
+        std.sys.IoError { .. } => .Error
+    }
+}
+
 /// Isolated network service state owning the RFC 6265 cookie jar, optional SQLite DB path,
-/// optional persistent `DiskHttpCache` directory, and in-memory RFC 9111 `web_cap.HttpCache`.
+/// optional persistent `DiskHttpCache` directory, in-memory RFC 9111 `web_cap.HttpCache`,
+/// and a per-service SipHash key defending untrusted-key maps against HashDoS.
 pub struct NetService {
     pub cookies: web_storage.CookieJar
     pub response_cache: web_cap.HttpCache
@@ -48,6 +148,14 @@ pub struct NetService {
     pub max_redirects: u32 = vixen.net_ipc.MAX_REDIRECTS
     pub max_response_bytes: u64 = vixen.net_ipc.MAX_RESPONSE_BYTES
     pub max_decoded_bytes: u64 = vixen.net_ipc.MAX_DECODED_BYTES
+    pub sip_key: std.crypto.SipKey = default_net_sip_key()
+}
+
+/// Reseed `svc.sip_key` from host CSPRNG entropy so production `std.SecureMap` tables use a random key.
+pub fn NetService.reseed_sip_key(mut svc: NetService) needs { std.sys.Random } {
+    if (try std.crypto.SipKey.random()).ok() is .Some(key) {
+        svc.sip_key = key
+    }
 }
 
 /// Configure persistent `DiskHttpCache` directory and LRU byte budget on `svc`.
@@ -797,16 +905,11 @@ priv fn combine_header_values(pairs: Vec<(str, str)>, name: str) -> str {
 }
 
 priv fn has_cache_sensitive_request_header(pairs: Vec<(str, str)>) -> bool {
-    for pair in pairs {
-        if web_cap.eq_ignore_ascii_case(pair.0, "authorization")
-            || web_cap.eq_ignore_ascii_case(pair.0, "proxy-authorization")
-            || web_cap.eq_ignore_ascii_case(pair.0, "cookie")
-            || web_cap.eq_ignore_ascii_case(pair.0, "range")
-        {
-            return true
-        }
-    }
-    false
+    let indexed = vixen.net_ipc.index_headers(pairs)
+    indexed.contains_str("authorization")
+        || indexed.contains_str("proxy-authorization")
+        || indexed.contains_str("cookie")
+        || indexed.contains_str("range")
 }
 
 priv fn effective_cache_request_headers(
@@ -815,10 +918,11 @@ priv fn effective_cache_request_headers(
 ) -> Vec<(str, str)> {
     let pairs = vixen.net_ipc.ipc_headers_to_pairs(headers)
     if accept_text {
-        if !vixen.net_ipc.has_header(pairs, "accept") {
+        let indexed = vixen.net_ipc.index_headers(pairs)
+        if !indexed.contains_str("accept") {
             pairs.push(("Accept", vixen.net_ipc.DEFAULT_ACCEPT))
         }
-        if !vixen.net_ipc.has_header(pairs, "accept-encoding") {
+        if !indexed.contains_str("accept-encoding") {
             pairs.push(("Accept-Encoding", vixen.net_ipc.DEFAULT_ACCEPT_ENCODING))
         }
     }
@@ -1068,6 +1172,7 @@ priv fn invalidate_cached_url(
 // Wire Response Construction (JSON + Zero-Base64 VNB Binary Framing)
 // ============================================================================
 
+@cold
 priv fn error_wire_response(
     binary_response: bool,
     binary_framing: bool,
@@ -1165,15 +1270,16 @@ priv fn cached_wire_response(
     binary_framing: bool,
     max_decoded: u64,
 ) -> vixen.net_ipc.WireResponse {
-    let final_url = vixen.net_ipc.header_get(entry.headers, vixen.net_ipc.CACHE_FINAL_URL_HEADER)
+    let hdr_index = vixen.net_ipc.index_headers(entry.headers)
+    let final_url = hdr_index.get_cloned_str(vixen.net_ipc.CACHE_FINAL_URL_HEADER)
         ?? entry.url.clone()
     let default_ct = if binary_response {
         "application/octet-stream"
     } else {
         "text/html; charset=utf-8"
     }
-    let content_type = vixen.net_ipc.header_get(entry.headers, "content-type") ?? default_ct
-    let content_encoding = vixen.net_ipc.header_get(entry.headers, "content-encoding") ?? ""
+    let content_type = hdr_index.get_cloned_str("content-type") ?? default_ct
+    let content_encoding = hdr_index.get_cloned_str("content-encoding") ?? ""
     let out_headers = vixen.net_ipc.response_headers_for_bridge(entry.headers)
     let decoded: Vec<u8> = if entry.body.is_empty() {
         []
@@ -1296,8 +1402,9 @@ priv fn finalize_fetch_outcome(
     } else {
         "text/html; charset=utf-8"
     }
-    let content_type = vixen.net_ipc.header_get(resp_header_pairs, "content-type") ?? default_ct
-    let content_encoding = vixen.net_ipc.header_get(resp_header_pairs, "content-encoding") ?? ""
+    let resp_hdr_index = vixen.net_ipc.index_headers_with_key(resp_header_pairs, svc.sip_key)
+    let content_type = resp_hdr_index.get_cloned_str("content-type") ?? default_ct
+    let content_encoding = resp_hdr_index.get_cloned_str("content-encoding") ?? ""
     let out_headers = vixen.net_ipc.response_headers_for_bridge(resp_header_pairs)
     for sc in outcome.redirect_set_cookies {
         out_headers.push(vixen.net_ipc.Header { key: "set-cookie", value: sc.clone() })
@@ -1660,7 +1767,7 @@ priv struct CompletedFetch {
 
 priv struct BatchScheduler {
     pending: Vec<PlannedFetch>
-    in_flight_by_origin: Map<str, u64>
+    in_flight_by_origin: std.SecureMap<str, u64>
     total_in_flight: u64
     waiters: u64
     max_per_origin: u64
@@ -1668,7 +1775,6 @@ priv struct BatchScheduler {
     peak_total_in_flight: u64
     peak_per_origin_in_flight: u64
     dispatch_order: Vec<u64>
-    outcomes: Vec<CompletedFetch>
 }
 
 priv enum ClaimResult {
@@ -1715,7 +1821,7 @@ priv fn claim_next_fetch(
         if st.total_in_flight < st.max_total {
             for i in 0..st.pending.len() {
                 let orig = st.pending[i].origin_key.clone()
-                let cur = st.in_flight_by_origin.lookup(orig) ?? 0u64
+                let cur = st.in_flight_by_origin.get_cloned_str(orig) ?? 0u64
                 if cur < st.max_per_origin {
                     let item = remove_planned_at(mut st.pending, i)
                     let next_orig = cur + 1u64
@@ -1740,23 +1846,21 @@ priv fn claim_next_fetch(
     }
 }
 
-priv fn finish_fetch_item(
+priv fn release_fetch_slot(
     sched: view std.sync.Mutex<BatchScheduler>,
     wake_ch: std.sync.Channel<u8>,
-    move done: CompletedFetch,
+    origin_key: str,
 ) {
     sched.with { mut st =>
-        let orig = done.plan.origin_key.clone()
-        let cur = st.in_flight_by_origin.lookup(orig) ?? 0u64
+        let cur = st.in_flight_by_origin.get_cloned_str(origin_key) ?? 0u64
         if cur > 1u64 {
-            st.in_flight_by_origin.insert(move orig, cur - 1u64)
+            st.in_flight_by_origin.insert(origin_key.clone(), cur - 1u64)
         } else {
-            let _ = st.in_flight_by_origin.remove(orig)
+            let _ = st.in_flight_by_origin.remove(origin_key)
         }
         if st.total_in_flight > 0u64 {
             st.total_in_flight -= 1u64
         }
-        st.outcomes.push(move done)
         if st.pending.is_empty() {
             std.sync.Channel.close(wake_ch)
         } else if st.waiters > 0u64 {
@@ -1766,23 +1870,24 @@ priv fn finish_fetch_item(
     }
 }
 
-priv fn batch_worker_loop(
+priv fn run_one_scheduled_fetch(
     sched: view std.sync.Mutex<BatchScheduler>,
     wake_ch: std.sync.Channel<u8>,
     cookie_lock: view std.sync.Mutex<web_storage.CookieJar>,
     now_ms: u64,
     max_redirects: u32,
     max_response_bytes: u64,
-) needs { http.Client } {
+) -> Option<CompletedFetch> needs { http.Client } {
     loop {
         match claim_next_fetch(sched, wake_ch) {
-            .Done => break
+            .Done => return .None
             .Wait => {
                 try { let _ = wake_ch.recv()? } catch {
-                    std.sync.ChannelClosed {} => break
+                    std.sync.ChannelClosed {} => return .None
                 }
             }
             .Work(plan) => {
+                let origin_key = plan.origin_key.clone()
                 let res: Result<RedirectOutcome, str> = match try execute_redirects_locked(
                     plan.parsed_url,
                     plan.method,
@@ -1798,7 +1903,8 @@ priv fn batch_worker_loop(
                     .Ok(out) => .Ok(move out)
                     .Err(e) => .Err(e.message())
                 }
-                finish_fetch_item(sched, wake_ch, CompletedFetch { plan, outcome: move res })
+                release_fetch_slot(sched, wake_ch, origin_key)
+                return .Some(CompletedFetch { plan, outcome: move res })
             }
         }
     }
@@ -1817,6 +1923,61 @@ priv fn build_batch_wire_envelope(
         json_items.push(vixen.net_ipc.wire_to_response(item))
     }
     .Json(vixen.net_ipc.Response.BatchResult { id: batch_id, results: move json_items })
+}
+
+priv fn apply_completed_fetches(
+    completed: Vec<Option<CompletedFetch>>,
+    now_ms: u64,
+    mut svc: NetService,
+    mut adc: ActiveDiskCache,
+    mut slots: Vec<Option<vixen.net_ipc.WireResponse>>,
+) needs { std.sys.Fs } {
+    let cookies_to_persist: Vec<web_storage.Cookie> = []
+    for maybe_done in completed {
+        let .Some(done) = maybe_done else { continue }
+        let plan = done.plan
+        match done.outcome {
+            .Ok(outcome) => {
+                for c in outcome.persisted_cookies {
+                    cookies_to_persist.push(c.clone())
+                }
+                let wire = finalize_fetch_outcome(
+                    plan.id,
+                    plan.raw_url,
+                    plan.parsed_url,
+                    plan.method,
+                    plan.cache_key,
+                    plan.req_pair_headers,
+                    plan.can_cache,
+                    plan.binary_response,
+                    svc.binary_framing,
+                    plan.stale_entry,
+                    outcome,
+                    now_ms,
+                    mut svc,
+                    mut adc,
+                )
+                if !plan.swr_only {
+                    slots[plan.orig_idx] = .Some(move wire)
+                }
+            }
+            .Err(err_msg) => {
+                if !plan.swr_only {
+                    slots[plan.orig_idx] = .Some(error_wire_response(
+                        plan.binary_response,
+                        svc.binary_framing,
+                        plan.id,
+                        0u16,
+                        plan.raw_url,
+                        "",
+                        [],
+                        err_msg,
+                    ))
+                }
+            }
+        }
+    }
+    flush_persisted_cookies(mut svc, cookies_to_persist, now_ms)
 }
 
 priv fn handle_fetch_batch_internal(
@@ -1858,12 +2019,13 @@ priv fn handle_fetch_batch_internal(
 
     if !pending.is_empty() {
         sort_planned_fetches(mut pending)
+        let pending_count = pending.len()
         let max_per = if limits.max_per_origin == 0u64 { MAX_CONCURRENT_PER_ORIGIN } else { limits.max_per_origin }
         let max_tot = if limits.max_total == 0u64 { MAX_CONCURRENT_TOTAL } else { limits.max_total }
-        let workers = if pending.len() < max_tot { pending.len() } else { max_tot }
+        let workers = if pending_count < max_tot { pending_count } else { max_tot }
         let sched = std.sync.Mutex.new(BatchScheduler {
             pending: move pending
-            in_flight_by_origin: Map.new()
+            in_flight_by_origin: std.SecureMap.with_key(svc.sip_key)
             total_in_flight: 0u64
             waiters: 0u64
             max_per_origin: max_per
@@ -1871,7 +2033,6 @@ priv fn handle_fetch_batch_internal(
             peak_total_in_flight: 0u64
             peak_per_origin_in_flight: 0u64
             dispatch_order: []
-            outcomes: []
         })
         let wake_ch = std.sync.Channel.new<u8>(workers + 8u64)
         defer std.sync.Channel.release(move wake_ch)
@@ -1881,8 +2042,8 @@ priv fn handle_fetch_batch_internal(
         let max_red = svc.max_redirects
         let max_bytes = svc.max_response_bytes
 
-        std.tasks.parallel_for(workers) { _ =>
-            batch_worker_loop(sched, wake_ch, cookie_lock, now_ms, max_red, max_bytes)
+        let completed = std.tasks.for_n_bounded(pending_count, workers) { _ =>
+            run_one_scheduled_fetch(sched, wake_ch, cookie_lock, now_ms, max_red, max_bytes)
         }
 
         svc.cookies = std.sync.Mutex.into_inner(move cookie_lock)
@@ -1891,51 +2052,7 @@ priv fn handle_fetch_batch_internal(
         stats.peak_per_origin_in_flight = final_sched.peak_per_origin_in_flight
         stats.dispatch_order = final_sched.dispatch_order
 
-        let cookies_to_persist: Vec<web_storage.Cookie> = []
-        for done in final_sched.outcomes {
-            let plan = done.plan
-            match done.outcome {
-                .Ok(outcome) => {
-                    for c in outcome.persisted_cookies {
-                        cookies_to_persist.push(c.clone())
-                    }
-                    let wire = finalize_fetch_outcome(
-                        plan.id,
-                        plan.raw_url,
-                        plan.parsed_url,
-                        plan.method,
-                        plan.cache_key,
-                        plan.req_pair_headers,
-                        plan.can_cache,
-                        plan.binary_response,
-                        svc.binary_framing,
-                        plan.stale_entry,
-                        outcome,
-                        now_ms,
-                        mut svc,
-                        mut adc,
-                    )
-                    if !plan.swr_only {
-                        slots[plan.orig_idx] = .Some(move wire)
-                    }
-                }
-                .Err(err_msg) => {
-                    if !plan.swr_only {
-                        slots[plan.orig_idx] = .Some(error_wire_response(
-                            plan.binary_response,
-                            svc.binary_framing,
-                            plan.id,
-                            0u16,
-                            plan.raw_url,
-                            "",
-                            [],
-                            err_msg,
-                        ))
-                    }
-                }
-            }
-        }
-        flush_persisted_cookies(mut svc, cookies_to_persist, now_ms)
+        apply_completed_fetches(completed, now_ms, mut svc, mut adc, mut slots)
     }
 
     let ordered: Vec<vixen.net_ipc.WireResponse> = Vec.with_capacity(n)
@@ -2033,10 +2150,15 @@ priv fn handle_ipc_req_wire_with_disk(
     .Json(vixen.net_ipc.Response.Ack { id: 0, ok: true })
 }
 
+@cold
+priv fn log_ipc_error(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vixen-net: $msg")
+}
+
 priv fn write_ipc_wire_resp(resp: vixen.net_ipc.WireResponse) -> bool needs { std.sys.Stdio } {
     let framed = try { vixen.net_ipc.encode_wire_frame(resp)? } catch {
         e => {
-            std.sys.Stdio.eprintln("vixen-net: frame encode error: ${e.message()}")
+            log_ipc_error("frame encode error: ${e.message()}")
             return false
         }
     }
@@ -2045,7 +2167,7 @@ priv fn write_ipc_wire_resp(resp: vixen.net_ipc.WireResponse) -> bool needs { st
         true
     } catch {
         e => {
-            std.sys.Stdio.eprintln("vixen-net: stdout write error: ${std.text.show(e)}")
+            log_ipc_error("stdout write error: ${std.text.show(e)}")
             false
         }
     }
@@ -2067,7 +2189,7 @@ pub fn run_ipc_loop(
         chunk.clear()
         let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
             e => {
-                std.sys.Stdio.eprintln("vixen-net: stdin read error: ${std.text.show(e)}")
+                log_ipc_error("stdin read error: ${std.text.show(e)}")
                 return 1u8
             }
         }
@@ -2083,7 +2205,7 @@ pub fn run_ipc_loop(
                         id: 0
                         message: e.message()
                     }))
-                    std.sys.Stdio.eprintln("vixen-net: framing error: ${e.message()}")
+                    log_ipc_error("framing error: ${e.message()}")
                     return 1u8
                 }
             }
@@ -2132,13 +2254,18 @@ pub fn main() -> u8 {
         let db_path = resolve_db_path(args.view_of())
         let svc = try { NetService.with_db_path(db_path)? } catch {
             web_storage.Error.Sql(_) | web_storage.Error.InvalidData(_) => {
-                std.sys.Stdio.eprintln("vixen-net: cookie db init failed")
+                log_ipc_error("cookie db init failed")
                 return 2u8
             }
         }
+        svc.reseed_sip_key()
         let cache_dir = resolve_http_cache_dir(args.view_of())
         let cache_max_bytes = resolve_http_cache_max_bytes()
         svc.with_http_cache(cache_dir, cache_max_bytes)
+        if probe_stdin_ipc_ready() == .Error {
+            log_ipc_error("stdin IPC descriptor reported poll error")
+            return 1u8
+        }
         run_ipc_loop(mut svc)
     }
 }

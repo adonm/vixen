@@ -509,3 +509,170 @@ test "v8 run_ipc_loop negotiates binary framing and streams Ping, Fetch, FetchBa
         assert http.ClientStubCtrl.request_count() == 2u64
     }
 }
+
+test "v8 SecureMap SipHash hardening backs NetService keys, header lookup, and origin counters" {
+    provide { std.sys.Random.Fixed } {
+        let svc = NetService.new(DEFAULT_CACHE_ENTRIES)
+        svc.reseed_sip_key()
+
+        let m_rand: std.SecureMap<str, u64> = std.SecureMap.new()?
+        m_rand.insert("https://origin-a.test:443", 2u64)
+        m_rand.insert("https://origin-b.test:443", 5u64)
+        assert m_rand.len() == 2u64
+        assert m_rand.get_cloned_str("https://origin-a.test:443") == .Some(2u64)
+        assert m_rand.get_cloned_str("https://origin-b.test:443") == .Some(5u64)
+        assert m_rand.remove("https://origin-a.test:443") == .Some(2u64)
+        assert !m_rand.contains_str("https://origin-a.test:443")
+
+        let hdr_pairs: Vec<(str, str)> = [
+            ("Authorization", "Bearer secret"),
+            ("Content-Type", "application/json"),
+            ("content-type", "text/plain"),
+        ]
+        assert has_cache_sensitive_request_header(hdr_pairs)
+        assert !has_cache_sensitive_request_header([("Accept", "text/html")])
+
+        let indexed = vixen.net_ipc.index_headers_with_key(hdr_pairs, svc.sip_key)
+        assert indexed.get_cloned_str("content-type") == .Some("application/json")
+        assert indexed.contains_str("authorization")
+    }
+}
+
+test "v8 std.sys.Poll readiness helpers classify events deterministically under Poll.Test" {
+    provide { std.sys.Poll.Test } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+
+        let tok_in = std.sys.Token { raw: 10u64 }
+        let tok_other = std.sys.Token { raw: 20u64 }
+        let rw_interest = std.sys.Interest.of(.Readable).with(.Writable)
+        std.sys.Poll.register(mut poller, 7i32, tok_in, rw_interest)?
+        std.sys.Poll.register(mut poller, 8i32, tok_other, std.sys.Interest.of(.Readable))?
+
+        // 1. Quiet poller times out and records timeout argument
+        assert poll_fd_readiness(mut poller, tok_in, .Some(5_000_000u64))? == .TimedOut
+        assert std.sys.test_poll_waits(poller) == 1u64
+        assert std.sys.test_poll_last_timeout(poller) == .Some(5_000_000u64)
+
+        // 2. Ready event on a different fd/token does not falsely match tok_in
+        std.sys.test_poll_ready(mut poller, 8i32, std.sys.ReadySet.of(.Readable))?
+        assert poll_fd_readiness(mut poller, tok_in, .Some(0u64))? == .TimedOut
+
+        // 3. Readable, Writable, ReadWrite, Hangup, and Error transitions on tok_in
+        std.sys.test_poll_ready(mut poller, 7i32, std.sys.ReadySet.of(.Readable))?
+        assert poll_fd_readiness(mut poller, tok_in, .Some(0u64))? == .Readable
+
+        std.sys.test_poll_ready(mut poller, 7i32, std.sys.ReadySet.of(.Writable))?
+        assert poll_fd_readiness(mut poller, tok_in, .Some(0u64))? == .Writable
+
+        std.sys.test_poll_ready(
+            mut poller,
+            7i32,
+            std.sys.ReadySet.of(.Readable).with(.Writable),
+        )?
+        assert poll_fd_readiness(mut poller, tok_in, .Some(0u64))? == .ReadWrite
+
+        std.sys.test_poll_ready(mut poller, 7i32, std.sys.ReadySet.of(.Hangup))?
+        assert poll_fd_readiness(mut poller, tok_in, .Some(0u64))? == .Hangup
+
+        std.sys.test_poll_ready(mut poller, 7i32, std.sys.ReadySet.of(.Failed))?
+        assert poll_fd_readiness(mut poller, tok_in, .Some(0u64))? == .Error
+
+        // 4. Temporary probe_fd_readiness + probe_stdin_ipc_ready succeed with zero syscalls
+        assert probe_fd_readiness(0i32, std.sys.Interest.of(.Readable), .Some(0u64))? == .TimedOut
+        assert probe_stdin_ipc_ready() == .TimedOut
+    }
+}
+
+test "v8 FetchBatch for_n_bounded preserves deterministic order, bounds concurrency, and packs VNB headers" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let origins: Vec<str> = ["https://alpha.test", "https://beta.test", "https://gamma.test"]
+        let specs: Vec<vixen.net_ipc.FetchSpec> = []
+        for i in 0..12u64 {
+            let origin = origins[i % 3u64]
+            let is_bin = (i % 2u64) == 0u64
+            let url = "$origin/item-$i"
+            let body_bytes: Vec<u8> = if is_bin {
+                [0xAAu8, 0xBBu8, i.to_u8(), (i * 7u64).to_u8()]
+            } else {
+                std.bytes.of_str("payload-$i")
+            }
+            let ct = if is_bin { "application/octet-stream" } else { "text/plain" }
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Url { url: url.clone() }
+                reply: .Ok {
+                    status: 200u16
+                    headers: stub_hdrs([("Content-Type", ct), ("Cache-Control", "max-age=120")])
+                    body: move body_bytes
+                }
+            })
+            let prio = if i == 11u64 {
+                vixen.net_ipc.FetchPriority.Document
+            } else if is_bin {
+                vixen.net_ipc.FetchPriority.Image
+            } else {
+                vixen.net_ipc.FetchPriority.Script
+            }
+            specs.push(vixen.net_ipc.FetchSpec {
+                id: 500u64 + i
+                url
+                binary_response: is_bin
+                priority: prio
+            })
+        }
+
+        let svc = NetService.new(DEFAULT_CACHE_ENTRIES)
+        svc.binary_framing = true
+        let limits = BatchLimits { max_per_origin: 2u64, max_total: 4u64 }
+        let (wire, stats) = handle_fetch_batch_wire_at(700u64, specs, 10_000u64, mut svc, limits)
+
+        assert stats.total_requests == 12u64
+        assert stats.network_fetches == 12u64
+        assert stats.peak_per_origin_in_flight >= 1u64
+        assert stats.peak_per_origin_in_flight <= 2u64
+        assert stats.peak_total_in_flight >= 1u64
+        assert stats.peak_total_in_flight <= 4u64
+        assert stats.dispatch_order.len() == 12u64
+        assert stats.dispatch_order[0] == 511u64
+
+        // Verify VNB\x01 bind.Pack wire encoding (no JSON '{' header byte) and exact order preservation
+        let payload = vixen.net_ipc.encode_wire_payload(wire)?
+        assert vixen.net_ipc.is_binary_wire_payload(payload.view_of())
+        assert payload[4] == vixen.net_ipc.BINARY_TAG_RAW_BATCH
+        // Byte 17 is first item kind (BATCH_ITEM_RAW_BYTES = 1), bytes 18..22 meta_len, byte 22 is VnbHeaderWire.tag (1 != '{')
+        assert payload[17] == 1u8
+        assert payload[22] == vixen.net_ipc.BINARY_TAG_RAW_BYTES
+        assert payload[22] != '{'
+
+        let decoded = vixen.net_ipc.decode_wire_response(payload.view_of())?
+        let .RawBatch { id: 700u64, items } = decoded else {
+            assert false
+            return
+        }
+        assert items.len() == 12u64
+        for i in 0..12u64 {
+            let want_id = 500u64 + i
+            if (i % 2u64) == 0u64 {
+                let .RawBytes(raw) = items[i] else {
+                    assert false
+                    return
+                }
+                assert raw.id == want_id
+                assert raw.body == [0xAAu8, 0xBBu8, i.to_u8(), (i * 7u64).to_u8()]
+            } else {
+                let .Json(.TextResult { id, body, .. }) = items[i] else {
+                    assert false
+                    return
+                }
+                assert id == want_id
+                assert body == "payload-$i"
+            }
+        }
+    }
+}
