@@ -8,19 +8,19 @@
 
 <p align="center">
   A minimal, zero-<code>unsafe</code>, capability-gated web browser written <strong>100% in <a href="https://github.com/anomalyco/blood">Blood</a></strong>.<br/>
-  Unified zero-<code>unsafe</code> Blood web engine + thin 3-binary multi-process shell (<code>334.4k</code> LOC across <code>22</code> workspace packages; standalone JS/Wasm from <a href="https://github.com/adonm/blood-js"><code>adonm/blood-js</code></a>) · Links solely against <code>libc</code> and <code>libm</code> on Linux.
+  Unified zero-<code>unsafe</code> Blood web engine + thin 3-binary multi-process shell (<code>346.3k</code> LOC across <code>22</code> workspace packages; standalone JS/Wasm from <a href="https://github.com/adonm/blood-js"><code>adonm/blood-js</code></a>) · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
-> **Pre-alpha (`v0.14.0` + Wave 2 on `main`, Blood `0.0.28`):** `0.x` tracks active web-conformance, performance, and Blood-alignment waves (`1.0.0` is reserved for daily-driver parity). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
+> **Pre-alpha (`v0.14.0` + Wave 3 on `main`, Blood `0.0.28`):** `0.x` tracks active web-conformance, performance, and Blood-alignment waves (`1.0.0` is reserved for daily-driver parity). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
 
 ---
 
 ## Design Principles
 
-1. **Zero `unsafe` in the web engine:** All `15` workspace packages under `pkg/*` (`11` pure `caps: []`; `4` capability-gated), both worker binaries (`bin/vixen-tab`, `bin/vixen-net`), `tools/*`, and external `blood-js` (`web_js`, `wasm_js`) contain zero `unsafe` and zero `extern`/`ffi`. Native windowing FFI is isolated strictly to the outer desktop host in `app/` (`ui` and `wayland_shm`) plus opt-in `js_aot_dl` in `tools/js-bench`.
-2. **Compile-time capability isolation:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system, per-package `caps` manifests, root `workspace.blood` transitive `Grant`s, and `bandage.toml` architectural boundaries. `vixen-tab` declares `caps: [.Stdio]` **only** — the compiler proves untrusted web content cannot open sockets, read files, spawn processes, or inspect environment variables.
-3. **Flat arenas, zero pointer cycles, linear resources:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`, `FragmentTree`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `@derive(Copy)` `u32` handles, with `linear` types (`ShmRing`, `BrowserDb`, `DiskHttpCache`, `ClientConn`) enforcing deterministic cleanup.
-4. **Minimal native footprint, Blood-first ecosystem:** Pure-Blood HTML5, CSS, Layout, ES2025/Wasm VM, OpenType/CFF/COLR rasterizer, WOFF1/2 decoder, and Wayland `wl_shm` tiled compositor — built on `22` official Blood `.Blood` packages with zero HarfBuzz, FreeType, Skia, or libwayland link dependencies.
+1. **Zero `unsafe` in the web engine:** All `15` workspace packages under `pkg/*` (`10` pure `caps: []`; `5` capability-gated), both worker binaries (`bin/vixen-tab`, `bin/vixen-net`), `tools/*`, and external `blood-js` (`web_js`, `wasm_js`) contain zero `unsafe` and zero `extern`/`ffi`. Native windowing FFI is isolated strictly to the outer desktop host in `app/` (`ui` and `wayland_shm`) plus opt-in `js_aot_dl` in `tools/js-bench`.
+2. **Compile-time + kernel capability isolation:** Side effects flow through Blood's `service` / `layer` / `needs` / `fails` system, per-package `caps` manifests (`18/18` audited packages sealed), root `workspace.blood` transitive `Grant`s, and `bandage.toml` architectural boundaries. `vixen-tab` declares `caps: [.Stdio]` **only** at compile time and runs under Linux `PR_SET_NO_NEW_PRIVS` + Landlock ABI v6 deny-all + seccomp-BPF at runtime.
+3. **Flat arenas, zero pointer cycles, linear resources:** DOM (`NodeId`), CSS (`Tree`), Layout (`DisplayDoc`, `FragmentTree`), Paint (`DisplayList`), and JS (`Heap` `ObjId`/`StrId`/`FnId`) live in contiguous typed `Vec`s addressed by `@derive(Copy)` `u32` handles, with `11` `linear` types (`ShmRing`, `BlobLease`, `SandboxGuard`, `BrowserDb`, `DiskHttpCache`, `CdpSession`, `BidiSession`, `ClientConn`, etc.) enforcing deterministic cleanup.
+4. **Minimal native footprint, Blood-first ecosystem:** Pure-Blood HTML5, CSS, Layout, ES2025/Wasm VM, OpenType/CFF/COLR rasterizer, WOFF1/2 decoder, and Wayland `wl_shm` tiled compositor — built on `23` direct official Blood `.Blood` packages with zero HarfBuzz, FreeType, Skia, or libwayland link dependencies.
 5. **Deterministic offline verification + lean binaries:** Unit tests swap live I/O for `Net.Offline`, `http.Client.Stub`, `MemFs`, and `Clock.Fixed` via `provide {}` (and run pure packages on Blood's VM lane with `BLOOD_TEST_VM=1`), while `app/` routes offline CLI paths through closed-channel `IpcHttpClient` to avoid duplicate service monomorphizations.
 
 ---
@@ -39,7 +39,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the Blood-native design principles,
 
 ---
 
-## Conformance & Verification (`main` / Wave 2)
+## Conformance & Verification (`main` / Wave 3)
 
 <p align="center">
   <img src="assets/diagrams/conformance-overview.svg" alt="Vixen Official Spec Conformance Scoreboard" />
@@ -52,13 +52,13 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the Blood-native design principles,
 | Official WPT URL (`urltestdata.json`) | **987 / 987 (100.0%)** | Full WHATWG URL standard |
 | Official WPT Expanded (`1,145` files) | **1,136+ / 1,145 (99.2%+)** · **79,543+ / 79,552 (100.0%)** subtests | `100%` on `backgrounds`, `display`, `sizing`, `transforms`, `variables`, `url/core`, `url/searchparams`, `fetch/headers`, `dom/ranges`, `html/atob`, `html/tabular-data` |
 | Official WPT Round 2 (`2,280` files) | **2,245+ / 2,280 (98.5%+)** · **59,648+ / 59,756 (99.8%)** subtests | Wave 2 pushed `css-container-queries` to **207/207 (100%)** and gained **+26** DOM/Fetch/Streams/Encoding subtests (`0` regressions); real-testharness CI canary **42/42** (`2,232/2,232` subtests) |
-| Official WPT Round 3 SPA Baseline (`1,818` files) | **125 / 1,818** all-pass · **12,248 / 22,649 (54.1%)** subtests | 16 SPA suites (`forms`, `history`, `browsing-the-web`, `subgrid`, `anchor-position`, `overflow`, `pointerevents`, `uievents`, `selection`, `fetch`, `websockets`, `eventsource`, `webstorage`, `indexeddb`, `canvas`, `webidl`) |
+| Official WPT Round 3 SPA Corpus (`1,818` files) | **226 / 1,818** all-pass · **18,657** subtests | Wave 3 gained **+101** files (`+1` standalone) & **+5,977** subtests (`0` regressions) across 16 SPA suites |
 | Official TC39 Test262 (via `adonm/blood-js`) | **100%** across all tracked suites | `es2025-core` (`40,839`), `Temporal` (`4,628`), `intl402` (`3,436`), `annexB` (`1,074`), `module-code` (`601`), `atomics-sab` (`511`), `shadow-realm` (`61`), `hashbang` (`29`) |
-| Headless Automation E2E | **100% PASS** | `scripts/bidi-e2e.mjs` (**7/7** WebDriver BiDi scenarios) + `scripts/bloodwright-e2e.mjs` (**4/4** SPAs + live 18-tool MCP over HTTP & stdio) |
+| Headless Automation & Replay E2E | **100% PASS** | `bidi-e2e.mjs` (**7/7** BiDi) + `bloodwright-e2e.mjs` (**4/4** SPAs + 18-tool MCP stdio/HTTP) + `replay-corpus.mjs` (**6/6** fixtures CDP+BiDi) |
 
 | Workspace & Performance Metric (Linux `x86_64`) | Measured |
 |---|---|
-| Workspace test & bench suite | `831` `test` blocks · `86` `blood bench` functions · `0` lint findings · `0` new Bandage findings · `15/15` `audit-safety` PASS |
+| Workspace test & bench suite | `896` `test` blocks · `100` `blood bench` functions · `0` Blood lint · **`0` Bandage lint (`0.0%` dup)** · `18/18` `audit-safety` PASS |
 | Cold CLI startup | `~2.1 ms` |
 | HTML5 parse (`html5lib`) / CSS parse (1,000 rules) | `125.6 MB/s` · `0.77 ms` |
 | Paint `DisplayList` (1,500 blocks) / Typography drift | `75.1 µs` · `<0.02 px` layout-vs-paint drift (`100%` repeat-pass `GlyphCache` hit) |

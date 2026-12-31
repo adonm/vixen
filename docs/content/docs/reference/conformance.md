@@ -18,12 +18,12 @@ icon: check
 | **WPT Real-Testharness CI Canary** | **42 / 42 files (100%, 444 subtests)** | Gated in GitHub Actions (`wpt-canary` job) |
 | **WPT Round 2** (`2,280` official files) | **2,245 / 2,280 files (98.5%)** | Includes Wave 2 `+36` CQ and `+26` DOM/Fetch/Streams/Encoding subtests (`0` regressions) |
 | **WPT Expanded** (`1,145` files) | **1,112 / 1,145 files (97.1%)** | Core DOM, CSS, URL, Encoding, Fetch, Streams |
-| **WPT Round 3 SPA Baseline** (`1,818` files, 16 suites) | **12,248 / 22,649 subtests (54.1%)** | Active Wave 3 burn-down target (Navigation/History, Shadow DOM, Observers, Forms, Selection) |
+| **WPT Round 3 SPA Corpus** (`1,818` files, 16 suites) | **226 / 1,818** all-pass · **18,657** subtests | Wave 3 gained **+101** files (`+1` standalone) and **+5,977** subtests (`0` regressions) across Storage, History, Forms, Selection, Events, WebIDL, and CSS Anchor Positioning |
 | **WebDriver BiDi E2E** (`scripts/bidi-e2e.mjs`) | **7 / 7 scenarios (100%)** | Loopback `serve --bidi` incl. redirects & `3xx` cookies |
-| **Bloodwright Direct Session** (`bloodwright-smoke.mjs`) | **PASS** | Gated in GitHub Actions (`verify` job on Linux) |
+| **Bloodwright & Replay Corpus E2E** | **100% PASS** | `bloodwright-e2e.mjs` (**4/4** SPAs + 18-tool MCP stdio/HTTP) + `replay-corpus.mjs` (**6/6** fixtures CDP + BiDi) |
 
 ## Workspace Verification & Benchmarks
 
-- **Unit & Integration Tests:** `831` Blood test blocks across `22` workspace packages (`0` `unsafe`, `0` FFI in engine).
-- **Statistical Benchmarks:** `86` `pub fn bench_*` functions runnable via `blood bench`, plus `tools/dev` `bench-browser` offline whole-browser benchmark suite.
-- **CI Gates:** GitHub Actions runs `Verify (linux & macos)` (check, lint, test, release build, conformance, screenshot, multi-process, Bloodwright smoke), `WPT real-testharness canary`, and `Bandage static analysis`.
+- **Unit, Property & Mutation Tests:** `896` Blood test blocks across `22` workspace packages (`0` `unsafe`, `0` FFI in engine), `pkg/verify` + `verify.breaks` suites across all `8` core packages, and `37` `@budget` allocation gates.
+- **Statistical Benchmarks:** `100` `pub fn bench_*` functions runnable via `blood bench`, plus `tools/dev` `bench-browser` offline whole-browser benchmark suite.
+- **CI & Nightly Gates:** GitHub Actions runs `Verify (linux & macos)`, `hardened` (`--guard` & `--asan`), `WPT real-testharness canary`, `Bandage static analysis` (**0 lint findings**, **0.0% duplication**), plus nightly `--fuzz` and replay corpus checks.
