@@ -29,6 +29,7 @@ Commands:
   test-io            Run I/O packages natively (tools/dev)
   test-changed       Run tests only for changed packages (tools/dev)
   pbt                Run native Blood property-based tests (tools/dev)
+  test-hardened      Run hardened --guard, --asan, and --fuzz lanes (tools/dev)
   test-vm            Alias for test-fast (pure VM lane)
   audit-safety       Capability/unsafe/FFI workspace audit (tools/dev)
   quality            Run bandage against bandage.toml + baseline (tools/dev)
@@ -376,7 +377,7 @@ case "$cmd" in
   fetch)
     blood pkg fetch
     ;;
-  check|test-fast|test-io|test-changed|pbt|test-native|wpt-build|wpt|bench-build|bench|bench-all|bench-browser|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
+  check|test-fast|test-io|test-changed|pbt|test-hardened|test-native|wpt-build|wpt|bench-build|bench|bench-all|bench-browser|audit-safety|quality|quality-audit|quality-baseline|worktree|worktree-clean)
     ensure_vixen_dev
     exec .tmp/vixen-dev "$cmd" "$@"
     ;;
