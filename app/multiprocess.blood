@@ -1161,7 +1161,6 @@ pub fn ProcessSupervisor.fetch_text(
     vixen.net_ipc.to_legacy_response(resp)
 }
 
-// bandage-ignore-next-line unused-function -- legacy ProcessSupervisor binary fetch helper
 pub fn ProcessSupervisor.fetch_bytes(
     mut sup: ProcessSupervisor,
     url: str,
@@ -1798,6 +1797,204 @@ priv fn verify_sandbox_and_shm_ipc(
 
 /// CLI handler for `--processes [text|json]`: exercises real OS `vixen-net` + 2 isolated `vixen-tab`
 /// processes, verifies same-origin PID reuse, cross-origin PID separation, and `[.Stdio]` sandboxing.
+priv fn verify_net_worker_ready(
+    mut sup: ProcessSupervisor,
+) -> u32 needs { std.sys.Process } fails { browser_ipc.Error } {
+    let pong = sup.ping_net()?
+    match move pong {
+        .Pong { role, .. } if role == "vixen-net" => ()
+        other => fail browser_ipc.Error.InvalidJson("expected vixen-net Pong, got ${std.text.show(other)}")
+    }
+    let .Some(net_pid) = sup.net_pid() else {
+        fail browser_ipc.Error.Disconnected("missing PID for vixen-net")
+    }
+    if net_pid == 0u32 {
+        fail browser_ipc.Error.Disconnected("invalid PID 0 for vixen-net")
+    }
+    net_pid
+}
+
+priv fn verify_tab_worker_contract(
+    sup: ProcessSupervisor,
+    site: str,
+    label: str,
+) -> u32 fails { browser_ipc.Error } {
+    let .Some(pid) = sup.tab_pid_for_site(site) else {
+        fail browser_ipc.Error.Disconnected("missing PID for site $site")
+    }
+    let caps = sup.tab_caps_for_site(site) ?? ""
+    if caps != "[.Stdio]" {
+        fail browser_ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps")
+    }
+    if !sup.tab_binary_framing_for_site(site) {
+        fail browser_ipc.Error.InvalidBinary("$label worker did not negotiate VTB binary framing")
+    }
+    pid
+}
+
+priv fn verify_origin_a_first_render(
+    mut sup: ProcessSupervisor,
+) -> (str, u32, Vec<u8>) needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
+    let url_a1 = try { web_cap.Url.parse("https://example.com/a")? } catch {
+        e => fail browser_ipc.Error.InvalidJson(e.message())
+    }
+    let html_a1 = """
+        <!doctype html>
+        <html><head><title>Origin A1</title><style>p { color: #38bdf8; }</style></head>
+        <body><p id="out">pending</p><script>document.getElementById("out").textContent = "alpha-" + (6 * 7);</script></body></html>
+        """
+    let res_a1 = sup.render_isolated(
+        url_a1,
+        html_a1,
+        [],
+        [],
+        IsolatedRenderOptions { include_debug_dumps: true },
+    )?
+    let sample_dl_a = match res_a1 {
+        .RenderResult { layout_text, display_list_bin, display_list_json, js_instructions, .. } => {
+            let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
+            if !layout_text.contains("alpha-42") || !dl_ok || display_list_json.is_empty() || js_instructions == 0 {
+                fail browser_ipc.Error.InvalidJson("origin A1 render verification failed")
+            }
+            display_list_bin.clone()
+        }
+        other => fail browser_ipc.Error.InvalidJson("origin A1 failed: ${std.text.show(other)}")
+    }
+    let site_a = browser_ipc.site_key_for_url(url_a1)
+    let pid_a1 = verify_tab_worker_contract(sup, site_a, "origin A")?
+    (site_a, pid_a1, sample_dl_a)
+}
+
+priv fn verify_origin_a_reuse_and_events(
+    mut sup: ProcessSupervisor,
+    site_a: str,
+    pid_a1: u32,
+) -> web_cap.Url needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
+    let url_a2 = try { web_cap.Url.parse("https://example.com/second")? } catch {
+        e => fail browser_ipc.Error.InvalidJson(e.message())
+    }
+    let html_a2 = """
+        <!doctype html>
+        <html><head><title>Origin A2</title></head>
+        <body><p id="out">pending</p><button id="go">Go</button><script>
+          document.getElementById("out").textContent = "alpha-reuse";
+          document.getElementById("go").addEventListener("click", () => {
+            document.getElementById("out").textContent = "alpha-clicked";
+          });
+          let tid = setInterval(() => {
+            document.getElementById("out").textContent = "alpha-ticked";
+            clearInterval(tid);
+          }, 50);
+        </script></body></html>
+        """
+    let res_a2 = sup.render_isolated(
+        url_a2,
+        html_a2,
+        [],
+        [],
+        IsolatedRenderOptions { include_debug_dumps: true },
+    )?
+    match res_a2 {
+        .RenderResult { layout_text, .. } => {
+            if !layout_text.contains("alpha-reuse") {
+                fail browser_ipc.Error.InvalidJson("origin A2 render verification failed")
+            }
+        }
+        other => fail browser_ipc.Error.InvalidJson("origin A2 failed: ${std.text.show(other)}")
+    }
+    let probe_a2 = web_html.parse_html(html_a2)
+    let .Some(go_node) = probe_a2.get_element_by_id("go") else {
+        fail browser_ipc.Error.InvalidJson("origin A2 missing #go element")
+    }
+    let ev_a2 = sup.dispatch_event(url_a2, go_node.raw, "click", "", "", true)?
+    match ev_a2 {
+        .FrameUpdate { dirty, layout_text, display_list_bin, .. } => {
+            let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
+            if !dirty || !dl_ok || !layout_text.contains("alpha-clicked") {
+                fail browser_ipc.Error.InvalidJson("origin A2 click dispatch verification failed")
+            }
+        }
+        other => fail browser_ipc.Error.InvalidJson("origin A2 click failed: ${std.text.show(other)}")
+    }
+    let tick_a2 = sup.tick_tab(url_a2, 100, true)?
+    match tick_a2 {
+        .FrameUpdate { dirty, fired_timers, layout_text, display_list_bin, .. } => {
+            let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
+            if !dirty || !dl_ok || fired_timers == 0 || !layout_text.contains("alpha-ticked") {
+                fail browser_ipc.Error.InvalidJson("origin A2 tick verification failed")
+            }
+        }
+        other => fail browser_ipc.Error.InvalidJson("origin A2 tick failed: ${std.text.show(other)}")
+    }
+    let .Some(pid_a2) = sup.tab_pid_for_site(site_a) else {
+        fail browser_ipc.Error.Disconnected("missing PID after same-origin reuse")
+    }
+    if pid_a1 != pid_a2 {
+        fail browser_ipc.Error.InvalidJson("same-origin PID mismatch: $pid_a1 != $pid_a2")
+    }
+    url_a2
+}
+
+priv fn verify_origin_b_isolation(
+    mut sup: ProcessSupervisor,
+    net_pid: u32,
+    pid_a1: u32,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
+    let url_b = try { web_cap.Url.parse("https://news.ycombinator.com/b")? } catch {
+        e => fail browser_ipc.Error.InvalidJson(e.message())
+    }
+    let html_b = """
+        <!doctype html>
+        <html><head><title>Origin B</title><style>p { color: #f59e0b; }</style></head>
+        <body><p id="out">pending</p><script>document.getElementById("out").textContent = "beta-" + (10 + 9);</script></body></html>
+        """
+    let res_b = sup.render_isolated(
+        url_b,
+        html_b,
+        [],
+        [],
+        IsolatedRenderOptions { include_debug_dumps: true },
+    )?
+    match res_b {
+        .RenderResult { layout_text, display_list_bin, display_list_json, js_instructions, .. } => {
+            let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
+            if !layout_text.contains("beta-19") || !dl_ok || display_list_json.is_empty() || js_instructions == 0 {
+                fail browser_ipc.Error.InvalidJson("origin B render verification failed")
+            }
+        }
+        other => fail browser_ipc.Error.InvalidJson("origin B failed: ${std.text.show(other)}")
+    }
+    let site_b = browser_ipc.site_key_for_url(url_b)
+    let pid_b = verify_tab_worker_contract(sup, site_b, "origin B")?
+    if pid_a1 == pid_b || pid_a1 == net_pid || pid_b == net_pid {
+        fail browser_ipc.Error.InvalidJson("cross-origin isolation violated: pids net=$net_pid a=$pid_a1 b=$pid_b")
+    }
+    site_b
+}
+
+priv fn verify_kernel_sandbox_and_crashes(
+    mut sup: ProcessSupervisor,
+    site_a: str,
+    pid_a1: u32,
+    sample_dl_a: Vec<u8>,
+    site_b: str,
+) fails { browser_ipc.Error } {
+    let att_summary = verify_sandbox_and_shm_ipc(site_a, pid_a1, sample_dl_a)?
+    let ks_a = sup.tab_kernel_sandbox_for_site(site_a) ?? KernelSandboxStatus {}
+    let ks_b = sup.tab_kernel_sandbox_for_site(site_b) ?? KernelSandboxStatus {}
+    if std.os.linux() && !sup.sandbox_disabled && sup.sandbox_so.is_some() {
+        if !ks_a.is_enforced() || !ks_b.is_enforced() {
+            fail browser_ipc.Error.InvalidJson(
+                "live OS kernel sandbox not enforced (site_a=${ks_a.format_summary()}, site_b=${ks_b.format_summary()})",
+            )
+        }
+    }
+    sup.table.set_sandbox_attestation("$att_summary kernel_sandbox: ${ks_a.format_summary()}")
+    if sup.table.total_crashes() != 0u64 || sup.table.crash_count_for_site(site_a) != 0u64 {
+        fail browser_ipc.Error.InvalidJson("unexpected worker crashes during --processes self-check")
+    }
+}
+
 pub fn run_processes_cli(
     format: str,
     no_sandbox: bool,
@@ -1815,184 +2012,15 @@ pub fn run_processes_cli(
     sup.seed_coordinator()
 
     let err_msg = try {
-        // 1. Verify vixen-net Pong with role == "vixen-net"
-        let pong = sup.ping_net()?
-        match move pong {
-            .Pong { role, .. } if role == "vixen-net" => ()
-            other => fail browser_ipc.Error.InvalidJson("expected vixen-net Pong, got ${std.text.show(other)}")
-        }
-        let .Some(net_pid) = sup.net_pid() else {
-            fail browser_ipc.Error.Disconnected("missing PID for vixen-net")
-        }
-        if net_pid == 0u32 {
-            fail browser_ipc.Error.Disconnected("invalid PID 0 for vixen-net")
-        }
-
-        // 2. Render first origin https://example.com/a in sandboxed vixen-tab ([.Stdio])
-        let url_a1 = try { web_cap.Url.parse("https://example.com/a")? } catch {
-            e => fail browser_ipc.Error.InvalidJson(e.message())
-        }
-        let html_a1 = """
-            <!doctype html>
-            <html><head><title>Origin A1</title><style>p { color: #38bdf8; }</style></head>
-            <body><p id="out">pending</p><script>document.getElementById("out").textContent = "alpha-" + (6 * 7);</script></body></html>
-            """
-        let res_a1 = sup.render_isolated(
-            url_a1,
-            html_a1,
-            [],
-            [],
-            IsolatedRenderOptions { include_debug_dumps: true },
-        )?
-        let sample_dl_a: Vec<u8> = []
-        match res_a1 {
-            .RenderResult { layout_text, display_list_bin, display_list_json, js_instructions, .. } => {
-                let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
-                if !layout_text.contains("alpha-42") || !dl_ok || display_list_json.is_empty() || js_instructions == 0 {
-                    fail browser_ipc.Error.InvalidJson("origin A1 render verification failed")
-                }
-                sample_dl_a = display_list_bin.clone()
-            }
-            other => fail browser_ipc.Error.InvalidJson("origin A1 failed: ${std.text.show(other)}")
-        }
-        let site_a = browser_ipc.site_key_for_url(url_a1)
-        let .Some(pid_a1) = sup.tab_pid_for_site(site_a) else {
-            fail browser_ipc.Error.Disconnected("missing PID for site $site_a")
-        }
-        let caps_a = sup.tab_caps_for_site(site_a) ?? ""
-        if caps_a != "[.Stdio]" {
-            fail browser_ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps_a")
-        }
-        if !sup.tab_binary_framing_for_site(site_a) {
-            fail browser_ipc.Error.InvalidBinary("origin A worker did not negotiate VTB binary framing")
-        }
-
-        // 3. Same-origin second render https://example.com/second MUST reuse the same PID,
-        //    and handle live interactive DispatchEvent + Tick frames on that exact PID.
-        let url_a2 = try { web_cap.Url.parse("https://example.com/second")? } catch {
-            e => fail browser_ipc.Error.InvalidJson(e.message())
-        }
-        let html_a2 = """
-            <!doctype html>
-            <html><head><title>Origin A2</title></head>
-            <body><p id="out">pending</p><button id="go">Go</button><script>
-              document.getElementById("out").textContent = "alpha-reuse";
-              document.getElementById("go").addEventListener("click", () => {
-                document.getElementById("out").textContent = "alpha-clicked";
-              });
-              let tid = setInterval(() => {
-                document.getElementById("out").textContent = "alpha-ticked";
-                clearInterval(tid);
-              }, 50);
-            </script></body></html>
-            """
-        let res_a2 = sup.render_isolated(
-            url_a2,
-            html_a2,
-            [],
-            [],
-            IsolatedRenderOptions { include_debug_dumps: true },
-        )?
-        match res_a2 {
-            .RenderResult { layout_text, .. } => {
-                if !layout_text.contains("alpha-reuse") {
-                    fail browser_ipc.Error.InvalidJson("origin A2 render verification failed")
-                }
-            }
-            other => fail browser_ipc.Error.InvalidJson("origin A2 failed: ${std.text.show(other)}")
-        }
-        let probe_a2 = web_html.parse_html(html_a2)
-        let .Some(go_node) = probe_a2.get_element_by_id("go") else {
-            fail browser_ipc.Error.InvalidJson("origin A2 missing #go element")
-        }
-        let ev_a2 = sup.dispatch_event(url_a2, go_node.raw, "click", "", "", true)?
-        match ev_a2 {
-            .FrameUpdate { dirty, layout_text, display_list_bin, .. } => {
-                let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
-                if !dirty || !dl_ok || !layout_text.contains("alpha-clicked") {
-                    fail browser_ipc.Error.InvalidJson("origin A2 click dispatch verification failed")
-                }
-            }
-            other => fail browser_ipc.Error.InvalidJson("origin A2 click failed: ${std.text.show(other)}")
-        }
-        let tick_a2 = sup.tick_tab(url_a2, 100, true)?
-        match tick_a2 {
-            .FrameUpdate { dirty, fired_timers, layout_text, display_list_bin, .. } => {
-                let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
-                if !dirty || !dl_ok || fired_timers == 0 || !layout_text.contains("alpha-ticked") {
-                    fail browser_ipc.Error.InvalidJson("origin A2 tick verification failed")
-                }
-            }
-            other => fail browser_ipc.Error.InvalidJson("origin A2 tick failed: ${std.text.show(other)}")
-        }
-        let .Some(pid_a2) = sup.tab_pid_for_site(site_a) else {
-            fail browser_ipc.Error.Disconnected("missing PID after same-origin reuse")
-        }
-        if pid_a1 != pid_a2 {
-            fail browser_ipc.Error.InvalidJson("same-origin PID mismatch: $pid_a1 != $pid_a2")
-        }
-
-        // 4. Cross-origin render https://news.ycombinator.com/b MUST spawn a distinct OS PID
-        let url_b = try { web_cap.Url.parse("https://news.ycombinator.com/b")? } catch {
-            e => fail browser_ipc.Error.InvalidJson(e.message())
-        }
-        let html_b = """
-            <!doctype html>
-            <html><head><title>Origin B</title><style>p { color: #f59e0b; }</style></head>
-            <body><p id="out">pending</p><script>document.getElementById("out").textContent = "beta-" + (10 + 9);</script></body></html>
-            """
-        let res_b = sup.render_isolated(
-            url_b,
-            html_b,
-            [],
-            [],
-            IsolatedRenderOptions { include_debug_dumps: true },
-        )?
-        match res_b {
-            .RenderResult { layout_text, display_list_bin, display_list_json, js_instructions, .. } => {
-                let dl_ok = (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
-                if !layout_text.contains("beta-19") || !dl_ok || display_list_json.is_empty() || js_instructions == 0 {
-                    fail browser_ipc.Error.InvalidJson("origin B render verification failed")
-                }
-            }
-            other => fail browser_ipc.Error.InvalidJson("origin B failed: ${std.text.show(other)}")
-        }
-        let site_b = browser_ipc.site_key_for_url(url_b)
-        let .Some(pid_b) = sup.tab_pid_for_site(site_b) else {
-            fail browser_ipc.Error.Disconnected("missing PID for site $site_b")
-        }
-        let caps_b = sup.tab_caps_for_site(site_b) ?? ""
-        if caps_b != "[.Stdio]" {
-            fail browser_ipc.Error.InvalidJson("expected vixen-tab caps [.Stdio], got $caps_b")
-        }
-        if pid_a1 == pid_b || pid_a1 == net_pid || pid_b == net_pid {
-            fail browser_ipc.Error.InvalidJson("cross-origin isolation violated: pids net=$net_pid a=$pid_a1 b=$pid_b")
-        }
-
-        if !sup.tab_binary_framing_for_site(site_b) {
-            fail browser_ipc.Error.InvalidBinary("origin B worker did not negotiate VTB binary framing")
-        }
+        let net_pid = verify_net_worker_ready(mut sup)?
+        let (site_a, pid_a1, sample_dl_a) = verify_origin_a_first_render(mut sup)?
+        let url_a2 = verify_origin_a_reuse_and_events(mut sup, site_a, pid_a1)?
+        let site_b = verify_origin_b_isolation(mut sup, net_pid, pid_a1)?
         match sup.eval_js_isolated(url_a2, "6 * 7")? {
             .EvalJsResult { ok: true, value: "42", .. } => ()
             other => fail browser_ipc.Error.InvalidJson("origin A2 EvalJs verification failed: ${std.text.show(other)}")
         }
-
-        // 5. Verify kernel SandboxPlan (Landlock ABI + seccomp-BPF), live /proc/<pid>/status enforcement,
-        //    and authenticated ShmRing + BlobRef framing
-        let att_summary = verify_sandbox_and_shm_ipc(site_a, pid_a1, sample_dl_a)?
-        let ks_a = sup.tab_kernel_sandbox_for_site(site_a) ?? KernelSandboxStatus {}
-        let ks_b = sup.tab_kernel_sandbox_for_site(site_b) ?? KernelSandboxStatus {}
-        if std.os.linux() && !sup.sandbox_disabled && sup.sandbox_so.is_some() {
-            if !ks_a.is_enforced() || !ks_b.is_enforced() {
-                fail browser_ipc.Error.InvalidJson(
-                    "live OS kernel sandbox not enforced (site_a=${ks_a.format_summary()}, site_b=${ks_b.format_summary()})",
-                )
-            }
-        }
-        sup.table.set_sandbox_attestation("$att_summary kernel_sandbox: ${ks_a.format_summary()}")
-        if sup.table.total_crashes() != 0u64 || sup.table.crash_count_for_site(site_a) != 0u64 {
-            fail browser_ipc.Error.InvalidJson("unexpected worker crashes during --processes self-check")
-        }
+        verify_kernel_sandbox_and_crashes(mut sup, site_a, pid_a1, sample_dl_a, site_b)?
         ""
     } catch {
         e => e.message()
