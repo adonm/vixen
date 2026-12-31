@@ -1,0 +1,2670 @@
+namespace css
+
+// Pure CSSOM declaration serialization, shorthand expansion/reconstruction,
+// selector/media/container/supports/scope/page normalization & validation.
+// Zero `unsafe`, zero FFI, `caps: []`.
+
+pub enum CssomBodyChunk {
+    Decls(str)
+    Block { header: str, body: str }
+    Stmt(str)
+}
+
+@derive(Copy)
+pub struct CssomApplyOpts {
+    pub is_imp: bool
+    pub is_parse_mode: bool
+    pub keep_subst_shorthand: bool
+}
+
+@derive(Copy)
+pub struct CssomSerializeOpts {
+    pub for_rule: bool
+    pub preserve_raw_color_fn: bool
+}
+
+// =========================================================================
+// Shared Pure Helpers (Whitespace, Escaping, Delimiters, Wide Keywords)
+// =========================================================================
+
+priv fn cs_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn cs_is_ident_byte(b: u8, allow_non_ascii: bool) -> bool {
+    if allow_non_ascii && b >= 0x80u8 { return true }
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+pub fn cs_is_wide_keyword(lw: str) -> bool {
+    lw == "initial" || lw == "inherit" || lw == "unset" || lw == "revert"
+        || lw == "revert-layer" || lw == "revert-rule"
+}
+
+priv fn cs_with_imp(val: str, is_imp: bool) -> str {
+    if is_imp { "$val !important" } else { val.clone() }
+}
+
+pub fn cs_is_all_affected(prop: str) -> bool {
+    !prop.starts_with("--") && prop != "direction" && prop != "unicode-bidi" && prop != "all"
+}
+
+priv fn cs_u32_to_hex_lower(v: u32) -> str {
+    if v == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let n = v
+    while n > 0 {
+        rev.push(digits.byte((n % 16u32).to_u64()))
+        n = n / 16u32
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    loop (i: u64 = rev.len()) {
+        if i == 0 { break }
+        out.push_byte(rev[i - 1])
+        continue(i - 1)
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn cs_escape_ident(s: str) -> str {
+    let out = ""
+    let chars: Vec<u32> = []
+    for c: u32 in s.chars() { chars.push(c) }
+    let len = chars.len()
+    for i in 0..len {
+        let cp = chars[i]
+        if cp == 0 { std.text.push_scalar(mut out, 0xFFFDu32); continue }
+        let is_ctrl = (cp >= 1 && cp <= 0x1Fu32) || cp == 0x7Fu32
+        let is_dig = cp >= 0x30u32 && cp <= 0x39u32
+        let need_hex = is_ctrl || (i == 0 && is_dig) || (i == 1 && is_dig && chars[0] == 0x2Du32)
+        if need_hex {
+            out.push("\\${cs_u32_to_hex_lower(cp)} ")
+            continue
+        }
+        if i == 0 && len == 1 && cp == 0x2Du32 { out.push("\\-"); continue }
+        let is_plain = cp >= 0x80u32 || cp == 0x2Du32 || cp == 0x5Fu32 || is_dig
+            || (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+        if !is_plain { out.push("\\") }
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+pub fn cs_scan_step_delims(
+    s: str,
+    i: u64,
+    mut in_q: u8,
+    mut bd: i32,
+    mut pd: i32,
+    track_parens: bool,
+) -> Option<u64> {
+    let n = s.len()
+    let b = s.byte(i)
+    if in_q != 0u8 {
+        if b == '\\' && i + 1 < n { return .Some(i + 2) }
+        if b == in_q { in_q = 0u8 }
+        return .Some(i + 1)
+    }
+    if b == '\\' && i + 1 < n { return .Some(i + 2) }
+    if b == '"' || b == '\'' { in_q = b; return .Some(i + 1) }
+    if b == '[' { bd += 1; return .Some(i + 1) }
+    if b == ']' && bd > 0 { bd -= 1; return .Some(i + 1) }
+    if track_parens {
+        if b == '(' { pd += 1; return .Some(i + 1) }
+        if b == ')' && pd > 0 { pd -= 1; return .Some(i + 1) }
+    }
+    .None
+}
+
+priv fn cs_skip_balanced(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> (u64, i32) {
+    let n = s.len()
+    let i = open_pos + 1
+    let depth: i32 = 1
+    let in_q: u8 = 0u8
+    while i < n && depth > 0 {
+        let b = s.byte(i)
+        if in_q != 0u8 {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == in_q { in_q = 0u8 }
+            i += 1; continue
+        }
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == '"' || b == '\'' { in_q = b; i += 1; continue }
+        if b == open_ch { depth += 1 } else if b == close_ch { depth -= 1 }
+        if depth > 0 { i += 1 }
+    }
+    (i, depth)
+}
+
+priv fn cs_skip_escape(s: str, slash_pos: u64) -> u64 {
+    let n = s.len()
+    let i = slash_pos + 1
+    if i >= n { return n }
+    let hex_cnt: u64 = 0
+    while i < n && hex_cnt < 6 && anim_hex_digit(s.byte(i)) >= 0 {
+        i += 1
+        hex_cnt += 1
+    }
+    if hex_cnt > 0 {
+        if i < n && cs_is_ws(s.byte(i)) { i += 1 }
+        return i
+    }
+    let ch = std.text.decode_char(s, i)
+    i + ch.len
+}
+
+pub fn cs_scan_css_ident_end(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n { i = cs_skip_escape(s, i); continue }
+        if !cs_is_ident_byte(b, true) { break }
+        let ch = std.text.decode_char(s, i)
+        i += ch.len
+    }
+    i
+}
+
+priv fn cs_trim_css_ident(raw: str) -> str {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n && cs_is_ws(raw.byte(i)) { i += 1 }
+    let end = n
+    while end > i && cs_is_ws(raw.byte(end - 1)) {
+        let bs: u64 = 0
+        let k = end - 1
+        while k > i && raw.byte(k - 1) == '\\' { bs += 1; k -= 1 }
+        if bs % 2 == 1 { break }
+        end -= 1
+    }
+    let v: view str = raw[i..end]
+    v.to_owned()
+}
+
+priv fn cs_is_forbidden_custom_prop_byte(b: u8) -> bool {
+    cs_is_ws(b) || b == '(' || b == ')' || b == '{' || b == '}'
+        || b == '[' || b == ']' || b == ';' || b == ':' || b == '"' || b == '\'' || b == ','
+}
+
+pub fn cs_is_valid_custom_prop_raw(s: str) -> bool {
+    if !s.starts_with("--") || s.len() <= 2 { return false }
+    let i: u64 = 2
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n { i = cs_skip_escape(s, i); continue }
+        if cs_is_forbidden_custom_prop_byte(b) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn cs_find_first_unescaped_colon(part: str) -> Option<u64> {
+    let i: u64 = 0
+    let n = part.len()
+    while i < n {
+        let b = part.byte(i)
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == ':' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cs_clean_inline_custom_val(val_raw: str, v_stripped: str, is_imp: bool) -> str {
+    if v_stripped.is_empty() && !is_imp {
+        return if val_raw.is_empty() { " " } else { val_raw.clone() }
+    }
+    if v_stripped.starts_with(" ") && v_stripped.len() > 1 {
+        let sv: view str = v_stripped[1..]
+        return sv.to_owned()
+    }
+    if v_stripped.is_empty() { " " } else { v_stripped.clone() }
+}
+
+pub fn cs_parse_inline_style_raw(raw: str, alias_key: str -> str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in split_css_decls_top_level(raw) {
+        let .Some(ci) = cs_find_first_unescaped_colon(part) else { continue }
+        let k_raw = { let kv: view str = part[0..ci]; cs_trim_css_ident(kv.to_owned()) }
+        if k_raw.is_empty() { continue }
+        let val_raw = { let vv: view str = part[ci + 1..]; vv.to_owned() }
+        let is_custom = k_raw.starts_with("--")
+        if is_custom && !cs_is_valid_custom_prop_raw(k_raw) { continue }
+        let k = if is_custom { css_unescape_ident(k_raw) } else { std.text.ascii_lower_str(k_raw) }
+        if !is_custom && !is_supported_css_property(alias_key(k)) { continue }
+        let (v_stripped, is_imp) = strip_css_important(val_raw)
+        let v = if is_custom {
+            cs_clean_inline_custom_val(val_raw, v_stripped, is_imp)
+        } else {
+            css_trim_outer_comments(v_stripped)
+        }
+        if !is_custom && v.is_empty() { continue }
+        out.push((k, cs_with_imp(v, is_imp)))
+    }
+    out
+}
+
+pub fn cs_strip_comments_for_cssom(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = raw.len()
+    let in_q: u8 = 0u8
+    while i < n {
+        let b = raw.byte(i)
+        if in_q != 0u8 {
+            if b == '\\' && i + 1 < n {
+                let sv: view str = raw[i..(i + 2)]
+                out.push(sv.to_owned())
+                i += 2; continue
+            }
+            if b == in_q { in_q = 0u8 }
+        } else if b == '"' || b == '\'' {
+            in_q = b
+        } else if b == '/' && i + 1 < n && raw.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(raw.byte(i) == '*' && raw.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        let ch = std.text.decode_char(raw, i)
+        std.text.push_scalar(mut out, ch.c)
+        i += ch.len
+    }
+    out
+}
+
+priv fn cs_normalize_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = false
+    let in_q: u8 = 0u8
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if in_q != 0u8 {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < n { i += 1; out.push_byte(s.byte(i)) }
+            else if b == in_q { in_q = 0u8 }
+            i += 1; continue
+        }
+        if b == '"' || b == '\'' { in_q = b; in_ws = false; out.push_byte(b); i += 1; continue }
+        if cs_is_ws(b) {
+            if !in_ws && out.len() > 0 { out.push_byte(' '); in_ws = true }
+            i += 1; continue
+        }
+        in_ws = false
+        out.push_byte(b)
+        i += 1
+    }
+    (out.to_str() ?? s.clone()).trim()
+}
+
+pub fn cs_parse_decl_block_pairs(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in css_split_top_level(body, ';') {
+        let pt = p.trim()
+        if pt.is_empty() { continue }
+        let cpos: Option<u64> = .None
+        let cd: i32 = 0
+        for ci in 0..pt.len() {
+            let cb = pt.byte(ci)
+            if cb == '(' || cb == '[' || cb == '{' { cd += 1 }
+            else if (cb == ')' || cb == ']' || cb == '}') && cd > 0 { cd -= 1 }
+            else if cb == ':' && cd == 0 { cpos = .Some(ci); break }
+        }
+        let .Some(cp) = cpos else { continue }
+        let k = std.text.ascii_lower_str({ let v: view str = pt[0..cp]; v.to_owned().trim() })
+        let v = { let vv: view str = pt[(cp + 1)..pt.len()]; vv.to_owned().trim() }
+        if v.ends_with(";") && !css_has_balanced_delims(v) {
+            let tv: view str = v[0..(v.len() - 1)]
+            v = tv.to_owned().trim()
+        }
+        if !k.is_empty() && !v.is_empty() { out.push((k, v)) }
+    }
+    out
+}
+
+priv fn cs_scan_decl_block_item(body: str, start: u64, is_at: bool) -> (u64, bool) {
+    let n = body.len()
+    let i = start
+    let pd: i32 = 0
+    let in_q: u8 = 0u8
+    let saw_brace = false
+    while i < n {
+        let b = body.byte(i)
+        if in_q != 0u8 {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == in_q { in_q = 0u8 }
+            i += 1; continue
+        }
+        if b == '"' || b == '\'' { in_q = b; i += 1; continue }
+        if b == '(' || b == '[' { pd += 1; i += 1; continue }
+        if (b == ')' || b == ']') && pd > 0 { pd -= 1; i += 1; continue }
+        if pd == 0 && b == '{' {
+            saw_brace = true
+            let (end_b, _) = cs_skip_balanced(body, i, '{', '}')
+            i = if end_b < n { end_b + 1 } else { n }
+            if is_at { break }
+            continue
+        }
+        if pd == 0 && b == ';' { i += 1; break }
+        i += 1
+    }
+    (i, saw_brace)
+}
+
+pub fn cs_parse_decl_block_csstext(raw_ct: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let body = cs_strip_comments_for_cssom(raw_ct)
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (cs_is_ws(body.byte(i)) || body.byte(i) == ';') { i += 1 }
+        if i >= n { break }
+        let start = i
+        let is_at = body.byte(i) == '@'
+        let (next_i, saw_brace) = cs_scan_decl_block_item(body, start, is_at)
+        i = next_i
+        if is_at || saw_brace { continue }
+        let seg = { let v: view str = body[start..i]; v.to_owned().trim() }
+        if seg.ends_with(";") {
+            let sv: view str = seg[0..(seg.len() - 1)]
+            seg = sv.to_owned().trim()
+        }
+        for (k, v) in cs_parse_decl_block_pairs(seg) { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+priv fn cs_step_quote_or_group(s: str, i: u64, mut in_q: u8, mut pd: i32) -> Option<u64> {
+    let n = s.len()
+    let b = s.byte(i)
+    if in_q != 0u8 {
+        if b == '\\' && i + 1 < n { return .Some(i + 2) }
+        if b == in_q { in_q = 0u8 }
+        return .Some(i + 1)
+    }
+    if b == '"' || b == '\'' { in_q = b; return .Some(i + 1) }
+    if b == '(' || b == '[' { pd += 1; return .Some(i + 1) }
+    if (b == ')' || b == ']') && pd > 0 { pd -= 1; return .Some(i + 1) }
+    .None
+}
+
+priv fn cs_scan_body_item(body: str, start: u64) -> (u64, bool, bool) {
+    let n = body.len()
+    let i = start
+    let pd: i32 = 0
+    let bd: i32 = 0
+    let in_q: u8 = 0u8
+    let is_custom = start + 1 < n && body.byte(start) == '-' && body.byte(start + 1) == '-'
+    while i < n {
+        if cs_step_quote_or_group(body, i, mut in_q, mut pd) is .Some(ni) { i = ni; continue }
+        let b = body.byte(i)
+        if is_custom {
+            if b == '{' { bd += 1 }
+            else if b == '}' && bd > 0 { bd -= 1 }
+            else if pd == 0 && bd == 0 && b == ';' { return (i, false, true) }
+        } else if pd == 0 {
+            if b == '{' { return (i, true, false) }
+            if b == ';' { return (i, false, true) }
+        }
+        i += 1
+    }
+    (i, false, false)
+}
+
+priv fn cs_flush_decl_buf(mut decl_buf: std.bytes.Bytes, mut out: Vec<CssomBodyChunk>) {
+    let cur_d = (decl_buf.to_str() ?? "").trim()
+    if !cur_d.is_empty() {
+        out.push(.Decls(cur_d))
+        decl_buf.clear()
+    }
+}
+
+pub fn cs_scan_style_body_chunks(body: str) -> Vec<CssomBodyChunk> {
+    let out: Vec<CssomBodyChunk> = []
+    let n = body.len()
+    let i: u64 = 0
+    let decl_buf = std.bytes.Bytes.new()
+    while i < n {
+        while i < n && (cs_is_ws(body.byte(i)) || body.byte(i) == ';') { i += 1 }
+        if i >= n { break }
+        let start = i
+        let (end_i, hit_brace, hit_semi) = cs_scan_body_item(body, start)
+        if hit_brace {
+            cs_flush_decl_buf(mut decl_buf, mut out)
+            let hdr = { let v: view str = body[start..end_i]; v.to_owned().trim() }
+            let (close_b, _) = cs_skip_balanced(body, end_i, '{', '}')
+            let sub_body = { let v: view str = body[(end_i + 1)..close_b]; v.to_owned() }
+            i = if close_b < n { close_b + 1 } else { n }
+            if !hdr.is_empty() { out.push(.Block { header: hdr, body: sub_body }) }
+            continue
+        }
+        let seg = { let v: view str = body[start..end_i]; v.to_owned().trim() }
+        i = if hit_semi && end_i < n { end_i + 1 } else { end_i }
+        if seg.is_empty() { continue }
+        if seg.starts_with("@") {
+            cs_flush_decl_buf(mut decl_buf, mut out)
+            out.push(.Stmt(seg))
+        } else {
+            if decl_buf.len() > 0 { decl_buf.push_str("; ") }
+            decl_buf.push_str(seg)
+        }
+    }
+    cs_flush_decl_buf(mut decl_buf, mut out)
+    out
+}
+
+// =========================================================================
+// Var Syntax, Supports, Scroll-State, Container Queries, Media, Scope, Page
+// =========================================================================
+
+priv fn cs_validate_var_name_arg(name_raw: str) -> bool {
+    if name_raw.is_empty() { return false }
+    if name_raw.starts_with("{") {
+        if !name_raw.ends_with("}") || name_raw.len() < 2 { return false }
+        let bd: i32 = 0
+        for bi in 0..name_raw.len() {
+            let b = name_raw.byte(bi)
+            if b == '{' { bd += 1 }
+            else if b == '}' {
+                bd -= 1
+                if bd == 0 && bi + 1 < name_raw.len() { return false }
+            }
+        }
+        if bd != 0 { return false }
+        let iv: view str = name_raw[1..(name_raw.len() - 1)]
+        return !iv.to_owned().trim().is_empty()
+    }
+    !name_raw.contains("{") && !name_raw.contains("}") && !name_raw.contains(";")
+}
+
+priv fn cs_find_top_level_comma(inner: str) -> Option<u64> {
+    let cd: i32 = 0
+    for ci in 0..inner.len() {
+        let cb = inner.byte(ci)
+        if cb == '(' || cb == '[' || cb == '{' { cd += 1 }
+        else if (cb == ')' || cb == ']' || cb == '}') && cd > 0 { cd -= 1 }
+        else if cb == ',' && cd == 0 { return .Some(ci) }
+    }
+    .None
+}
+
+priv fn cs_find_var_close_paren(lower: str, open_inner: u64) -> Option<u64> {
+    let n = lower.len()
+    let depth: i32 = 1
+    let j = open_inner
+    while j < n && depth > 0 {
+        let c = lower.byte(j)
+        if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+        if depth > 0 { j += 1 }
+    }
+    if depth == 0 { .Some(j) } else { .None }
+}
+
+pub fn cs_validate_var_syntax(s: str, unwrap_brace_fb: str -> Option<str>) -> bool {
+    if !css_has_balanced_delims(s) { return false }
+    let lower = std.text.ascii_lower_str(s)
+    let i: u64 = 0
+    let n = lower.len()
+    while i + 4 <= n {
+        let is_var = lower.byte(i) == 'v' && lower.byte(i + 1) == 'a'
+            && lower.byte(i + 2) == 'r' && lower.byte(i + 3) == '('
+        if !is_var || (i > 0 && cs_is_ident_byte(lower.byte(i - 1), false)) {
+            i += 1; continue
+        }
+        let .Some(j) = cs_find_var_close_paren(lower, i + 4) else { return false }
+        let inner = { let iv: view str = s[(i + 4)..j]; iv.to_owned() }
+        let comma_pos = cs_find_top_level_comma(inner)
+        let name_raw = match comma_pos {
+            .Some(cp) => { let v: view str = inner[0..cp]; v.to_owned().trim() }
+            .None => inner.trim()
+        }
+        if !cs_validate_var_name_arg(name_raw) { return false }
+        if comma_pos is .Some(cp) {
+            let fb = { let v: view str = inner[(cp + 1)..inner.len()]; v.to_owned() }
+            if unwrap_brace_fb(fb).is_none() { return false }
+        }
+        i = j + 1
+    }
+    true
+}
+
+priv fn cs_supports_func(fname: str, inner: str) -> bool {
+    if fname == "selector" { return !inner.is_empty() && !inner.contains(";;") }
+    let flw = std.text.ascii_lower_str(inner.trim())
+    if fname == "font-format" {
+        let unq = if flw.len() >= 2 && ((flw.starts_with("\"") && flw.ends_with("\"")) || (flw.starts_with("'") && flw.ends_with("'"))) {
+            let v: view str = flw[1..(flw.len() - 1)]; v.to_owned()
+        } else { flw }
+        return match unq {
+            "opentype" | "truetype" | "woff" | "woff2" | "collection" | "embedded-opentype" | "svg" => true
+            _ => false
+        }
+    }
+    if fname == "font-tech" {
+        return match flw {
+            "features-opentype" | "features-aat" | "features-graphite"
+            | "color-colrv0" | "color-colrv1" | "color-svg" | "color-sbix"
+            | "color-cbdt" | "variations" | "palettes" | "incremental" => true
+            _ => false
+        }
+    }
+    if fname == "at-rule" {
+        return match flw {
+            "@import" | "@media" | "@supports" | "@layer" | "@scope" | "@container"
+            | "@keyframes" | "@property" | "@font-face" | "@page" | "@starting-style"
+            | "@position-try" | "@namespace" | "@charset" | "@counter-style"
+            | "@view-transition" | "@function" => true
+            _ => false
+        }
+    }
+    if fname == "named-feature" { return flw == "single-axis-scroll-container" }
+    false
+}
+
+priv fn cs_is_supports_in_parens(s: str) -> bool {
+    let lw = std.text.ascii_lower_str(s)
+    s.starts_with("(") || lw.starts_with("selector(") || lw.starts_with("font-format(")
+        || lw.starts_with("font-tech(") || lw.starts_with("at-rule(")
+}
+
+priv fn cs_supports_eval_single(tk: str, depth: u32, check_decl: str -> bool) -> bool {
+    if tk.starts_with("(") && tk.ends_with(")") {
+        let inner = { let v: view str = tk[1..(tk.len() - 1)]; v.to_owned().trim() }
+        if inner.is_empty() { return false }
+        let inner_toks = css_split_ws_top_level(inner)
+        if !inner_toks.is_empty() {
+            let first_lw = std.text.ascii_lower_str(inner_toks[0])
+            if first_lw == "not" || cs_is_supports_in_parens(inner) {
+                return cs_supports_eval_cond(inner, depth + 1, check_decl)
+            }
+        }
+        return check_decl(inner)
+    }
+    let lw = std.text.ascii_lower_str(tk)
+    if tk.contains(":") && !lw.starts_with("selector(") && !lw.starts_with("at-rule(") {
+        return check_decl(tk)
+    }
+    if css_split_func_call(tk) is .Some((fname, inner)) {
+        return cs_supports_func(fname, inner)
+    }
+    false
+}
+
+pub fn cs_supports_eval_cond(raw: str, depth: u32, check_decl: str -> bool) -> bool {
+    if depth > 24 { return false }
+    let t = css_strip_comments(raw).trim()
+    if t.is_empty() || !css_has_balanced_delims(t) { return false }
+    let toks = css_split_ws_top_level(t)
+    if toks.is_empty() { return false }
+    if toks.len() == 1 { return cs_supports_eval_single(toks[0], depth, check_decl) }
+    let first_lw = std.text.ascii_lower_str(toks[0])
+    if first_lw == "not" {
+        if toks.len() != 2 || !cs_is_supports_in_parens(toks[1]) { return false }
+        return !cs_supports_eval_cond(toks[1], depth + 1, check_decl)
+    }
+    if toks.len() >= 3 && toks.len() % 2 == 1 {
+        let op = std.text.ascii_lower_str(toks[1])
+        if op == "and" || op == "or" {
+            let k: u64 = 1
+            while k < toks.len() {
+                if std.text.ascii_lower_str(toks[k]) != op { return false }
+                k += 2
+            }
+            let acc = op == "and"
+            let j: u64 = 0
+            while j < toks.len() {
+                let sub_ok = cs_supports_eval_cond(toks[j], depth + 1, check_decl)
+                acc = if op == "and" { acc && sub_ok } else { acc || sub_ok }
+                j += 2
+            }
+            return acc
+        }
+    }
+    if t.contains(":") { return check_decl(t) }
+    false
+}
+
+priv fn cs_parens_wrap_whole(s: str, open_idx: u64) -> bool {
+    if !s.ends_with(")") || open_idx + 1 >= s.len() { return false }
+    let pd: i32 = 0
+    for idx in open_idx..(s.len() - 1) {
+        let b = s.byte(idx)
+        if b == '(' { pd += 1 }
+        else if b == ')' {
+            pd -= 1
+            if pd == 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn cs_is_valid_scroll_state_kv(feat: str, val: str) -> bool {
+    if val.is_empty() { return false }
+    if feat == "scrollable" || feat == "scrolled" {
+        return match val {
+            "none" | "top" | "right" | "bottom" | "left"
+            | "block-start" | "inline-start" | "block-end" | "inline-end"
+            | "x" | "y" | "block" | "inline" => true
+            _ => false
+        }
+    }
+    if feat == "stuck" {
+        return match val {
+            "none" | "top" | "right" | "bottom" | "left"
+            | "block-start" | "inline-start" | "block-end" | "inline-end" => true
+            _ => false
+        }
+    }
+    if feat == "snapped" {
+        return match val {
+            "none" | "x" | "y" | "block" | "inline" | "both" => true
+            _ => false
+        }
+    }
+    false
+}
+
+priv fn cs_is_valid_scroll_state_inner(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let tlw = std.text.ascii_lower_str(t)
+    if tlw.contains("style(") || tlw.contains("scroll-state(") { return false }
+    if t.starts_with("(") && cs_parens_wrap_whole(t, 0) {
+        let sub = { let v: view str = t[1..(t.len() - 1)]; v.to_owned().trim() }
+        return cs_is_valid_scroll_state_inner(sub)
+    }
+    let toks = css_split_ws_top_level(t)
+    if toks.is_empty() { return false }
+    if toks.len() == 2 && std.text.ascii_lower_str(toks[0]) == "not" {
+        return cs_is_valid_scroll_state_inner(toks[1])
+    }
+    if toks.len() >= 3 && toks.len() % 2 == 1 {
+        let op = std.text.ascii_lower_str(toks[1])
+        if op == "and" || op == "or" {
+            let k: u64 = 0
+            while k < toks.len() {
+                if k > 0 && std.text.ascii_lower_str(toks[k - 1]) != op { return false }
+                if !cs_is_valid_scroll_state_inner(toks[k]) { return false }
+                k += 2
+            }
+            return true
+        }
+    }
+    if (try t.find(":")).ok() is .Some(cp) {
+        let feat = std.text.ascii_lower_str({ let v: view str = t[0..cp]; v.to_owned().trim() })
+        let val = std.text.ascii_lower_str({ let v: view str = t[(cp + 1)..t.len()]; v.to_owned().trim() })
+        return cs_is_valid_scroll_state_kv(feat, val)
+    }
+    tlw == "scrollable" || tlw == "scrolled" || tlw == "stuck" || tlw == "snapped"
+}
+
+priv fn cs_is_cq_lower_kw(tlw: str) -> bool {
+    match tlw {
+        "not" | "and" | "or"
+        | "width" | "height" | "inline-size" | "block-size"
+        | "aspect-ratio" | "orientation" | "min-width" | "max-width"
+        | "min-height" | "max-height" | "min-inline-size" | "max-inline-size"
+        | "min-block-size" | "max-block-size" | "min-aspect-ratio" | "max-aspect-ratio"
+        | "portrait" | "landscape" | "none"
+        | "scrollable" | "scrolled" | "stuck" | "snapped"
+        | "top" | "right" | "bottom" | "left"
+        | "block-start" | "inline-start" | "block-end" | "inline-end"
+        | "inline" | "block" | "x" | "y" | "both" => true
+        _ => false
+    }
+}
+
+priv fn cs_trim_trailing_space(mut out: std.bytes.Bytes) {
+    let cur_s = out.to_str() ?? ""
+    if cur_s.ends_with(" ") {
+        let tv: view str = cur_s[0..(cur_s.len() - 1)]
+        out.clear()
+        out.push_str(tv.to_owned())
+    }
+}
+
+priv fn cs_cq_consume_ident_or_fn(s: str, start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && cs_is_ident_byte(s.byte(i), false) { i += 1 }
+    let tok = { let v: view str = s[start..i]; v.to_owned() }
+    let tlw = std.text.ascii_lower_str(tok)
+    if i < n && s.byte(i) == '(' && (tlw == "style" || tlw == "scroll-state" || tlw == "font-tech" || tlw == "font-format") {
+        let (close_p, _) = cs_skip_balanced(s, i, '(', ')')
+        let inner = { let v: view str = s[(i + 1)..close_p]; v.to_owned().trim() }
+        let next_i = if close_p < n { close_p + 1 } else { n }
+        if tlw == "style" {
+            out.push_str("style(${cs_normalize_style_query_inner(inner)})")
+        } else {
+            out.push_str("$tlw(${cs_normalize_cq_query(inner)})")
+        }
+        return next_i
+    }
+    if tok.starts_with("--") || !cs_is_cq_lower_kw(tlw) {
+        out.push_str(tok)
+    } else {
+        out.push_str(tlw)
+    }
+    i
+}
+
+priv fn cs_cq_try_syntax_angle_tok(s: str, i: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let n = s.len()
+    let tj = i + 1
+    while tj < n {
+        let tc = s.byte(tj)
+        if (tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z') || tc == '-' { tj += 1 } else { break }
+    }
+    if tj > i + 1 && tj < n && s.byte(tj) == '>' {
+        let tv: view str = s[i..(tj + 1)]
+        out.push_str(tv.to_owned())
+        return .Some(tj + 1)
+    }
+    .None
+}
+
+priv fn cs_cq_consume_cmp(s: str, start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = s.len()
+    let i = start
+    let b = s.byte(i)
+    let cur_s = out.to_str() ?? ""
+    if !cur_s.is_empty() && !cur_s.ends_with(" ") && !cur_s.ends_with("(") { out.push_byte(' ') }
+    out.push_byte(b)
+    if (b == '<' || b == '>') && i + 1 < n && s.byte(i + 1) == '=' {
+        i += 1
+        out.push_byte('=')
+    }
+    out.push_byte(' ')
+    i += 1
+    while i < n && s.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn cs_cq_step_char(s: str, i: u64, mut in_q: u8, mut out: std.bytes.Bytes) -> u64 {
+    let n = s.len()
+    let b = s.byte(i)
+    if in_q != 0u8 {
+        out.push_byte(b)
+        if b == '\\' && i + 1 < n { out.push_byte(s.byte(i + 1)); return i + 2 }
+        if b == in_q { in_q = 0u8 }
+        return i + 1
+    }
+    if b == '"' || b == '\'' { in_q = b; out.push_byte(b); return i + 1 }
+    if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_' {
+        return cs_cq_consume_ident_or_fn(s, i, mut out)
+    }
+    if b == '(' { out.push_byte('('); let j = i + 1; while j < n && s.byte(j) == ' ' { j += 1 }; return j }
+    if b == ')' { cs_trim_trailing_space(mut out); out.push_byte(')'); return i + 1 }
+    if b == ':' { cs_trim_trailing_space(mut out); out.push_str(": "); let j = i + 1; while j < n && s.byte(j) == ' ' { j += 1 }; return j }
+    if b == '<' && cs_cq_try_syntax_angle_tok(s, i, mut out) is .Some(ni) { return ni }
+    if b == '<' || b == '>' || b == '=' { return cs_cq_consume_cmp(s, i, mut out) }
+    out.push_byte(b)
+    i + 1
+}
+
+pub fn cs_normalize_cq_query(raw: str) -> str {
+    let raw_t = raw.trim()
+    let rlw = std.text.ascii_lower_str(raw_t)
+    if rlw.starts_with("scroll-state(") && cs_parens_wrap_whole(raw_t, 12) {
+        let inner_raw = { let v: view str = raw_t[13..(raw_t.len() - 1)]; v.to_owned() }
+        if !cs_is_valid_scroll_state_inner(inner_raw) { return raw_t.clone() }
+    }
+    if rlw.starts_with("style(") && cs_parens_wrap_whole(raw_t, 5) {
+        let inner_raw = { let v: view str = raw_t[6..(raw_t.len() - 1)]; v.to_owned() }
+        return "style(${cs_normalize_style_query_inner(inner_raw)})"
+    }
+    let s = cs_normalize_spaces(raw)
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    let in_q: u8 = 0u8
+    while i < s.len() { i = cs_cq_step_char(s, i, mut in_q, mut out) }
+    (out.to_str() ?? s).trim()
+}
+
+priv fn cs_find_top_level_colon(s: str) -> Option<u64> {
+    let pd: i32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' { pd += 1 }
+        else if b == ')' && pd > 0 { pd -= 1 }
+        else if pd == 0 && b == ':' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cs_normalize_style_query_bool(rt: str) -> str {
+    let toks = css_split_ws_top_level(rt)
+    if toks.len() == 1 && rt.starts_with("(") && rt.ends_with(")") {
+        let inner = { let v: view str = rt[1..(rt.len() - 1)]; v.to_owned() }
+        let it = inner.trim()
+        if it.contains(":") && !it.starts_with("(") && !it.starts_with("--") { return "($inner)" }
+        return "(${cs_normalize_style_query_inner(inner)})"
+    }
+    if toks.len() == 2 && std.text.ascii_lower_str(toks[0]) == "not" {
+        return "not ${cs_normalize_style_query_inner(toks[1])}"
+    }
+    if toks.len() >= 3 && toks.len() % 2 == 1 {
+        let op = std.text.ascii_lower_str(toks[1])
+        if op == "and" || op == "or" {
+            let parts: Vec<str> = []
+            let k: u64 = 0
+            while k < toks.len() {
+                if k > 0 { parts.push(op.clone()) }
+                parts.push(cs_normalize_style_query_inner(toks[k]))
+                k += 2
+            }
+            return std.text.join(parts, " ")
+        }
+    }
+    cs_normalize_cq_query(rt)
+}
+
+priv fn cs_normalize_style_query_inner(raw: str) -> str {
+    let rt = raw.trim()
+    if rt.is_empty() { return "" }
+    let rlw = std.text.ascii_lower_str(rt)
+    if rt.starts_with("(") || rlw.starts_with("not ") || rlw.starts_with("not(") {
+        return cs_normalize_style_query_bool(rt)
+    }
+    if cs_find_top_level_colon(rt) is .Some(ci) {
+        let pk_raw = { let v: view str = rt[0..ci]; v.to_owned().trim() }
+        let pv_raw = { let v: view str = rt[(ci + 1)..rt.len()]; v.to_owned().trim() }
+        let pk = if pk_raw.starts_with("--") { pk_raw } else { std.text.ascii_lower_str(pk_raw) }
+        if pk.starts_with("--") { return if pv_raw.is_empty() { "$pk: " } else { "$pk: $pv_raw" } }
+        return if pv_raw.is_empty() { "$pk:" } else { "$pk: $pv_raw" }
+    }
+    cs_normalize_cq_query(rt)
+}
+
+priv fn cs_is_valid_scope_selector_part(pt: str) -> bool {
+    if pt.is_empty() { return false }
+    let last_b = pt.byte(pt.len() - 1)
+    if last_b == '>' || last_b == '+' || last_b == '~' { return false }
+    let pd: i32 = 0
+    let in_q: u8 = 0u8
+    let i: u64 = 0
+    let n = pt.len()
+    while i < n {
+        let b = pt.byte(i)
+        if in_q != 0u8 {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == in_q { in_q = 0u8 }
+            i += 1; continue
+        }
+        if b == '"' || b == '\'' { in_q = b; i += 1; continue }
+        if b == '[' { pd += 1; i += 1; continue }
+        if b == ']' && pd > 0 { pd -= 1; i += 1; continue }
+        if pd == 0 && !cs_check_scope_sel_char(pt, i, b, n) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn cs_check_scope_sel_char(pt: str, i: u64, b: u8, n: u64) -> bool {
+    if b == ':' && i + 1 < n && pt.byte(i + 1) == ':' { return false }
+    if b == '(' && i > 0 {
+        let k = i
+        while k > 0 {
+            let c = pt.byte(k - 1)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' { k -= 1 } else { break }
+        }
+        if k == 0 || pt.byte(k - 1) != ':' { return false }
+    }
+    if b == '>' || b == '+' || b == '~' {
+        let j = i + 1
+        while j < n && (pt.byte(j) == ' ' || pt.byte(j) == '\t') { j += 1 }
+        if j < n && (pt.byte(j) == '>' || pt.byte(j) == '+' || pt.byte(j) == '~') { return false }
+    }
+    true
+}
+
+pub fn cs_is_valid_scope_selector_list(inner: str) -> bool {
+    let t = inner.trim()
+    if t.is_empty() || t.contains("<>") || t.contains("..") || t.contains("{") || t.contains("}") {
+        return false
+    }
+    let parts = css_split_top_level(t, ',')
+    if parts.is_empty() { return false }
+    for p in parts {
+        if !cs_is_valid_scope_selector_part(p.trim()) { return false }
+    }
+    true
+}
+
+priv fn cs_is_bad_top_style_sel_char(pt: str, i: u64, b: u8, n: u64) -> bool {
+    if b == '%' || b == '!' || b == '@' || b == '$' || b == ';' || b == '{' || b == '}' { return true }
+    if b == '&' && i + 1 < n {
+        let nb = pt.byte(i + 1)
+        return (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || nb == '_' || nb == '-'
+    }
+    false
+}
+
+priv fn cs_is_valid_style_selector_part(pt: str) -> bool {
+    if pt.is_empty() { return false }
+    let pd: i32 = 0
+    let bd: i32 = 0
+    let in_q: u8 = 0u8
+    let i: u64 = 0
+    let n = pt.len()
+    while i < n {
+        let b = pt.byte(i)
+        if in_q == 0u8 && ((b == ')' && pd == 0) || (b == ']' && bd == 0)) { return false }
+        if cs_scan_step_delims(pt, i, mut in_q, mut bd, mut pd, true) is .Some(ni) { i = ni; continue }
+        if pd == 0 && bd == 0 && cs_is_bad_top_style_sel_char(pt, i, b, n) { return false }
+        i += 1
+    }
+    pd == 0 && bd == 0 && in_q == 0u8
+}
+
+pub fn cs_is_valid_style_selector(header: str) -> bool {
+    let t = header.trim()
+    if t.is_empty() { return false }
+    let parts = css_split_top_level(t, ',')
+    if parts.is_empty() { return false }
+    for p in parts {
+        if !cs_is_valid_style_selector_part(p.trim()) { return false }
+    }
+    true
+}
+
+priv fn cs_is_known_pseudo_class(lw: str) -> bool {
+    match lw {
+        "hover" | "active" | "focus" | "focus-visible" | "focus-within"
+        | "visited" | "link" | "any-link" | "local-link" | "target"
+        | "target-within" | "scope" | "root" | "empty" | "blank"
+        | "first-child" | "last-child" | "only-child"
+        | "first-of-type" | "last-of-type" | "only-of-type"
+        | "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type"
+        | "not" | "is" | "where" | "has" | "matches" | "dir" | "lang"
+        | "enabled" | "disabled" | "read-only" | "read-write"
+        | "placeholder-shown" | "default" | "checked" | "indeterminate"
+        | "valid" | "invalid" | "in-range" | "out-of-range"
+        | "required" | "optional" | "user-valid" | "user-invalid"
+        | "autofill" | "modal" | "fullscreen" | "popover-open" | "open"
+        | "defined" | "host" | "host-context" | "state"
+        | "before" | "after" | "first-line" | "first-letter"
+        | "left" | "right" | "first" | "past" | "current" | "future"
+        | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked"
+        | "heading" | "active-view-transition" | "active-view-transition-type" => true
+        _ => lw.starts_with("-webkit-") || lw.starts_with("-moz-")
+    }
+}
+
+priv fn cs_is_func_pseudo_element(pname: str) -> bool {
+    match pname {
+        "part" | "slotted" | "highlight" | "picker"
+        | "view-transition-group" | "view-transition-image-pair"
+        | "view-transition-old" | "view-transition-new" => true
+        _ => false
+    }
+}
+
+priv fn cs_check_pseudo_at(pt: str, i: u64, is_single_valid_pseudo: str -> bool) -> Option<u64> {
+    let n = pt.len()
+    let is_double = i + 1 < n && pt.byte(i + 1) == ':'
+    let start = if is_double { i + 2 } else { i + 1 }
+    let j = start
+    while j < n && cs_is_ident_byte(pt.byte(j), false) { j += 1 }
+    if j <= start { return .None }
+    let pname = std.text.ascii_lower_str({ let v: view str = pt[start..j]; v.to_owned() })
+    let has_paren = j < n && pt.byte(j) == '('
+    if is_double {
+        if cs_is_func_pseudo_element(pname) {
+            if !has_paren { return .None }
+        } else if !is_single_valid_pseudo("::$pname") && !pname.starts_with("-webkit-") && !pname.starts_with("-moz-") {
+            return .None
+        }
+    } else if !cs_is_known_pseudo_class(pname) {
+        return .None
+    }
+    .Some(j)
+}
+
+priv fn cs_selector_pseudos_valid(pt: str, is_single_valid_pseudo: str -> bool) -> bool {
+    let i: u64 = 0
+    let n = pt.len()
+    let in_q: u8 = 0u8
+    let bd: i32 = 0
+    let pd: i32 = 0
+    while i < n {
+        let b = pt.byte(i)
+        if in_q == 0u8 && b == ']' && bd <= 0 { return false }
+        if cs_scan_step_delims(pt, i, mut in_q, mut bd, mut pd, false) is .Some(ni) { i = ni; continue }
+        if b == '(' { pd += 1; i += 1; continue }
+        if b == ')' { if pd <= 0 { return false }; pd -= 1; i += 1; continue }
+        if bd == 0 && b == ':' {
+            let .Some(nj) = cs_check_pseudo_at(pt, i, is_single_valid_pseudo) else { return false }
+            i = nj; continue
+        }
+        i += 1
+    }
+    bd == 0 && pd == 0
+}
+
+priv fn cs_check_strict_id_class_starts(pt: str) -> bool {
+    let i: u64 = 0
+    let n = pt.len()
+    let in_q: u8 = 0u8
+    let bd: i32 = 0
+    let pd: i32 = 0
+    while i < n {
+        if cs_scan_step_delims(pt, i, mut in_q, mut bd, mut pd, true) is .Some(ni) { i = ni; continue }
+        let b = pt.byte(i)
+        if bd == 0 && pd == 0 && (b == '#' || b == '.') {
+            if i + 1 >= n { return false }
+            let nb = pt.byte(i + 1)
+            if nb >= '0' && nb <= '9' { return false }
+            if nb == '-' && i + 2 < n && pt.byte(i + 2) >= '0' && pt.byte(i + 2) <= '9' { return false }
+            if nb == ' ' || nb == '\t' || nb == '>' || nb == '+' || nb == '~' || nb == '.' || nb == '#' { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn cs_is_valid_selector_strict(sel: str, is_single_valid_pseudo: str -> bool) -> bool {
+    let t = sel.trim()
+    if t.is_empty() || !cs_is_valid_style_selector(t) { return false }
+    for p in css_split_top_level(t, ',') {
+        let pt = p.trim()
+        if pt.is_empty() { return false }
+        let b0 = pt.byte(0)
+        let bl = pt.byte(pt.len() - 1)
+        if pt == "-" || pt == "--" || pt == "[]" || pt == "()" || pt.contains("[]") || pt.contains("()") { return false }
+        if (b0 >= '0' && b0 <= '9') || b0 == '>' || b0 == '+' || b0 == '~' { return false }
+        if bl == '>' || bl == '+' || bl == '~' || bl == '.' || bl == '#' || bl == ':' { return false }
+        if !cs_selector_pseudos_valid(pt, is_single_valid_pseudo) || !cs_check_strict_id_class_starts(pt) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cs_is_valid_page_selector_part(pt: str) -> bool {
+    if pt.is_empty() { return false }
+    let i: u64 = 0
+    let n = pt.len()
+    if pt.byte(i) != ':' {
+        let ns = i
+        while i < n && pt.byte(i) != ':' {
+            if cs_is_ws(pt.byte(i)) { return false }
+            i += 1
+        }
+        let name_s = { let v: view str = pt[ns..i]; v.to_owned() }
+        if !anim_is_valid_css_ident_raw(name_s) || std.text.ascii_lower_str(name_s) == "auto" { return false }
+    }
+    while i < n {
+        if pt.byte(i) != ':' { return false }
+        i += 1
+        let ps = i
+        while i < n && pt.byte(i) != ':' {
+            if cs_is_ws(pt.byte(i)) { return false }
+            i += 1
+        }
+        let pn = std.text.ascii_lower_str({ let v: view str = pt[ps..i]; v.to_owned() })
+        if pn != "left" && pn != "right" && pn != "first" && pn != "blank" { return false }
+    }
+    true
+}
+
+pub fn cs_is_valid_page_selector(raw: str) -> bool {
+    if raw.is_empty() { return true }
+    for p in css_split_top_level(raw, ',') {
+        if !cs_is_valid_page_selector_part(p.trim()) { return false }
+    }
+    true
+}
+
+priv fn cs_media_chars_valid(t: str) -> bool {
+    let pd: i32 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '(' { pd += 1 }
+        else if b == ')' {
+            if pd <= 0 { return false }
+            pd -= 1
+        } else if b == '$' || b == '@' || b == ';' || b == '{' || b == '}' || b == '!' || b == '?' || b == '\\' {
+            return false
+        }
+    }
+    pd == 0
+}
+
+priv fn cs_media_top_level_skeleton(fin: str) -> str {
+    let top_only = ""
+    let tpd: i32 = 0
+    for ti in 0..fin.len() {
+        let tb = fin.byte(ti)
+        if tb == '(' {
+            if tpd == 0 { top_only.push("(") }
+            tpd += 1
+        } else if tb == ')' {
+            if tpd > 0 { tpd -= 1 }
+            if tpd == 0 { top_only.push(")") }
+        } else if tpd == 0 {
+            std.text.push_scalar(mut top_only, tb.to_u32())
+        }
+    }
+    top_only
+}
+
+priv fn cs_media_has_invalid_top_fn(top_only: str) -> bool {
+    top_only.starts_with("layer(") || top_only.starts_with("supports(") || top_only.starts_with("scope(")
+        || top_only.contains(" layer(") || top_only.contains(" supports(") || top_only.contains(" scope(")
+        || top_only == "layer" || top_only.starts_with("layer ")
+}
+
+priv fn cs_pop_trailing_space_str(s: str) -> str {
+    if !s.ends_with(" ") { return s.clone() }
+    let sv: view str = s[0..(s.len() - 1)]
+    sv.to_owned()
+}
+
+pub fn cs_normalize_media_query(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.contains(",") { return .None }
+    if !cs_media_chars_valid(t) { return .Some("not all") }
+    let out = ""
+    let prev_ws = false
+    let cur_pd: i32 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if cs_is_ws(b) || b == 12 {
+            if !prev_ws && !out.is_empty() && !out.ends_with("(") && !out.ends_with(": ") { out.push(" ") }
+            prev_ws = true
+        } else if b == '(' {
+            cur_pd += 1; out.push("("); prev_ws = false
+        } else if b == ')' {
+            out = cs_pop_trailing_space_str(out)
+            if cur_pd > 0 { cur_pd -= 1 }
+            out.push(")"); prev_ws = false
+        } else if b == ':' && cur_pd > 0 {
+            out = cs_pop_trailing_space_str(out)
+            out.push(": "); prev_ws = true
+        } else {
+            prev_ws = false
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            std.text.push_scalar(mut out, lb.to_u32())
+        }
+    }
+    let fin = out.trim()
+    if fin.is_empty() { return .None }
+    if cs_media_has_invalid_top_fn(cs_media_top_level_skeleton(fin)) { return .Some("not all") }
+    if fin.starts_with("all and (") {
+        let rest: view str = fin[8..fin.len()]
+        return .Some(rest.to_owned())
+    }
+    .Some(fin)
+}
+
+priv fn cs_parse_linear_easing_stops(inner: str) -> Option<(Vec<f64>, Vec<Option<f64>>)> {
+    let raw_items = css_split_top_level(inner, ',')
+    if raw_items.len() < 2 { return .None }
+    let vals: Vec<f64> = []
+    let pos_opt: Vec<Option<f64>> = []
+    for item in raw_items {
+        let toks = css_split_ws_top_level(item.trim())
+        if toks.is_empty() || toks.len() > 3 { return .None }
+        let .Some(yv) = (try std.num.parse_f64(toks[0].trim())).ok() else { return .None }
+        if toks.len() == 1 {
+            vals.push(yv); pos_opt.push(.None); continue
+        }
+        for ti in 1..toks.len() {
+            let pt = toks[ti].trim()
+            if !pt.ends_with("%") { return .None }
+            let pv: view str = pt[0..(pt.len() - 1)]
+            let .Some(pct) = (try std.num.parse_f64(pv.to_owned().trim())).ok() else { return .None }
+            vals.push(yv); pos_opt.push(.Some(pct))
+        }
+    }
+    if vals.len() < 2 { return .None }
+    .Some((vals, pos_opt))
+}
+
+pub fn cs_normalize_linear_easing(inner: str) -> Option<str> {
+    let .Some((vals, pos_opt)) = cs_parse_linear_easing_stops(inner) else { return .None }
+    let n = vals.len()
+    let max_seen = -1e18
+    for i in 0..n {
+        if pos_opt[i] is .Some(p) {
+            if p < max_seen { pos_opt[i] = .Some(max_seen) } else { max_seen = p }
+        }
+    }
+    if pos_opt[0].is_none() { pos_opt[0] = .Some(0.0) }
+    if pos_opt[n - 1].is_none() { pos_opt[n - 1] = .Some(100.0) }
+    let i: u64 = 0
+    while i < n {
+        if pos_opt[i].is_some() { i += 1; continue }
+        let start_i = i - 1
+        let end_i = i
+        while end_i < n && pos_opt[end_i].is_none() { end_i += 1 }
+        let p0 = pos_opt[start_i] ?? 0.0
+        let p1 = pos_opt[end_i] ?? 100.0
+        let span = (end_i - start_i).to_f64()
+        for k in (start_i + 1)..end_i {
+            pos_opt[k] = .Some(p0 + (p1 - p0) * (k - start_i).to_f64() / span)
+        }
+        i = end_i
+    }
+    let out_parts: Vec<str> = []
+    for k in 0..n {
+        out_parts.push("${css_format_f64(vals[k])} ${css_format_f64(pos_opt[k] ?? 0.0)}%")
+    }
+    .Some("linear(${std.text.join(out_parts, ", ")})")
+}
+
+// =========================================================================
+// Namespace-Aware CSSOM Selector Normalization
+// =========================================================================
+
+pub fn cs_normalize_ident_token(raw: str) -> str {
+    if raw.contains("\\") { return cs_escape_ident(css_unescape_ident(raw)) }
+    raw.clone()
+}
+
+priv fn cs_normalize_an_plus_b(raw: str) -> str {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t == "even" { return "2n" }
+    if t == "odd" { return "2n+1" }
+    let compact = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !cs_is_ws(b) { std.text.push_scalar(mut compact, b.to_u32()) }
+    }
+    if compact.is_empty() { return t }
+    if (try compact.find("n")).ok() is .Some(npos) {
+        let a_s = { let v: view str = compact[0..npos]; v.to_owned() }
+        let b_s = if npos + 1 < compact.len() { { let v: view str = compact[(npos + 1)..compact.len()]; v.to_owned() } } else { "" }
+        let a_val: i64 = if a_s.is_empty() || a_s == "+" { 1 }
+            else if a_s == "-" { -1 }
+            else { match (try std.num.parse_i64(a_s)).ok() { .Some(v) => v, .None => return t } }
+        let b_val: i64 = if b_s.is_empty() { 0 }
+            else { match (try std.num.parse_i64(b_s)).ok() { .Some(v) => v, .None => return t } }
+        if a_val == 0 { return "$b_val" }
+        let a_out = if a_val == 1 { "n" } else if a_val == -1 { "-n" } else { "${a_val}n" }
+        if b_val == 0 { return a_out }
+        return if b_val > 0 { "$a_out+$b_val" } else { "$a_out$b_val" }
+    }
+    if (try std.num.parse_i64(compact)).ok() is .Some(b_only) { return "$b_only" }
+    t
+}
+
+priv fn cs_normalize_attr_selector(raw: str) -> str {
+    if raw.len() < 2 { return raw.clone() }
+    let inner = { let v: view str = raw[1..(raw.len() - 1)]; v.to_owned().trim() }
+    if inner.is_empty() { return "[]" }
+    let n = inner.len()
+    let i: u64 = 0
+    let ns_out = ""
+    if inner.byte(0) == '|' {
+        i = 1
+    } else if inner.byte(0) == '*' && n >= 2 && inner.byte(1) == '|' {
+        ns_out = "*|"; i = 2
+    } else {
+        let id_end = cs_scan_css_ident_end(inner, 0)
+        if id_end > 0 && id_end < n && inner.byte(id_end) == '|' && !(id_end + 1 < n && inner.byte(id_end + 1) == '=') {
+            let pfx_raw = { let v: view str = inner[0..id_end]; v.to_owned() }
+            ns_out = "${cs_normalize_ident_token(pfx_raw)}|"
+            i = id_end + 1
+        }
+    }
+    let name_end = cs_scan_css_ident_end(inner, i)
+    let name_out = cs_normalize_ident_token({ let v: view str = inner[i..name_end]; v.to_owned() })
+    let rest = if name_end < n { { let v: view str = inner[name_end..n]; v.to_owned().trim() } } else { "" }
+    "[$ns_out$name_out$rest]"
+}
+
+priv fn cs_parse_local_or_star(t: str, start: u64) -> (str, u64) {
+    if start < t.len() && t.byte(start) == '*' { return ("*", start + 1) }
+    let le = cs_scan_css_ident_end(t, start)
+    let v: view str = t[start..le]
+    (v.to_owned(), le)
+}
+
+priv fn cs_parse_type_sel_prefix(t: str) -> (bool, str, str, u64) {
+    let n = t.len()
+    let b0 = t.byte(0)
+    if b0 == '|' && !(n >= 2 && t.byte(1) == '|') {
+        let (loc, ni) = cs_parse_local_or_star(t, 1)
+        return (true, "", loc, ni)
+    }
+    if b0 == '*' {
+        if n >= 2 && t.byte(1) == '|' && !(n >= 3 && t.byte(2) == '|') {
+            let (loc, ni) = cs_parse_local_or_star(t, 2)
+            return (true, "*", loc, ni)
+        }
+        return (false, "", "*", 1)
+    }
+    let e1 = cs_scan_css_ident_end(t, 0)
+    if e1 > 0 && e1 < n && t.byte(e1) == '|' && !(e1 + 1 < n && t.byte(e1 + 1) == '|') {
+        let pfx = { let v: view str = t[0..e1]; v.to_owned() }
+        let (loc, ni) = cs_parse_local_or_star(t, e1 + 1)
+        return (true, pfx, loc, ni)
+    }
+    if e1 > 0 {
+        return (false, "", { let v: view str = t[0..e1]; v.to_owned() }, e1)
+    }
+    (false, "", "", 0)
+}
+
+priv fn cs_emit_type_sel_prefix(
+    has_pipe: bool,
+    ns_pfx_raw: str,
+    local_raw: str,
+    has_rest: bool,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> str {
+    let local_out = if local_raw == "*" { "*" } else { cs_normalize_ident_token(local_raw) }
+    if !has_pipe {
+        return if !local_out.is_empty() && !(local_out == "*" && has_rest) { local_out } else { "" }
+    }
+    if ns_pfx_raw.is_empty() { return "|$local_out" }
+    if ns_pfx_raw == "*" {
+        if def_ns.is_some() { return "*|$local_out" }
+        return if !(local_out == "*" && has_rest) { local_out } else { "" }
+    }
+    let pfx_norm = cs_normalize_ident_token(ns_pfx_raw)
+    let pfx_uri: Option<str> = match prefixes.lookup(pfx_norm) {
+        .Some(u) => .Some(u)
+        .None => match prefixes.lookup(ns_pfx_raw) {
+            .Some(u) => .Some(u)
+            .None => prefixes.lookup(css_unescape_ident(ns_pfx_raw))
+        }
+    }
+    let matches_def = match (def_ns, pfx_uri) {
+        (.Some(du), .Some(pu)) => du == pu
+        _ => false
+    }
+    if matches_def {
+        return if !(local_out == "*" && has_rest) { local_out } else { "" }
+    }
+    "$pfx_norm|$local_out"
+}
+
+priv fn cs_norm_func_pseudo(
+    is_double: bool,
+    pname: str,
+    pname_lw: str,
+    inner: str,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> str {
+    let pfx_c = if is_double { "::" } else { ":" }
+    if !is_double && (pname_lw == "nth-child" || pname_lw == "nth-last-child" || pname_lw == "nth-of-type" || pname_lw == "nth-last-of-type") {
+        let inner_lw = std.text.ascii_lower_str(inner)
+        let norm_in = if (try inner_lw.find(" of ")).ok() is .Some(of_pos) {
+            let ab = { let av: view str = inner[0..of_pos]; av.to_owned() }
+            let sel_rest = { let sv: view str = inner[(of_pos + 4)..inner.len()]; sv.to_owned().trim() }
+            "${cs_normalize_an_plus_b(ab)} of ${cs_normalize_selector_text_ns(sel_rest, def_ns, prefixes)}"
+        } else {
+            cs_normalize_an_plus_b(inner)
+        }
+        return "$pfx_c$pname_lw($norm_in)"
+    }
+    if !is_double && pname_lw == "lang" {
+        let lout: Vec<str> = []
+        for lp in css_split_top_level(inner, ',') {
+            let lt = lp.trim()
+            lout.push(if lt.starts_with("\"") || lt.starts_with("'") { lt } else { cs_normalize_ident_token(lt) })
+        }
+        return ":lang(${std.text.join(lout, ", ")})"
+    }
+    if !is_double && pname_lw == "state" {
+        return ":state(${cs_normalize_ident_token(inner.trim())})"
+    }
+    if !is_double && (pname_lw == "not" || pname_lw == "is" || pname_lw == "where" || pname_lw == "has") {
+        return ":$pname_lw(${cs_normalize_selector_text_ns(inner, def_ns, prefixes)})"
+    }
+    "$pfx_c$pname(${inner.trim()})"
+}
+
+priv fn cs_consume_compound_pseudo(
+    t: str,
+    i: u64,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> (str, u64) {
+    let n = t.len()
+    let is_double = i + 1 < n && t.byte(i + 1) == ':'
+    let name_start = if is_double { i + 2 } else { i + 1 }
+    let name_end = cs_scan_css_ident_end(t, name_start)
+    let pname = { let v: view str = t[name_start..name_end]; v.to_owned() }
+    let pname_lw = std.text.ascii_lower_str(pname)
+    let has_paren = name_end < n && t.byte(name_end) == '('
+    if !is_double && !has_paren && (pname_lw == "before" || pname_lw == "after" || pname_lw == "first-line" || pname_lw == "first-letter") {
+        return ("::$pname_lw", name_end)
+    }
+    if has_paren {
+        let (close_p, pd) = cs_skip_balanced(t, name_end, '(', ')')
+        if pd == 0 {
+            let inner = { let iv: view str = t[(name_end + 1)..close_p]; iv.to_owned() }
+            return (cs_norm_func_pseudo(is_double, pname, pname_lw, inner, def_ns, prefixes), close_p + 1)
+        }
+    }
+    let pfx_c = if is_double { "::" } else { ":" }
+    ("$pfx_c$pname", name_end)
+}
+
+priv fn cs_normalize_compound_selector_ns(
+    comp: str,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> str {
+    let t = comp.trim()
+    if t.is_empty() { return "" }
+    let n = t.len()
+    let i: u64 = 0
+    let out = ""
+    let b0 = t.byte(0)
+    if b0 != '.' && b0 != '#' && b0 != '[' && b0 != ':' && b0 != '&' {
+        let (has_pipe, ns_pfx_raw, local_raw, ni) = cs_parse_type_sel_prefix(t)
+        i = ni
+        out.push(cs_emit_type_sel_prefix(has_pipe, ns_pfx_raw, local_raw, i < n, def_ns, prefixes))
+    }
+    while i < n {
+        let b = t.byte(i)
+        if b == '[' {
+            let (close_b, _) = cs_skip_balanced(t, i, '[', ']')
+            let end_b = if close_b < n { close_b + 1 } else { n }
+            out.push(cs_normalize_attr_selector({ let v: view str = t[i..end_b]; v.to_owned() }))
+            i = end_b; continue
+        }
+        if b == ':' {
+            let (p_str, ni) = cs_consume_compound_pseudo(t, i, def_ns, prefixes)
+            out.push(p_str); i = ni; continue
+        }
+        if b == '.' || b == '#' {
+            let id_end = cs_scan_css_ident_end(t, i + 1)
+            std.text.push_scalar(mut out, b.to_u32())
+            out.push(cs_normalize_ident_token({ let v: view str = t[(i + 1)..id_end]; v.to_owned() }))
+            i = id_end; continue
+        }
+        let ch = std.text.decode_char(t, i)
+        std.text.push_scalar(mut out, ch.c)
+        i += ch.len
+    }
+    out
+}
+
+priv fn cs_consume_combinator(t: str, start: u64) -> (str, u64) {
+    let n = t.len()
+    let i = start
+    let comb = ""
+    while i < n {
+        let cb = t.byte(i)
+        if cs_is_ws(cb) { i += 1 }
+        else if cb == '>' || cb == '+' || cb == '~' {
+            comb = if cb == '>' { " > " } else if cb == '+' { " + " } else { " ~ " }
+            i += 1
+        } else if cb == '|' && i + 1 < n && t.byte(i + 1) == '|' {
+            comb = " || "
+            i += 2
+        } else { break }
+    }
+    (comb, i)
+}
+
+priv fn cs_normalize_complex_selector_ns(
+    raw: str,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let n = t.len()
+    let i: u64 = 0
+    let out = ""
+    let seg_start: u64 = 0
+    let pending_comb = ""
+    let bd: i32 = 0
+    let pd: i32 = 0
+    let in_q: u8 = 0u8
+    while i < n {
+        if cs_scan_step_delims(t, i, mut in_q, mut bd, mut pd, true) is .Some(ni) { i = ni; continue }
+        let b = t.byte(i)
+        let is_comb = b == '>' || b == '+' || b == '~' || (b == '|' && i + 1 < n && t.byte(i + 1) == '|')
+        if bd != 0 || pd != 0 || (!cs_is_ws(b) && !is_comb) { i += 1; continue }
+        if i > seg_start {
+            let nseg = cs_normalize_compound_selector_ns({ let v: view str = t[seg_start..i]; v.to_owned() }, def_ns, prefixes)
+            if !out.is_empty() && !pending_comb.is_empty() { out.push(pending_comb) }
+            out.push(nseg)
+            pending_comb = ""
+        }
+        let (comb, next_i) = cs_consume_combinator(t, i)
+        if comb.is_empty() {
+            if !out.is_empty() { pending_comb = " " }
+        } else if out.is_empty() {
+            out.push(comb.trim()); pending_comb = " "
+        } else {
+            pending_comb = comb
+        }
+        seg_start = next_i
+        i = next_i
+    }
+    if seg_start < n {
+        let nseg = cs_normalize_compound_selector_ns({ let v: view str = t[seg_start..n]; v.to_owned() }, def_ns, prefixes)
+        if !out.is_empty() && !pending_comb.is_empty() { out.push(pending_comb) }
+        out.push(nseg)
+    }
+    out
+}
+
+pub fn cs_normalize_selector_text_ns(
+    raw: str,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let out: Vec<str> = []
+    for p in css_split_top_level(t, ',') {
+        let np = cs_normalize_complex_selector_ns(p, def_ns, prefixes)
+        if !np.is_empty() { out.push(np) }
+    }
+    std.text.join(out, ", ")
+}
+
+// =========================================================================
+// Canonical CSSOM Shorthand Expansion, Declaration List Mutation & Serialization
+// =========================================================================
+
+pub fn cs_is_system_font_kw(lw: str) -> bool {
+    lw == "caption" || lw == "icon" || lw == "menu" || lw == "message-box"
+        || lw == "small-caption" || lw == "status-bar"
+}
+
+priv fn cs_is_border_style_kw(lw: str) -> bool {
+    match lw {
+        "none" | "hidden" | "dotted" | "dashed" | "solid" | "double"
+        | "groove" | "ridge" | "inset" | "outset" => true
+        _ => false
+    }
+}
+
+priv fn cs_parse_border_triplet(raw: str, validate_prop: (str, str) -> Option<str>) -> Option<(str, str, str)> {
+    let t = raw.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw)) }
+    let toks = css_split_ws_top_level(t)
+    if toks.is_empty() || toks.len() > 3 { return .None }
+    let w_opt: Option<str> = .None
+    let s_opt: Option<str> = .None
+    let c_opt: Option<str> = .None
+    for tk in toks {
+        let tlw = std.text.ascii_lower_str(tk)
+        if cs_is_border_style_kw(tlw) {
+            if s_opt.is_some() { return .None }
+            s_opt = .Some(tlw)
+        } else if validate_prop("border-top-width", tk) is .Some(cw) {
+            if w_opt.is_some() { return .None }
+            w_opt = .Some(cw)
+        } else if validate_prop("border-top-color", tk) is .Some(cc) {
+            if c_opt.is_some() { return .None }
+            c_opt = .Some(cc)
+        } else {
+            return .None
+        }
+    }
+    .Some((w_opt ?? "medium", s_opt ?? "none", c_opt ?? "currentcolor"))
+}
+
+priv fn cs_format_border_triplet(w: str, s: str, c: str) -> str {
+    let wlw = std.text.ascii_lower_str(w.trim())
+    let slw = std.text.ascii_lower_str(s.trim())
+    let clw = std.text.ascii_lower_str(c.trim())
+    if cs_is_wide_keyword(wlw) || cs_is_wide_keyword(slw) || cs_is_wide_keyword(clw) {
+        return if wlw == slw && slw == clw { wlw } else { "" }
+    }
+    let parts: Vec<str> = []
+    if wlw != "medium" { parts.push(w.trim()) }
+    if slw != "none" { parts.push(slw) }
+    if clw != "currentcolor" { parts.push(c.trim()) }
+    if parts.is_empty() { "medium" } else { std.text.join(parts, " ") }
+}
+
+priv fn cs_parse_list_style_triplet(raw: str) -> Option<(str, str, str)> {
+    let t = raw.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw)) }
+    let toks = css_split_ws_top_level(t)
+    if toks.is_empty() || toks.len() > 3 { return .None }
+    let tp_opt: Option<str> = .None
+    let pos_opt: Option<str> = .None
+    let img_opt: Option<str> = .None
+    let none_cnt: u32 = 0
+    for tk in toks {
+        let tlw = std.text.ascii_lower_str(tk)
+        if tlw == "inside" || tlw == "outside" {
+            if pos_opt.is_some() { return .None }
+            pos_opt = .Some(tlw)
+        } else if tlw == "none" {
+            none_cnt += 1
+            if none_cnt > 2 { return .None }
+        } else if tlw.starts_with("url(") || tlw.contains("gradient(") || tlw.starts_with("image-set(") {
+            if img_opt.is_some() { return .None }
+            img_opt = .Some(tk.clone())
+        } else {
+            if tp_opt.is_some() { return .None }
+            tp_opt = .Some(tk.clone())
+        }
+    }
+    let final_tp = match tp_opt {
+        .Some(v) => v
+        .None => if none_cnt >= 1 { "none" } else { "disc" }
+    }
+    .Some((final_tp, pos_opt ?? "outside", img_opt ?? "none"))
+}
+
+priv fn cs_format_list_style_triplet(tp: str, pos: str, img: str) -> str {
+    let tlw = std.text.ascii_lower_str(tp.trim())
+    let plw = std.text.ascii_lower_str(pos.trim())
+    let ilw = std.text.ascii_lower_str(img.trim())
+    if cs_is_wide_keyword(tlw) || cs_is_wide_keyword(plw) || cs_is_wide_keyword(ilw) {
+        return if tlw == plw && plw == ilw { tlw } else { "" }
+    }
+    let parts: Vec<str> = []
+    if plw != "outside" { parts.push(plw) }
+    if ilw != "none" { parts.push(img.trim()) }
+    if tlw != "disc" || parts.is_empty() { parts.push(tp.trim()) }
+    std.text.join(parts, " ")
+}
+
+pub fn cs_expand_box_4(raw: str) -> Option<(str, str, str, str)> {
+    let t = raw.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw.clone(), lw)) }
+    let toks = css_split_ws_top_level(t)
+    match toks.len() {
+        1 => .Some((toks[0].clone(), toks[0].clone(), toks[0].clone(), toks[0].clone()))
+        2 => .Some((toks[0].clone(), toks[1].clone(), toks[0].clone(), toks[1].clone()))
+        3 => .Some((toks[0].clone(), toks[1].clone(), toks[2].clone(), toks[1].clone()))
+        4 => .Some((toks[0].clone(), toks[1].clone(), toks[2].clone(), toks[3].clone()))
+        _ => .None
+    }
+}
+
+pub fn cs_collapse_box_4(top: str, right: str, bottom: str, left: str) -> str {
+    let tt = top.trim(); let rt = right.trim(); let bt = bottom.trim(); let lt = left.trim()
+    if tt.is_empty() || rt.is_empty() || bt.is_empty() || lt.is_empty() { return "" }
+    let tlw = std.text.ascii_lower_str(tt); let rlw = std.text.ascii_lower_str(rt)
+    let blw = std.text.ascii_lower_str(bt); let llw = std.text.ascii_lower_str(lt)
+    if cs_is_wide_keyword(tlw) || cs_is_wide_keyword(rlw) || cs_is_wide_keyword(blw) || cs_is_wide_keyword(llw) {
+        return if tlw == rlw && rlw == blw && blw == llw { tlw } else { "" }
+    }
+    if tt == rt && rt == bt && bt == lt { return tt }
+    if tt == bt && rt == lt { return "$tt $rt" }
+    if rt == lt { return "$tt $rt $bt" }
+    "$tt $rt $bt $lt"
+}
+
+priv fn cs_expand_box_2(raw: str) -> Option<(str, str)> {
+    let t = raw.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw)) }
+    let toks = css_split_ws_top_level(t)
+    if toks.len() == 1 { return .Some((toks[0].clone(), toks[0].clone())) }
+    if toks.len() == 2 { return .Some((toks[0].clone(), toks[1].clone())) }
+    .None
+}
+
+priv fn cs_collapse_box_2(a: str, b: str) -> str {
+    let at = a.trim(); let bt = b.trim()
+    if at.is_empty() || bt.is_empty() { return "" }
+    let alw = std.text.ascii_lower_str(at); let blw = std.text.ascii_lower_str(bt)
+    if cs_is_wide_keyword(alw) || cs_is_wide_keyword(blw) {
+        return if alw == blw { alw } else { "" }
+    }
+    if at == bt { at } else { "$at $bt" }
+}
+
+priv fn cs_font_variant_longhands() -> Vec<str> {
+    [
+        "font-variant-ligatures", "font-variant-caps", "font-variant-alternates",
+        "font-variant-numeric", "font-variant-east-asian",
+    ]
+}
+
+priv fn cs_classify_fv_tok(tlw: str) -> i32 {
+    match tlw {
+        "common-ligatures" | "no-common-ligatures" | "discretionary-ligatures" | "no-discretionary-ligatures"
+        | "historical-ligatures" | "no-historical-ligatures" | "contextual" | "no-contextual" => 1
+        "small-caps" | "all-small-caps" | "petite-caps" | "all-petite-caps" | "unicase" | "titling-caps" => 2
+        "historical-forms" => 3
+        "lining-nums" | "oldstyle-nums" | "proportional-nums" | "tabular-nums"
+        | "diagonal-fractions" | "stacked-fractions" | "ordinal" | "slashed-zero" => 4
+        "jis78" | "jis83" | "jis90" | "jis04" | "simplified" | "traditional"
+        | "full-width" | "proportional-width" | "ruby" => 5
+        _ => if tlw.starts_with("stylistic(") || tlw.starts_with("styleset(")
+            || tlw.starts_with("character-variant(") || tlw.starts_with("swash(")
+            || tlw.starts_with("ornaments(") || tlw.starts_with("annotation(")
+        { 3 } else { 0 }
+    }
+}
+
+priv fn cs_parse_font_variant(raw: str) -> Option<(str, str, str, str, str)> {
+    let t = raw.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw)) }
+    if lw == "normal" { return .Some(("normal", "normal", "normal", "normal", "normal")) }
+    if lw == "none" { return .Some(("none", "normal", "normal", "normal", "normal")) }
+    let ligs: Vec<str> = []; let caps = "normal"; let alts = "normal"
+    let nums: Vec<str> = []; let ea: Vec<str> = []
+    for tk in css_split_ws_top_level(t) {
+        let tlw = std.text.ascii_lower_str(tk)
+        match cs_classify_fv_tok(tlw) {
+            1 => ligs.push(tlw)
+            2 => caps = tlw
+            3 => alts = tk.clone()
+            4 => nums.push(tlw)
+            5 => ea.push(tlw)
+            _ => return .None
+        }
+    }
+    .Some((
+        if ligs.is_empty() { "normal" } else { std.text.join(ligs, " ") },
+        caps, alts,
+        if nums.is_empty() { "normal" } else { std.text.join(nums, " ") },
+        if ea.is_empty() { "normal" } else { std.text.join(ea, " ") },
+    ))
+}
+
+priv fn cs_format_font_variant(vals: Vec<str>) -> str {
+    if vals.len() != 5 { return "" }
+    let any_wide = false
+    let all_same = true
+    let first_lw = std.text.ascii_lower_str(vals[0].trim())
+    for v in vals {
+        let vlw = std.text.ascii_lower_str(v.trim())
+        if cs_is_wide_keyword(vlw) { any_wide = true }
+        if vlw != first_lw { all_same = false }
+    }
+    if any_wide { return if all_same && cs_is_wide_keyword(first_lw) { first_lw } else { "" } }
+    if first_lw == "none" {
+        for i in 1..5 { if std.text.ascii_lower_str(vals[i].trim()) != "normal" { return "" } }
+        return "none"
+    }
+    let parts: Vec<str> = []
+    for v in vals {
+        let vt = v.trim()
+        if std.text.ascii_lower_str(vt) != "normal" { parts.push(vt) }
+    }
+    if parts.is_empty() { "normal" } else { std.text.join(parts, " ") }
+}
+
+priv fn cs_border_image_defaults(lw: str, is_imp: bool) -> Vec<(str, str)> {
+    let is_w = cs_is_wide_keyword(lw)
+    [
+        ("border-image-source", cs_with_imp(if is_w { lw.clone() } else { "none" }, is_imp)),
+        ("border-image-slice", cs_with_imp(if is_w { lw.clone() } else { "100%" }, is_imp)),
+        ("border-image-width", cs_with_imp(if is_w { lw.clone() } else { "1" }, is_imp)),
+        ("border-image-outset", cs_with_imp(if is_w { lw.clone() } else { "0" }, is_imp)),
+        ("border-image-repeat", cs_with_imp(if is_w { lw.clone() } else { "stretch" }, is_imp)),
+    ]
+}
+
+priv fn cs_expand_box_4_props(names: Vec<str>, t: str, is_imp: bool, validate_prop: (str, str) -> Option<str>) -> Option<Vec<(str, str)>> {
+    let .Some((tv, rv, bv, lv)) = cs_expand_box_4(t) else { return .None }
+    let vals = [tv, rv, bv, lv]
+    let out: Vec<(str, str)> = []
+    for i in 0..4 {
+        let .Some(cv) = validate_prop(names[i], vals[i]) else { return .None }
+        out.push((names[i].clone(), cs_with_imp(cv, is_imp)))
+    }
+    .Some(out)
+}
+
+priv fn cs_expand_box_2_props(n0: str, n1: str, t: str, is_imp: bool, validate_prop: (str, str) -> Option<str>) -> Option<Vec<(str, str)>> {
+    let .Some((v0, v1)) = cs_expand_box_2(t) else { return .None }
+    let .Some(c0) = validate_prop(n0, v0) else { return .None }
+    let .Some(c1) = validate_prop(n1, v1) else { return .None }
+    .Some([(n0.clone(), cs_with_imp(c0, is_imp)), (n1.clone(), cs_with_imp(c1, is_imp))])
+}
+
+priv fn cs_expand_border_or_outline(
+    key: str,
+    t: str,
+    lw: str,
+    is_imp: bool,
+    validate_prop: (str, str) -> Option<str>,
+) -> Option<Vec<(str, str)>> {
+    if key == "border" {
+        let .Some((w, s, c)) = cs_parse_border_triplet(t, validate_prop) else { return .None }
+        let out: Vec<(str, str)> = []
+        for side in ["top", "right", "bottom", "left"] {
+            out.push(("border-$side-width", cs_with_imp(w, is_imp)))
+            out.push(("border-$side-style", cs_with_imp(s, is_imp)))
+            out.push(("border-$side-color", cs_with_imp(c, is_imp)))
+        }
+        for (bk, bv) in cs_border_image_defaults(lw, is_imp) { out.push((bk.clone(), bv.clone())) }
+        return .Some(out)
+    }
+    if key == "border-top" || key == "border-right" || key == "border-bottom" || key == "border-left" || key == "outline" {
+        let .Some((w, s, c)) = cs_parse_border_triplet(t, validate_prop) else { return .None }
+        return .Some([
+            ("$key-width", cs_with_imp(w, is_imp)),
+            ("$key-style", cs_with_imp(s, is_imp)),
+            ("$key-color", cs_with_imp(c, is_imp)),
+        ])
+    }
+    if key == "border-width" || key == "border-style" || key == "border-color" {
+        let suf = if key == "border-width" { "width" } else if key == "border-style" { "style" } else { "color" }
+        return cs_expand_box_4_props(
+            ["border-top-$suf", "border-right-$suf", "border-bottom-$suf", "border-left-$suf"],
+            t, is_imp, validate_prop,
+        )
+    }
+    if key == "border-image" && (lw == "none" || cs_is_wide_keyword(lw)) {
+        return .Some(cs_border_image_defaults(lw, is_imp))
+    }
+    .None
+}
+
+pub fn cs_expand_shorthand_longhands(
+    key: str,
+    raw_clean: str,
+    is_imp: bool,
+    contains_subst: str -> bool,
+    validate_prop: (str, str) -> Option<str>,
+    parse_flex: str -> Option<(str, str, str)>,
+    parse_bg: str -> Option<Vec<(str, str)>>,
+) -> Option<Vec<(str, str)>> {
+    if contains_subst(raw_clean) { return .None }
+    let t = raw_clean.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if key == "margin" || key == "padding" {
+        return cs_expand_box_4_props(["$key-top", "$key-right", "$key-bottom", "$key-left"], t, is_imp, validate_prop)
+    }
+    if key == "margin-inline" || key == "margin-block" || key == "padding-inline" || key == "padding-block" {
+        return cs_expand_box_2_props("$key-start", "$key-end", t, is_imp, validate_prop)
+    }
+    if key == "overflow" {
+        return cs_expand_box_2_props("overflow-x", "overflow-y", t, is_imp, validate_prop)
+    }
+    if key.starts_with("border") || key == "outline" {
+        return cs_expand_border_or_outline(key, t, lw, is_imp, validate_prop)
+    }
+    if key == "list-style" {
+        let .Some((tp, pos, img)) = cs_parse_list_style_triplet(t) else { return .None }
+        return .Some([
+            ("list-style-type", cs_with_imp(tp, is_imp)),
+            ("list-style-position", cs_with_imp(pos, is_imp)),
+            ("list-style-image", cs_with_imp(img, is_imp)),
+        ])
+    }
+    if key == "flex" {
+        let .Some((fg, fs, fb)) = parse_flex(t) else { return .None }
+        return .Some([
+            ("flex-grow", cs_with_imp(fg, is_imp)),
+            ("flex-shrink", cs_with_imp(fs, is_imp)),
+            ("flex-basis", cs_with_imp(fb, is_imp)),
+        ])
+    }
+    if key == "font-variant" {
+        let .Some((lig, caps, alt, num, ea)) = cs_parse_font_variant(t) else { return .None }
+        return .Some([
+            ("font-variant-ligatures", cs_with_imp(lig, is_imp)),
+            ("font-variant-caps", cs_with_imp(caps, is_imp)),
+            ("font-variant-alternates", cs_with_imp(alt, is_imp)),
+            ("font-variant-numeric", cs_with_imp(num, is_imp)),
+            ("font-variant-east-asian", cs_with_imp(ea, is_imp)),
+        ])
+    }
+    if key == "background" {
+        if cs_is_wide_keyword(lw) {
+            let out: Vec<(str, str)> = []
+            for bk in ["background-image", "background-position", "background-size", "background-repeat",
+                       "background-attachment", "background-origin", "background-clip", "background-color"] {
+                out.push((bk.clone(), cs_with_imp(lw, is_imp)))
+            }
+            return .Some(out)
+        }
+        return parse_bg(t)
+    }
+    .None
+}
+
+priv fn cs_remove_covering_shorthands(
+    decls: Vec<(str, str)>,
+    key: str,
+    keep_subst: bool,
+    covers_prop: (str, str) -> bool,
+    contains_subst: str -> bool,
+) -> Vec<(str, str)> {
+    let next: Vec<(str, str)> = Vec.with_capacity(decls.len())
+    for (dk, dv) in decls {
+        if dk != "all" && covers_prop(dk, key) && !(keep_subst && contains_subst(dv)) { continue }
+        next.push((dk.clone(), dv.clone()))
+    }
+    next
+}
+
+priv fn cs_decl_list_set_one(decls: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(decls.len() + 1)
+    let replaced = false
+    for (dk, dv) in decls {
+        if dk == key {
+            out.push((key.clone(), value.clone()))
+            replaced = true
+        } else {
+            out.push((dk.clone(), dv.clone()))
+        }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+priv fn cs_decl_list_remove_keys(decls: Vec<(str, str)>, keys: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(decls.len())
+    for (dk, dv) in decls {
+        if !keys.contains(dk) { out.push((dk.clone(), dv.clone())) }
+    }
+    out
+}
+
+priv fn cs_should_skip_parse_decl(
+    decls: Vec<(str, str)>,
+    key: str,
+    opts: CssomApplyOpts,
+    covers_prop: (str, str) -> bool,
+    contains_subst: str -> bool,
+) -> (bool, bool) {
+    let needs_filter = false
+    let check_all = !opts.is_imp && cs_is_all_affected(key)
+    for (dk, dv) in decls {
+        let (_, old_imp) = strip_css_important(dv)
+        if check_all && dk == "all" && old_imp { return (true, false) }
+        if dk == key {
+            if old_imp && !opts.is_imp { return (true, false) }
+            needs_filter = true
+        } else if dk != "all" && covers_prop(dk, key) {
+            if old_imp && !opts.is_imp { return (true, false) }
+            if !(opts.keep_subst_shorthand && contains_subst(dv)) { needs_filter = true }
+        }
+    }
+    (false, needs_filter)
+}
+
+pub fn cs_apply_single_decl(
+    decls: Vec<(str, str)>,
+    key: str,
+    stored_v: str,
+    opts: CssomApplyOpts,
+    covers_prop: (str, str) -> bool,
+    contains_subst: str -> bool,
+) -> Vec<(str, str)> {
+    if !opts.is_parse_mode {
+        let cleaned = cs_remove_covering_shorthands(decls, key, opts.keep_subst_shorthand, covers_prop, contains_subst)
+        return cs_decl_list_set_one(cleaned, key, stored_v)
+    }
+    let (skip, needs_filter) = cs_should_skip_parse_decl(decls, key, opts, covers_prop, contains_subst)
+    if skip { return decls.clone() }
+    let next: Vec<(str, str)> = if needs_filter {
+        let buf: Vec<(str, str)> = Vec.with_capacity(decls.len() + 1)
+        for (dk, dv) in decls {
+            if dk == key { continue }
+            if dk != "all" && covers_prop(dk, key) && !(opts.keep_subst_shorthand && contains_subst(dv)) { continue }
+            buf.push((dk.clone(), dv.clone()))
+        }
+        buf
+    } else {
+        decls.clone()
+    }
+    next.push((key.clone(), stored_v.clone()))
+    next
+}
+
+priv fn cs_replace_matching_decls(
+    decls: Vec<(str, str)>,
+    key: str,
+    stored_v: str,
+    opts: CssomApplyOpts,
+    matches_fn: str -> bool,
+) -> Vec<(str, str)> {
+    let next: Vec<(str, str)> = []
+    for (dk, dv) in decls {
+        if matches_fn(dk) {
+            let (_, old_imp) = strip_css_important(dv)
+            if opts.is_parse_mode && old_imp && !opts.is_imp {
+                next.push((dk.clone(), dv.clone()))
+            }
+        } else {
+            next.push((dk.clone(), dv.clone()))
+        }
+    }
+    next.push((key.clone(), stored_v.clone()))
+    next
+}
+
+pub fn cs_apply_decl_to_list(
+    decls: Vec<(str, str)>,
+    key: str,
+    raw_clean: str,
+    opts: CssomApplyOpts,
+    is_shorthand: str -> bool,
+    covers_prop: (str, str) -> bool,
+    contains_subst: str -> bool,
+    expand_sh: (str, str, bool) -> Option<Vec<(str, str)>>,
+) -> Vec<(str, str)> {
+    let t = raw_clean.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if key == "all" {
+        if !cs_is_wide_keyword(lw) { return decls.clone() }
+        return cs_replace_matching_decls(decls, "all", cs_with_imp(lw, opts.is_imp), opts, { dk => dk == "all" || cs_is_all_affected(dk) })
+    }
+    if key == "font" && cs_is_system_font_kw(lw) {
+        return cs_replace_matching_decls(decls, "font", cs_with_imp(lw, opts.is_imp), opts, { dk => dk == "font" || dk.starts_with("font-") || dk == "line-height" })
+    }
+    if expand_sh(key, t, opts.is_imp) is .Some(lhs) {
+        let cur = cs_remove_covering_shorthands(decls, key, opts.keep_subst_shorthand, covers_prop, contains_subst)
+        cur = if key == "background" {
+            cs_decl_list_remove_keys(cur, ["background", "background-position-x", "background-position-y"])
+        } else {
+            cs_decl_list_remove_keys(cur, [key.clone()])
+        }
+        for (lk, lv) in lhs {
+            let (_, lh_imp) = strip_css_important(lv)
+            let lh_opts = CssomApplyOpts { is_imp: lh_imp, is_parse_mode: opts.is_parse_mode, keep_subst_shorthand: opts.keep_subst_shorthand }
+            cur = cs_apply_single_decl(cur, lk, lv, lh_opts, covers_prop, contains_subst)
+        }
+        return cur
+    }
+    if is_shorthand(key) && contains_subst(t) {
+        for (dk, dv) in decls {
+            if dk == key {
+                let (_, old_imp) = strip_css_important(dv)
+                if opts.is_parse_mode && old_imp && !opts.is_imp { return decls.clone() }
+            }
+        }
+        return cs_replace_matching_decls(decls, key, cs_with_imp(t, opts.is_imp), opts, { dk => dk == key || covers_prop(key, dk) })
+    }
+    let eff_clean = if key == "flex-basis" && t == "0" { "0px" } else { t }
+    cs_apply_single_decl(decls, key, cs_with_imp(eff_clean, opts.is_imp), opts, covers_prop, contains_subst)
+}
+
+// --- Lookup, Reconstruction & Canonical Serialization ---
+
+priv fn cs_logical_group_of(prop: str) -> Option<str> {
+    if prop.starts_with("margin-") { return .Some("margin") }
+    if prop.starts_with("padding-") { return .Some("padding") }
+    if prop == "top" || prop == "right" || prop == "bottom" || prop == "left" || prop.starts_with("inset-") {
+        return .Some("inset")
+    }
+    match anim_logical_physical_group(prop) {
+        .Some((g, _)) if g.starts_with("border-") => .Some(g)
+        _ => .None
+    }
+}
+
+priv fn cs_can_collapse_group(decls: Vec<(str, str)>, keys: Vec<str>) -> bool {
+    if keys.is_empty() { return false }
+    let min_i: u64 = decls.len()
+    let max_i: u64 = 0
+    let found: u64 = 0
+    for i in 0..decls.len() {
+        let (dk, _) = decls[i]
+        if keys.contains(dk) {
+            if i < min_i { min_i = i }
+            if i > max_i { max_i = i }
+            found += 1
+        }
+    }
+    if found != keys.len() { return false }
+    let .Some(grp) = cs_logical_group_of(keys[0]) else { return true }
+    for j in (min_i + 1)..max_i {
+        let (dk, _) = decls[j]
+        if !keys.contains(dk) && cs_logical_group_of(dk) == .Some(grp.clone()) { return false }
+    }
+    true
+}
+
+priv fn cs_lookup_decl_with_all(decls: Vec<(str, str)>, key: str) -> Option<(str, bool)> {
+    let all_v: Option<(str, bool)> = .None
+    let direct: Option<(str, bool)> = .None
+    for (dk, dv) in decls {
+        if dk == "all" { all_v = .Some(strip_css_important(dv)) }
+        else if dk == key { direct = .Some(strip_css_important(dv)) }
+    }
+    if direct.is_some() { return direct }
+    if cs_is_all_affected(key) { return all_v }
+    .None
+}
+
+priv fn cs_lookup_all_keys_with_all(decls: Vec<(str, str)>, keys: Vec<str>) -> Option<(Vec<str>, bool)> {
+    let vals: Vec<str> = []
+    let imp0 = false
+    for i in 0..keys.len() {
+        let .Some((v, imp)) = cs_lookup_decl_with_all(decls, keys[i]) else { return .None }
+        if i == 0 { imp0 = imp } else if imp != imp0 { return .Some(([], false)) }
+        vals.push(v)
+    }
+    .Some((vals, imp0))
+}
+
+priv fn cs_lookup_map_same_imp(dmap: Map<str, (str, bool)>, keys: Vec<str>) -> Option<(Vec<str>, bool)> {
+    let vals: Vec<str> = []
+    let imp0 = false
+    for i in 0..keys.len() {
+        let .Some((v, imp)) = dmap.lookup(keys[i]) else { return .None }
+        if i == 0 { imp0 = imp } else if imp != imp0 { return .None }
+        vals.push(v)
+    }
+    .Some((vals, imp0))
+}
+
+priv fn cs_border_17_keys() -> Vec<str> {
+    [
+        "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+        "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+        "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+        "border-image-source", "border-image-slice", "border-image-width",
+        "border-image-outset", "border-image-repeat",
+    ]
+}
+
+priv fn cs_format_border_17_vals(vals: Vec<str>) -> str {
+    if vals.len() != 17 { return "" }
+    let (tw, rw, bw, lw) = (vals[0].clone(), vals[1].clone(), vals[2].clone(), vals[3].clone())
+    let (ts, rs, bs, ls) = (vals[4].clone(), vals[5].clone(), vals[6].clone(), vals[7].clone())
+    let (tc, rc, bc, lc) = (vals[8].clone(), vals[9].clone(), vals[10].clone(), vals[11].clone())
+    if tw != rw || rw != bw || bw != lw || ts != rs || rs != bs || bs != ls || tc != rc || rc != bc || bc != lc {
+        return ""
+    }
+    let tw_lw = std.text.ascii_lower_str(tw.trim())
+    if cs_is_wide_keyword(tw_lw) {
+        let ok_w = std.text.ascii_lower_str(ts.trim()) == tw_lw && std.text.ascii_lower_str(tc.trim()) == tw_lw
+            && std.text.ascii_lower_str(vals[12].trim()) == tw_lw && std.text.ascii_lower_str(vals[13].trim()) == tw_lw
+            && std.text.ascii_lower_str(vals[14].trim()) == tw_lw && std.text.ascii_lower_str(vals[15].trim()) == tw_lw
+            && std.text.ascii_lower_str(vals[16].trim()) == tw_lw
+        return if ok_w { tw_lw } else { "" }
+    }
+    let bi_def = std.text.ascii_lower_str(vals[12].trim()) == "none" && vals[13].trim() == "100%"
+        && vals[14].trim() == "1" && vals[15].trim() == "0" && std.text.ascii_lower_str(vals[16].trim()) == "stretch"
+    if bi_def { cs_format_border_triplet(tw, ts, tc) } else { "" }
+}
+
+priv fn cs_format_border_image_vals(vals: Vec<str>) -> str {
+    if vals.len() != 5 { return "" }
+    let bis_lw = std.text.ascii_lower_str(vals[0].trim())
+    if cs_is_wide_keyword(bis_lw)
+        && std.text.ascii_lower_str(vals[1].trim()) == bis_lw
+        && std.text.ascii_lower_str(vals[2].trim()) == bis_lw
+        && std.text.ascii_lower_str(vals[3].trim()) == bis_lw
+        && std.text.ascii_lower_str(vals[4].trim()) == bis_lw
+    {
+        return bis_lw
+    }
+    if bis_lw == "none" && vals[1].trim() == "100%" && vals[2].trim() == "1"
+        && vals[3].trim() == "0" && std.text.ascii_lower_str(vals[4].trim()) == "stretch"
+    {
+        return "none"
+    }
+    ""
+}
+
+priv fn cs_format_flex_vals(gv: str, sv: str, bv: str) -> str {
+    let glw = std.text.ascii_lower_str(gv.trim())
+    let slw = std.text.ascii_lower_str(sv.trim())
+    let blw = std.text.ascii_lower_str(bv.trim())
+    if cs_is_wide_keyword(glw) || cs_is_wide_keyword(slw) || cs_is_wide_keyword(blw) {
+        return if glw == slw && slw == blw { glw } else { "" }
+    }
+    "$gv $sv $bv"
+}
+
+priv fn cs_find_last_all(decls: Vec<(str, str)>) -> Option<(u64, str, bool)> {
+    let res: Option<(u64, str, bool)> = .None
+    for i in 0..decls.len() {
+        let (dk, dv) = decls[i]
+        if dk == "all" {
+            let (ak, ai) = strip_css_important(dv)
+            res = .Some((i, ak, ai))
+        }
+    }
+    res
+}
+
+pub fn cs_get_shorthand_priority(decls: Vec<(str, str)>, key: str) -> Option<str> {
+    let keys: Vec<str> = match key {
+        "margin" | "padding" => ["$key-top", "$key-right", "$key-bottom", "$key-left"]
+        "margin-inline" | "margin-block" | "padding-inline" | "padding-block" => ["$key-start", "$key-end"]
+        "overflow" => ["overflow-x", "overflow-y"]
+        "flex" => ["flex-grow", "flex-shrink", "flex-basis"]
+        "outline" => ["outline-width", "outline-style", "outline-color"]
+        "list-style" => ["list-style-type", "list-style-position", "list-style-image"]
+        "font-variant" => cs_font_variant_longhands()
+        "background" => [
+            "background-image", "background-position", "background-size", "background-repeat",
+            "background-attachment", "background-origin", "background-clip", "background-color",
+        ]
+        "border-top" | "border-right" | "border-bottom" | "border-left" => ["$key-width", "$key-style", "$key-color"]
+        "border-width" | "border-style" | "border-color" => {
+            let suf = if key == "border-width" { "width" } else if key == "border-style" { "style" } else { "color" }
+            ["border-top-$suf", "border-right-$suf", "border-bottom-$suf", "border-left-$suf"]
+        }
+        _ => return .None
+    }
+    let all_imp = true
+    for k in keys {
+        let .Some((_, imp)) = cs_lookup_decl_with_all(decls, k) else { return .Some("") }
+        if !imp { all_imp = false }
+    }
+    .Some(if all_imp { "important" } else { "" })
+}
+
+priv fn cs_reconstruct_all_fallback(
+    decls: Vec<(str, str)>,
+    key: str,
+    is_shorthand: str -> bool,
+    covers_prop: (str, str) -> bool,
+) -> Option<str> {
+    if !cs_is_all_affected(key) { return .None }
+    let .Some((ai_pos, all_kw, all_imp)) = cs_find_last_all(decls) else { return .None }
+    if !is_shorthand(key) { return .Some(all_kw) }
+    for j in (ai_pos + 1)..decls.len() {
+        let (dk, dv_raw) = decls[j]
+        if covers_prop(key, dk) {
+            let (dv, di) = strip_css_important(dv_raw)
+            if std.text.ascii_lower_str(dv.trim()) != all_kw || di != all_imp { return .None }
+        }
+    }
+    .Some(all_kw)
+}
+
+priv fn cs_reconstruct_box_or_triplet(decls: Vec<(str, str)>, key: str) -> Option<str> {
+    if key == "margin" || key == "padding" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["$key-top", "$key-right", "$key-bottom", "$key-left"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_collapse_box_4(v[0], v[1], v[2], v[3]) })
+    }
+    if key == "margin-inline" || key == "margin-block" || key == "padding-inline" || key == "padding-block" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["$key-start", "$key-end"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_collapse_box_2(v[0], v[1]) })
+    }
+    if key == "overflow" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["overflow-x", "overflow-y"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_collapse_box_2(v[0], v[1]) })
+    }
+    if key == "flex" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["flex-grow", "flex-shrink", "flex-basis"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_format_flex_vals(v[0], v[1], v[2]) })
+    }
+    if key == "font-variant" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, cs_font_variant_longhands()) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_format_font_variant(v) })
+    }
+    if key == "list-style" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["list-style-type", "list-style-position", "list-style-image"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_format_list_style_triplet(v[0], v[1], v[2]) })
+    }
+    .None
+}
+
+priv fn cs_reconstruct_border_shorthand(decls: Vec<(str, str)>, key: str) -> Option<str> {
+    if key == "outline" || key == "border-top" || key == "border-right" || key == "border-bottom" || key == "border-left" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["$key-width", "$key-style", "$key-color"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_format_border_triplet(v[0], v[1], v[2]) })
+    }
+    if key == "border-width" || key == "border-style" || key == "border-color" {
+        let suf = if key == "border-width" { "width" } else if key == "border-style" { "style" } else { "color" }
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, ["border-top-$suf", "border-right-$suf", "border-bottom-$suf", "border-left-$suf"]) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_collapse_box_4(v[0], v[1], v[2], v[3]) })
+    }
+    if key == "border" {
+        let .Some((v, _)) = cs_lookup_all_keys_with_all(decls, cs_border_17_keys()) else { return .None }
+        return .Some(if v.is_empty() { "" } else { cs_format_border_17_vals(v) })
+    }
+    .None
+}
+
+pub fn cs_reconstruct_shorthand_value(
+    decls: Vec<(str, str)>,
+    key: str,
+    is_shorthand: str -> bool,
+    covers_prop: (str, str) -> bool,
+) -> Option<str> {
+    if key == "all" {
+        let .Some((ai_pos, all_kw, all_imp)) = cs_find_last_all(decls) else { return .Some("") }
+        for j in (ai_pos + 1)..decls.len() {
+            let (dk, dv_raw) = decls[j]
+            if cs_is_all_affected(dk) {
+                let (dv, di) = strip_css_important(dv_raw)
+                if std.text.ascii_lower_str(dv.trim()) != all_kw || di != all_imp { return .Some("") }
+            }
+        }
+        return .Some(all_kw)
+    }
+    if cs_reconstruct_box_or_triplet(decls, key) is .Some(r) { return .Some(r) }
+    if cs_reconstruct_border_shorthand(decls, key) is .Some(r) { return .Some(r) }
+    cs_reconstruct_all_fallback(decls, key, is_shorthand, covers_prop)
+}
+
+priv fn cs_normalize_all_decls(raw_decls: Vec<(str, str)>, for_rule: bool) -> Vec<(str, str)> {
+    let .Some((ai_pos, all_kw, all_imp)) = cs_find_last_all(raw_decls) else { return raw_decls.clone() }
+    let any_override = for j in (ai_pos + 1)..raw_decls.len() {
+        let (dk, dv_raw) = raw_decls[j]
+        if cs_is_all_affected(dk) {
+            let (dv, di) = strip_css_important(dv_raw)
+            if std.text.ascii_lower_str(dv.trim()) != all_kw || di != all_imp { break true }
+        }
+    } else { false }
+    let out: Vec<(str, str)> = []
+    for i in 0..raw_decls.len() {
+        let (dk, dv_raw) = raw_decls[i]
+        if i == ai_pos && for_rule && any_override { continue }
+        if i > ai_pos && cs_is_all_affected(dk) {
+            let (dv, di) = strip_css_important(dv_raw)
+            if std.text.ascii_lower_str(dv.trim()) == all_kw && di == all_imp { continue }
+        }
+        out.push((dk.clone(), dv_raw.clone()))
+    }
+    out
+}
+
+priv fn cs_record_collapse(
+    decls: Vec<(str, str)>,
+    keys: Vec<str>,
+    sh_name: str,
+    formatted: str,
+    imp: bool,
+    mut consumed: Map<str, str>,
+    mut emit_at: Map<str, (str, str)>,
+) -> bool {
+    if formatted.is_empty() { return false }
+    let first_k = ""
+    for (dk, _) in decls {
+        if keys.contains(dk) { first_k = dk.clone(); break }
+    }
+    if first_k.is_empty() { return false }
+    for k in keys { consumed.insert(k.clone(), sh_name.clone()) }
+    emit_at.insert(first_k, (sh_name.clone(), cs_with_imp(formatted, imp)))
+    true
+}
+
+priv fn cs_collapse_border_groups(
+    decls: Vec<(str, str)>,
+    dmap: Map<str, (str, bool)>,
+    mut consumed: Map<str, str>,
+    mut emit_at: Map<str, (str, str)>,
+) {
+    let b17 = cs_border_17_keys()
+    if cs_lookup_map_same_imp(dmap, b17) is .Some((v17, imp)) {
+        if cs_record_collapse(decls, b17, "border", cs_format_border_17_vals(v17), imp, mut consumed, mut emit_at) {
+            return
+        }
+    }
+    let any_wsc = false
+    for suf in ["width", "style", "color"] {
+        let b4: Vec<str> = ["border-top-$suf", "border-right-$suf", "border-bottom-$suf", "border-left-$suf"]
+        if cs_can_collapse_group(decls, b4) && cs_lookup_map_same_imp(dmap, b4) is .Some((v4, imp)) {
+            if cs_record_collapse(decls, b4, "border-$suf", cs_collapse_box_4(v4[0], v4[1], v4[2], v4[3]), imp, mut consumed, mut emit_at) {
+                any_wsc = true
+            }
+        }
+    }
+    if !any_wsc {
+        for side in ["top", "right", "bottom", "left"] {
+            let s3: Vec<str> = ["border-$side-width", "border-$side-style", "border-$side-color"]
+            if cs_lookup_map_same_imp(dmap, s3) is .Some((v3, imp)) {
+                let _ = cs_record_collapse(decls, s3, "border-$side", cs_format_border_triplet(v3[0], v3[1], v3[2]), imp, mut consumed, mut emit_at)
+            }
+        }
+    }
+    let bi5: Vec<str> = ["border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat"]
+    if cs_lookup_map_same_imp(dmap, bi5) is .Some((v5, imp)) {
+        let _ = cs_record_collapse(decls, bi5, "border-image", cs_format_border_image_vals(v5), imp, mut consumed, mut emit_at)
+    }
+}
+
+priv fn cs_collapse_box_and_misc_groups(
+    decls: Vec<(str, str)>,
+    dmap: Map<str, (str, bool)>,
+    mut consumed: Map<str, str>,
+    mut emit_at: Map<str, (str, str)>,
+) {
+    for box_sh in ["margin", "padding"] {
+        let m4: Vec<str> = ["$box_sh-top", "$box_sh-right", "$box_sh-bottom", "$box_sh-left"]
+        if cs_can_collapse_group(decls, m4) && cs_lookup_map_same_imp(dmap, m4) is .Some((v, imp)) {
+            let _ = cs_record_collapse(decls, m4, box_sh, cs_collapse_box_4(v[0], v[1], v[2], v[3]), imp, mut consumed, mut emit_at)
+        }
+    }
+    for log_sh in ["margin-inline", "margin-block", "padding-inline", "padding-block"] {
+        let l2: Vec<str> = ["$log_sh-start", "$log_sh-end"]
+        if cs_can_collapse_group(decls, l2) && cs_lookup_map_same_imp(dmap, l2) is .Some((v, imp)) {
+            let _ = cs_record_collapse(decls, l2, log_sh, cs_collapse_box_2(v[0], v[1]), imp, mut consumed, mut emit_at)
+        }
+    }
+    let o3: Vec<str> = ["outline-width", "outline-style", "outline-color"]
+    if cs_lookup_map_same_imp(dmap, o3) is .Some((v, imp)) {
+        let _ = cs_record_collapse(decls, o3, "outline", cs_format_border_triplet(v[0], v[1], v[2]), imp, mut consumed, mut emit_at)
+    }
+    let ls3: Vec<str> = ["list-style-type", "list-style-position", "list-style-image"]
+    if cs_lookup_map_same_imp(dmap, ls3) is .Some((v, imp)) {
+        let _ = cs_record_collapse(decls, ls3, "list-style", cs_format_list_style_triplet(v[0], v[1], v[2]), imp, mut consumed, mut emit_at)
+    }
+    let ov2: Vec<str> = ["overflow-x", "overflow-y"]
+    if cs_lookup_map_same_imp(dmap, ov2) is .Some((v, imp)) {
+        let _ = cs_record_collapse(decls, ov2, "overflow", cs_collapse_box_2(v[0], v[1]), imp, mut consumed, mut emit_at)
+    }
+    let fl3: Vec<str> = ["flex-grow", "flex-shrink", "flex-basis"]
+    if cs_lookup_map_same_imp(dmap, fl3) is .Some((v, imp)) {
+        let _ = cs_record_collapse(decls, fl3, "flex", cs_format_flex_vals(v[0], v[1], v[2]), imp, mut consumed, mut emit_at)
+    }
+    let fv5 = cs_font_variant_longhands()
+    if cs_lookup_map_same_imp(dmap, fv5) is .Some((v, imp)) {
+        let _ = cs_record_collapse(decls, fv5, "font-variant", cs_format_font_variant(v), imp, mut consumed, mut emit_at)
+    }
+}
+
+priv fn cs_collapse_bg_and_grid_groups(
+    decls: Vec<(str, str)>,
+    dmap: Map<str, (str, bool)>,
+    mut consumed: Map<str, str>,
+    mut emit_at: Map<str, (str, str)>,
+    ser_bg: Vec<str> -> str,
+    ser_grid: Vec<str> -> str,
+    ser_grid_tpl: (str, str, str) -> str,
+) {
+    let bg8: Vec<str> = [
+        "background-image", "background-position", "background-size", "background-repeat",
+        "background-attachment", "background-origin", "background-clip", "background-color",
+    ]
+    if cs_lookup_map_same_imp(dmap, bg8) is .Some((v, imp)) {
+        let _ = cs_record_collapse(decls, bg8, "background", ser_bg(v), imp, mut consumed, mut emit_at)
+    }
+    let g6: Vec<str> = [
+        "grid-template-rows", "grid-template-columns", "grid-template-areas",
+        "grid-auto-rows", "grid-auto-columns", "grid-auto-flow",
+    ]
+    if cs_lookup_map_same_imp(dmap, g6) is .Some((v6, imp)) {
+        if cs_record_collapse(decls, g6, "grid", ser_grid(v6), imp, mut consumed, mut emit_at) {
+            return
+        }
+    }
+    let g3: Vec<str> = ["grid-template-rows", "grid-template-columns", "grid-template-areas"]
+    if cs_lookup_map_same_imp(dmap, g3) is .Some((v3, imp)) {
+        let _ = cs_record_collapse(decls, g3, "grid-template", ser_grid_tpl(v3[0], v3[1], v3[2]), imp, mut consumed, mut emit_at)
+    }
+}
+
+pub fn cs_serialize_decls_canonical(
+    raw_decls: Vec<(str, str)>,
+    opts: CssomSerializeOpts,
+    format_single: (str, str, bool) -> str,
+    ser_bg: Vec<str> -> str,
+    ser_grid: Vec<str> -> str,
+    ser_grid_tpl: (str, str, str) -> str,
+) -> str {
+    if raw_decls.is_empty() { return "" }
+    let decls = cs_normalize_all_decls(raw_decls, opts.for_rule)
+    if decls.is_empty() { return "" }
+    if decls.len() == 1 {
+        let (dn, dv) = decls[0]
+        return "${format_single(dn, dv, opts.preserve_raw_color_fn)};"
+    }
+    let dmap: Map<str, (str, bool)> = Map.new()
+    for (dn, dv) in decls { dmap.insert(dn.clone(), strip_css_important(dv)) }
+    let consumed: Map<str, str> = Map.new()
+    let emit_at: Map<str, (str, str)> = Map.new()
+    cs_collapse_border_groups(decls, dmap, mut consumed, mut emit_at)
+    cs_collapse_box_and_misc_groups(decls, dmap, mut consumed, mut emit_at)
+    cs_collapse_bg_and_grid_groups(decls, dmap, mut consumed, mut emit_at, ser_bg, ser_grid, ser_grid_tpl)
+    let parts: Vec<str> = []
+    for (dn, dv) in decls {
+        if emit_at.lookup(dn) is .Some((sh_k, sh_v)) {
+            parts.push("$sh_k: $sh_v")
+            continue
+        }
+        if consumed.lookup(dn).is_some() { continue }
+        parts.push(format_single(dn, dv, opts.preserve_raw_color_fn))
+    }
+    if parts.is_empty() { "" } else { "${std.text.join(parts, "; ")};" }
+}
+
+/// Find the next `url(...)` token at or after `from_idx`, returning `(start, end_excl, trimmed_inner)`.
+pub fn cs_find_next_css_url(raw: str, from_idx: u64) -> Option<(u64, u64, str)> {
+    let n = raw.len()
+    let i = from_idx
+    while i + 4 <= n {
+        if raw.byte(i) != 'u' && raw.byte(i) != 'U' { i += 1; continue }
+        let pfx: view str = raw[i..(i + 4)]
+        if std.text.ascii_lower_str(pfx.to_owned()) != "url(" { i += 1; continue }
+        let j = i + 4
+        while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t') { j += 1 }
+        let q: u8 = if j < n && (raw.byte(j) == '"' || raw.byte(j) == '\'') {
+            let qb = raw.byte(j); j += 1; qb
+        } else { 0u8 }
+        let u_start = j
+        while j < n && (if q != 0u8 { raw.byte(j) != q } else { raw.byte(j) != ')' }) { j += 1 }
+        let u_raw = { let uv: view str = raw[u_start..j]; uv.to_owned().trim() }
+        let k = if q != 0u8 && j < n { j + 1 } else { j }
+        while k < n && raw.byte(k) != ')' { k += 1 }
+        if k < n { return .Some((i, k + 1, u_raw)) }
+        i += 1
+    }
+    .None
+}
+
+/// Scan a comment-stripped stylesheet into top-level statement (`@import`/`@layer`/...) and block (`header { body }`) chunks.
+priv fn cs_scan_rule_header(clean: str, start: u64) -> (u64, bool, bool) {
+    let n = clean.len(); let i = start; let bd: i32 = 0; let pd: i32 = 0; let in_q: u8 = 0u8
+    while i < n {
+        let b = clean.byte(i)
+        if cs_scan_step_delims(clean, i, mut in_q, mut bd, mut pd, true) is .Some(ni) { i = ni; continue }
+        if bd == 0 && pd == 0 && b == '{' { return (i, true, false) }
+        if bd == 0 && pd == 0 && b == ';' { return (i, false, true) }
+        i += 1
+    }
+    (i, false, false)
+}
+
+priv fn cs_scan_rule_block_end(clean: str, start_after_brace: u64) -> u64 {
+    let n = clean.len(); let i = start_after_brace; let bd: i32 = 1; let q2: u8 = 0u8
+    while i < n && bd > 0 {
+        let b = clean.byte(i)
+        if q2 != 0u8 {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == q2 { q2 = 0u8 }
+            i += 1; continue
+        }
+        if b == '"' || b == '\'' { q2 = b; i += 1; continue }
+        if b == '{' { bd += 1 } else if b == '}' { bd -= 1 }
+        if bd > 0 { i += 1 }
+    }
+    i
+}
+
+pub fn cs_scan_top_level_rules(clean: str) -> Vec<CssomBodyChunk> {
+    let out: Vec<CssomBodyChunk> = []; let n = clean.len(); let i: u64 = 0
+    while i < n {
+        while i < n && (clean.byte(i) == ' ' || clean.byte(i) == '\t' || clean.byte(i) == '\n' || clean.byte(i) == '\r' || clean.byte(i) == ';') { i += 1 }
+        if i >= n { break }
+        let h_start = i
+        let (end_i, found_brace, found_semi) = cs_scan_rule_header(clean, i)
+        i = end_i
+        if !found_brace {
+            let stmt = { let v: view str = clean[h_start..i]; v.to_owned().trim() }
+            if found_semi && i < n { i += 1 }
+            if !stmt.is_empty() { out.push(.Stmt(stmt)) }
+            continue
+        }
+        let header = { let v: view str = clean[h_start..i]; v.to_owned().trim() }
+        let b_start = i + 1
+        let b_end = cs_scan_rule_block_end(clean, b_start)
+        let body = { let v: view str = clean[b_start..b_end]; v.to_owned() }
+        i = if b_end < n { b_end + 1 } else { b_end }
+        if !header.is_empty() { out.push(.Block { header, body }) }
+    }
+    out
+}
+
+priv fn cs_scan_balanced_paren_arg(s: str, prefix_len: u64) -> Option<(str, str)> {
+    let k = prefix_len
+    let pd: i32 = 1
+    while k < s.len() && pd > 0 {
+        if s.byte(k) == '(' { pd += 1 } else if s.byte(k) == ')' { pd -= 1 }
+        if pd > 0 { k += 1 }
+    }
+    if pd != 0 { return .None }
+    let inner = { let v: view str = s[prefix_len..k]; v.to_owned().trim() }
+    let rest = if k + 1 < s.len() { { let v: view str = s[(k + 1)..s.len()]; v.to_owned().trim() } } else { "" }
+    .Some((inner, rest))
+}
+
+priv fn cs_parse_import_href(rest: str) -> Option<(str, str)> {
+    if rest.starts_with("\"") || rest.starts_with("'") {
+        let q = rest.byte(0); let k: u64 = 1
+        while k < rest.len() && rest.byte(k) != q {
+            if rest.byte(k) == '\\' && k + 1 < rest.len() { k += 2 } else { k += 1 }
+        }
+        if k >= rest.len() { return .None }
+        let href = { let v: view str = rest[1..k]; v.to_owned() }
+        let tail = { let v: view str = rest[(k + 1)..rest.len()]; v.to_owned().trim() }
+        return .Some((href, tail))
+    }
+    if !std.text.ascii_lower_str(rest).starts_with("url(") { return .None }
+    let k: u64 = 4
+    while k < rest.len() && rest.byte(k) != ')' { k += 1 }
+    if k >= rest.len() { return .None }
+    let raw_u = { let v: view str = rest[4..k]; v.to_owned().trim() }
+    let href = if (raw_u.starts_with("\"") && raw_u.ends_with("\"")) || (raw_u.starts_with("'") && raw_u.ends_with("'")) {
+        if raw_u.len() >= 2 { { let v: view str = raw_u[1..(raw_u.len() - 1)]; v.to_owned() } } else { "" }
+    } else { raw_u }
+    let tail = { let v: view str = rest[(k + 1)..rest.len()]; v.to_owned().trim() }
+    .Some((href, tail))
+}
+
+/// Parse `@import <url> [layer | layer(<name>)] [supports(<cond>)] [<media>]`.
+pub fn cs_parse_import_stmt(stmt: str, is_valid_layer: str -> bool) -> Option<(str, Option<str>, Option<str>, str)> {
+    let rest = if stmt.len() > 7 { { let v: view str = stmt[7..stmt.len()]; v.to_owned().trim() } } else { "" }
+    if rest.is_empty() { return .None }
+    let .Some((href, t_rem_init)) = cs_parse_import_href(rest) else { return .None }
+    let t_rem = t_rem_init
+    let layer_name: Option<str> = .None
+    let supports_text: Option<str> = .None
+    let t_lw = std.text.ascii_lower_str(t_rem)
+    if t_lw == "layer" || t_lw.starts_with("layer ") || t_lw.starts_with("layer\t") {
+        layer_name = .Some("")
+        t_rem = if t_rem.len() > 5 { { let v: view str = t_rem[5..t_rem.len()]; v.to_owned().trim() } } else { "" }
+    } else if t_lw.starts_with("layer(") {
+        let .Some((ln, after_l)) = cs_scan_balanced_paren_arg(t_rem, 6) else { return .None }
+        if !ln.is_empty() && is_valid_layer(ln) { layer_name = .Some(ln); t_rem = after_l }
+    }
+    if std.text.ascii_lower_str(t_rem).starts_with("supports(") {
+        let .Some((sup_in, after_s)) = cs_scan_balanced_paren_arg(t_rem, 9) else { return .None }
+        if sup_in.is_empty() { return .None }
+        supports_text = .Some(sup_in)
+        t_rem = after_s
+    }
+    let media_text = t_rem.trim()
+    let m_lw = std.text.ascii_lower_str(media_text)
+    if (layer_name.is_some() && (m_lw.starts_with("layer(") || m_lw == "layer" || m_lw.starts_with("layer ")))
+        || (supports_text.is_some() && m_lw.starts_with("supports("))
+    { return .None }
+    .Some((href, layer_name, supports_text, media_text))
+}

@@ -1,0 +1,865 @@
+namespace web_runtime
+
+// Decomposed CSS animation lifecycle, reconciliation, keyframe array building,
+// reparent cancellation, rules fingerprinting, and shadow-slot helpers.
+
+priv fn css_lc_slot_key(pfx: str, nid: web_html.NodeId, pe: str, idx: u64) -> str {
+    if pe.is_empty() { "${pfx}${nid.raw}_$idx" } else { "${pfx}${nid.raw}_${pe}_$idx" }
+}
+
+priv fn css_lc_delete_css_slots(mut vm: web_js.Vm, aoid: web_js.ObjId, nid: web_html.NodeId, pe: str, delete_list: bool, delete_done: bool) {
+    let cidx = (vm.heap.get_own_prop(aoid, "\0anim_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
+    let _ = vm.heap.delete_prop(vm.global_obj, css_lc_slot_key("\0css_anim_obj_", nid, pe, cidx))
+    let _ = vm.heap.delete_prop(vm.global_obj, css_lc_slot_key("\0css_anim_cancelled_", nid, pe, cidx))
+    if delete_list {
+        let lk = if pe.is_empty() { "\0css_anim_list_${nid.raw}" } else { "\0css_anim_list_${nid.raw}_$pe" }
+        let _ = vm.heap.delete_prop(vm.global_obj, lk)
+    }
+    if delete_done { let _ = vm.heap.delete_prop(vm.global_obj, "\0anim_done_${nid.raw}") }
+}
+
+priv fn css_lc_is_relevant_anim(vm: web_js.Vm, aoid: web_js.ObjId) -> bool {
+    let cur_ps = match vm.heap.get_own_prop(aoid, "\0anim_playstate") { .Some(v) => v.to_display(vm.heap), .None => "running" }
+    let cur_fill = match vm.heap.get_own_prop(aoid, "\0anim_fill") { .Some(v) => v.to_display(vm.heap), .None => "none" }
+    cur_ps != "idle" && !(cur_ps == "finished" && cur_fill != "forwards" && cur_fill != "both")
+}
+
+priv fn css_lc_collect_tr_anims_from_map(
+    mut vm: web_js.Vm, mut web: WebState, nid: web_html.NodeId, pe: str, active_k: str, mut out: Vec<web_js.Value>,
+) {
+    let .Some(.Object(tr_map)) = vm.heap.get_own_prop(vm.global_obj, active_k) else { return }
+    let tr_items: Vec<(f64, str, web_js.ObjId)> = []
+    for tprop in vm.heap.object_keys(tr_map) {
+        let .Some(.Object(rec)) = vm.heap.get_own_prop(tr_map, tprop) else { continue }
+        if vm.heap.get_own_prop(rec, "done") == .Some(.Bool(true)) { continue }
+        let ta = if pe.is_empty() { s12_make_css_transition_anim(mut vm, mut web, nid, tprop, rec) }
+            else { s12_make_css_transition_anim(mut vm, mut web, nid, tprop, rec, pe) }
+        let tps = (vm.heap.get_own_prop(ta, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running"))).to_display(vm.heap)
+        if tps == "idle" || tps == "finished" { continue }
+        let gen = (vm.heap.get_own_prop(rec, "\0tr_gen") ?? .Number(0.0)).to_number(vm.heap)
+        tr_items.push((gen, tprop.clone(), ta))
+    }
+    s14_push_sorted_transitions(tr_items, mut out)
+}
+
+// --- Reconciliation (s16_reconcile_css_anims_for_el) ---
+
+priv fn css_lc_update_matched_anim(
+    mut vm: web_js.Vm, mut web: WebState, o: web_js.ObjId, nid: web_html.NodeId,
+    ca: CssAnimSpec, keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> web_js.ObjId {
+    vm.heap.set_prop(o, "\0anim_idx", .Number(ca.idx.to_f64()))
+    vm.heap.set_prop(o, "\0anim_markup_bound", .Bool(true))
+    s14_sync_css_anim_from_spec(mut vm, mut web, o, nid, ca)
+    let prev_kfp = (vm.heap.get_own_prop(o, "\0anim_kfs_fp") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+    if prev_kfp != web.css_rules_cache_fp
+        && vm.heap.get_own_prop(o, "\0anim_effect") is .Some(.Object(eo))
+        && vm.heap.get_own_prop(eo, "\0kfe_custom_kfs") != .Some(.Bool(true))
+    {
+        let fresh_ka = s13_build_css_anim_keyframes_array(mut vm, mut web, keyframes.lookup(ca.name) ?? [], ca.easing, true)
+        vm.heap.set_prop(eo, "\0kfe_kfs", .Array(fresh_ka))
+        vm.heap.set_prop(o, "\0anim_kfs", .Array(fresh_ka))
+        vm.heap.set_prop(o, "\0anim_kfs_fp", .Str(vm.heap.alloc_str(web.css_rules_cache_fp)))
+    }
+    o
+}
+
+priv fn css_lc_create_css_anim(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pe: str,
+    ca: CssAnimSpec, keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> web_js.ObjId {
+    let ps = if ca.is_finished { "finished" } else { ca.play_state.clone() }
+    let kfs_aid = s13_build_css_anim_keyframes_array(mut vm, mut web, keyframes.lookup(ca.name) ?? [], ca.easing, true)
+    let o = wa_make_animation_obj(mut vm, mut web, "css", nid, ca.idx, ca.dur_ms, ca.delay_ms, ca.easing, ca.fill, ps, 0.0, .Some(kfs_aid), ca.name)
+    vm.heap.set_prop(o, "\0anim_markup_bound", .Bool(true))
+    vm.heap.set_prop(o, "\0anim_origin_root", .Number(dom_get_root_node(vm, web, dom, nid, true).raw.to_f64()))
+    vm.heap.set_prop(o, "\0anim_kfs_fp", .Str(vm.heap.alloc_str(web.css_rules_cache_fp)))
+    vm.heap.set_prop(o, "\0last_css_ps", .Str(vm.heap.alloc_str(ca.play_state)))
+    if !pe.is_empty() { vm.heap.set_prop(o, "\0anim_pseudo", .Str(vm.heap.alloc_str(pe))) }
+    if vm.heap.get_own_prop(o, "\0anim_effect") is .Some(.Object(eff_o)) {
+        vm.heap.set_prop(eff_o, "\0kfe_css_bound", .Bool(true))
+        if !pe.is_empty() { vm.heap.set_prop(eff_o, "pseudoElement", .Str(vm.heap.alloc_str(pe))) }
+        vm.heap.set_prop(eff_o, "\0kfe_iters", .Number(ca.iterations))
+        vm.heap.set_prop(eff_o, "\0kfe_dir", .Str(vm.heap.alloc_str(ca.direction)))
+        vm.heap.set_prop(eff_o, "\0kfe_easing", .Str(vm.heap.alloc_str("linear")))
+        vm.heap.set_prop(eff_o, "composite", .Str(vm.heap.alloc_str(ca.composite)))
+    }
+    s13_register_active_anim(mut vm, mut web, o)
+    s14_schedule_css_anim_timers(mut vm, mut web, o, ca.dur_ms, ca.delay_ms, ca.iterations)
+    o
+}
+
+priv fn css_lc_match_prev_anims(
+    vm: web_js.Vm, css_anims: Vec<CssAnimSpec>, valid_idxs: Vec<u64>, prev_objs: Vec<web_js.ObjId>,
+) -> (Vec<Option<web_js.ObjId>>, Vec<bool>) {
+    let vn = valid_idxs.len(); let pn = prev_objs.len()
+    let used_prev: Vec<bool> = []; for _ in 0..pn { used_prev.push(false) }
+    let matched: Vec<Option<web_js.ObjId>> = []; for _ in 0..vn { matched.push(.None) }
+    let vi = vn
+    while vi > 0 {
+        vi -= 1
+        let want_name = css_anims[valid_idxs[vi]].name
+        let pj = pn
+        while pj > 0 {
+            pj -= 1
+            if used_prev[pj] { continue }
+            if (vm.heap.get_own_prop(prev_objs[pj], "animationName") ?? .Undefined).to_display(vm.heap) == want_name {
+                used_prev[pj] = true
+                matched[vi] = .Some(prev_objs[pj])
+                break
+            }
+        }
+    }
+    (matched, used_prev)
+}
+
+priv fn s16_reconcile_css_anims_for_el_impl(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pe: str,
+    css_anims: Vec<CssAnimSpec>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> Vec<web_js.ObjId> {
+    let list_k = if pe.is_empty() { "\0css_anim_list_${nid.raw}" } else { "\0css_anim_list_${nid.raw}_$pe" }
+    let prev_objs: Vec<web_js.ObjId> = []
+    if vm.heap.get_own_prop(vm.global_obj, list_k) is .Some(.Array(paid)) {
+        for i in 0..vm.heap.array_len(paid) {
+            if vm.heap.array_get(paid, i) is .Object(o) { prev_objs.push(o) }
+        }
+    }
+    let valid_idxs: Vec<u64> = []
+    for ci in 0..css_anims.len() { if keyframes.lookup(css_anims[ci].name).is_some() { valid_idxs.push(ci) } }
+    let (matched, used_prev) = css_lc_match_prev_anims(vm, css_anims, valid_idxs, prev_objs)
+    for pj in 0..prev_objs.len() {
+        let old_o = prev_objs[pj]
+        if !used_prev[pj] {
+            vm.heap.set_prop(old_o, "\0anim_markup_bound", .Bool(false))
+            s13_cancel_anim_obj(mut vm, mut web, old_o, nid, true)
+        }
+        let old_idx = (vm.heap.get_own_prop(old_o, "\0anim_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
+        let _ = vm.heap.delete_prop(vm.global_obj, css_lc_slot_key("\0css_anim_obj_", nid, pe, old_idx))
+    }
+    let out: Vec<web_js.ObjId> = []; let new_arr_items: Vec<web_js.Value> = []
+    for i in 0..valid_idxs.len() {
+        let ca = css_anims[valid_idxs[i]]
+        let aoid = match matched[i] {
+            .Some(o) => css_lc_update_matched_anim(mut vm, mut web, o, nid, ca, keyframes)
+            .None => css_lc_create_css_anim(mut vm, mut web, dom, nid, pe, ca, keyframes)
+        }
+        vm.heap.set_prop(vm.global_obj, css_lc_slot_key("\0css_anim_obj_", nid, pe, ca.idx), .Object(aoid))
+        let aps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running"))).to_display(vm.heap)
+        vm.heap.set_prop(vm.global_obj, css_lc_slot_key("\0css_anim_cancelled_", nid, pe, ca.idx), .Bool(aps == "idle"))
+        out.push(aoid); new_arr_items.push(.Object(aoid))
+    }
+    if new_arr_items.is_empty() { let _ = vm.heap.delete_prop(vm.global_obj, list_k) }
+    else { vm.heap.set_prop(vm.global_obj, list_k, .Array(vm.heap.alloc_array_with(move new_arr_items))) }
+    out
+}
+
+// --- Element & pseudo-element animation collection ---
+
+priv fn css_lc_collect_free_wa_anims(vm: web_js.Vm, nid: web_html.NodeId, mut out: Vec<web_js.Value>) {
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${nid.raw}") else { return }
+    let wa_items: Vec<(f64, u64, web_js.Value)> = []
+    for i in 0..vm.heap.array_len(aid) {
+        let v = vm.heap.array_get(aid, i)
+        let .Object(o) = v else { continue }
+        if vm.heap.get_own_prop(o, "\0anim_markup_bound") == .Some(.Bool(true)) { continue }
+        if !css_lc_is_relevant_anim(vm, o) { continue }
+        let seq = (vm.heap.get_own_prop(o, "\0free_seq") ?? .Number(0.0)).to_number(vm.heap)
+        wa_items.push((seq, i, v))
+    }
+    let w_ord: Vec<u64> = []; for i in 0..wa_items.len() { w_ord.push(i) }
+    for i in 0..w_ord.len() {
+        for j in (i + 1)..w_ord.len() {
+            let ii = w_ord[i]; let jj = w_ord[j]
+            if wa_items[jj].0 < wa_items[ii].0 || (wa_items[jj].0 == wa_items[ii].0 && wa_items[jj].1 < wa_items[ii].1) {
+                w_ord[i] = jj; w_ord[j] = ii
+            }
+        }
+    }
+    for oi in w_ord { out.push(wa_items[oi].2) }
+}
+
+priv fn wa_collect_el_animations_cached_impl(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+    include_pseudos: bool,
+) -> Vec<web_js.Value> {
+    let out: Vec<web_js.Value> = []
+    if nid.index() >= dom.nodes.len() || !(dom.nodes[nid.index()].kind is .Element(_)) { return out }
+    vm.heap.set_prop(vm.global_obj, "\0s16_anim_obj_exposed", .Bool(true))
+    if !s13_is_in_display_none_subtree(vm, web, dom, nid, rules) {
+        css_lc_collect_tr_anims_from_map(mut vm, mut web, nid, "", "\0tr_active_${nid.raw}", mut out)
+        let cmap = css_collect_element_cascaded_map(dom, nid, .None, rules)
+        let has_anim = cmap.lookup("animation").is_some() || cmap.lookup("animation-name").is_some()
+        if has_anim || vm.heap.get_own_prop(vm.global_obj, "\0css_anim_list_${nid.raw}").is_some() {
+            let css_anims = if has_anim {
+                let vars = css_resolve_custom_props(vm, web, dom, nid, .None, rules, reg_props, keyframes)
+                let anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
+                css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done, .None, true)
+            } else { [] }
+            for aoid in s16_reconcile_css_anims_for_el(mut vm, mut web, dom, nid, "", css_anims, keyframes) {
+                if css_lc_is_relevant_anim(vm, aoid) { out.push(.Object(aoid)) }
+            }
+        }
+        if include_pseudos {
+            for pav in s14_collect_pseudo_el_animations(mut vm, mut web, dom, nid, rules, reg_props, keyframes) { out.push(pav) }
+        }
+    }
+    css_lc_collect_free_wa_anims(vm, nid, mut out)
+    out
+}
+
+priv fn s14_collect_pseudo_el_animations_impl(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    rules: Vec<CssRawRule>, reg_props: Map<str, CssRegPropDef>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> Vec<web_js.Value> {
+    let out: Vec<web_js.Value> = []
+    if nid.index() >= dom.nodes.len() || !(dom.nodes[nid.index()].kind is .Element(_)) { return out }
+    if !web.css_rules_cache_fp.contains("::") && !web.css_rules_cache_fp.contains(":before") && !web.css_rules_cache_fp.contains(":after") { return out }
+    let pseudos: Vec<str> = ["::marker", "::before", "::after", "::backdrop"]
+    for pe in pseudos { css_lc_collect_tr_anims_from_map(mut vm, mut web, nid, pe, "\0tr_active_${nid.raw}_$pe", mut out) }
+    for pe in pseudos {
+        if pe == "::backdrop" && !(dom.nodes[nid.index()].kind is .Element(el) && el.tag == "dialog" && el.attr("open").is_some()) { continue }
+        let cmap_p = css_collect_element_cascaded_map(dom, nid, .Some(pe.clone()), rules)
+        if cmap_p.lookup("animation").is_none() && cmap_p.lookup("animation-name").is_none() { continue }
+        if pe == "::before" || pe == "::after" {
+            let cv = std.text.ascii_lower_str((cmap_p.lookup("content") ?? "none").trim())
+            if cv == "none" || cv == "normal" { continue }
+        }
+        let vars_p = css_resolve_custom_props(vm, web, dom, nid, .Some(pe.clone()), rules, reg_props, keyframes)
+        let css_anims = css_parse_all_css_animations(vm, nid, cmap_p, vars_p, dom, false, .Some(pe.clone()), true)
+        for aoid in s16_reconcile_css_anims_for_el(mut vm, mut web, dom, nid, pe, css_anims, keyframes) {
+            if css_lc_is_relevant_anim(vm, aoid) { out.push(.Object(aoid)) }
+        }
+    }
+    out
+}
+
+// --- Rules fingerprint, shadow slot check, URL resolution ---
+
+priv fn css_lc_style_el_fp(vm: web_js.Vm, web: WebState, dom: web_html.Arena, snid: web_html.NodeId) -> Option<str> {
+    let sh_media = ""
+    let mut_css_ov: Option<str> = .None
+    if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(sh_o)) {
+        if vm.heap.get_own_prop(sh_o, "\0sheet_disabled") == .Some(.Bool(true)) { return .None }
+        if vm.heap.get_own_prop(sh_o, "media") is .Some(.Object(mo)) {
+            sh_media = (vm.heap.get_own_prop(mo, "mediaText") ?? .Undefined).to_display(vm.heap)
+        }
+        if vm.heap.get_own_prop(sh_o, "\0mutated_css_text") is .Some(.Str(msid)) { mut_css_ov = .Some(vm.heap.get_str(msid).clone()) }
+    }
+    let css_s = match mut_css_ov {
+        .Some(ov) => ov
+        .None => if s13_is_stylesheet_link(dom, snid) { s13_link_css_text(vm, web, dom, snid) ?? "" }
+            else { if dom.get_element_attr(snid, "disabled").is_some() { return .None }; dom.text_content(snid) }
+    }
+    let par_raw = if snid.index() < dom.nodes.len() { match dom.nodes[snid.index()].parent { .Some(p) => p.raw, .None => 0u32 } } else { 0u32 }
+    let attr_media = dom.get_element_attr(snid, "media") ?? ""
+    let attr_title = dom.get_element_attr(snid, "title") ?? ""
+    .Some("${snid.raw}@${par_raw}[$attr_media|$sh_media|$attr_title]:$css_s\0")
+}
+
+priv fn s13_rules_fingerprint_impl(vm: web_js.Vm, web: WebState, dom: web_html.Arena, root: web_html.NodeId) -> str {
+    let out = ""
+    for snid in dom_collect_style_elements_from(dom, root) {
+        if css_lc_style_el_fp(vm, web, dom, snid) is .Some(seg) { out.push(seg) }
+    }
+    if root.raw == web_html.ROOT_NODE.raw {
+        for sheet_css in dom_collect_adopted_css(vm, web) { out.push("A:"); out.push(sheet_css); out.push("\0") }
+    } else if web.shadow_adopted_sheets.lookup(root.raw) is .Some(said) {
+        for si in 0..vm.heap.array_len(said) {
+            let .Object(soid) = vm.heap.array_get(said, si) else { continue }
+            if vm.heap.get_own_prop(soid, "\0sheet_disabled") == .Some(.Bool(true)) { continue }
+            if vm.heap.get_own_prop(soid, "\0css_text") is .Some(.Str(tsid)) { out.push("SA:"); out.push(vm.heap.get_str(tsid)); out.push("\0") }
+        }
+    }
+    if vm.heap.get_own_prop(vm.global_obj, "\0import_mut_epoch") is .Some(.Number(ime)) { out.push("IM:${ime.to_i64()}\0") }
+    out
+}
+
+priv fn css_lc_find_dsd_template(dom: web_html.Arena, pid: web_html.NodeId) -> Option<web_html.NodeId> {
+    for ch in dom.children_ids(pid) {
+        if ch.index() < dom.nodes.len() && dom.nodes[ch.index()].kind is .Element(cel)
+            && std.text.ascii_lower_str(cel.tag) == "template"
+        {
+            let srm = std.text.ascii_lower_str((cel.attr("shadowrootmode") ?? "").trim())
+            if srm == "open" || srm == "closed" { return .Some(ch) }
+        }
+    }
+    .None
+}
+
+priv fn s16_is_unslotted_in_shadow_host_impl(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    let cur = nid; let guard: u32 = 0
+    while guard < 64 && cur.index() < dom.nodes.len() {
+        guard += 1
+        let .Some(pid) = dom.nodes[cur.index()].parent else { break }
+        if pid.index() >= dom.nodes.len() { break }
+        if dom_shadow_root_of_host(vm, web, dom, pid).is_some() {
+            if dom_assigned_slot_for(vm, web, dom, cur).is_none() { return true }
+        } else if dom.nodes[pid.index()].shadow_root is .Some(raw_sr) {
+            let want_slot = (s14_get_null_ns_attr(vm, web, dom, cur, "slot") ?? "").trim()
+            if !s16_subtree_has_slot_name(dom, [raw_sr], want_slot) { return true }
+        } else if css_lc_find_dsd_template(dom, pid) is .Some(tpl_nid) && cur != tpl_nid {
+            let want_slot = (s14_get_null_ns_attr(vm, web, dom, cur, "slot") ?? "").trim()
+            let roots: Vec<web_html.NodeId> = [tpl_nid]
+            if dom.template_content_id(tpl_nid) is .Some(tc) { roots.push(tc) }
+            if !s16_subtree_has_slot_name(dom, roots, want_slot) { return true }
+        }
+        cur = pid
+    }
+    false
+}
+
+priv fn s13_resolve_css_urls_with_base_impl(mut vm: web_js.Vm, mut web: WebState, raw: str, base_url: str) -> str {
+    let n = raw.len(); let seg_start: u64 = 0; let out = ""
+    while seg_start < n {
+        let .Some((u_pos, u_end, u_raw)) = css.cs_find_next_css_url(raw, seg_start) else { break }
+        let pre: view str = raw[seg_start..u_pos]; out.push(pre)
+        let resolved = if !u_raw.is_empty() && !u_raw.starts_with("data:") && !u_raw.starts_with("#") {
+            let r = try construct_url(mut vm, mut web, [.Str(vm.heap.alloc_str(u_raw)), .Str(vm.heap.alloc_str(base_url))])
+            match move r {
+                .Ok(.Object(uobj)) => (vm.heap.get_own_prop(uobj, "href") ?? .Str(vm.heap.alloc_str(u_raw))).to_display(vm.heap)
+                _ => u_raw.clone()
+            }
+        } else { u_raw.clone() }
+        out.push("url(\""); out.push(resolved); out.push("\")")
+        seg_start = u_end
+    }
+    if seg_start < n { let tail: view str = raw[seg_start..n]; out.push(tail) }
+    out
+}
+
+// --- Lifecycle tick (s13_handle_anim_lifecycle_tick) ---
+
+priv fn css_lc_finish_anim(mut vm: web_js.Vm, mut web: WebState, aoid: web_js.ObjId, ct: f64) {
+    vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("finished")))
+    if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) { web_js.resolve_promise(mut vm, fp, .Object(aoid)) }
+    if vm.heap.get_own_prop(aoid, "\0anim_finish_ev_sent") != .Some(.Bool(true)) {
+        vm.heap.set_prop(aoid, "\0anim_finish_ev_sent", .Bool(true))
+        s16_schedule_anim_playback_event(mut vm, mut web, aoid, "finish", .Number(ct))
+    }
+}
+
+priv fn css_lc_tick_transition(
+    mut vm: web_js.Vm, mut web: WebState, aoid: web_js.ObjId, nid: web_html.NodeId, ps: str, ct: f64, delay: f64, dur: f64,
+) {
+    let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
+    let phase = s13_transition_phase_for_time(ct, delay, dur)
+    s13_advance_transition_phase(mut vm, mut web, aoid, nid, tprop, dur, delay, phase, true)
+    if phase != "after" && ps == "running" {
+        if vm.heap.get_own_prop(aoid, "\0tr_rec") is .Some(.Object(rec)) && vm.heap.get_own_prop(rec, "\0tr_canceled") != .Some(.Bool(true)) {
+            vm.heap.set_prop(rec, "done", .Bool(false))
+        }
+    }
+    if phase == "after" && ps == "running" {
+        if vm.heap.get_own_prop(aoid, "\0tr_rec") is .Some(.Object(rec)) { vm.heap.set_prop(rec, "done", .Bool(true)) }
+        css_lc_finish_anim(mut vm, mut web, aoid, ct)
+    }
+}
+
+priv fn css_lc_tick_css_anim(
+    mut vm: web_js.Vm, mut web: WebState, aoid: web_js.ObjId, nid: web_html.NodeId,
+    ps: str, ct: f64, delay: f64, dur: f64, iters: f64, active_dur: f64, rate: f64,
+) {
+    let aname = (vm.heap.get_own_prop(aoid, "animationName") ?? .Undefined).to_display(vm.heap)
+    let phase = if rate < 0.0 {
+        if ct <= delay { "before" } else if std.f64.is_finite(active_dur) && ct > delay + active_dur { "after" } else { "active" }
+    } else {
+        if ct < delay { "before" } else if std.f64.is_finite(active_dur) && ct >= delay + active_dur { "after" } else { "active" }
+    }
+    let cur_iter = if phase == "active" && dur > 0.0 {
+        let eff_ct = if rate < 0.0 && std.f64.is_finite(active_dur) && ct >= delay + active_dur {
+            std.f64.max(0.0, active_dur - 1e-6)
+        } else { std.f64.max(0.0, ct - delay) }
+        std.f64.floor(eff_ct / dur)
+    } else { 0.0 }
+    s13_advance_css_anim_phase(mut vm, mut web, aoid, nid, aname, dur, delay, iters, phase, cur_iter, true)
+    let need_finish = phase == "after" && rate >= 0.0
+        && (ps == "running" || (ps == "finished" && vm.heap.get_own_prop(aoid, "\0anim_finish_ev_sent") != .Some(.Bool(true))))
+    if need_finish {
+        vm.heap.set_prop(vm.global_obj, "\0anim_done_${nid.raw}", .Bool(true))
+        css_lc_finish_anim(mut vm, mut web, aoid, ct)
+    } else if rate < 0.0 && ps == "finished" && phase != "after" {
+        vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("running")))
+        vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(ct))
+        vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
+    }
+}
+
+priv fn s13_handle_anim_lifecycle_tick_impl(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, has_dom: bool, aoid: web_js.ObjId,
+) {
+    if !has_dom { return }
+    let ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("idle"))).to_display(vm.heap)
+    if ps == "idle" { return }
+    let kind = (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap)
+    let nid = web_html.NodeId { raw: (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32() }
+    if nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, nid) {
+        s13_cancel_anim_obj(mut vm, mut web, aoid, nid, true); return
+    }
+    let dur = (vm.heap.get_own_prop(aoid, "\0anim_dur") ?? .Number(0.0)).to_number(vm.heap)
+    let delay = (vm.heap.get_own_prop(aoid, "\0anim_delay") ?? .Number(0.0)).to_number(vm.heap)
+    let iters = match vm.heap.get_own_prop(aoid, "\0anim_effect") {
+        .Some(.Object(eo)) => (vm.heap.get_own_prop(eo, "\0kfe_iters") ?? .Number(1.0)).to_number(vm.heap)
+        _ => 1.0
+    }
+    let active_dur = if dur == 0.0 || iters == 0.0 { 0.0 } else { dur * iters }
+    let end_time = std.f64.max(0.0, delay + active_dur)
+    let rate = (vm.heap.get_own_prop(aoid, "playbackRate") ?? .Number(1.0)).to_number(vm.heap)
+    let ct = if ps == "running" {
+        let start_ms = (vm.heap.get_own_prop(aoid, "\0anim_wall_start") ?? .Number(vm.now_ms.to_f64())).to_number(vm.heap)
+        let base_ct = (vm.heap.get_own_prop(aoid, "\0anim_base_ct") ?? .Number(0.0)).to_number(vm.heap)
+        let next_ct = base_ct + std.f64.max(0.0, vm.now_ms.to_f64() - start_ms) * rate
+        if std.f64.is_finite(end_time) && rate > 0.0 && next_ct >= end_time { end_time }
+        else if rate < 0.0 && next_ct <= 0.0 { 0.0 }
+        else { next_ct }
+    } else { (vm.heap.get_own_prop(aoid, "\0anim_curtime") ?? .Number(0.0)).to_number(vm.heap) }
+    let already_or_now_finished = ps == "finished" || (std.f64.is_finite(end_time) && rate > 0.0 && ct >= end_time)
+    if kind != "wa" && !already_or_now_finished {
+        let rules_t = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true))
+        if s13_is_in_display_none_subtree(vm, web, dom, nid, rules_t) { s13_cancel_anim_obj(mut vm, mut web, aoid, nid, true); return }
+    }
+    if vm.heap.get_own_prop(aoid, "\0anim_pending") == .Some(.Bool(true)) {
+        vm.heap.set_prop(aoid, "\0anim_pending", .Bool(false))
+        if vm.heap.get_own_prop(aoid, "\0anim_starttime") is .Some(.Null) || vm.heap.get_own_prop(aoid, "\0anim_starttime").is_none() {
+            vm.heap.set_prop(aoid, "\0anim_starttime", .Number(vm.now_ms.to_f64()))
+        }
+        if vm.heap.get_own_prop(aoid, "\0anim_ready") is .Some(.Promise(rp)) { web_js.resolve_promise(mut vm, rp, .Object(aoid)) }
+    }
+    vm.heap.set_prop(aoid, "\0anim_needs_event_check", .Bool(false))
+    vm.heap.set_prop(aoid, "\0anim_curtime", .Number(if ct == 0.0 { 0.0 } else { ct }))
+    if kind == "transition" { css_lc_tick_transition(mut vm, mut web, aoid, nid, ps, ct, delay, dur) }
+    else if kind == "css" { css_lc_tick_css_anim(mut vm, mut web, aoid, nid, ps, ct, delay, dur, iters, active_dur, rate) }
+    else if kind == "wa" && ps == "running" && std.f64.is_finite(active_dur) && ct >= delay + active_dur {
+        css_lc_finish_anim(mut vm, mut web, aoid, ct)
+    }
+}
+
+// --- Tree-wide CSS animations lifecycle sync (s13_sync_css_animations_lifecycle) ---
+
+priv fn css_lc_has_non_tr_active_anim(vm: web_js.Vm) -> bool {
+    let .Some(.Array(aaid)) = vm.heap.get_own_prop(vm.global_obj, "\0s13_active_anims") else { return false }
+    for ai in 0..vm.heap.array_len(aaid) {
+        if vm.heap.array_get(aaid, ai) is .Object(ao)
+            && (vm.heap.get_own_prop(ao, "\0anim_kind") ?? .Undefined).to_display(vm.heap) != "transition"
+        { return true }
+    }
+    false
+}
+
+priv fn css_lc_el_anim_fp_matches(
+    vm: web_js.Vm, nid: web_html.NodeId, el_style_raw: str, prev_l_opt: Option<web_js.Value>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> bool {
+    let .Some(.Array(pl_aid)) = prev_l_opt else { return false }
+    if vm.heap.array_len(pl_aid) != 1 { return false }
+    let .Object(paoid) = vm.heap.array_get(pl_aid, 0) else { return false }
+    let paname = (vm.heap.get_own_prop(paoid, "\0anim_name") ?? .Undefined).to_display(vm.heap)
+    let kf_sig = match keyframes.lookup(paname) { .Some(sts) => s16_kf_stops_sig(sts), .None => "none" }
+    let cur_efp = "$el_style_raw\0$paname\0$kf_sig"
+    vm.heap.get_own_prop(vm.global_obj, "\0css_anim_el_fp_${nid.raw}") is .Some(.Str(sid)) && vm.heap.get_str(sid) == cur_efp
+}
+
+priv fn css_lc_store_el_anim_fp(mut vm: web_js.Vm, nid: web_html.NodeId, el_style_raw: str, keyframes: Map<str, Vec<CssKeyframeStop>>) {
+    let .Some(.Array(pl_aid)) = vm.heap.get_own_prop(vm.global_obj, "\0css_anim_list_${nid.raw}") else { return }
+    if vm.heap.array_len(pl_aid) != 1 { return }
+    let .Object(paoid) = vm.heap.array_get(pl_aid, 0) else { return }
+    let paname = (vm.heap.get_own_prop(paoid, "\0anim_name") ?? .Undefined).to_display(vm.heap)
+    let kf_sig = match keyframes.lookup(paname) { .Some(sts) => s16_kf_stops_sig(sts), .None => "none" }
+    vm.heap.set_prop(vm.global_obj, "\0css_anim_el_fp_${nid.raw}", .Str(vm.heap.alloc_str("$el_style_raw\0$paname\0$kf_sig")))
+}
+
+priv fn css_lc_el_matches_anim_sels(dom: web_html.Arena, nid: web_html.NodeId, anim_rule_sels: Vec<str>) -> bool {
+    let anc_ids_a = s14_collect_ancestor_ids(dom, nid)
+    for ar_sel in anim_rule_sels {
+        if s14_selector_leading_id(ar_sel) is .Some(rid) && !anc_ids_a.contains(rid) { continue }
+        if !ar_sel.contains(":") && s14_selector_fast_reject(dom, nid, ar_sel) { continue }
+        return true
+    }
+    false
+}
+
+priv fn css_lc_discover_el_anims(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId,
+    anim_rule_sels: Vec<str>, fp_has_pseudo: bool, reg_props: Map<str, CssRegPropDef>,
+    keyframes: Map<str, Vec<CssKeyframeStop>>, mut reconciled_nids: Set<u32>,
+) {
+    let el_style_raw = if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) { el.attr("style") ?? "" } else { "" }
+    let has_in = !el_style_raw.is_empty() && std.text.ascii_lower_str(el_style_raw).contains("animation")
+    let prev_l_opt = vm.heap.get_own_prop(vm.global_obj, "\0css_anim_list_${nid.raw}")
+    let has_prev_l = prev_l_opt.is_some()
+    if !has_in && !has_prev_l && anim_rule_sels.is_empty() { return }
+    let simple_inline = anim_rule_sels.is_empty() && !fp_has_pseudo && !el_style_raw.contains(",") && !el_style_raw.contains("var(")
+    if has_prev_l && simple_inline && css_lc_el_anim_fp_matches(vm, nid, el_style_raw, prev_l_opt, keyframes)
+        && !s13_is_in_display_none_subtree(vm, web, dom, nid, web.css_rules_cache)
+    {
+        let _ = reconciled_nids.insert(nid.raw); return
+    }
+    if !has_in && !has_prev_l && !css_lc_el_matches_anim_sels(dom, nid, anim_rule_sels) { return }
+    let cmap = css_collect_element_cascaded_map(dom, nid, .None, web.css_rules_cache)
+    let has_decl = cmap.lookup("animation").is_some() || cmap.lookup("animation-name").is_some()
+    if s13_is_in_display_none_subtree(vm, web, dom, nid, web.css_rules_cache) { return }
+    if has_decl || has_prev_l {
+        let css_anims = if has_decl {
+            let need_vars = !reg_props.is_empty() || web.css_rules_cache_fp.contains("--") || el_style_raw.contains("var(")
+            let vars = if need_vars { css_resolve_custom_props(vm, web, dom, nid, .None, web.css_rules_cache, reg_props, keyframes) } else { Map.new() }
+            let anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
+            css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done, .None, true)
+        } else { [] }
+        let _ = s16_reconcile_css_anims_for_el(mut vm, mut web, dom, nid, "", css_anims, keyframes)
+        let _ = reconciled_nids.insert(nid.raw)
+        if simple_inline { css_lc_store_el_anim_fp(mut vm, nid, el_style_raw, keyframes) }
+    }
+    if fp_has_pseudo { let _ = s14_collect_pseudo_el_animations(mut vm, mut web, dom, nid, web.css_rules_cache, reg_props, keyframes) }
+}
+
+priv fn css_lc_sync_retargeted_tr_owners(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, aid: web_js.ArrId) {
+    if vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") != .Some(.Bool(true)) { return }
+    let owners: Vec<web_html.NodeId> = []
+    for i in 0..vm.heap.array_len(aid) {
+        let .Object(aoid) = vm.heap.array_get(aid, i) else { continue }
+        if (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap) != "transition" { continue }
+        let owner_raw = (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32()
+        let .Some(.Object(eo)) = vm.heap.get_own_prop(aoid, "\0anim_effect") else { continue }
+        let .Some(.Host(kind, tnid)) = vm.heap.get_own_prop(eo, "target") else { continue }
+        if kind == HOST_KIND_NODE && tnid.raw != owner_raw {
+            let onid = web_html.NodeId { raw: owner_raw }
+            if !owners.contains(onid) { owners.push(onid) }
+        }
+    }
+    for onid in owners {
+        css_sync_transitions_for_el(mut vm, mut web, dom, onid)
+        s13_ensure_rules_cache(mut vm, mut web, dom, web_html.ROOT_NODE)
+    }
+}
+
+priv fn css_lc_keep_active_anim(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, aoid: web_js.ObjId,
+    reconciled_nids: Set<u32>, reg_props: Map<str, CssRegPropDef>, keyframes: Map<str, Vec<CssKeyframeStop>>,
+) -> bool {
+    let ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("idle"))).to_display(vm.heap)
+    if ps == "idle" { return false }
+    let kind = (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap)
+    let pe_a = (vm.heap.get_own_prop(aoid, "\0anim_pseudo") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+    let nid = web_html.NodeId { raw: (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32() }
+    if nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, nid) {
+        s13_cancel_anim_obj(mut vm, mut web, aoid, nid, true)
+        if kind == "css" { css_lc_delete_css_slots(mut vm, aoid, nid, pe_a, true, false) }
+        return false
+    }
+    if kind != "wa" && s13_is_in_display_none_subtree(vm, web, dom, nid, web.css_rules_cache) {
+        s13_cancel_anim_obj(mut vm, mut web, aoid, nid, ps != "finished")
+        if kind == "css" { css_lc_delete_css_slots(mut vm, aoid, nid, pe_a, true, true) }
+        return false
+    }
+    if kind == "css" && vm.heap.get_own_prop(aoid, "\0anim_markup_bound") != .Some(.Bool(false))
+        && !(pe_a.is_empty() && reconciled_nids.contains(nid.raw))
+    {
+        let aname = (vm.heap.get_own_prop(aoid, "animationName") ?? .Undefined).to_display(vm.heap)
+        let p_opt: Option<str> = if pe_a.is_empty() { .None } else { .Some(pe_a.clone()) }
+        let pseudo_ok = pe_a != "::backdrop" || (dom.nodes[nid.index()].kind is .Element(el) && el.tag == "dialog" && el.attr("open").is_some())
+        let cur_anims = if pseudo_ok {
+            let cmap = css_collect_element_cascaded_map(dom, nid, p_opt, web.css_rules_cache)
+            let vars = css_resolve_custom_props(vm, web, dom, nid, p_opt, web.css_rules_cache, reg_props, keyframes)
+            let anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
+            css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done, p_opt, true)
+        } else { [] }
+        let still_present = for ca in cur_anims { if ca.name == aname && keyframes.lookup(ca.name).is_some() { break true } } else { false }
+        if !still_present {
+            vm.heap.set_prop(aoid, "\0anim_markup_bound", .Bool(false))
+            s13_cancel_anim_obj(mut vm, mut web, aoid, nid, true)
+            css_lc_delete_css_slots(mut vm, aoid, nid, pe_a, false, false)
+            return false
+        }
+    }
+    true
+}
+
+priv fn s13_sync_css_animations_lifecycle_impl(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena) {
+    if web.anim_last_sync_epoch == .Some(web.dom_mutation_epoch) { return }
+    web.anim_last_sync_epoch = .Some(web.dom_mutation_epoch)
+    s13_ensure_rules_cache(mut vm, mut web, dom, web_html.ROOT_NODE)
+    let any_sheet_anim = web.css_rules_has_animation_decl || web.css_rules_has_keyframes
+    let has_active_arr = css_lc_has_non_tr_active_anim(vm)
+    let conn_els = s14_collect_connected_elements(dom, web_html.ROOT_NODE)
+    let any_inline_anim = any_sheet_anim || css_tr_has_any_inline_needle(dom, conn_els, "animation")
+    if !has_active_arr && !any_inline_anim { return }
+    let reg_props: Map<str, CssRegPropDef> = if web.css_rules_cache_fp.contains("@property") || web.has_css_reg_props {
+        css_collect_registered_props(vm, web, dom)
+    } else { Map.new() }
+    let keyframes = s14_collect_keyframes_for_root_vm(vm, web, dom, web_html.ROOT_NODE)
+    let fp_has_pseudo = web.css_rules_cache_fp.contains("::") || web.css_rules_cache_fp.contains(":before") || web.css_rules_cache_fp.contains(":after")
+    let anim_rule_sels: Vec<str> = []
+    if any_sheet_anim && !keyframes.is_empty() {
+        for r in web.css_rules_cache {
+            let has_a = for (dk, _, _) in r.decls { if dk == "animation" || dk == "animation-name" { break true } } else { false }
+            if has_a { anim_rule_sels.push(r.selector.clone()) }
+        }
+    }
+    let reconciled_nids: Set<u32> = Set.new()
+    if any_inline_anim && !keyframes.is_empty() {
+        for nid in conn_els {
+            css_lc_discover_el_anims(mut vm, mut web, dom, nid, anim_rule_sels, fp_has_pseudo, reg_props, keyframes, mut reconciled_nids)
+        }
+    }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(vm.global_obj, "\0s13_active_anims") else { return }
+    if vm.heap.array_len(aid) == 0 { return }
+    css_lc_sync_retargeted_tr_owners(mut vm, mut web, dom, aid)
+    let kept: Vec<web_js.Value> = []
+    for i in 0..vm.heap.array_len(aid) {
+        let .Object(aoid) = vm.heap.array_get(aid, i) else { continue }
+        if css_lc_keep_active_anim(mut vm, mut web, dom, aoid, reconciled_nids, reg_props, keyframes) { kept.push(.Object(aoid)) }
+    }
+    vm.heap.array_set_items(aid, move kept)
+}
+
+// --- Keyframe array builder (s13_build_css_anim_keyframes_array) ---
+
+priv fn css_lc_alloc_synth_kf(mut vm: web_js.Vm, offset: f64, norm_anim_ease: str) -> web_js.Value {
+    let kf = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(kf, "offset", .Number(offset))
+    vm.heap.set_prop(kf, "easing", .Str(vm.heap.alloc_str(norm_anim_ease)))
+    vm.heap.set_prop(kf, "composite", .Str(vm.heap.alloc_str("replace")))
+    vm.heap.set_prop(kf, "\0kf_synthetic", .Bool(true))
+    vm.heap.set_prop(kf, "props", .Object(vm.heap.alloc_object_with_proto(.None)))
+    .Object(kf)
+}
+
+priv fn css_lc_extract_stop_meta(
+    st: CssKeyframeStop, base_vars: Map<str, str>, norm_anim_ease: str,
+) -> (Map<str, str>, str, str, bool, bool) {
+    let stop_vars = base_vars.clone()
+    let stop_ease = norm_anim_ease.clone()
+    let stop_comp = match st.composition { .Some(cp) => cp.clone(), .None => "auto" }
+    let had_custom_prop = false; let had_non_default_timing = false
+    for (dk, dv) in st.decls {
+        let (clean_v, has_imp) = css.strip_css_important(dv)
+        if has_imp { continue }
+        if dk.starts_with("--") { stop_vars.insert(dk.clone(), clean_v); had_custom_prop = true }
+        else if dk == "animation-timing-function" && !clean_v.contains("var(") {
+            if css_validate_and_canonicalize(dk, clean_v) is .Some(cv) {
+                stop_ease = s16_norm_kf_easing(cv)
+                if stop_ease != norm_anim_ease { had_non_default_timing = true }
+            }
+        } else if dk == "animation-composition" && !clean_v.contains("var(") {
+            if css_validate_and_canonicalize(dk, clean_v) is .Some(cv) { stop_comp = cv }
+        }
+    }
+    (stop_vars, stop_ease, stop_comp, had_custom_prop, had_non_default_timing)
+}
+
+priv fn css_lc_expand_stop_decls(
+    st: CssKeyframeStop, stop_vars: Map<str, str>, mut prop_map: Map<str, str>, mut all_props: Vec<str>,
+) {
+    let expanded_prio: Map<str, u64> = Map.new(); let expanded_decls: Map<str, str> = Map.new()
+    for (dk, dv) in st.decls {
+        let (clean_v, has_imp) = css.strip_css_important(dv)
+        if has_imp || dk.starts_with("--") || dk == "animation-timing-function" || dk == "animation-composition" { continue }
+        if s13_is_disallowed_keyframe_prop(dk) || s13_is_not_animatable_prop(dk) { continue }
+        let subst_v = if clean_v.contains("var(") {
+            let .Some(sv) = css_subst_vars(clean_v, stop_vars, 0, []) else { continue }
+            sv
+        } else { clean_v }
+        css_cascade_insert_with_shorthand(mut expanded_prio, mut expanded_decls, dk, subst_v, 1)
+    }
+    for ek in expanded_decls.keys_view() {
+        if ek.starts_with("\0") || s13_is_disallowed_keyframe_prop(ek) || s13_is_not_animatable_prop(ek) { continue }
+        let .Some(ev) = expanded_decls.lookup(ek) else { continue }
+        let .Some(cv) = css_validate_and_canonicalize(ek, ev) else { continue }
+        prop_map.insert(ek.clone(), s16_canon_kf_prop_val(ek, cv))
+        if !all_props.contains(ek) { all_props.push(ek.clone()) }
+    }
+}
+
+priv fn css_lc_stable_sort_offsets(offsets: Vec<f64>) -> Vec<u64> {
+    let order: Vec<u64> = []; for i in 0..offsets.len() { order.push(i) }
+    for i in 1..order.len() {
+        let key = order[i]; let kv = offsets[key]; let j = i
+        while j > 0 && offsets[order[j - 1]] > kv + 1e-9 { order[j] = order[j - 1]; j -= 1 }
+        order[j] = key
+    }
+    order
+}
+
+priv fn css_lc_alloc_real_kf(
+    mut vm: web_js.Vm, pm: Map<str, str>, offset_pct: f64, easing: str, comp: str, timing_only: bool,
+) -> web_js.Value {
+    let kf = vm.heap.alloc_object_with_proto(.None); let po = vm.heap.alloc_object_with_proto(.None)
+    for pk in pm.keys_view() { if pm.lookup(pk) is .Some(pv) { vm.heap.set_prop(po, pk, .Str(vm.heap.alloc_str(pv))) } }
+    vm.heap.set_prop(kf, "offset", .Number(offset_pct / 100.0))
+    vm.heap.set_prop(kf, "easing", .Str(vm.heap.alloc_str(easing)))
+    vm.heap.set_prop(kf, "composite", .Str(vm.heap.alloc_str(comp)))
+    if timing_only { vm.heap.set_prop(kf, "\0kf_timing_only", .Bool(true)) }
+    vm.heap.set_prop(kf, "props", .Object(po))
+    .Object(kf)
+}
+
+priv fn css_lc_emit_ordered_kfs(
+    mut vm: web_js.Vm, order: Vec<u64>, offsets: Vec<f64>, prop_maps: Vec<Map<str, str>>,
+    easings: Vec<str>, comps: Vec<str>, is_timing_only: Vec<bool>, is_custom_only: Vec<bool>,
+    norm_anim_ease: str, synthesize: bool,
+) -> Vec<web_js.Value> {
+    let has_nonempty_0 = false; let has_nonempty_100 = false
+    for oi in order {
+        if !prop_maps[oi].is_empty() || is_custom_only[oi] {
+            if std.f64.abs(offsets[oi]) < 1e-6 { has_nonempty_0 = true }
+            if std.f64.abs(offsets[oi] - 100.0) < 1e-6 { has_nonempty_100 = true }
+        }
+    }
+    let out: Vec<web_js.Value> = []; let emitted_syn_0 = false; let emitted_syn_100 = false
+    for oi in order {
+        let pm = prop_maps[oi]
+        let is_0 = std.f64.abs(offsets[oi]) < 1e-6; let is_100 = std.f64.abs(offsets[oi] - 100.0) < 1e-6
+        if pm.is_empty() && !is_timing_only[oi] && !is_custom_only[oi] { continue }
+        if !is_0 && synthesize && !has_nonempty_0 && !emitted_syn_0 {
+            out.push(css_lc_alloc_synth_kf(mut vm, 0.0, norm_anim_ease)); emitted_syn_0 = true
+        }
+        out.push(css_lc_alloc_real_kf(mut vm, pm, offsets[oi], easings[oi], comps[oi], is_timing_only[oi]))
+        if is_0 && is_timing_only[oi] && synthesize && !has_nonempty_0 && !emitted_syn_0 {
+            out.push(css_lc_alloc_synth_kf(mut vm, 0.0, norm_anim_ease)); emitted_syn_0 = true
+        }
+        if is_100 && is_timing_only[oi] && synthesize && !has_nonempty_100 && !emitted_syn_100 {
+            out.push(css_lc_alloc_synth_kf(mut vm, 1.0, norm_anim_ease)); emitted_syn_100 = true
+        }
+    }
+    if synthesize && !has_nonempty_0 && !emitted_syn_0 { out.push(css_lc_alloc_synth_kf(mut vm, 0.0, norm_anim_ease)) }
+    if synthesize && !has_nonempty_100 && !emitted_syn_100 { out.push(css_lc_alloc_synth_kf(mut vm, 1.0, norm_anim_ease)) }
+    out
+}
+
+priv fn s13_build_css_anim_keyframes_array_impl(
+    mut vm: web_js.Vm, stops: Vec<CssKeyframeStop>, anim_easing: str, synthesize: bool, vars: Map<str, str>,
+) -> web_js.ArrId {
+    if stops.is_empty() { return vm.heap.alloc_array() }
+    let norm_anim_ease = s16_norm_kf_easing(anim_easing)
+    let offsets: Vec<f64> = []; let prop_maps: Vec<Map<str, str>> = []; let easings: Vec<str> = []
+    let comps: Vec<str> = []; let is_timing_only: Vec<bool> = []; let is_custom_only: Vec<bool> = []; let all_props: Vec<str> = []
+    for st in stops {
+        if st.pct < 0.0 || st.pct > 100.0 { continue }
+        let (stop_vars, stop_ease, stop_comp, had_custom_prop, had_non_default_timing) = css_lc_extract_stop_meta(st, vars, norm_anim_ease)
+        let target_i = for oi in 0..offsets.len() {
+            if std.f64.abs(offsets[oi] - st.pct) < 1e-6 && easings[oi] == stop_ease && comps[oi] == stop_comp { break oi }
+        } else {
+            offsets.push(st.pct); prop_maps.push(Map.new()); easings.push(stop_ease.clone()); comps.push(stop_comp.clone())
+            is_timing_only.push(false); is_custom_only.push(false); offsets.len() - 1
+        }
+        let pm_cur = prop_maps[target_i].clone()
+        css_lc_expand_stop_decls(st, stop_vars, mut pm_cur, mut all_props)
+        let pm_empty = pm_cur.is_empty()
+        prop_maps[target_i] = pm_cur
+        if pm_empty {
+            if had_non_default_timing { is_timing_only[target_i] = true }
+            if had_custom_prop { is_custom_only[target_i] = true }
+        } else { is_timing_only[target_i] = false; is_custom_only[target_i] = false }
+    }
+    if all_props.is_empty() { return vm.heap.alloc_array() }
+    let order = css_lc_stable_sort_offsets(offsets)
+    let out = css_lc_emit_ordered_kfs(mut vm, order, offsets, prop_maps, easings, comps, is_timing_only, is_custom_only, norm_anim_ease, synthesize)
+    vm.heap.alloc_array_with(move out)
+}
+
+// --- Reparent cancellation & spec sync ---
+
+priv fn css_lc_cancel_el_tr_map(mut vm: web_js.Vm, mut web: WebState, active_k: str, anim_pfx: str, cur: web_html.NodeId) {
+    let .Some(.Object(tr_map)) = vm.heap.get_own_prop(vm.global_obj, active_k) else { return }
+    for ak in vm.heap.object_keys(tr_map) {
+        let .Some(.Object(rec)) = vm.heap.get_own_prop(tr_map, ak) else { continue }
+        if vm.heap.get_own_prop(rec, "done") == .Some(.Bool(true)) { continue }
+        if vm.heap.get_own_prop(vm.global_obj, "$anim_pfx$ak") is .Some(.Object(ta)) { s13_cancel_anim_obj(mut vm, mut web, ta, cur, true) }
+        else { vm.heap.set_prop(rec, "done", .Bool(true)) }
+    }
+}
+
+priv fn css_lc_cancel_el_on_reparent(mut vm: web_js.Vm, mut web: WebState, cur: web_html.NodeId) {
+    css_lc_cancel_el_tr_map(mut vm, mut web, "\0tr_active_${cur.raw}", "\0css_tr_anim_${cur.raw}_", cur)
+    let _ = vm.heap.delete_prop(vm.global_obj, "\0tr_snap_${cur.raw}")
+    let _ = web.tr_lazy_skipped.remove(cur.raw)
+    let _ = vm.heap.delete_prop(vm.global_obj, "\0css_anim_list_${cur.raw}")
+    let pe_list: Vec<str> = ["::before", "::after", "::marker", "::backdrop"]
+    for pe in pe_list {
+        let psuf = "${cur.raw}_$pe"
+        css_lc_cancel_el_tr_map(mut vm, mut web, "\0tr_active_$psuf", "\0css_tr_anim_${psuf}_", cur)
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0tr_snap_$psuf")
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0css_anim_list_$psuf")
+    }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(vm.global_obj, "\0s13_active_anims") else { return }
+    for i in 0..vm.heap.array_len(aid) {
+        let .Object(aoid) = vm.heap.array_get(aid, i) else { continue }
+        if (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(-1.0)).to_number(vm.heap).to_u32() != cur.raw { continue }
+        let kind = (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap)
+        let ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("idle"))).to_display(vm.heap)
+        if ps != "idle" && (kind == "css" || kind == "transition") {
+            s13_cancel_anim_obj(mut vm, mut web, aoid, cur, true)
+            if kind == "css" { css_lc_delete_css_slots(mut vm, aoid, cur, "", false, false) }
+        }
+    }
+}
+
+priv fn s14_cancel_subtree_anims_on_reparent_impl(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, root_nid: web_html.NodeId) {
+    if root_nid.index() >= dom.nodes.len() { return }
+    let stack: Vec<web_html.NodeId> = [root_nid]; let visited: u32 = 0
+    while !stack.is_empty() && visited < 512 {
+        let last = stack.len() - 1; let cur = stack[last]; stack.truncate(last); visited += 1
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.nodes[cur.index()].kind is .Element(_) { css_lc_cancel_el_on_reparent(mut vm, mut web, cur) }
+        for ch in dom.children_ids(cur) { stack.push(ch) }
+    }
+}
+
+priv fn css_lc_sync_effect_props(mut vm: web_js.Vm, aoid: web_js.ObjId, ca: CssAnimSpec) {
+    let .Some(.Object(eo)) = vm.heap.get_own_prop(aoid, "\0anim_effect") else { return }
+    if vm.heap.get_own_prop(eo, "\0kfe_ov_dur") != .Some(.Bool(true)) {
+        vm.heap.set_prop(eo, "\0kfe_dur", .Number(ca.dur_ms)); vm.heap.set_prop(aoid, "\0anim_dur", .Number(ca.dur_ms))
+    }
+    if vm.heap.get_own_prop(eo, "\0kfe_ov_delay") != .Some(.Bool(true)) {
+        vm.heap.set_prop(eo, "\0kfe_delay", .Number(ca.delay_ms)); vm.heap.set_prop(aoid, "\0anim_delay", .Number(ca.delay_ms))
+    }
+    if vm.heap.get_own_prop(eo, "\0kfe_ov_dir") != .Some(.Bool(true)) { vm.heap.set_prop(eo, "\0kfe_dir", .Str(vm.heap.alloc_str(ca.direction))) }
+    if vm.heap.get_own_prop(eo, "\0kfe_ov_fill") != .Some(.Bool(true)) {
+        vm.heap.set_prop(eo, "\0kfe_fill", .Str(vm.heap.alloc_str(ca.fill))); vm.heap.set_prop(aoid, "\0anim_fill", .Str(vm.heap.alloc_str(ca.fill)))
+    }
+    if vm.heap.get_own_prop(eo, "\0kfe_custom_kfs") != .Some(.Bool(true)) { vm.heap.set_prop(eo, "composite", .Str(vm.heap.alloc_str(ca.composite))) }
+}
+
+priv fn s14_sync_css_anim_from_spec_impl(mut vm: web_js.Vm, mut web: WebState, aoid: web_js.ObjId, nid: web_html.NodeId, ca: CssAnimSpec) {
+    let cur_ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running"))).to_display(vm.heap)
+    if cur_ps == "idle" { return }
+    if vm.heap.get_own_prop(aoid, "\0css_effect_replaced") != .Some(.Bool(true)) {
+        css_lc_sync_effect_props(mut vm, aoid, ca)
+        let prev_iters = match vm.heap.get_own_prop(aoid, "\0anim_effect") {
+            .Some(.Object(eo)) => (vm.heap.get_own_prop(eo, "\0kfe_iters") ?? .Number(1.0)).to_number(vm.heap)
+            _ => 1.0
+        }
+        if ca.iterations != prev_iters {
+            if vm.heap.get_own_prop(aoid, "\0anim_effect") is .Some(.Object(eo)) && vm.heap.get_own_prop(eo, "\0kfe_ov_iters") != .Some(.Bool(true)) {
+                vm.heap.set_prop(eo, "\0kfe_iters", .Number(ca.iterations))
+            }
+            let ct = (vm.heap.get_own_prop(aoid, "\0anim_curtime") ?? .Number(0.0)).to_number(vm.heap)
+            let new_ad = if ca.dur_ms == 0.0 || ca.iterations == 0.0 { 0.0 } else { ca.dur_ms * ca.iterations }
+            if cur_ps == "finished" && (!std.f64.is_finite(new_ad) || ct < ca.delay_ms + new_ad) {
+                vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str(ca.play_state)))
+                let _ = vm.heap.delete_prop(vm.global_obj, "\0anim_done_${nid.raw}")
+                vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
+                vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(ct))
+                vm.heap.set_prop(aoid, "\0anim_finished", .Promise(vm.heap.alloc_promise()))
+                s13_register_active_anim(mut vm, mut web, aoid)
+                s14_schedule_css_anim_timers(mut vm, mut web, aoid, ca.dur_ms, ca.delay_ms, ca.iterations)
+            }
+        }
+    }
+    if vm.heap.get_own_prop(aoid, "\0css_ps_override") != .Some(.Bool(true)) {
+        let last_css_ps = (vm.heap.get_own_prop(aoid, "\0last_css_ps") ?? .Str(vm.heap.alloc_str(cur_ps))).to_display(vm.heap)
+        if ca.play_state != last_css_ps {
+            vm.heap.set_prop(aoid, "\0last_css_ps", .Str(vm.heap.alloc_str(ca.play_state)))
+            if cur_ps != "finished" {
+                vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str(ca.play_state)))
+                vm.heap.set_prop(aoid, "\0anim_ready", .Promise(vm.heap.alloc_promise()))
+                vm.heap.set_prop(aoid, "\0anim_pending", .Bool(true))
+                if ca.play_state == "running" {
+                    let ct = (vm.heap.get_own_prop(aoid, "\0anim_curtime") ?? .Number(0.0)).to_number(vm.heap)
+                    vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
+                    vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(ct))
+                    s14_schedule_css_anim_timers(mut vm, mut web, aoid, ca.dur_ms, ca.delay_ms, ca.iterations)
+                } else { s13_schedule_anim_lifecycle(mut vm, mut web, aoid, 0) }
+            }
+        }
+    }
+}
