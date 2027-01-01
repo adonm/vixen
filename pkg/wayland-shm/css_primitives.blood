@@ -1,0 +1,917 @@
+/// Pure-Blood rich CSS 2D BGRA8 raster primitives for `wayland_shm`:
+/// - Multi-stop CSS linear gradients (axis-aligned SIMD/memcpy fast paths + angled fixed-point stepping)
+/// - Multi-stop CSS radial gradients (256-entry precomputed d^2 LUT + exterior span fast path)
+/// - Analytical SDF + fast-erf CSS `box-shadow` (outset with interior occlusion skip + inset with core skip)
+/// - Per-corner rounded rectangles (`CornerRadii`) and styled borders (`Solid`, `Dashed`, `Dotted`, `Double`)
+/// - SIMD BGRA8 -> RGBA8 texture swizzle helper (`bgra_to_rgba`)
+namespace wayland_shm
+
+/// Pack straight sRGB `(r, g, b, a)` channels into a `0xAARRGGBB` (`WL_SHM_FORMAT_ARGB8888`) `u32`.
+@inline(always)
+pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (a.to_u32() << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+/// A single color stop in a CSS linear or radial gradient (`pos` in `0.0..=1.0`, `color` as `0xAARRGGBB`).
+@derive(Copy, Eq, Show)
+pub struct GradientStop { pub pos: f64, pub color: u32 }
+
+/// Per-corner border radii in pixels (`tl`, `tr`, `br`, `bl`).
+@derive(Copy, Eq, Show)
+pub struct CornerRadii { pub tl: f32 = 0.0, pub tr: f32 = 0.0, pub br: f32 = 0.0, pub bl: f32 = 0.0 }
+
+/// Zero corner radii (sharp axis-aligned rectangle).
+pub fn CornerRadii.zero() -> CornerRadii { CornerRadii {} }
+
+/// Uniform corner radii across all four corners (clamped non-negative).
+pub fn CornerRadii.uniform(r: f32) -> CornerRadii {
+    let v = if std.f32.is_finite(r) && r > 0.0 { r } else { 0.0 }
+    CornerRadii { tl: v, tr: v, br: v, bl: v }
+}
+
+/// CSS border stroke style for `stroke_rounded_rect_styled`.
+@derive(Copy, Eq, Show)
+pub enum BorderStyle { Solid, Dashed, Dotted, Double }
+
+/// Convert a tight BGRA8 pixel buffer into a tight straight RGBA8 buffer via SIMD `u8x16.swizzle`.
+pub fn bgra_to_rgba(bgra: [u8]) -> Vec<u8> {
+    let n = (bgra.len / 4u64) * 4u64
+    if n == 0u64 { return [] }
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    swizzle_bgra_row_to_rgba(bgra[0u64..n], mut out.slice_mut(0u64, n))
+    out
+}
+
+// --- Internal color, bounds, LUT, skip-band, and analytical SDF helpers ---
+
+@inline(always) priv fn argb_b(c: u32) -> u8 { (c & 0xFFu32).to_u8() }
+@inline(always) priv fn argb_g(c: u32) -> u8 { ((c >> 8u32) & 0xFFu32).to_u8() }
+@inline(always) priv fn argb_r(c: u32) -> u8 { ((c >> 16u32) & 0xFFu32).to_u8() }
+@inline(always) priv fn argb_a(c: u32) -> u8 { (c >> 24u32).to_u8() }
+@inline(always) priv fn argb_rgba(c: u32) -> (u8, u8, u8, u8) { (argb_r(c), argb_g(c), argb_b(c), argb_a(c)) }
+
+@inline(always)
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if !(v > 0.0) { 0u8 } else if v >= 255.0 { 255u8 } else { (v + 0.5).to_u8() }
+}
+
+@derive(Copy)
+priv struct CssClip { clip: Clip, cx0: i32 = 0, cy0: i32 = 0, cx1: i32 = 0, cy1: i32 = 0, rect: DamageRect }
+
+priv fn validate_css_clip(fb_len: u64, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32, clip: DamageRect) -> CssClip {
+    let empty = CssClip { clip: Clip.empty(), rect: DamageRect.empty() }
+    if fb_w == 0u32 || fb_h == 0u32 || fb_len < fb_w.to_u64() * fb_h.to_u64() * 4u64 { return empty }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) || !(w > 0.0 && h > 0.0) { return empty }
+    let c = clip.clamp(fb_w.to_i32(), fb_h.to_i32())
+    if c.is_empty() { return empty }
+    CssClip { clip: Clip.from_damage(c), cx0: c.x, cy0: c.y, cx1: c.x + c.w, cy1: c.y + c.h, rect: c }
+}
+
+@inline(always)
+priv fn rect_px_bounds(x: f32, y: f32, w: f32, h: f32, aa_pad: bool, c: CssClip) -> (i32, i32, i32, i32) {
+    if aa_pad {
+        (floor_px(x - 1.0, c.cx0, c.cx1), floor_px(y - 1.0, c.cy0, c.cy1), ceil_px(x + w + 1.0, c.cx0, c.cx1), ceil_px(y + h + 1.0, c.cy0, c.cy1))
+    } else {
+        (floor_px(x + 0.5, c.cx0, c.cx1), floor_px(y + 0.5, c.cy0, c.cy1), floor_px(x + w + 0.5, c.cx0, c.cx1), floor_px(y + h + 0.5, c.cy0, c.cy1))
+    }
+}
+
+/// Premultiplied sRGB interpolation between two `0xAARRGGBB` colors (CSS Images 4 spec).
+@inline(always)
+priv fn lerp_argb_premul(c0: u32, c1: u32, f: f64) -> u32 {
+    if f <= 0.0 { return c0 }
+    if f >= 1.0 { return c1 }
+    let a0 = argb_a(c0).to_f64()
+    let a1 = argb_a(c1).to_f64()
+    let af = a0 + (a1 - a0) * f
+    if af <= 0.5 { return 0u32 }
+    let inv_f = 1.0 - f
+    if a0 == 255.0 && a1 == 255.0 {
+        return argb(
+            clamp_u8_f64(argb_r(c0).to_f64() * inv_f + argb_r(c1).to_f64() * f),
+            clamp_u8_f64(argb_g(c0).to_f64() * inv_f + argb_g(c1).to_f64() * f),
+            clamp_u8_f64(argb_b(c0).to_f64() * inv_f + argb_b(c1).to_f64() * f),
+            255u8,
+        )
+    }
+    let inv_a = 1.0 / af
+    argb(
+        clamp_u8_f64((argb_r(c0).to_f64() * a0 * inv_f + argb_r(c1).to_f64() * a1 * f) * inv_a),
+        clamp_u8_f64((argb_g(c0).to_f64() * a0 * inv_f + argb_g(c1).to_f64() * a1 * f) * inv_a),
+        clamp_u8_f64((argb_b(c0).to_f64() * a0 * inv_f + argb_b(c1).to_f64() * a1 * f) * inv_a),
+        clamp_u8_f64(af),
+    )
+}
+
+/// Evaluate multi-stop CSS gradient at `t` in `[0.0, 1.0]` with monotonic CSS Images 3 stop clamping.
+priv fn eval_gradient_stops(stops: [GradientStop], t: f64) -> u32 {
+    let n = stops.len
+    if n == 0u64 { return 0u32 }
+    if n == 1u64 { return stops[0u64].color }
+    let prev_pos = if std.f64.is_finite(stops[0u64].pos) { stops[0u64].pos } else { 0.0 }
+    if t <= prev_pos { return stops[0u64].color }
+    let prev_col = stops[0u64].color
+    for i in 1u64..n {
+        let raw_pos = if std.f64.is_finite(stops[i].pos) { stops[i].pos } else { prev_pos }
+        let cur_pos = if raw_pos < prev_pos { prev_pos } else { raw_pos }
+        let cur_col = stops[i].color
+        if t < cur_pos {
+            let span = cur_pos - prev_pos
+            return if span <= 1.0e-9 { cur_col } else { lerp_argb_premul(prev_col, cur_col, (t - prev_pos) / span) }
+        }
+        prev_pos = cur_pos
+        prev_col = cur_col
+    }
+    prev_col
+}
+
+/// Build a stack-allocated 256-entry gradient LUT (linear or radial `d^2`), returning `(lut, all_opaque)`.
+priv fn build_gradient_lut(stops: [GradientStop], radial_d2: bool) -> ([u32; 256], bool) {
+    let lut: [u32; 256] = [0u32; 256]
+    let all_opaque = true
+    for i in 0u64..256u64 {
+        let f = i.to_f64() / 255.0
+        let c = eval_gradient_stops(stops, if radial_d2 { std.f64.sqrt(f) } else { f })
+        lut[i] = c
+        if (c >> 24u32) != 255u32 { all_opaque = false }
+    }
+    (lut, all_opaque)
+}
+
+/// Normalize per-corner radii per CSS Backgrounds 3 §5.5 so adjacent corner arcs never overlap.
+priv fn normalize_corner_radii(w: f32, h: f32, radii: CornerRadii) -> (f32, f32, f32, f32) {
+    let tl = if std.f32.is_finite(radii.tl) && radii.tl > 0.0 { radii.tl } else { 0.0 }
+    let tr = if std.f32.is_finite(radii.tr) && radii.tr > 0.0 { radii.tr } else { 0.0 }
+    let br = if std.f32.is_finite(radii.br) && radii.br > 0.0 { radii.br } else { 0.0 }
+    let bl = if std.f32.is_finite(radii.bl) && radii.bl > 0.0 { radii.bl } else { 0.0 }
+    let s: f32 = 1.0
+    if tl + tr > w && tl + tr > 0.0 { s = min_f32(s, w / (tl + tr)) }
+    if bl + br > w && bl + br > 0.0 { s = min_f32(s, w / (bl + br)) }
+    if tl + bl > h && tl + bl > 0.0 { s = min_f32(s, h / (tl + bl)) }
+    if tr + br > h && tr + br > 0.0 { s = min_f32(s, h / (tr + br)) }
+    (tl * s, tr * s, br * s, bl * s)
+}
+
+/// Fast rational error-function approximation (Abramowitz & Stegun 7.1.27, max abs error < 5e-4, zero libm calls).
+@inline(always)
+priv fn fast_erf(x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax >= 3.5 { return if x < 0.0 { -1.0 } else { 1.0 } }
+    let p = 1.0 + ax * (0.278393 + ax * (0.230389 + ax * (0.000972 + ax * 0.078108)))
+    let p2 = p * p
+    let e = 1.0 - 1.0 / (p2 * p2)
+    if x < 0.0 { -e } else { e }
+}
+
+@inline(always)
+priv fn rrect_row_safe_span(x: f32, w: f32, cy: f32, hy: f32, rad: f32, pt_y: f32, px0: i32, px1: i32) -> (i32, i32) {
+    if rad <= 0.01 { return (px0, px1) }
+    let ay = std.f32.abs(pt_y - cy)
+    if ay >= hy - 0.5 { return (px1, px1) }
+    let straight_hy = hy - rad
+    let inset: f32 = if ay <= straight_hy {
+        0.5
+    } else {
+        let dy = ay - straight_hy
+        if dy >= rad { return (px1, px1) }
+        (rad - std.f32.sqrt(max_f32(rad * rad - dy * dy, 0.0))) + 1.0
+    }
+    let sx0 = ceil_px(x + inset, px0, px1)
+    (sx0, floor_px(x + w - inset, sx0, px1))
+}
+
+@derive(Copy)
+priv struct RRectBands {
+    in_x0: i32, in_x1: i32, in_y0: i32, in_y1: i32,
+    edge_y0: i32, edge_y1: i32, top_x0: i32, top_x1: i32, bot_x0: i32, bot_x1: i32,
+    has_center: bool, has_top: bool, has_bot: bool,
+}
+
+priv fn compute_rrect_bands(
+    x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32,
+    inset_edge: f32, px0: i32, py0: i32, px1: i32, py1: i32,
+) -> RRectBands {
+    let in_x0 = ceil_px(x + inset_edge, px0, px1)
+    let in_x1 = floor_px(x + w - inset_edge, in_x0, px1)
+    let in_y0 = ceil_px(y + max_f32(max_f32(tl, tr), inset_edge) + 0.5, py0, py1)
+    let in_y1 = floor_px(y + h - max_f32(max_f32(bl, br), inset_edge) - 0.5, in_y0, py1)
+    let edge_y0 = ceil_px(y + inset_edge, py0, in_y0)
+    let edge_y1 = floor_px(y + h - inset_edge, in_y1, py1)
+    let top_x0 = ceil_px(x + max_f32(tl, inset_edge) + 0.5, px0, px1)
+    let top_x1 = floor_px(x + w - max_f32(tr, inset_edge) - 0.5, top_x0, px1)
+    let bot_x0 = ceil_px(x + max_f32(bl, inset_edge) + 0.5, px0, px1)
+    let bot_x1 = floor_px(x + w - max_f32(br, inset_edge) - 0.5, bot_x0, px1)
+    RRectBands {
+        in_x0, in_x1, in_y0, in_y1, edge_y0, edge_y1, top_x0, top_x1, bot_x0, bot_x1,
+        has_center: in_x0 < in_x1 && in_y0 < in_y1,
+        has_top: edge_y0 < in_y0 && top_x0 < top_x1,
+        has_bot: in_y1 < edge_y1 && bot_x0 < bot_x1,
+    }
+}
+
+@inline(always)
+priv fn rrect_band_skip(b: RRectBands, py: i32, px1: i32) -> (i32, i32) {
+    if b.has_center && py >= b.in_y0 && py < b.in_y1 { return (b.in_x0, b.in_x1) }
+    if b.has_top && py >= b.edge_y0 && py < b.in_y0 { return (b.top_x0, b.top_x1) }
+    if b.has_bot && py >= b.in_y1 && py < b.edge_y1 { return (b.bot_x0, b.bot_x1) }
+    (px1, px1)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn write_opaque_argb_slice(mut row: [u8], di: u64, c: u32) {
+    row[di] = argb_b(c)
+    row[di + 1u64] = argb_g(c)
+    row[di + 2u64] = argb_r(c)
+    row[di + 3u64] = 255u8
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn blend_argb_slice(mut row: [u8], di: u64, c: u32) {
+    let a = c >> 24u32
+    if a == 0u32 { return }
+    if a == 255u32 {
+        write_opaque_argb_slice(mut row, di, c)
+        return
+    }
+    let inv = 255u32 - a
+    row[di] = div255_round(argb_b(c).to_u32() * a + row[di].to_u32() * inv).to_u8()
+    row[di + 1u64] = div255_round(argb_g(c).to_u32() * a + row[di + 1u64].to_u32() * inv).to_u8()
+    row[di + 2u64] = div255_round(argb_r(c).to_u32() * a + row[di + 2u64].to_u32() * inv).to_u8()
+    let da = row[di + 3u64]
+    if da != 255u8 {
+        let out_a = a + div255_round(da.to_u32() * inv)
+        row[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
+    }
+}
+
+@inline(always)
+priv fn clamp_lut_index(fp: i32) -> u64 { std.num.clamp(fp >> 16, 0, 255).to_u64() }
+
+@overflow(wrap)
+priv fn fill_lut_span_linear(mut span: [u8], lut: [u32; 256], all_opaque: bool, t_start_fp: i32, dt_fp: i32) {
+    let t_fp = t_start_fp
+    let di: u64 = 0u64
+    let n = span.len
+    if all_opaque {
+        while di < n {
+            write_opaque_argb_slice(mut span, di, lut[clamp_lut_index(t_fp)])
+            t_fp += dt_fp
+            di += 4u64
+        }
+    } else {
+        while di < n {
+            blend_argb_slice(mut span, di, lut[clamp_lut_index(t_fp)])
+            t_fp += dt_fp
+            di += 4u64
+        }
+    }
+}
+
+@inline(always)
+priv fn advance_skip(px: i32, sx0: i32, sx1: i32) -> i32 {
+    if px == sx0 && sx0 < sx1 { sx1 } else { px }
+}
+
+@overflow(wrap)
+priv fn blend_rrect_lut_row(
+    mut fb: Vec<u8>, row: u64, px0: i32, px1: i32, sx0: i32, sx1: i32,
+    rcx: f32, rel_y: f32, hx: f32, hy: f32, rad: f32, lut: [u32; 256], all_opaque: bool, t_row_fp: i32, dt_fp: i32,
+) {
+    if sx0 < sx1 {
+        fill_lut_span_linear(mut fb.slice_mut(row + sx0.to_u64() * 4u64, row + sx1.to_u64() * 4u64), lut, all_opaque, t_row_fp + (sx0 - px0) * dt_fp, dt_fp)
+    }
+    if rad <= 0.01 { return }
+    let px = advance_skip(px0, sx0, sx1)
+    while px < px1 {
+        let cov = ui.clamp01(0.5 - sdf_rrect((px.to_f32() + 0.5) - rcx, rel_y, hx, hy, rad, false))
+        if cov > 0.0005 {
+            let col = lut[clamp_lut_index(t_row_fp + (px - px0) * dt_fp)]
+            let ca = scale_u8_cov(argb_a(col), cov)
+            if ca > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, argb_r(col), argb_g(col), argb_b(col), ca) }
+        }
+        px = advance_skip(px + 1, sx0, sx1)
+    }
+}
+
+// --- 1. Multi-stop CSS Linear Gradient ---
+
+@overflow(wrap)
+priv fn fill_linear_vertical(
+    mut fb: Vec<u8>, stride: u64, x: f32, y: f32, w: f32, h: f32, hx: f32, hy: f32, rad: f32,
+    px0: i32, py0: i32, px1: i32, py1: i32, lut: [u32; 256], is_top: bool,
+) {
+    let inv_h = 1.0 / max_f32(h, 1.0e-5)
+    let rcx = x + hx
+    let rcy = y + hy
+    for py in py0..py1 {
+        let pt_y = py.to_f32() + 0.5
+        let raw_t = (pt_y - y) * inv_h
+        let col = lut[clamp_i32_range(ui.clamp01(if is_top { 1.0 - raw_t } else { raw_t }) * 255.0 + 0.5, 0, 255).to_u64()]
+        let ca = argb_a(col)
+        if ca == 0u8 { continue }
+        let cr = argb_r(col)
+        let cg = argb_g(col)
+        let cb = argb_b(col)
+        let row = py.to_u64() * stride
+        let (sx0, sx1) = rrect_row_safe_span(x, w, rcy, hy, rad, pt_y, px0, px1)
+        fill_or_blend_row_span(mut fb, row, sx0, sx1, cb, cg, cr, ca)
+        if rad <= 0.01 { continue }
+        let rel_y = pt_y - rcy
+        let px = advance_skip(px0, sx0, sx1)
+        while px < px1 {
+            let cov = ui.clamp01(0.5 - sdf_rrect((px.to_f32() + 0.5) - rcx, rel_y, hx, hy, rad, false))
+            if cov > 0.0005 { blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, scale_u8_cov(ca, cov)) }
+            px = advance_skip(px + 1, sx0, sx1)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_linear_horizontal_tiled(
+    mut fb: Vec<u8>, stride: u64, px0: i32, py0: i32, px1: i32, py1: i32, lut: [u32; 256], t_start_fp: i32, dt_fp: i32,
+) {
+    let tile: [u8; 2048] = [0u8; 2048]
+    let tx = px0
+    while tx < px1 {
+        let chunk = std.num.min(px1 - tx, 512)
+        let chunk_bytes = chunk.to_u64() * 4u64
+        fill_lut_span_linear(mut tile[0u64..chunk_bytes], lut, true, t_start_fp + (tx - px0) * dt_fp, dt_fp)
+        let bx = tx.to_u64() * 4u64
+        for py in py0..py1 {
+            let row = py.to_u64() * stride + bx
+            let _ = std.slice.copy_bytes(mut fb.slice_mut(row, row + chunk_bytes), tile[0u64..chunk_bytes])
+        }
+        tx += chunk
+    }
+}
+
+@derive(Copy)
+priv struct GradSetup { ok: bool = false, hx: f32 = 0.0, hy: f32 = 0.0, rad: f32 = 0.0, px0: i32 = 0, py0: i32 = 0, px1: i32 = 0, py1: i32 = 0 }
+
+priv fn prep_gradient_rect(
+    mut fb: Vec<u8>, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32,
+    stops: [GradientStop], radius: f32, clip: DamageRect,
+) -> GradSetup {
+    if stops.len == 0u64 { return GradSetup {} }
+    let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
+    if c.clip.is_empty() { return GradSetup {} }
+    let hx = w * 0.5
+    let hy = h * 0.5
+    let rad = if std.f32.is_finite(radius) && radius > 0.01 { min_f32(radius, min_f32(hx, hy)) } else { 0.0 }
+    if stops.len == 1u64 {
+        fill_rounded_rect_corners(mut fb, fb_w, fb_h, x, y, w, h, CornerRadii.uniform(rad), stops[0u64].color, c.rect)
+        return GradSetup {}
+    }
+    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, rad > 0.01, c)
+    if px0 >= px1 || py0 >= py1 { return GradSetup {} }
+    GradSetup { ok: true, hx, hy, rad, px0, py0, px1, py1 }
+}
+
+/// Rasterize a multi-stop CSS linear gradient at `angle_deg` (`0°` = to top, `90°` = to right,
+/// `180°` = to bottom, `270°` = to left) directly into BGRA8 framebuffer `fb`, clipped to `clip`
+/// and optional uniform corner `radius`. Zero heap allocations.
+@overflow(wrap)
+pub fn fill_linear_gradient_rect(
+    mut fb: Vec<u8>, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32,
+    angle_deg: f32, stops: [GradientStop], radius: f32, clip: DamageRect,
+) {
+    let g = prep_gradient_rect(mut fb, fb_w, fb_h, x, y, w, h, stops, radius, clip)
+    if !g.ok { return }
+    let (lut, all_opaque) = build_gradient_lut(stops, false)
+    let norm_deg = if std.f32.is_finite(angle_deg) { std.f32.rem_euclid(angle_deg, 360.0) } else { 180.0 }
+    let stride = fb_w.to_u64() * 4u64
+    let rcx = x + g.hx
+    let rcy = y + g.hy
+
+    let is_top = norm_deg < 0.05 || norm_deg > 359.95
+    if is_top || std.f32.abs(norm_deg - 180.0) < 0.05 {
+        fill_linear_vertical(mut fb, stride, x, y, w, h, g.hx, g.hy, g.rad, g.px0, g.py0, g.px1, g.py1, lut, is_top)
+        return
+    }
+    let is_right = std.f32.abs(norm_deg - 90.0) < 0.05
+    if is_right || std.f32.abs(norm_deg - 270.0) < 0.05 {
+        let inv_w = 1.0 / max_f32(w, 1.0e-5)
+        let dt_fp = ((if is_right { 1.0 } else { -1.0 }) * inv_w * 255.0 * 65536.0).to_i32()
+        let raw0 = ((g.px0.to_f32() + 0.5) - x) * inv_w
+        let t_start_fp = ((if is_right { raw0 } else { 1.0 - raw0 }) * 255.0 * 65536.0 + 32768.0).to_i32()
+        if g.rad <= 0.01 && all_opaque {
+            fill_linear_horizontal_tiled(mut fb, stride, g.px0, g.py0, g.px1, g.py1, lut, t_start_fp, dt_fp)
+            return
+        }
+        for py in g.py0..g.py1 {
+            let pt_y = py.to_f32() + 0.5
+            let (sx0, sx1) = rrect_row_safe_span(x, w, rcy, g.hy, g.rad, pt_y, g.px0, g.px1)
+            blend_rrect_lut_row(mut fb, py.to_u64() * stride, g.px0, g.px1, sx0, sx1, rcx, pt_y - rcy, g.hx, g.hy, g.rad, lut, all_opaque, t_start_fp, dt_fp)
+        }
+        return
+    }
+
+    let theta = norm_deg * (std.f32.PI / 180.0)
+    let dx = std.f32.sin(theta)
+    let dy = -std.f32.cos(theta)
+    let inv_len = 255.0 / max_f32(std.f32.abs(w * dx) + std.f32.abs(h * dy), 1.0e-5)
+    let step_x = dx * inv_len
+    let step_y = dy * inv_len
+    let dt_dx_fp = (step_x * 65536.0).to_i32()
+    let base_x = (g.px0.to_f32() + 0.5) - rcx
+    for py in g.py0..g.py1 {
+        let pt_y = py.to_f32() + 0.5
+        let rel_y = pt_y - rcy
+        let t_row_fp = ((127.5 + base_x * step_x + rel_y * step_y) * 65536.0 + 32768.0).to_i32()
+        let (sx0, sx1) = rrect_row_safe_span(x, w, rcy, g.hy, g.rad, pt_y, g.px0, g.px1)
+        blend_rrect_lut_row(mut fb, py.to_u64() * stride, g.px0, g.px1, sx0, sx1, rcx, rel_y, g.hx, g.hy, g.rad, lut, all_opaque, t_row_fp, dt_dx_fp)
+    }
+}
+
+// --- 2. Multi-stop CSS Radial Gradient ---
+
+@overflow(wrap)
+priv fn fill_radial_ellipse_span(mut span: [u8], lut: [u32; 256], all_opaque: bool, ux0: f32, inv_rx: f32, uy2: f32) {
+    let ux = ux0
+    let di: u64 = 0u64
+    let n = span.len
+    while di < n {
+        let d2 = ux * ux + uy2
+        let li = if d2 >= 1.0 { 255u64 } else { std.num.min((d2 * 255.0 + 0.5).to_u64(), 255u64) }
+        if all_opaque { write_opaque_argb_slice(mut span, di, lut[li]) } else { blend_argb_slice(mut span, di, lut[li]) }
+        ux += inv_rx
+        di += 4u64
+    }
+}
+
+@overflow(wrap)
+priv fn blend_radial_rrect_edges(
+    mut fb: Vec<u8>, row: u64, px0: i32, px1: i32, sx0: i32, sx1: i32,
+    rcx: f32, rel_y: f32, hx: f32, hy: f32, rad: f32, gcx: f32, inv_rx: f32, uy2: f32, lut: [u32; 256],
+) {
+    let px = px0
+    while px < px1 {
+        if px == sx0 && sx0 < sx1 {
+            px = sx1
+            if px >= px1 { break }
+        }
+        let pt_x = px.to_f32() + 0.5
+        let cov = ui.clamp01(0.5 - sdf_rrect(pt_x - rcx, rel_y, hx, hy, rad, false))
+        if cov > 0.0005 {
+            let ux = (pt_x - gcx) * inv_rx
+            let d2 = ux * ux + uy2
+            let col = lut[if d2 >= 1.0 { 255u64 } else { std.num.min((d2 * 255.0 + 0.5).to_u64(), 255u64) }]
+            let ca = scale_u8_cov(argb_a(col), cov)
+            if ca > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, argb_r(col), argb_g(col), argb_b(col), ca) }
+        }
+        px += 1
+    }
+}
+
+/// Rasterize a multi-stop CSS radial gradient (farthest-corner ellipse centered at `(cx_pct, cy_pct)`)
+/// directly into BGRA8 framebuffer `fb` using a precomputed 256-entry `d^2` LUT (zero `sqrt` per pixel,
+/// zero heap allocations), clipped to `clip` and optional uniform corner `radius`.
+@overflow(wrap)
+pub fn fill_radial_gradient_rect(
+    mut fb: Vec<u8>, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32,
+    cx_pct: f32, cy_pct: f32, stops: [GradientStop], radius: f32, clip: DamageRect,
+) {
+    let g = prep_gradient_rect(mut fb, fb_w, fb_h, x, y, w, h, stops, radius, clip)
+    if !g.ok { return }
+    let (lut, all_opaque) = build_gradient_lut(stops, true)
+    let gcx = x + w * ((if std.f32.is_finite(cx_pct) { cx_pct } else { 50.0 }) * 0.01)
+    let gcy = y + h * ((if std.f32.is_finite(cy_pct) { cy_pct } else { 50.0 }) * 0.01)
+    let rx = max_f32(max_f32(std.f32.abs(gcx - x), std.f32.abs((x + w) - gcx)) * 1.41421356, 1.0e-4)
+    let ry = max_f32(max_f32(std.f32.abs(gcy - y), std.f32.abs((y + h) - gcy)) * 1.41421356, 1.0e-4)
+    let inv_rx = 1.0 / rx
+    let inv_ry = 1.0 / ry
+    let outer = lut[255u64]
+    let stride = fb_w.to_u64() * 4u64
+    let rcx = x + g.hx
+    let rcy = y + g.hy
+
+    for py in g.py0..g.py1 {
+        let pt_y = py.to_f32() + 0.5
+        let uy = (pt_y - gcy) * inv_ry
+        let uy2 = uy * uy
+        let row = py.to_u64() * stride
+        let (sx0, sx1) = rrect_row_safe_span(x, w, rcy, g.hy, g.rad, pt_y, g.px0, g.px1)
+        if sx0 < sx1 {
+            if uy2 >= 1.0 {
+                fill_or_blend_row_span(mut fb, row, sx0, sx1, argb_b(outer), argb_g(outer), argb_r(outer), argb_a(outer))
+            } else {
+                let half_chord = rx * std.f32.sqrt(1.0 - uy2)
+                let ex0 = floor_px(gcx - half_chord, sx0, sx1)
+                let ex1 = ceil_px(gcx + half_chord, ex0, sx1)
+                fill_or_blend_row_span(mut fb, row, sx0, ex0, argb_b(outer), argb_g(outer), argb_r(outer), argb_a(outer))
+                if ex0 < ex1 {
+                    fill_radial_ellipse_span(mut fb.slice_mut(row + ex0.to_u64() * 4u64, row + ex1.to_u64() * 4u64), lut, all_opaque, ((ex0.to_f32() + 0.5) - gcx) * inv_rx, inv_rx, uy2)
+                }
+                fill_or_blend_row_span(mut fb, row, ex1, sx1, argb_b(outer), argb_g(outer), argb_r(outer), argb_a(outer))
+            }
+        }
+        if g.rad > 0.01 {
+            blend_radial_rrect_edges(mut fb, row, g.px0, g.px1, sx0, sx1, rcx, pt_y - rcy, g.hx, g.hy, g.rad, gcx, inv_rx, uy2, lut)
+        }
+    }
+}
+
+// --- 3. Analytical SDF + Fast-Erf CSS `box-shadow` (Outset & Inset) ---
+
+@inline(always)
+priv fn shadow_erf_alpha(d: f32, sigma: f32, inv_sqrt2_sigma: f32, inset: bool) -> f32 {
+    let s = if inset { d } else { -d }
+    if sigma <= 0.01 { ui.clamp01(0.5 + s) } else { ui.clamp01(0.5 * (1.0 + fast_erf(s * inv_sqrt2_sigma))) }
+}
+
+priv struct ShadowSpec {
+    x: f32, y: f32, w: f32, h: f32, hx: f32, hy: f32, elem_cx: f32, elem_cy: f32, elem_r: f32,
+    ox: f32, oy: f32, spread: f32, sigma: f32, inv_s: f32, extent: f32,
+    color: u32, cr: u8, cg: u8, cb: u8, ca: u8,
+}
+
+@overflow(wrap)
+priv fn fill_inset_box_shadow(mut fb: Vec<u8>, fb_w: u32, fb_h: u32, c: CssClip, s: ShadowSpec) {
+    let (px0, py0, px1, py1) = rect_px_bounds(s.x, s.y, s.w, s.h, true, c)
+    if px0 >= px1 || py0 >= py1 { return }
+    let hole_w = s.w - 2.0 * s.spread
+    let hole_h = s.h - 2.0 * s.spread
+    if hole_w <= 0.0 || hole_h <= 0.0 {
+        fill_rounded_rect_corners(mut fb, fb_w, fb_h, s.x, s.y, s.w, s.h, CornerRadii.uniform(s.elem_r), s.color, c.rect)
+        return
+    }
+    let hole_x = s.x + s.ox + s.spread
+    let hole_y = s.y + s.oy + s.spread
+    let hole_hx = hole_w * 0.5
+    let hole_hy = hole_h * 0.5
+    let hole_cx = hole_x + hole_hx
+    let hole_cy = hole_y + hole_hy
+    let hole_r = clamp_f32(s.elem_r - s.spread, 0.0, min_f32(hole_hx, hole_hy))
+
+    let core_inset = hole_r + s.extent
+    let skip_y0 = ceil_px(hole_y + core_inset, py0, py1)
+    let skip_y1 = floor_px(hole_y + hole_h - core_inset, skip_y0, py1)
+    let skip_x0 = ceil_px(hole_x + s.extent, px0, px1)
+    let skip_x1 = floor_px(hole_x + hole_w - s.extent, skip_x0, px1)
+    let has_skip = skip_x0 < skip_x1 && skip_y0 < skip_y1
+    let elem_safe_x0 = s.x + s.elem_r + 1.0
+    let elem_safe_x1 = s.x + s.w - s.elem_r - 1.0
+    let safe_elem_y0 = ceil_px(s.y + 1.0, py0, py1)
+    let safe_elem_y1 = floor_px(s.y + s.h - 1.0, safe_elem_y0, py1)
+    let stride = fb_w.to_u64() * 4u64
+
+    for py in py0..py1 {
+        let pt_y = py.to_f32() + 0.5
+        let elem_ry = pt_y - s.elem_cy
+        let hole_ry = pt_y - hole_cy
+        let row = py.to_u64() * stride
+        let row_skip_x0 = px1
+        let row_skip_x1 = px1
+        if has_skip && py >= skip_y0 && py < skip_y1 {
+            row_skip_x0 = skip_x0
+            row_skip_x1 = skip_x1
+        } else if py >= safe_elem_y0 && py < safe_elem_y1 {
+            let inset_x = max_f32(hole_r, hole_hy - std.f32.abs(hole_ry)) + 0.5
+            let fx0 = ceil_px(max_f32(hole_x + inset_x, elem_safe_x0), px0, px1)
+            let fx1 = floor_px(min_f32(hole_x + hole_w - inset_x, elem_safe_x1), fx0, px1)
+            if fx0 < fx1 {
+                let sa8 = scale_u8_cov(s.ca, shadow_erf_alpha(std.f32.abs(hole_ry) - hole_hy, s.sigma, s.inv_s, true))
+                if sa8 > 0u8 { blend_bgra_span(mut fb.slice_mut(row + fx0.to_u64() * 4u64, row + fx1.to_u64() * 4u64), s.cb, s.cg, s.cr, sa8) }
+                row_skip_x0 = fx0
+                row_skip_x1 = fx1
+            }
+        }
+        let px = advance_skip(px0, row_skip_x0, row_skip_x1)
+        while px < px1 {
+            let pt_x = px.to_f32() + 0.5
+            let in_mask = ui.clamp01(0.5 - sdf_rrect(pt_x - s.elem_cx, elem_ry, s.hx, s.hy, s.elem_r, false))
+            if in_mask > 0.0005 {
+                let d_hole = sdf_rrect(pt_x - hole_cx, hole_ry, hole_hx, hole_hy, hole_r, false)
+                let a8 = scale_u8_cov(s.ca, shadow_erf_alpha(d_hole, s.sigma, s.inv_s, true) * in_mask)
+                if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, s.cr, s.cg, s.cb, a8) }
+            }
+            px = advance_skip(px + 1, row_skip_x0, row_skip_x1)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn outset_shadow_row(
+    mut fb: Vec<u8>, row: u64, px0: i32, px1: i32, skip_x0: i32, skip_x1: i32,
+    in_elem_y: bool, elem_px0: i32, elem_px1: i32, elem_ry: f32, sh_cx: f32, sh_ry: f32, sh_hx: f32, sh_hy: f32, sh_r: f32, s: ShadowSpec,
+) {
+    let px = advance_skip(px0, skip_x0, skip_x1)
+    while px < px1 {
+        let pt_x = px.to_f32() + 0.5
+        let out_mask: f32 = if in_elem_y && px >= elem_px0 && px < elem_px1 {
+            ui.clamp01(0.5 + sdf_rrect(pt_x - s.elem_cx, elem_ry, s.hx, s.hy, s.elem_r, false))
+        } else { 1.0 }
+        if out_mask > 0.0005 {
+            let d_sh = sdf_rrect(pt_x - sh_cx, sh_ry, sh_hx, sh_hy, sh_r, false)
+            let a8 = scale_u8_cov(s.ca, shadow_erf_alpha(d_sh, s.sigma, s.inv_s, false) * out_mask)
+            if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, s.cr, s.cg, s.cb, a8) }
+        }
+        px = advance_skip(px + 1, skip_x0, skip_x1)
+    }
+}
+
+@overflow(wrap)
+priv fn fill_outset_box_shadow(mut fb: Vec<u8>, fb_w: u32, c: CssClip, s: ShadowSpec) {
+    let sw = s.w + 2.0 * s.spread
+    let sh = s.h + 2.0 * s.spread
+    if sw <= 0.0 || sh <= 0.0 { return }
+    let sx = s.x + s.ox - s.spread
+    let sy = s.y + s.oy - s.spread
+    let sh_hx = sw * 0.5
+    let sh_hy = sh * 0.5
+    let sh_cx = sx + sh_hx
+    let sh_cy = sy + sh_hy
+    let sr_raw = if s.spread >= 0.0 { if s.elem_r > 0.0 { s.elem_r + s.spread } else { 0.0 } } else { max_f32(s.elem_r + s.spread, 0.0) }
+    let sh_r = min_f32(sr_raw, min_f32(sh_hx, sh_hy))
+
+    let px0 = floor_px(sx - s.extent, c.cx0, c.cx1)
+    let py0 = floor_px(sy - s.extent, c.cy0, c.cy1)
+    let px1 = ceil_px(sx + sw + s.extent, c.cx0, c.cx1)
+    let py1 = ceil_px(sy + sh + s.extent, c.cy0, c.cy1)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let occ = compute_rrect_bands(s.x, s.y, s.w, s.h, s.elem_r, s.elem_r, s.elem_r, s.elem_r, 1.0, px0, py0, px1, py1)
+    let flat_x0 = ceil_px(sx + sh_r, px0, px1)
+    let flat_x1 = floor_px(sx + sw - sh_r, flat_x0, px1)
+    let elem_px0 = floor_px(s.x - 1.0, px0, px1)
+    let elem_px1 = ceil_px(s.x + s.w + 1.0, elem_px0, px1)
+    let elem_py0 = floor_px(s.y - 1.0, py0, py1)
+    let elem_py1 = ceil_px(s.y + s.h + 1.0, elem_py0, py1)
+    let stride = fb_w.to_u64() * 4u64
+
+    for py in py0..py1 {
+        let pt_y = py.to_f32() + 0.5
+        let sh_ry = pt_y - sh_cy
+        let row = py.to_u64() * stride
+        let in_elem_y = py >= elem_py0 && py < elem_py1
+        let (skip_x0, skip_x1) = if !in_elem_y && flat_x0 < flat_x1 && std.f32.abs(sh_ry) >= sh_hy - sh_r {
+            let sa8 = scale_u8_cov(s.ca, shadow_erf_alpha(std.f32.abs(sh_ry) - sh_hy, s.sigma, s.inv_s, false))
+            if sa8 > 0u8 { blend_bgra_span(mut fb.slice_mut(row + flat_x0.to_u64() * 4u64, row + flat_x1.to_u64() * 4u64), s.cb, s.cg, s.cr, sa8) }
+            (flat_x0, flat_x1)
+        } else {
+            rrect_band_skip(occ, py, px1)
+        }
+        outset_shadow_row(mut fb, row, px0, px1, skip_x0, skip_x1, in_elem_y, elem_px0, elem_px1, pt_y - s.elem_cy, sh_cx, sh_ry, sh_hx, sh_hy, sh_r, s)
+    }
+}
+
+/// Rasterize a CSS `box-shadow` (outset or inset) directly into BGRA8 framebuffer `fb` using
+/// analytical rounded-rect SDF + fast-erf Gaussian falloff with zero intermediate blur buffers.
+@overflow(wrap)
+pub fn fill_box_shadow(
+    mut fb: Vec<u8>, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32,
+    offset_x: f32, offset_y: f32, blur_radius: f32, spread_radius: f32,
+    radius: f32, color: u32, inset: bool, clip: DamageRect,
+) {
+    let ca = argb_a(color)
+    if ca == 0u8 { return }
+    let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
+    if c.clip.is_empty() { return }
+    let blur = if std.f32.is_finite(blur_radius) && blur_radius > 0.0 { blur_radius } else { 0.0 }
+    let hx = w * 0.5
+    let hy = h * 0.5
+    let sigma = blur * 0.5
+    let spec = ShadowSpec {
+        x, y, w, h, hx, hy, elem_cx: x + hx, elem_cy: y + hy,
+        elem_r: if std.f32.is_finite(radius) && radius > 0.0 { min_f32(radius, min_f32(hx, hy)) } else { 0.0 },
+        ox: if std.f32.is_finite(offset_x) { offset_x } else { 0.0 },
+        oy: if std.f32.is_finite(offset_y) { offset_y } else { 0.0 },
+        spread: if std.f32.is_finite(spread_radius) { spread_radius } else { 0.0 },
+        sigma, inv_s: if sigma > 0.01 { 1.0 / (1.41421356 * sigma) } else { 0.0 }, extent: blur * 1.5 + 1.5,
+        color, cr: argb_r(color), cg: argb_g(color), cb: argb_b(color), ca,
+    }
+    if inset { fill_inset_box_shadow(mut fb, fb_w, fb_h, c, spec) } else { fill_outset_box_shadow(mut fb, fb_w, c, spec) }
+}
+
+// --- 4. Per-Corner Rounded Rectangle Fill ---
+
+/// Fill a rectangle with independent per-corner radii `(tl, tr, br, bl)` directly into BGRA8
+/// framebuffer `fb`, clipped to `clip`, using SIMD interior + 1D edge spans and AA corner SDF.
+@overflow(wrap)
+pub fn fill_rounded_rect_corners(
+    mut fb: Vec<u8>, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32,
+    radii: CornerRadii, color: u32, clip: DamageRect,
+) {
+    let (cr, cg, cb, ca) = argb_rgba(color)
+    if ca == 0u8 { return }
+    let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
+    if c.clip.is_empty() { return }
+    let (tl, tr, br, bl) = normalize_corner_radii(w, h, radii)
+    if max_f32(max_f32(tl, tr), max_f32(br, bl)) <= 0.01 {
+        let (x0, y0, x1, y1) = rect_px_bounds(x, y, w, h, false, c)
+        fill_solid_rect_fast(mut fb, fb_w.to_i32(), x0, y0, x1, y1, cr, cg, cb, ca)
+        return
+    }
+    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, true, c)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let bands = compute_rrect_bands(x, y, w, h, tl, tr, br, bl, 1.0, px0, py0, px1, py1)
+    let fw = fb_w.to_i32()
+    if bands.has_center { fill_solid_rect_fast(mut fb, fw, bands.in_x0, bands.in_y0, bands.in_x1, bands.in_y1, cr, cg, cb, ca) }
+    if bands.has_top { fill_solid_rect_fast(mut fb, fw, bands.top_x0, bands.edge_y0, bands.top_x1, bands.in_y0, cr, cg, cb, ca) }
+    if bands.has_bot { fill_solid_rect_fast(mut fb, fw, bands.bot_x0, bands.in_y1, bands.bot_x1, bands.edge_y1, cr, cg, cb, ca) }
+
+    let hx = w * 0.5
+    let hy = h * 0.5
+    let stride = fb_w.to_u64() * 4u64
+    for py in py0..py1 {
+        let rel_y = (py.to_f32() + 0.5) - (y + hy)
+        let row = py.to_u64() * stride
+        let (skip_x0, skip_x1) = rrect_band_skip(bands, py, px1)
+        let rcx = x + hx
+        let px = advance_skip(px0, skip_x0, skip_x1)
+        while px < px1 {
+            let rel_x = (px.to_f32() + 0.5) - rcx
+            let cov = ui.clamp01(0.5 - sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, tl, tr, br, bl), false))
+            if cov > 0.0005 {
+                let a8 = scale_u8_cov(ca, cov)
+                if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, a8) }
+            }
+            px = advance_skip(px + 1, skip_x0, skip_x1)
+        }
+    }
+}
+
+// --- 5. Styled Per-Corner Rounded Border (`Solid`, `Dashed`, `Dotted`, `Double`) ---
+
+priv struct BorderPerim {
+    x: f32, y: f32, x1: f32, y1: f32,
+    tl: f32, tr: f32, br: f32, bl: f32,
+    ctl: f32, ctr: f32, cbr: f32, cbl: f32,
+    l_top: f32, a_tr: f32, l_right: f32, a_br: f32, l_bot: f32, a_bl: f32, l_left: f32, a_tl: f32, total_p: f32,
+}
+
+priv fn make_border_perim(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32, half_bw: f32) -> BorderPerim {
+    let ctl = max_f32(tl - half_bw, 0.0)
+    let ctr = max_f32(tr - half_bw, 0.0)
+    let cbr = max_f32(br - half_bw, 0.0)
+    let cbl = max_f32(bl - half_bw, 0.0)
+    let l_top = max_f32(w - tl - tr, 0.0)
+    let l_right = max_f32(h - tr - br, 0.0)
+    let l_bot = max_f32(w - br - bl, 0.0)
+    let l_left = max_f32(h - bl - tl, 0.0)
+    let a_tr = std.f32.HALF_PI * ctr
+    let a_br = std.f32.HALF_PI * cbr
+    let a_bl = std.f32.HALF_PI * cbl
+    let a_tl = std.f32.HALF_PI * ctl
+    BorderPerim {
+        x, y, x1: x + w, y1: y + h, tl, tr, br, bl, ctl, ctr, cbr, cbl,
+        l_top, a_tr, l_right, a_br, l_bot, a_bl, l_left, a_tl,
+        total_p: max_f32(l_top + a_tr + l_right + a_br + l_bot + a_bl + l_left + a_tl, 1.0),
+    }
+}
+
+@inline(always)
+priv fn border_perimeter_s(pt_x: f32, pt_y: f32, p: BorderPerim) -> f32 {
+    if p.tl > 0.01 && pt_x < p.x + p.tl && pt_y < p.y + p.tl {
+        return p.total_p - p.a_tl + clamp_f32(std.f32.atan2(-(pt_y - (p.y + p.tl)), -(pt_x - (p.x + p.tl))), 0.0, std.f32.HALF_PI) * p.ctl
+    }
+    if p.tr > 0.01 && pt_x > p.x1 - p.tr && pt_y < p.y + p.tr {
+        return p.l_top + clamp_f32(std.f32.atan2(pt_x - (p.x1 - p.tr), -(pt_y - (p.y + p.tr))), 0.0, std.f32.HALF_PI) * p.ctr
+    }
+    if p.br > 0.01 && pt_x > p.x1 - p.br && pt_y > p.y1 - p.br {
+        return p.l_top + p.a_tr + p.l_right + clamp_f32(std.f32.atan2(pt_y - (p.y1 - p.br), pt_x - (p.x1 - p.br)), 0.0, std.f32.HALF_PI) * p.cbr
+    }
+    if p.bl > 0.01 && pt_x < p.x + p.bl && pt_y > p.y1 - p.bl {
+        return p.l_top + p.a_tr + p.l_right + p.a_br + p.l_bot + clamp_f32(std.f32.atan2(-(pt_x - (p.x + p.bl)), pt_y - (p.y1 - p.bl)), 0.0, std.f32.HALF_PI) * p.cbl
+    }
+    let d_top = std.f32.abs(pt_y - p.y)
+    let d_bot = std.f32.abs(p.y1 - pt_y)
+    let d_left = std.f32.abs(pt_x - p.x)
+    let d_right = std.f32.abs(p.x1 - pt_x)
+    if min_f32(d_top, d_bot) <= min_f32(d_left, d_right) {
+        if d_top <= d_bot { return clamp_f32(pt_x - (p.x + p.tl), 0.0, p.l_top) }
+        return p.l_top + p.a_tr + p.l_right + p.a_br + clamp_f32((p.x1 - p.br) - pt_x, 0.0, p.l_bot)
+    }
+    if d_right <= d_left { return p.l_top + p.a_tr + clamp_f32(pt_y - (p.y + p.tr), 0.0, p.l_right) }
+    p.l_top + p.a_tr + p.l_right + p.a_br + p.l_bot + p.a_bl + clamp_f32((p.y1 - p.bl) - pt_y, 0.0, p.l_left)
+}
+
+priv fn stroke_sharp_rect_strips(
+    mut fb: Vec<u8>, fb_w: i32, x0: i32, y0: i32, x1: i32, y1: i32, ix0: i32, iy0: i32, ix1: i32, iy1: i32,
+    cr: u8, cg: u8, cb: u8, ca: u8,
+) {
+    fill_solid_rect_fast(mut fb, fb_w, x0, y0, x1, iy0, cr, cg, cb, ca)
+    fill_solid_rect_fast(mut fb, fb_w, x0, iy1, x1, y1, cr, cg, cb, ca)
+    fill_solid_rect_fast(mut fb, fb_w, x0, iy0, ix0, iy1, cr, cg, cb, ca)
+    fill_solid_rect_fast(mut fb, fb_w, ix1, iy0, x1, iy1, cr, cg, cb, ca)
+}
+
+priv fn stroke_sharp_border(
+    mut fb: Vec<u8>, fw: i32, x: f32, y: f32, w: f32, h: f32, bw: f32, style: BorderStyle,
+    c: CssClip, cr: u8, cg: u8, cb: u8, ca: u8,
+) {
+    let rx0 = floor_px(x + 0.5, -100000, 100000)
+    let ry0 = floor_px(y + 0.5, -100000, 100000)
+    let rx1 = floor_px(x + w + 0.5, -100000, 100000)
+    let ry1 = floor_px(y + h + 0.5, -100000, 100000)
+    let bpx = max_f32(std.f32.round(bw), 1.0).to_i32()
+    if style is .Solid || bpx < 3 {
+        stroke_sharp_rect_ring(mut fb, fw, rx0, ry0, rx1, ry1, 0, bpx, c, cr, cg, cb, ca)
+        return
+    }
+    let lw = bpx / 3
+    stroke_sharp_rect_ring(mut fb, fw, rx0, ry0, rx1, ry1, 0, lw, c, cr, cg, cb, ca)
+    stroke_sharp_rect_ring(mut fb, fw, rx0, ry0, rx1, ry1, bpx - lw, bpx, c, cr, cg, cb, ca)
+}
+
+priv fn stroke_sharp_rect_ring(
+    mut fb: Vec<u8>, fw: i32, rx0: i32, ry0: i32, rx1: i32, ry1: i32, outer_off: i32, inner_off: i32,
+    c: CssClip, cr: u8, cg: u8, cb: u8, ca: u8,
+) {
+    let x0 = std.num.clamp(rx0 + outer_off, c.cx0, c.cx1)
+    let y0 = std.num.clamp(ry0 + outer_off, c.cy0, c.cy1)
+    let x1 = std.num.clamp(rx1 - outer_off, x0, c.cx1)
+    let y1 = std.num.clamp(ry1 - outer_off, y0, c.cy1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let ix0 = std.num.clamp(rx0 + inner_off, x0, x1)
+    let iy0 = std.num.clamp(ry0 + inner_off, y0, y1)
+    let ix1 = std.num.clamp(rx1 - inner_off, ix0, x1)
+    let iy1 = std.num.clamp(ry1 - inner_off, iy0, y1)
+    stroke_sharp_rect_strips(mut fb, fw, x0, y0, x1, y1, ix0, iy0, ix1, iy1, cr, cg, cb, ca)
+}
+
+@inline(always)
+priv fn eval_border_style_cov(
+    style: BorderStyle, d: f32, bw: f32, outer_cov: f32, inner_cov: f32, ring_cov: f32,
+    pt_x: f32, pt_y: f32, perim: BorderPerim, dash_period: f32, dash_on: f32, dot_period: f32, dot_r: f32, double_lw: f32,
+) -> f32 {
+    match style {
+        .Solid => ring_cov
+        .Double => {
+            if bw < 3.0 { return ring_cov }
+            let out_ring = ui.clamp01(outer_cov - ui.clamp01(0.5 - (d + double_lw)))
+            let in_ring = ui.clamp01(ui.clamp01(0.5 - (d + bw - double_lw)) - inner_cov)
+            ui.clamp01(out_ring + in_ring)
+        }
+        .Dashed => {
+            let phase = std.f32.rem_euclid(border_perimeter_s(pt_x, pt_y, perim), dash_period)
+            let dc = if phase <= dash_on { ui.clamp01(0.5 + min_f32(phase, dash_on - phase)) } else { ui.clamp01(0.5 - min_f32(phase - dash_on, dash_period - phase)) }
+            ring_cov * dc
+        }
+        .Dotted => {
+            let ds = std.f32.abs(std.f32.rem_euclid(border_perimeter_s(pt_x, pt_y, perim), dot_period) - dot_period * 0.5)
+            let dn = d + bw * 0.5
+            ui.clamp01(0.5 - (std.f32.sqrt(ds * ds + dn * dn) - dot_r)) * outer_cov
+        }
+    }
+}
+
+/// Stroke a rectangle border with per-corner radii `(tl, tr, br, bl)` and CSS `BorderStyle`
+/// (`Solid`, `Dashed`, `Dotted`, or `Double`) directly into BGRA8 framebuffer `fb`, clipped to `clip`.
+@overflow(wrap)
+pub fn stroke_rounded_rect_styled(
+    mut fb: Vec<u8>, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32,
+    border_w: f32, radii: CornerRadii, style: BorderStyle, color: u32, clip: DamageRect,
+) {
+    let (cr, cg, cb, ca) = argb_rgba(color)
+    if ca == 0u8 || !std.f32.is_finite(border_w) || !(border_w > 0.0) { return }
+    let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
+    if c.clip.is_empty() { return }
+    let hx = w * 0.5
+    let hy = h * 0.5
+    let bw = min_f32(border_w, min_f32(hx, hy))
+    let (tl, tr, br, bl) = normalize_corner_radii(w, h, radii)
+
+    if max_f32(max_f32(tl, tr), max_f32(br, bl)) <= 0.01 && (style is .Solid || style is .Double) {
+        stroke_sharp_border(mut fb, fb_w.to_i32(), x, y, w, h, bw, style, c, cr, cg, cb, ca)
+        return
+    }
+
+    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, true, c)
+    if px0 >= px1 || py0 >= py1 { return }
+    let bands = compute_rrect_bands(x, y, w, h, tl, tr, br, bl, bw + 1.5, px0, py0, px1, py1)
+    let perim = make_border_perim(x, y, w, h, tl, tr, br, bl, bw * 0.5)
+    let dash_period = perim.total_p / max_f32(std.f32.round(perim.total_p / (max_f32(bw * 3.0, 4.0) + max_f32(bw * 2.0, 3.0))), 1.0)
+    let dash_on = dash_period * 0.6
+    let dot_period = perim.total_p / max_f32(std.f32.round(perim.total_p / max_f32(bw * 2.0, 3.0)), 1.0)
+    let dot_r = max_f32(bw * 0.5, 0.75)
+    let double_lw = if bw >= 3.0 { bw / 3.0 } else { bw }
+
+    let rcx = x + hx
+    let rcy = y + hy
+    let stride = fb_w.to_u64() * 4u64
+    for py in py0..py1 {
+        let pt_y = py.to_f32() + 0.5
+        let rel_y = pt_y - rcy
+        let row = py.to_u64() * stride
+        let (skip_x0, skip_x1) = rrect_band_skip(bands, py, px1)
+        let px = advance_skip(px0, skip_x0, skip_x1)
+        while px < px1 {
+            let pt_x = px.to_f32() + 0.5
+            let rel_x = pt_x - rcx
+            let d = sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, tl, tr, br, bl), false)
+            let outer_cov = ui.clamp01(0.5 - d)
+            let inner_cov = ui.clamp01(0.5 - (d + bw))
+            let ring_cov = ui.clamp01(outer_cov - inner_cov)
+            if outer_cov > 0.0005 && ring_cov > 0.0005 {
+                let cov = eval_border_style_cov(style, d, bw, outer_cov, inner_cov, ring_cov, pt_x, pt_y, perim, dash_period, dash_on, dot_period, dot_r, double_lw)
+                let a8 = scale_u8_cov(ca, cov)
+                if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, a8) }
+            }
+            px = advance_skip(px + 1, skip_x0, skip_x1)
+        }
+    }
+}

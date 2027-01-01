@@ -1,0 +1,350 @@
+/// Seeded property tests and fail-first mutation gates for typed SHM/framebuffer/clip/input
+/// domain boundaries.
+namespace wayland_shm
+
+priv fn pbt_format_at(i: u64) -> ShmFormat {
+    match i % 9u64 {
+        0u64 => .Argb8888,
+        1u64 => .Xrgb8888,
+        2u64 => .Rgb565,
+        3u64 => .Xbgr8888,
+        4u64 => .Rgbx8888,
+        5u64 => .Bgrx8888,
+        6u64 => .Abgr8888,
+        7u64 => .Rgba8888,
+        _ => .Bgra8888,
+    }
+}
+
+priv fn pbt_clip_sane(c: Clip) -> bool {
+    match c {
+        .Empty => true,
+        .Full => true,
+        .Rect { x0, y0, x1, y1 } => x0 < x1 && y0 < y1,
+    }
+}
+
+priv fn pbt_framebuffer_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let width = match t.pick(4u64) {
+        0u64 => 0u32,
+        1u64 => t.uint_span(1u64, 128u64).to_u32(),
+        2u64 => if t.bool() { MAX_FRAMEBUFFER_DIM } else { MAX_FRAMEBUFFER_DIM + 1u32 },
+        _ => t.draw<u32>(),
+    }
+    let height = match t.pick(4u64) {
+        0u64 => 0u32,
+        1u64 => t.uint_span(1u64, 128u64).to_u32(),
+        2u64 => if t.bool() { MAX_FRAMEBUFFER_DIM } else { MAX_FRAMEBUFFER_DIM + 1u32 },
+        _ => t.draw<u32>(),
+    }
+    let fmt = pbt_format_at(t.pick(9u64))
+    let bpp = fmt.bytes_per_pixel()
+    let min_stride = width.to_u64() * bpp
+    let stride = match t.pick(5u64) {
+        0u64 => min_stride,
+        1u64 => if width > 0u32 { min_stride - bpp } else { 0u64 },
+        2u64 => min_stride + 1u64,
+        3u64 => std.u64.MAX,
+        _ => t.draw<u64>(),
+    }
+    let dims_ok = width != 0u32 && height != 0u32 && width <= MAX_FRAMEBUFFER_DIM && height <= MAX_FRAMEBUFFER_DIM
+    let base_ok = stride >= min_stride && (stride % bpp) == 0u64
+    let no_overflow = height == 0u32 || stride <= std.u64.MAX / height.to_u64()
+    let fits = base_ok && no_overflow && height != 0u32 && stride * height.to_u64() <= MAX_FRAMEBUFFER_BYTES
+    let expect_ok = dims_ok && base_ok && no_overflow && fits
+
+    let actual_ok = match try Framebuffer.with_stride(width, height, stride, fmt) {
+        .Ok(fb) => {
+            assert fb.width() == width && fb.height() == height
+            assert fb.stride() == stride && fb.format() == fmt
+            assert fb.byte_len() == stride * height.to_u64()
+            assert fb.byte_len() <= MAX_FRAMEBUFFER_BYTES
+            assert fb.pixel_count() == width.to_u64() * height.to_u64()
+            let x_ok = t.bool()
+            let x = if x_ok && width > 0u32 { t.uint_span(0u64, width.to_u64() - 1u64).to_u32() } else { width }
+            let y = if height > 0u32 { t.uint_span(0u64, height.to_u64() - 1u64).to_u32() } else { height }
+            if x < width && y < height && fmt.bytes_per_pixel() == 4u64 {
+                assert Framebuffer.write_pixel(mut fb, x, y, [9u8, 8u8, 7u8, 6u8])
+                assert Framebuffer.read_pixel(fb, x, y) == .Some([9u8, 8u8, 7u8, 6u8])
+                assert Framebuffer.read_pixel(fb, width, y) is .None
+                assert !Framebuffer.write_pixel(mut fb, x, height, [0u8, 0u8, 0u8, 0u8])
+            } else if fmt.bytes_per_pixel() == 4u64 {
+                assert Framebuffer.read_pixel(fb, width, height) is .None
+                assert !Framebuffer.write_pixel(mut fb, width, height, [0u8, 0u8, 0u8, 0u8])
+            }
+            let _ = rt.sometimes("fb_accepted", true)
+            true
+        },
+        .Err(e) => {
+            assert e is WaylandError.InvalidDimensions || e is WaylandError.DimensionOverflow
+                || e is WaylandError.StrideTooSmall || e is WaylandError.StrideUnaligned
+                || e is WaylandError.StrideOverflow || e is WaylandError.FrameTooLarge
+            let _ = rt.sometimes("fb_rejected", true)
+            false
+        },
+    }
+    let agree = actual_ok == expect_ok
+    let _ = rt.always("fb_validated", agree)
+    agree
+}
+
+@tag("pbt")
+test "pbt wayland_shm Framebuffer never overflows or accepts invalid geometry" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "fb_validated")
+    rt.expect(.Sometimes, "fb_accepted")
+    rt.expect(.Sometimes, "fb_rejected")
+    let opts: verify.TrialOptions = .{
+        name: "wayland_framebuffer_geometry", seed, trials: 80u64, shrink_replays: 32u64,
+    }
+    verify.property(opts) { mut t => pbt_framebuffer_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_format_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let code = if t.pick(2u64) == 0u64 { pbt_format_at(t.pick(9u64)).code() } else { t.draw<u32>() }
+    let known = ShmFormat.from_code(code)
+    let ok = match try ShmFormat.parse(code) {
+        .Ok(f) => {
+            let code_ok = f.code() == code && (f.bytes_per_pixel() == 2u64 || f.bytes_per_pixel() == 4u64)
+            let name_ok = match try ShmFormat.parse_name(f.name()) {
+                .Ok(f2) => f2 == f,
+                .Err(_) => false,
+            }
+            let known_ok = match known {
+                .Some(k) => k == f,
+                .None => false,
+            }
+            let _ = rt.sometimes("format_accepted", true)
+            code_ok && name_ok && known_ok
+        },
+        .Err(e) => {
+            let rejected_ok = e == WaylandError.UnsupportedFormat && known is .None
+            let _ = rt.sometimes("format_rejected", true)
+            rejected_ok
+        },
+    }
+    let _ = rt.always("format_validated", ok)
+    ok
+}
+
+@tag("pbt")
+test "pbt wayland_shm ShmFormat parse is total and rejects unknown codes" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "format_validated")
+    rt.expect(.Sometimes, "format_accepted")
+    rt.expect(.Sometimes, "format_rejected")
+    let opts: verify.TrialOptions = .{
+        name: "wayland_shm_format_parse", seed, trials: 100u64, shrink_replays: 32u64,
+    }
+    verify.property(opts) { mut t => pbt_format_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_clip_damage_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let x0 = if t.bool() { t.draw<i32>() } else { t.uint_span(0u64, 200u64).to_i32() }
+    let y0 = if t.bool() { t.draw<i32>() } else { t.uint_span(0u64, 200u64).to_i32() }
+    let x1 = if t.bool() { t.draw<i32>() } else { t.uint_span(0u64, 200u64).to_i32() }
+    let y1 = if t.bool() { t.draw<i32>() } else { t.uint_span(0u64, 200u64).to_i32() }
+    let c = match t.pick(5u64) {
+        0u64 => Clip.empty(),
+        1u64 => Clip.full(),
+        2u64 => Clip.from_damage(DamageRect { x: x0, y: y0, w: t.uint_span(0u64, 64u64).to_i32(), h: t.uint_span(0u64, 64u64).to_i32() }),
+        _ => Clip.rect(x0, y0, x1, y1),
+    }
+    let fbw = t.uint_span(0u64, 160u64).to_i32()
+    let fbh = t.uint_span(0u64, 160u64).to_i32()
+    let clamped = c.clamp(fbw, fbh)
+    let clip_ok = pbt_clip_sane(c) && pbt_clip_sane(clamped)
+        && (clamped is .Empty || (match clamped { .Rect { x0: a, y0: b, x1: d, y1: e } => a >= 0 && b >= 0 && d <= fbw && e <= fbh, _ => false }))
+        && c.intersect(Clip.full()) == c
+        && Clip.empty().intersect(c).is_empty()
+    let c2 = Clip.rect(t.uint_span(0u64, 100u64).to_i32(), t.uint_span(0u64, 100u64).to_i32(), t.uint_span(100u64, 200u64).to_i32(), t.uint_span(100u64, 200u64).to_i32())
+    let inter = c.intersect(c2)
+    let inter_ok = pbt_clip_sane(inter) && inter == c2.intersect(c) && pbt_clip_sane(c.intersect(inter))
+
+    let s = DamageSet.empty()
+    let steps = if t.pick(4u64) == 0u64 { 0u64 } else { t.uint_span(1u64, 12u64) }
+    for _ in 0..steps {
+        let rx = t.uint_span(0u64, 256u64).to_i32()
+        let ry = t.uint_span(0u64, 256u64).to_i32()
+        let rw = t.uint_span(0u64, 64u64).to_i32()
+        let rh = t.uint_span(0u64, 64u64).to_i32()
+        s.add(DamageRect { x: rx, y: ry, w: rw, h: rh })
+    }
+    let cnt = s.count()
+    let set_ok = cnt <= MAX_DAMAGE_RECTS && (s.is_empty() == (cnt == 0u32))
+    let u = s.union_rect()
+    for i in 0u64..cnt.to_u64() {
+        let r = s.rect_at(i)
+        if r.is_empty() { set_ok = false }
+        if r.x < u.x || r.y < u.y || r.x + r.w > u.x + u.w || r.y + r.h > u.y + u.h { set_ok = false }
+        for j in i + 1u64..cnt.to_u64() {
+            if rects_overlap_or_touch(r, s.rect_at(j)) { set_ok = false }
+        }
+    }
+    let cl = s.clamp(128, 128)
+    let cl_ok = cl.count() <= MAX_DAMAGE_RECTS
+    for i in 0u64..cl.count().to_u64() {
+        let r = cl.rect_at(i)
+        if r.is_empty() || r.x < 0 || r.y < 0 || r.x + r.w > 128 || r.y + r.h > 128 { set_ok = false }
+    }
+    let packed: [i32; 64] = [0; 64]
+    let n = s.pack_rects(mut packed)
+    let pack_ok = n == cnt.to_u64()
+    for i in 0u64..n {
+        let r = s.rect_at(i)
+        let at = i * 4u64
+        if packed[at] != r.x || packed[at + 1u64] != r.y || packed[at + 2u64] != r.w || packed[at + 3u64] != r.h { set_ok = false }
+    }
+    let _ = rt.sometimes("damage_nonempty", cnt > 0u32)
+    let _ = rt.sometimes("damage_empty", cnt == 0u32)
+    let _ = rt.sometimes("clip_empty", c.is_empty())
+    let ok = clip_ok && inter_ok && set_ok && cl_ok && pack_ok
+    let _ = rt.always("clip_damage_invariants", ok)
+    ok
+}
+
+@tag("pbt")
+test "pbt wayland_shm Clip and DamageSet preserve normalized disjoint invariants" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "clip_damage_invariants")
+    rt.expect(.Sometimes, "damage_nonempty")
+    rt.expect(.Sometimes, "damage_empty")
+    rt.expect(.Sometimes, "clip_empty")
+    let opts: verify.TrialOptions = .{
+        name: "wayland_clip_damage_invariants", seed, trials: 80u64, shrink_replays: 32u64,
+    }
+    verify.property(opts) { mut t => pbt_clip_damage_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_input_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let kind = if t.pick(2u64) == 0u64 { t.uint_span(0u64, 24u64).to_u32() } else { t.draw<u32>() }
+    let mods = if t.bool() { t.draw<u32>() } else { t.uint_span(0u64, 7u64).to_u32() }
+    let a = t.draw<i32>()
+    let b = t.draw<i32>()
+    let t_ns = t.draw<u64>()
+    let w = InputWire { kind, mods, a, b, t_ns }
+    let enc = w.encode()
+    let enc_ok = match try InputWire.parse(enc, 0u64) {
+        .Ok(pair) => {
+            let (dec, next) = pair
+            dec == w && next == 24u64 && w.to_host().kind == kind && InputWire.from_host(w.to_host()) == w
+        },
+        .Err(_) => false,
+    }
+    let ev = InputEvent.from_wire(w)
+    let ev_ok = ev.to_wire().kind == kind && InputEvent.from_host(w.to_host()) == ev
+    let host = ev.to_host(t_ns)
+    let host_ok = host.t_ns == t_ns && host.kind == kind
+
+    let raw_len = if t.pick(2u64) == 0u64 { t.uint_span(24u64, 56u64) } else { t.uint_span(0u64, 40u64) }
+    let raw = t.bytes(raw_len)
+    let off = if raw_len >= 24u64 && t.pick(2u64) == 0u64 { t.uint_span(0u64, raw_len - 23u64) } else { t.uint_span(0u64, raw_len + 4u64) }
+    let expect_ok = off <= raw.len() && raw.len() - off >= 24u64
+    let parse_ok = match try InputWire.parse(raw.view_of(), off) {
+        .Ok(pair) => {
+            let (dec, next) = pair
+            let reencoded = dec.encode()
+            let dec2_ok = match try InputWire.parse(reencoded, 0u64) {
+                .Ok(p2) => {
+                    let (dec2, next2) = p2
+                    dec2 == dec && next2 == 24u64
+                },
+                .Err(_) => false,
+            }
+            let ev2_ok = match try InputEvent.from_wire_bytes(raw.view_of(), off) {
+                .Ok(pair_ev) => {
+                    let (ev2, next_ev) = pair_ev
+                    ev2 == InputEvent.from_wire(dec) && next_ev == next
+                },
+                .Err(_) => false,
+            }
+            next == off + 24u64 && dec2_ok && ev2_ok
+        },
+        .Err(e) => e == WaylandError.TruncatedEvent && !expect_ok,
+    }
+    let _ = rt.sometimes("wire_parsed", expect_ok)
+    let _ = rt.sometimes("wire_truncated", !expect_ok)
+    let _ = rt.sometimes("input_known", kind >= 1u32 && kind <= 19u32)
+    let _ = rt.sometimes("input_unknown", kind == 0u32 || kind > 19u32)
+    let ok = enc_ok && ev_ok && host_ok && parse_ok
+    let _ = rt.always("input_wire_total", ok)
+    ok
+}
+
+@tag("pbt")
+test "pbt wayland_shm input wire parse and encode are total for arbitrary bytes" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "input_wire_total")
+    rt.expect(.Sometimes, "wire_parsed")
+    rt.expect(.Sometimes, "wire_truncated")
+    rt.expect(.Sometimes, "input_known")
+    rt.expect(.Sometimes, "input_unknown")
+    let opts: verify.TrialOptions = .{
+        name: "wayland_input_wire_total", seed, trials: 100u64, shrink_replays: 32u64,
+    }
+    verify.property(opts) { mut t => pbt_input_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_domain_mutant(mut t: std.Tape, bug: u64) -> bool {
+    if bug == 1u64 {
+        let width = t.uint_span(1u64, 64u64).to_u32()
+        let height = t.uint_span(1u64, 64u64).to_u32()
+        let stride = width.to_u64() * 4u64 - 1u64
+        match try Framebuffer.with_stride(width, height, stride, .Argb8888) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else if bug == 2u64 {
+        let code = 0x05000000u32 + t.uint_span(1u64, 4096u64).to_u32()
+        match try ShmFormat.parse(code) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else if bug == 3u64 {
+        let r = DamageRect { x: t.uint_span(0u64, 64u64).to_i32(), y: 0, w: 4, h: 4 }
+        let s = DamageSet.empty()
+        s.add(r)
+        s.is_empty()
+    } else if bug == 4u64 {
+        let x0 = t.uint_span(0u64, 20u64).to_i32() - 10
+        let x1 = t.uint_span(0u64, 20u64).to_i32() - 10
+        let c = Clip.rect(x0, 5, x1, 5)
+        !c.is_empty()
+    } else {
+        let len = t.uint_span(0u64, 23u64)
+        let raw = t.bytes(len)
+        match try InputWire.parse(raw.view_of(), 0u64) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "verify.breaks catches Framebuffer format clip damage and wire mutants" (seed: u64) {
+    let p_fb = verify.check(
+        .{ name: "wayland_fb_accepts_bad_stride", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_domain_mutant(mut t, 1u64) }
+    let p_fmt = verify.check(
+        .{ name: "wayland_format_accepts_unknown", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_domain_mutant(mut t, 2u64) }
+    let p_dmg = verify.check(
+        .{ name: "wayland_damage_drops_rect", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_domain_mutant(mut t, 3u64) }
+    let p_clip = verify.check(
+        .{ name: "wayland_clip_accepts_degenerate", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_domain_mutant(mut t, 4u64) }
+    let p_wire = verify.check(
+        .{ name: "wayland_wire_accepts_truncated", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_domain_mutant(mut t, 5u64) }
+    verify.assert_all_break([
+        verify.breaks("framebuffer_accepts_bad_stride", p_fb, .{}),
+        verify.breaks("format_accepts_unknown_code", p_fmt, .{}),
+        verify.breaks("damage_set_drops_nonempty_rect", p_dmg, .{}),
+        verify.breaks("clip_accepts_degenerate_rect", p_clip, .{}),
+        verify.breaks("input_wire_accepts_truncated_bytes", p_wire, .{}),
+    ])
+}

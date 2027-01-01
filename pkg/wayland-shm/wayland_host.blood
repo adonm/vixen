@@ -1,0 +1,633 @@
+/// Native Linux Wayland `wl_shm` + pure-Blood 2D compositor host for Blood `ui`.
+///
+/// Exports:
+/// - `WaylandShm`: zero-link-dep `extern service` over `c/wayland_shm.c` (`dlopen` of
+///   `libwayland-client.so.0` + `libxkbcommon.so.0`, zero `-dev` headers).
+/// - `FontText`: `ui.engine.TextSystem` backed by pure-Blood `font_raster.FaceSet`.
+/// - `WaylandWindow`: native Linux `ui.engine.Backend` driving `ui.Scene` directly on Wayland
+///   `wl_shm` (or headless offscreen) without touching `ui`'s stub `blood_ui_*` symbols.
+namespace wayland_shm
+
+/// Low-level dynamic Wayland `wl_shm` + `xkbcommon` C shim (`c/wayland_shm.c`).
+pub extern service WaylandShm {
+    fn open(w: u64, h: u64, title: [u8], flags: u64) -> u64 = "wlshm_open"
+    fn close(handle: u64) -> u64 = "wlshm_close"
+    fn present(handle: u64, bgra: [u8], w: u32, h: u32) -> u64 = "wlshm_present"
+    fn present_damaged(handle: u64, bgra: [u8], w: u32, h: u32, dx: i32, dy: i32, dw: i32, dh: i32) -> u64 = "wlshm_present_damaged"
+    fn present_damaged_multi(handle: u64, bgra: [u8], w: u32, h: u32, rects: [i32], rect_count: u64) -> u64 = "wlshm_present_damaged_multi"
+    fn poll(handle: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 = "wlshm_poll"
+    fn post_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32) -> u64 = "wlshm_post_event"
+    fn set_title(handle: u64, title: [u8]) -> u64 = "wlshm_set_title"
+    fn set_min_size(handle: u64, min_w: i32, min_h: i32) -> u64 = "wlshm_set_min_size"
+    fn toggle_fullscreen(handle: u64) -> u64 = "wlshm_toggle_fullscreen"
+    fn toggle_maximize(handle: u64) -> u64 = "wlshm_toggle_maximize"
+    fn minimize(handle: u64) -> u64 = "wlshm_minimize"
+    fn start_move(handle: u64) -> u64 = "wlshm_start_move"
+    fn is_maximized(handle: u64) -> u64 = "wlshm_is_maximized"
+    fn has_ssd(handle: u64) -> u64 = "wlshm_has_ssd"
+    fn set_visible(handle: u64, visible: u64) -> u64 = "wlshm_set_visible"
+    fn get_size(handle: u64) -> u64 = "wlshm_get_size"
+    fn get_output_metrics(handle: u64, mut out: [f32]) -> u64 = "wlshm_get_output_metrics"
+    fn get_output_scale(handle: u64) -> u64 = "wlshm_get_output_scale"
+    fn set_buffer_scale(handle: u64, scale: i32) -> u64 = "wlshm_set_buffer_scale"
+    fn get_buffer_scale(handle: u64) -> u64 = "wlshm_get_buffer_scale"
+    fn frame_ready(handle: u64) -> u64 = "wlshm_frame_ready"
+    fn now_ns() -> u64 = "wlshm_now_ns"
+    fn wait_ms(wait_ms: u64) = "wlshm_wait_ms"
+    fn clipboard_write(handle: u64, text: [u8]) -> u64 = "wlshm_clipboard_write"
+    fn clipboard_read(handle: u64, mut out: [u8]) -> u64 = "wlshm_clipboard_read"
+}
+
+// --- Shared font loading helpers ---
+
+priv fn load_font_slot(
+    mut fs: font_raster.FaceSet,
+    mut loaded: Map<str, u8>,
+    paths: Vec<str>,
+    primary: u8,
+    aliases: [u8],
+) needs { std.sys.Fs } {
+    for p in paths {
+        if !((try std.sys.Fs.exists(p)).ok() ?? false) { continue }
+        if loaded.lookup(p) is .Some(existing) {
+            fs.alias_slot(primary, existing)
+            for a in aliases { fs.alias_slot(a, existing) }
+            return
+        }
+        if (try std.sys.Fs.read(p)).ok() is .Some(bytes) {
+            if (try font_raster.Font.parse_owned(move bytes, 0u32)).ok() is .Some(font) {
+                fs.set_face_owned(primary, move font)
+                for a in aliases { fs.alias_slot(a, primary) }
+                loaded.insert(p.clone(), primary)
+                return
+            }
+        }
+    }
+}
+
+/// Populate a `font_raster.FaceSet` with available system sans/bold/mono TrueType fonts via `std.sys.Fs`.
+/// Deduplicates identical font paths via slot aliasing so each unique TTF file is read and parsed once.
+pub fn load_system_font_set() -> font_raster.FaceSet needs { std.sys.Fs } {
+    let fs = font_raster.FaceSet.new()
+    let loaded: Map<str, u8> = Map.new()
+    load_font_slot(mut fs, mut loaded, font_raster.default_sans_paths(), ui.FACE_REGULAR, [ui.FACE_MEDIUM, ui.FACE_LIGHT])
+    load_font_slot(mut fs, mut loaded, font_raster.default_bold_paths(), ui.FACE_BOLD, [ui.FACE_SEMIBOLD])
+    load_font_slot(mut fs, mut loaded, font_raster.default_mono_paths(), ui.FACE_MONO, [ui.FACE_TABULAR_MONO])
+    load_font_slot(mut fs, mut loaded, font_raster.default_mono_bold_paths(), 7u8, [])
+    fs
+}
+
+priv fn clamp_dim(v: u64, fallback: u32) -> u32 {
+    if v == 0u64 { fallback } else if v > 16384u64 { 16384u32 } else { v.to_u32() }
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(src.len, 0u8)
+    let _ = std.slice.copy_bytes(mut out.slice_mut(0u64, src.len), src)
+    out
+}
+
+// --- Zero-allocation `ui.engine.TextSystem` calibrated from `font_raster.FaceSet` ---
+
+/// Zero-allocation `ui.engine.TextSystem` calibrated from `font_raster.FaceSet` metrics and
+/// per-glyph advances so `ui.Scene.step_with` obeys `pkg/ui`'s `@budget(max_heap_allocs: 0)` layout contract.
+pub struct FontText {
+    sans_adv: Vec<f32> = []
+    bold_adv: Vec<f32> = []
+    mono_adv: Vec<f32> = []
+    unit_ascent: Vec<f32> = []
+    unit_descent: Vec<f32> = []
+    unit_line: Vec<f32> = []
+    unit_cap: Vec<f32> = []
+}
+
+/// Calibrate a zero-alloc `FontText` table from `fs` at 16 pt.
+pub fn FontText.from_font_set(fs: font_raster.FaceSet) -> FontText {
+    let sans_adv: Vec<f32> = Vec.with_capacity(96u64)
+    let bold_adv: Vec<f32> = Vec.with_capacity(96u64)
+    let mono_adv: Vec<f32> = Vec.with_capacity(96u64)
+    let unit_ascent: Vec<f32> = Vec.with_capacity(8u64)
+    let unit_descent: Vec<f32> = Vec.with_capacity(8u64)
+    let unit_line: Vec<f32> = Vec.with_capacity(8u64)
+    let unit_cap: Vec<f32> = Vec.with_capacity(8u64)
+
+    for slot in 0u64..8u64 {
+        let m = fs.metrics(slot.to_u8(), 16.0)
+        unit_ascent.push(m.ascent / 16.0)
+        unit_descent.push(m.descent / 16.0)
+        unit_line.push(max_f32(m.line_height, m.ascent + m.descent) / 16.0)
+        unit_cap.push(m.cap_height / 16.0)
+    }
+    for i in 0u64..96u64 {
+        let cp = (32u64 + i).to_u32()
+        let ws = fs.char_advance(ui.FACE_REGULAR, cp, 16.0) / 16.0
+        let wb = fs.char_advance(ui.FACE_BOLD, cp, 16.0) / 16.0
+        let wm = fs.char_advance(ui.FACE_MONO, cp, 16.0) / 16.0
+        sans_adv.push(if ws > 0.0 { ws } else { 0.52 })
+        bold_adv.push(if wb > 0.0 { wb } else { 0.54 })
+        mono_adv.push(if wm > 0.0 { wm } else { 0.60 })
+    }
+    FontText { sans_adv, bold_adv, mono_adv, unit_ascent, unit_descent, unit_line, unit_cap }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn font_text_adv(t: FontText, face: u8, cp: u32, size_pt: f32) -> f32 {
+    let idx: u64 = if cp >= 32u32 && cp < 128u32 { (cp - 32u32).to_u64() } else { 45u64 }
+    let unit: f32 = if face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO || face == 7u8 {
+        if idx < t.mono_adv.len() { t.mono_adv[idx] } else { 0.60 }
+    } else if face == ui.FACE_BOLD || face == ui.FACE_SEMIBOLD {
+        if idx < t.bold_adv.len() { t.bold_adv[idx] } else { 0.54 }
+    } else if idx < t.sans_adv.len() {
+        t.sans_adv[idx]
+    } else {
+        0.52
+    }
+    unit * size_pt
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn font_text_glyph_metrics(t: FontText, face: u8, size_pt: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let slot = if face < 8u8 { face.to_u64() } else { 0u64 }
+    let n = if lines == 0u64 { 1u64 } else { lines }
+    ui.engine.GlyphMetrics {
+        w
+        h: (if slot < t.unit_line.len() { t.unit_line[slot] } else { 1.15 }) * size_pt * n.to_f32()
+        base: (if slot < t.unit_ascent.len() { t.unit_ascent[slot] } else { 0.80 }) * size_pt
+        cap: (if slot < t.unit_cap.len() { t.unit_cap[slot] } else { 0.72 }) * size_pt
+    }
+}
+
+priv fn clamp_text_range(n: u64, at: u32, len: u32) -> (u64, u64) {
+    let lo = std.num.min(at.to_u64(), n)
+    (lo, std.num.min(lo + len.to_u64(), n))
+}
+
+impl ui.engine.TextSystem for FontText {
+    @budget(max_heap_allocs: 0)
+    fn line(t: FontText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let size_pt = font.effective_pt()
+        let (lo, hi) = clamp_text_range(bytes.len(), at, len)
+        let w: f32 = 0.0
+        let i = lo
+        let slice = bytes.view_of()
+        while i < hi {
+            let (cp, step) = ui.utf8_scalar(slice, i, hi)
+            if step == 0u64 { break }
+            w += font_text_adv(t, font.face, cp, size_pt)
+            i += step
+        }
+        font_text_glyph_metrics(t, font.face, size_pt, w, 1u64)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn wrap(t: FontText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let size_pt = font.effective_pt()
+        let (lo, hi) = clamp_text_range(bytes.len(), at, len)
+        if hi <= lo { return font_text_glyph_metrics(t, font.face, size_pt, 0.0, 1u64) }
+        let lim = if width > 0.0 { width } else { 1.0e9 }
+        let slice = bytes.view_of()
+        let widest: f32 = 0.0
+        let lines: u64 = 1u64
+        let cur_w: f32 = 0.0
+        let word_w: f32 = 0.0
+        let i = lo
+        while i < hi {
+            let (cp, step) = ui.utf8_scalar(slice, i, hi)
+            if step == 0u64 { break }
+            i += step
+            if cp == 10u32 {
+                widest = max_f32(widest, cur_w + word_w)
+                lines += 1u64
+                cur_w = 0.0
+                word_w = 0.0
+                continue
+            }
+            let adv = font_text_adv(t, font.face, cp, size_pt)
+            if cp == 32u32 {
+                cur_w += word_w
+                word_w = 0.0
+                if cur_w + adv > lim && cur_w > 0.0 {
+                    widest = max_f32(widest, cur_w)
+                    lines += 1u64
+                    cur_w = 0.0
+                } else {
+                    cur_w += adv
+                }
+            } else {
+                word_w += adv
+                if cur_w + word_w > lim && cur_w > 0.0 {
+                    widest = max_f32(widest, cur_w)
+                    lines += 1u64
+                    cur_w = 0.0
+                } else if cur_w == 0.0 && word_w > lim && word_w > adv {
+                    widest = max_f32(widest, word_w - adv)
+                    lines += 1u64
+                    word_w = adv
+                }
+            }
+        }
+        font_text_glyph_metrics(t, font.face, size_pt, max_f32(widest, cur_w + word_w), lines)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn empty(t: FontText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        font_text_glyph_metrics(t, font.face, font.effective_pt(), 0.0, 1u64)
+    }
+}
+
+// --- Direct `ui.engine.Backend` Window (`WaylandWindow`) for zero-stub `ui.Scene` rendering ---
+
+/// Native Linux Wayland window implementing `ui.engine.Backend` directly over `WaylandShm`
+/// and the pure-Blood 2D compositor (`compositor.blood`) + `font_raster`.
+pub struct WaylandWindow {
+    pub core: ui.engine.ShellCore
+    pub wl_handle: u64
+    pub headless: bool
+    pub width: u32
+    pub height: u32
+    pub ui_scale: f32
+    pub buffer_scale: i32
+    pub fb: Vec<u8>
+    pub damage: FrameDamageTracker
+    pub fonts: font_raster.FaceSet
+    pub text: FontText
+    pub glyph_cache: font_raster.GlyphCache
+    pub images: Map<u64, UploadedImage>
+    pub next_image_id: u64
+    pub inbox: Vec<ui.engine.HostEvent>
+    pub clipboard: Vec<u8>
+    pub open_flag: bool
+}
+
+impl ui.engine.Backend for WaylandWindow {
+    fn present(mut win: WaylandWindow, decl: ui.engine.Decl, shown: ui.engine.Shown, _out: ui.engine.Projected, kind: ui.engine.FrameKind) {
+        win.core.encode(decl, shown, kind)
+    }
+    fn access(mut win: WaylandWindow, a: ui.engine.Access) { win.core.note_access(a) }
+    fn fullscreen(mut win: WaylandWindow) { win.core.toggle_fullscreen() }
+    fn projects_paint() -> bool { false }
+}
+
+priv fn build_wayland_window(
+    wl_handle: u64,
+    headless: bool,
+    width: u32,
+    height: u32,
+    open_flag: bool,
+    theme: ui.tokens.Theme,
+) -> WaylandWindow needs { std.sys.Fs } {
+    let fonts = load_system_font_set()
+    let text = FontText.from_font_set(fonts)
+    WaylandWindow {
+        core: ui.engine.ShellCore.new(0u64, theme)
+        wl_handle
+        headless
+        width
+        height
+        ui_scale: 1.0
+        buffer_scale: 1
+        fb: []
+        damage: FrameDamageTracker.new()
+        fonts: move fonts
+        text
+        glyph_cache: font_raster.GlyphCache.new()
+        images: Map.new()
+        next_image_id: 1u64
+        inbox: []
+        clipboard: []
+        open_flag
+    }
+}
+
+/// Open a live native Wayland `wl_shm` window (`!win.is_open()` if no Wayland compositor is reachable).
+pub fn WaylandWindow.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme) -> WaylandWindow needs { WaylandShm, std.sys.Fs } {
+    let rw = clamp_dim(if w > 0.0 { w.to_u64() } else { 1024u64 }, 1024u32)
+    let rh = clamp_dim(if h > 0.0 { h.to_u64() } else { 720u64 }, 720u32)
+    let tb = std.bytes.of_str(title)
+    let wl = WaylandShm.open(rw.to_u64(), rh.to_u64(), tb.view_of(), 0u64)
+    if wl == 0u64 { return build_wayland_window(0u64, false, rw, rh, false, theme) }
+    let sz = WaylandShm.get_size(wl)
+    let sw = (sz >> 32u64).to_u32()
+    let sh = (sz & 0xFFFFFFFFu64).to_u32()
+    build_wayland_window(wl, false, if sw > 0u32 { sw } else { rw }, if sh > 0u32 { sh } else { rh }, true, theme)
+}
+
+/// Open an in-memory offscreen `WaylandWindow` (no Wayland socket required; ideal for CI tests).
+pub fn WaylandWindow.open_headless(w: f32, h: f32, theme: ui.tokens.Theme) -> WaylandWindow needs { std.sys.Fs } {
+    let rw = clamp_dim(if w > 0.0 { w.to_u64() } else { 800u64 }, 800u32)
+    let rh = clamp_dim(if h > 0.0 { h.to_u64() } else { 600u64 }, 600u32)
+    build_wayland_window(0u64, true, rw, rh, true, theme)
+}
+
+pub fn WaylandWindow.is_open(win: WaylandWindow) -> bool { win.open_flag }
+pub fn WaylandWindow.has_pending_submit(win: WaylandWindow) -> bool { win.core.has_pending_submit() }
+pub fn WaylandWindow.ui_scale(win: WaylandWindow) -> f32 { if win.open_flag { win.ui_scale } else { 1.0 } }
+pub fn WaylandWindow.buffer_scale(win: WaylandWindow) -> i32 { if win.open_flag { win.buffer_scale } else { 1 } }
+
+pub fn WaylandWindow.set_title(win: WaylandWindow, title: str) -> bool needs { WaylandShm } {
+    if !win.open_flag { return false }
+    if win.wl_handle == 0u64 { return true }
+    let tb = std.bytes.of_str(title)
+    WaylandShm.set_title(win.wl_handle, tb.view_of()) == 1u64
+}
+
+pub fn WaylandWindow.set_theme(mut win: WaylandWindow, theme: ui.tokens.Theme) -> bool {
+    win.core.theme = theme
+    win.open_flag
+}
+
+pub fn WaylandWindow.font_metrics(win: WaylandWindow, size_pt: f32, face: u8) -> Option<ui.FontMetrics> {
+    if !win.open_flag || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return .None }
+    let m = win.fonts.metrics(face, size_pt)
+    .Some(ui.FontMetrics { ascent: m.ascent, descent: m.descent, leading: m.leading, cap_height: m.cap_height })
+}
+
+pub fn WaylandWindow.upload_image(mut win: WaylandWindow, rgba: [u8], w: u64, h: u64) -> ui.ImageId {
+    if !win.open_flag || w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 { return ui.ImageId.none() }
+    let need = w * h * 4u64
+    if rgba.len < need { return ui.ImageId.none() }
+    let id = win.next_image_id
+    win.next_image_id += 1u64
+    win.images.insert(id, UploadedImage { width: w.to_u32(), height: h.to_u32(), rgba: copy_slice_to_vec(rgba[0u64..need]) })
+    win.damage.invalidate()
+    ui.ImageId { raw: id.to_u32() }
+}
+
+pub fn WaylandWindow.release_image(mut win: WaylandWindow, id: ui.ImageId) {
+    if !id.is_none() {
+        let _ = win.images.remove(id.raw.to_u64())
+        win.damage.invalidate()
+    }
+}
+
+pub fn WaylandWindow.pixel_size(win: WaylandWindow) -> ui.PixelSize {
+    if win.open_flag { ui.PixelSize { w: win.width, h: win.height } } else { ui.PixelSize { w: 0u32, h: 0u32 } }
+}
+
+pub fn WaylandWindow.read_pixels(win: WaylandWindow, mut dst: [u8]) -> u64 {
+    if !win.open_flag || win.fb.is_empty() || dst.len < win.fb.len() { return 0u64 }
+    let n = win.fb.len()
+    std.slice.copy_bytes(mut dst[0u64..n], win.fb.view_of())
+}
+
+pub fn WaylandWindow.screenshot(win: WaylandWindow, path: str) -> bool needs { std.sys.Fs } {
+    if !win.open_flag || path.is_empty() { return false }
+    let bscale = if win.buffer_scale > 1 { win.buffer_scale.to_u32() } else { 1u32 }
+    let png = encode_bgra_png(win.fb.view_of(), win.width * bscale, win.height * bscale)
+    if png.is_empty() { return false }
+    (try std.sys.Fs.write(path, png)).is_ok()
+}
+
+pub fn WaylandWindow.toggle_fullscreen(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && win.wl_handle != 0u64 && WaylandShm.toggle_fullscreen(win.wl_handle) == 1u64
+}
+pub fn WaylandWindow.toggle_maximize(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && win.wl_handle != 0u64 && WaylandShm.toggle_maximize(win.wl_handle) == 1u64
+}
+pub fn WaylandWindow.minimize(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && win.wl_handle != 0u64 && WaylandShm.minimize(win.wl_handle) == 1u64
+}
+pub fn WaylandWindow.start_move(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && win.wl_handle != 0u64 && WaylandShm.start_move(win.wl_handle) == 1u64
+}
+pub fn WaylandWindow.is_maximized(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && win.wl_handle != 0u64 && WaylandShm.is_maximized(win.wl_handle) == 1u64
+}
+pub fn WaylandWindow.has_ssd(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && win.wl_handle != 0u64 && WaylandShm.has_ssd(win.wl_handle) == 1u64
+}
+
+pub fn WaylandWindow.set_min_size(win: WaylandWindow, min_w_pt: f32, min_h_pt: f32) -> bool needs { WaylandShm } {
+    if !win.open_flag { return false }
+    if win.wl_handle == 0u64 { return true }
+    let mw = if std.f32.is_finite(min_w_pt) && min_w_pt > 0.0 { min_w_pt.to_i32() } else { 0 }
+    let mh = if std.f32.is_finite(min_h_pt) && min_h_pt > 0.0 { min_h_pt.to_i32() } else { 0 }
+    WaylandShm.set_min_size(win.wl_handle, mw, mh) == 1u64
+}
+
+pub fn WaylandWindow.set_ui_scale(mut win: WaylandWindow, scale_milli: u64) -> bool {
+    if !win.open_flag || scale_milli == 0u64 { return false }
+    win.ui_scale = std.num.clamp(scale_milli, ui.UI_SCALE_MIN_MILLI, ui.UI_SCALE_MAX_MILLI).to_f32() / 1000.0
+    true
+}
+
+/// Current Wayland output integer scale factor (1.0 for headless or unknown output).
+pub fn WaylandWindow.output_scale(win: WaylandWindow) -> f32 needs { WaylandShm } {
+    if win.open_flag && win.wl_handle != 0u64 {
+        let s = WaylandShm.get_output_scale(win.wl_handle)
+        if s > 0u64 { return s.to_f32() }
+    }
+    1.0
+}
+
+/// Apply `wl_surface_set_buffer_scale` for a scaled buffer (scale == 1 stays a no-op on the wire).
+pub fn WaylandWindow.apply_buffer_scale(mut win: WaylandWindow, scale: i32) -> bool needs { WaylandShm } {
+    if !win.open_flag || scale < 1 || scale > 8 { return false }
+    if win.wl_handle != 0u64 && WaylandShm.set_buffer_scale(win.wl_handle, scale) != 1u64 { return false }
+    if win.buffer_scale != scale {
+        win.buffer_scale = scale
+        win.damage.invalidate()
+    }
+    true
+}
+
+/// Non-blocking `wl_surface_frame` readiness flag (true when no frame callback is pending).
+pub fn WaylandWindow.frame_ready(win: WaylandWindow) -> bool needs { WaylandShm } {
+    win.open_flag && (win.wl_handle == 0u64 || WaylandShm.frame_ready(win.wl_handle) == 1u64)
+}
+
+pub fn WaylandWindow.measure_text(win: WaylandWindow, text: str, size_pt: f32, face: u8) -> f32 {
+    if !win.open_flag || text.is_empty() || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return 0.0 }
+    win.fonts.measure_width(face, text, size_pt)
+}
+
+pub fn WaylandWindow.field_offsets(win: WaylandWindow, text: str, size_pt: f32, face: u8, bytes: [u64]) -> Vec<f32> {
+    if !win.open_flag || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return [] }
+    win.fonts.caret_offsets(face, text, size_pt, bytes)
+}
+
+pub fn WaylandWindow.clipboard_write(mut win: WaylandWindow, text: str) -> bool needs { WaylandShm } {
+    if !win.open_flag { return false }
+    let b = std.bytes.of_str(text)
+    if win.wl_handle != 0u64 { return WaylandShm.clipboard_write(win.wl_handle, b.view_of()) == 1u64 }
+    win.clipboard = move b
+    true
+}
+
+pub fn WaylandWindow.clipboard_read(win: WaylandWindow) -> Option<str> needs { WaylandShm } {
+    if !win.open_flag { return .None }
+    if win.wl_handle != 0u64 {
+        let empty: [u8; 0] = []
+        let len = WaylandShm.clipboard_read(win.wl_handle, mut empty)
+        if len == 0u64 || len > 4u64 * 1024u64 * 1024u64 { return .None }
+        let buf: Vec<u8> = Vec.filled(len, 0u8)
+        let got = WaylandShm.clipboard_read(win.wl_handle, mut buf.items.slice_mut(0u64, len))
+        return if got == 0u64 { .None } else { .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..got])) }
+    }
+    if win.clipboard.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(win.clipboard.view_of())) }
+}
+
+pub fn WaylandWindow.post_event(mut win: WaylandWindow, kind: u32, mods: u32, a: i32, b: i32) -> bool needs { WaylandShm } {
+    if !win.open_flag { return false }
+    if win.wl_handle != 0u64 { return WaylandShm.post_event(win.wl_handle, kind, mods, a, b) == 1u64 }
+    win.inbox.push(ui.engine.HostEvent { kind, mods, a, b, t_ns: WaylandShm.now_ns() })
+    true
+}
+
+pub fn WaylandWindow.poll(mut win: WaylandWindow, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 needs { WaylandShm } {
+    if !win.open_flag || ev.len == 0u64 { return 0u64 }
+    if win.wl_handle != 0u64 { return WaylandShm.poll(win.wl_handle, wait_ms, mut ev) }
+    let n = std.num.min(ev.len, win.inbox.len())
+    for i in 0u64..n { ev[i] = win.inbox[i] }
+    if n > 0u64 { win.inbox = win.inbox.slice(n, win.inbox.len()) }
+    n
+}
+
+/// Step `scene` using `win`'s zero-alloc calibrated `FontText` metrics and encode into `win.core.fb`.
+pub fn WaylandWindow.step_with<A, Msg: std.Storable>(
+    mut win: WaylandWindow,
+    mut scene: ui.Scene<Msg>,
+    app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) -> ui.engine.FrameKind {
+    let ft = std.mem.replace(mut win.text, FontText {})
+    let kind = scene.step_with(app, mut win, ft, draw)
+    win.text = move ft
+    kind
+}
+
+/// Render `win.core.fb` via the pure-Blood 2D compositor and submit to Wayland `wl_shm` (if onscreen).
+pub fn WaylandWindow.present<Msg>(mut win: WaylandWindow, scene: ui.Scene<Msg>) -> u64 needs { WaylandShm } {
+    if !win.open_flag { return 0u64 }
+    let t0 = WaylandShm.now_ns()
+    if win.core.fullscreen && win.wl_handle != 0u64 {
+        let _ = WaylandShm.toggle_fullscreen(win.wl_handle)
+        win.core.fullscreen = false
+    }
+    if win.wl_handle != 0u64 {
+        let sz = WaylandShm.get_size(win.wl_handle)
+        let sw = (sz >> 32u64).to_u32()
+        let sh = (sz & 0xFFFFFFFFu64).to_u32()
+        if sw > 0u32 && sh > 0u32 {
+            win.width = sw
+            win.height = sh
+        }
+    }
+    let frame_text: [u8] = if win.core.fb.text.len() > 0u64 { win.core.fb.text.view_of() } else { scene.slab.v.decl.bytes.view_of() }
+    let bscale = if win.buffer_scale > 1 { win.buffer_scale.to_u32() } else { 1u32 }
+    let phys_w = win.width * bscale
+    let phys_h = win.height * bscale
+    let render_scale = win.ui_scale * bscale.to_f32()
+    let quads = win.core.fb.quads.view_of()
+    let tris = win.core.fb.tris.view_of()
+    let runs = win.core.fb.runs.view_of()
+    let strokes = win.core.fb.strokes.view_of()
+    let images = win.core.fb.images.view_of()
+    let clips = win.core.fb.clips.view_of()
+    let fb = std.mem.replace(mut win.fb, [])
+    let dmg = win.damage.diff_and_update_rects(phys_w, phys_h, render_scale, quads, tris, runs, frame_text, strokes, images, clips)
+    if !dmg.is_empty() || fb.len() != phys_w.to_u64() * phys_h.to_u64() * 4u64 {
+        render_frame_damaged_rects(mut fb, phys_w, phys_h, render_scale, dmg, quads, tris, runs, frame_text, strokes, images, clips, win.images, win.fonts, mut win.glyph_cache)
+        if !win.headless && win.wl_handle != 0u64 && !dmg.is_empty() {
+            let rects: [i32; 64] = [0; 64]
+            let count = dmg.pack_rects(mut rects)
+            if count > 0u64 {
+                let _ = WaylandShm.present_damaged_multi(win.wl_handle, fb.view_of(), phys_w, phys_h, rects, count)
+            }
+        }
+    }
+    win.fb = move fb
+    win.core.clear_submit(0u64)
+    let t1 = WaylandShm.now_ns()
+    let dt_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 1u64 }
+    if dt_us == 0u64 { 1u64 } else { dt_us }
+}
+
+/// Poll Wayland (or headless) events and route them cleanly into `scene.input_with`; returns `false` on quit.
+@inline
+pub fn WaylandWindow.poll_inputs_with<A, Msg: std.Clone + std.Storable>(
+    mut win: WaylandWindow,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut scene: ui.Scene<Msg>,
+    mut app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { scene, on },
+) -> bool needs { WaylandShm } {
+    if !win.open_flag || scene.quit { return false }
+    let n = win.poll(wait_ms, mut ev)
+    for i in 0u64..n {
+        let cur = ev[i]
+        if cur.kind == ui.engine.EV_QUIT { return false }
+        if cur.kind == ui.engine.EV_RESIZE && cur.a >= 16 && cur.b >= 16 {
+            win.width = (cur.a / 16).to_u32()
+            win.height = (cur.b / 16).to_u32()
+        }
+        if cur.kind == ui.engine.EV_KEY && cur.a == 118 && (cur.mods & 1u32) != 0u32 {
+            if win.clipboard_read() is .Some(clip_text) { scene.clipboard = move clip_text }
+        }
+        if cur.t_ns > scene.now_ns {
+            if scene.now_ns == 0u64 { scene.rebase_clock(cur.t_ns) }
+            if cur.kind != ui.engine.EV_TICK {
+                scene.input_with(mut app, ui.Input.Tick { now_ns: cur.t_ns }, draw, on)
+                if scene.quit { return false }
+            }
+        }
+        if cur.input(scene.eph.pointer_x, scene.eph.pointer_y) is .Some(inp) {
+            scene.input_with(mut app, inp, draw, on)
+            if scene.quit { return false }
+        }
+    }
+    if scene.clipboard_dirty {
+        let _ = win.clipboard_write(scene.clipboard)
+        scene.clipboard_dirty = false
+    }
+    !scene.quit
+}
+
+pub fn WaylandWindow.close(mut win: WaylandWindow) needs { WaylandShm } {
+    if win.wl_handle != 0u64 {
+        let _ = WaylandShm.close(win.wl_handle)
+        win.wl_handle = 0u64
+    }
+    win.open_flag = false
+}
+// --- Typed Wayland surface & status wrappers (preserve raw extern API above) ---
+
+/// Open a validated Wayland surface, mapping null/failed C handles to typed errors.
+pub fn SurfaceId.open(w: u64, h: u64, title: [u8], flags: u64) -> SurfaceId needs { WaylandShm } fails { WaylandError } {
+    if w == 0u64 || h == 0u64 { fail WaylandError.InvalidDimensions }
+    if w > MAX_FRAMEBUFFER_DIM.to_u64() || h > MAX_FRAMEBUFFER_DIM.to_u64() { fail WaylandError.DimensionOverflow }
+    let handle = WaylandShm.open(w, h, title, flags)
+    if handle == 0u64 { fail WaylandError.Unavailable }
+    SurfaceId.from_raw(handle)?
+}
+
+/// Present a validated BGRA8 `ARGB8888` framebuffer to a validated surface handle.
+pub fn SurfaceId.present(id: SurfaceId, fb: Framebuffer) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    if fb.format() != ShmFormat.Argb8888 { fail WaylandError.UnsupportedFormat }
+    WaylandError.check_status(WaylandShm.present(id.raw(), fb.pixels.view_of(), fb.width(), fb.height()))?
+}
+
+/// Set the surface title, reporting typed status errors.
+pub fn SurfaceId.set_title(id: SurfaceId, title: [u8]) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    WaylandError.check_status(WaylandShm.set_title(id.raw(), title))?
+}
+
+/// Post a typed input event to a live surface handle.
+pub fn SurfaceId.post_input(id: SurfaceId, ev: InputEvent) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    let wire = ev.to_wire()
+    WaylandError.check_status(WaylandShm.post_event(id.raw(), wire.kind, wire.mods, wire.a, wire.b))?
+}
+
+/// Close a validated surface handle (C close status `0` = success).
+pub fn SurfaceId.close(id: SurfaceId) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    if WaylandShm.close(id.raw()) != 0u64 { fail WaylandError.Protocol }
+}
+
