@@ -31,50 +31,41 @@ priv fn has_crlf_or_nul(s: str) -> bool {
     false
 }
 
-priv fn is_hex_digit(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+/// Fail-closed SSRF guard delegated to the shared `net-ipc` policy table.
+pub fn is_ssrf_blocked_host(host: str) -> bool { vixen.net_ipc.is_ssrf_blocked_host(host) }
+
+/// Typed broker-validation failure for WebSocket/SSE open parsing and response heads.
+@derive(Eq, Show)
+pub enum BrokerError {
+    CrlfRejected(str),
+    InvalidUrl(str),
+    UnsupportedScheme(str),
+    MissingHost,
+    SsrfBlocked(str),
+    MixedContent(str),
+    HeaderInjection(str),
+    ForbiddenHeader(str),
+    InvalidSubprotocol(str),
+    DuplicateSubprotocol(str),
+    InvalidSseToken,
+    BadResponseHead(str),
 }
 
-priv fn is_obfuscated_ip_host(lower: str) -> bool {
-    if lower.is_empty() { return true }
-    let all_digits = for i in 0..lower.len() {
-        let b = lower.byte(i)
-        if b < '0' || b > '9' { break false }
-    } else { true }
-    if all_digits { return true }
-    let numeric = for i in 0..lower.len() {
-        let b = lower.byte(i)
-        if (b >= '0' && b <= '9') || b == '.' { } else { break false }
-    } else { true }
-    if numeric && http.parse_ip(lower) is .None { return true }
-    if lower.starts_with("0x") && lower.len() > 2u64 {
-        let all_hex = for i in 2..lower.len() {
-            if !is_hex_digit(lower.byte(i)) { break false }
-        } else { true }
-        if all_hex { return true }
+pub fn BrokerError.message(e: BrokerError) -> str {
+    match e {
+        .CrlfRejected(what) => "CR/LF/NUL rejected in $what",
+        .InvalidUrl(msg) => "invalid URL: $msg",
+        .UnsupportedScheme(s) => "unsupported scheme: $s",
+        .MissingHost => "URL missing host",
+        .SsrfBlocked(host) => "SSRF policy blocked private/metadata host: $host",
+        .MixedContent(msg) => msg.clone(),
+        .HeaderInjection(key) => "header injection rejected: $key",
+        .ForbiddenHeader(key) => "forbidden WebSocket handshake header: $key",
+        .InvalidSubprotocol(p) => "invalid WebSocket subprotocol token: $p",
+        .DuplicateSubprotocol(p) => "duplicate WebSocket subprotocol: $p",
+        .InvalidSseToken => "CR/LF/NUL rejected in SSE Last-Event-ID",
+        .BadResponseHead(msg) => msg.clone(),
     }
-    for seg in lower.split(".") {
-        if seg.starts_with("0x") || (seg.len() > 1u64 && seg.byte(0) == '0') { return true }
-    }
-    false
-}
-
-/// Fail-closed SSRF guard blocking localhost, RFC 1918/4193/6598, loopback, link-local/metadata,
-/// IPv4-mapped IPv6, and obfuscated integer/hex/octal IP literals.
-pub fn is_ssrf_blocked_host(host: str) -> bool {
-    let lower = web_cap.to_ascii_lower(host.trim())
-    if lower.is_empty() { return true }
-    let bare = if lower.starts_with("[") && lower.ends_with("]") && lower.len() >= 2u64 {
-        let v: view str = lower[1u64..(lower.len() - 1u64)]
-        v.to_owned()
-    } else {
-        lower
-    }
-    if bare == "localhost" || bare.ends_with(".localhost") || bare == "metadata.google.internal" {
-        return true
-    }
-    if http.is_private(bare) { return true }
-    is_obfuscated_ip_host(bare)
 }
 
 priv fn is_valid_ws_subprotocol(proto: str) -> bool {
@@ -94,65 +85,152 @@ priv fn is_forbidden_ws_custom_header(lo: str) -> bool {
     lo.starts_with("sec-websocket-") || lo == "upgrade" || lo == "connection" || lo == "host" || lo == "origin"
 }
 
-priv fn validate_common_open(
-    url_str: str, plain_scheme: str, tls_scheme: str, headers: Vec<vixen.net_ipc.Header>,
-    origin: str, policy: BrokerPolicy, for_ws: bool,
-) -> web_cap.Url fails { web_cap.Error } {
-    if has_crlf_or_nul(url_str) || has_crlf_or_nul(origin) {
-        fail web_cap.Error.Network("CR/LF/NUL rejected in URL or Origin")
-    }
+priv fn parse_open_url(
+    url_str: str, schema: str, plain_scheme: str, tls_scheme: str,
+) -> web_cap.Url fails { BrokerError } {
+    if has_crlf_or_nul(url_str) { fail .CrlfRejected(schema.clone()) }
     let parsed = try { web_cap.Url.parse(url_str)? } catch {
-        e => fail web_cap.Error.Network("invalid URL: ${e.message()}")
+        e => fail .InvalidUrl(e.message())
     }
     let scheme = web_cap.to_ascii_lower(parsed.scheme)
     if scheme != plain_scheme && scheme != tls_scheme {
-        fail web_cap.Error.Network("URL requires $plain_scheme:// or $tls_scheme:// scheme: ${parsed.scheme}")
+        fail .UnsupportedScheme("URL requires $plain_scheme:// or $tls_scheme:// scheme: ${parsed.scheme}")
     }
-    if parsed.host.is_empty() { fail web_cap.Error.Network("URL missing host") }
+    if parsed.host.is_empty() { fail .MissingHost }
+    parsed
+}
+
+priv fn validate_common_open(
+    url_str: str, plain_scheme: str, tls_scheme: str, headers: Vec<vixen.net_ipc.Header>,
+    origin: str, policy: BrokerPolicy, for_ws: bool,
+) -> web_cap.Url fails { BrokerError } {
+    if has_crlf_or_nul(origin) { fail .CrlfRejected("Origin") }
+    let parsed = parse_open_url(url_str, if for_ws { "WebSocket URL" } else { "SSE URL" }, plain_scheme, tls_scheme)?
+    let scheme = web_cap.to_ascii_lower(parsed.scheme)
     if !policy.allow_private_ips && is_ssrf_blocked_host(parsed.host) {
-        fail web_cap.Error.Network("SSRF policy blocked private/metadata host: ${parsed.host}")
+        fail .SsrfBlocked(parsed.host.clone())
     }
     if for_ws && scheme == "ws" && web_cap.to_ascii_lower(origin.trim()).starts_with("https://") {
-        fail web_cap.Error.Network("mixed content blocked: ws:// from https:// origin")
+        fail .MixedContent("mixed content blocked: ws:// from https:// origin")
     }
     for h in headers {
-        if has_crlf_or_nul(h.key) || has_crlf_or_nul(h.value) {
-            fail web_cap.Error.Network("header injection rejected: ${h.key}")
-        }
+        if has_crlf_or_nul(h.key) { fail .HeaderInjection(h.key.clone()) }
+        if has_crlf_or_nul(h.value) { fail .HeaderInjection(h.key.clone()) }
         let lo = web_cap.to_ascii_lower(h.key.trim())
-        if for_ws && is_forbidden_ws_custom_header(lo) {
-            fail web_cap.Error.Network("forbidden WebSocket handshake header: ${h.key}")
-        }
+        if for_ws && is_forbidden_ws_custom_header(lo) { fail .ForbiddenHeader(h.key.clone()) }
     }
     parsed
 }
 
-pub fn validate_ws_open(
+/// Sealed parsed WebSocket open request; validation and header/protocol checks run exactly once.
+@sealed
+@derive(Eq, Show)
+pub struct WsOpen {
+    pub url: web_cap.Url,
+    pub request_url: str,
+    pub protocols: Vec<str>,
+    pub headers: Vec<vixen.net_ipc.Header>,
+    pub origin: str,
+}
+
+pub fn WsOpen.parse(
     url_str: str, protocols: Vec<str>, headers: Vec<vixen.net_ipc.Header>, origin: str, policy: BrokerPolicy,
-) -> web_cap.Url fails { web_cap.Error } {
+) -> WsOpen fails { BrokerError } {
     let parsed = validate_common_open(url_str, "ws", "wss", headers, origin, policy, true)?
     let seen: Set<str> = Set.new()
     for p in protocols {
-        if !is_valid_ws_subprotocol(p) { fail web_cap.Error.Network("invalid WebSocket subprotocol token: $p") }
-        if !seen.insert(p.clone()) { fail web_cap.Error.Network("duplicate WebSocket subprotocol: $p") }
+        if !is_valid_ws_subprotocol(p) { fail .InvalidSubprotocol(p.clone()) }
+        if !seen.insert(p.clone()) { fail .DuplicateSubprotocol(p.clone()) }
     }
-    parsed
+    WsOpen { url: parsed, request_url: url_str.clone(), protocols: protocols.clone(), headers: headers.clone(), origin: origin.clone() }
 }
 
-pub fn validate_sse_open(
+priv fn WsOpen.from_validated(
+    url: web_cap.Url, request_url: str, protocols: Vec<str>, headers: Vec<vixen.net_ipc.Header>, origin: str,
+) -> WsOpen {
+    WsOpen { url: url.clone(), request_url: request_url.clone(), protocols: protocols.clone(), headers: headers.clone(), origin: origin.clone() }
+}
+/// Sealed parsed SSE open request; validation and Last-Event-ID checks run exactly once.
+@sealed
+@derive(Eq, Show)
+pub struct SseOpen {
+    pub url: web_cap.Url,
+    pub request_url: str,
+    pub last_event_id: str,
+    pub headers: Vec<vixen.net_ipc.Header>,
+    pub origin: str,
+}
+
+pub fn SseOpen.parse(
+    url_str: str, last_event_id: str, headers: Vec<vixen.net_ipc.Header>, origin: str, policy: BrokerPolicy,
+) -> SseOpen fails { BrokerError } {
+    if has_crlf_or_nul(last_event_id) { fail .InvalidSseToken }
+    let parsed = validate_common_open(url_str, "http", "https", headers, origin, policy, false)?
+    SseOpen { url: parsed, request_url: url_str.clone(), last_event_id: last_event_id.clone(), headers: headers.clone(), origin: origin.clone() }
+}
+
+priv fn SseOpen.from_validated(
+    url: web_cap.Url, request_url: str, last_event_id: str, headers: Vec<vixen.net_ipc.Header>, origin: str,
+) -> SseOpen {
+    SseOpen { url: url.clone(), request_url: request_url.clone(), last_event_id: last_event_id.clone(), headers: headers.clone(), origin: origin.clone() }
+}
+priv fn validate_ws_open(
+    url_str: str, protocols: Vec<str>, headers: Vec<vixen.net_ipc.Header>, origin: str, policy: BrokerPolicy,
+) -> web_cap.Url fails { web_cap.Error } {
+    match try WsOpen.parse(url_str, protocols, headers, origin, policy) {
+        .Ok(open) => open.url,
+        .Err(e) => fail web_cap.Error.Network(BrokerError.message(e)),
+    }
+}
+
+priv fn validate_sse_open(
     url_str: str, last_event_id: str, headers: Vec<vixen.net_ipc.Header>, origin: str, policy: BrokerPolicy,
 ) -> web_cap.Url fails { web_cap.Error } {
-    if has_crlf_or_nul(last_event_id) { fail web_cap.Error.Network("CR/LF/NUL rejected in SSE Last-Event-ID") }
-    validate_common_open(url_str, "http", "https", headers, origin, policy, false)?
+    match try SseOpen.parse(url_str, last_event_id, headers, origin, policy) {
+        .Ok(open) => open.url,
+        .Err(e) => fail web_cap.Error.Network(BrokerError.message(e)),
+    }
 }
 
+/// Typed WebSocket session lifecycle phase.
+@derive(Copy, Eq, Show)
+pub enum WsSessionPhase { Open, Closed, AbnormalClosed }
+
+/// Typed WebSocket payload moved from `http.WsEvent` into the bounded frame queue.
+@derive(Eq, Show)
+pub enum WsPayload {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+    Close { code: u16, reason: str }
+    AbnormalClose
+}
+
+/// Typed SSE response head: validated 200 `text/event-stream` plus transfer framing.
+@derive(Eq, Show)
+pub enum SseResponseHead {
+    Chunked { status: u16, content_type: str }
+    Identity { status: u16, content_type: str }
+}
+
+pub fn SseResponseHead.status(h: SseResponseHead) -> u16 {
+    match h { .Chunked { status, .. } | .Identity { status, .. } => status }
+}
+
+pub fn SseResponseHead.content_type(h: SseResponseHead) -> str {
+    match h { .Chunked { content_type, .. } | .Identity { content_type, .. } => content_type.clone() }
+}
+
+pub fn SseResponseHead.is_chunked(h: SseResponseHead) -> bool {
+    h is .Chunked { .. }
+}
 // ============================================================================
 // Bounded WebSocket Frame Queue & Pure Sans-I/O WsSessionState (over http.WsClient)
 // ============================================================================
 
 priv struct WsFrameQueue {
-    open: bool = true
-    close_received: bool = false
+    phase: WsSessionPhase = .Open
     close_code: u16 = 0u16
     close_reason: str = ""
     queue: Vec<vixen.net_ipc.WsFrameData> = []
@@ -169,6 +247,8 @@ priv fn ws_frame_queue_from_policy(p: BrokerPolicy) -> WsFrameQueue {
     }
 }
 
+priv fn WsFrameQueue.is_closed(q: WsFrameQueue) -> bool { q.phase != .Open }
+
 priv fn ws_frame_data_bytes(f: vixen.net_ipc.WsFrameData) -> u64 {
     f.text.len() + f.payload_b64.len() + f.close_reason.len() + 16u64
 }
@@ -183,48 +263,54 @@ priv fn ws_queue_enqueue(mut q: WsFrameQueue, frame: vixen.net_ipc.WsFrameData) 
     q.queue.push(frame.clone())
 }
 
-priv fn ws_queue_push_event(mut q: WsFrameQueue, move ev: http.WsEvent) -> bool {
-    match move ev {
-        .Opened { .. } => false
-        .Message(.Text(text)) => { ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData { opcode: .Text, text }); false }
-        .Message(.Binary(bytes)) => {
-            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData {
-                opcode: .Binary, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
-            })
-            false
-        }
-        .Ping(bytes) => {
-            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData {
-                opcode: .Ping, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
-            })
-            false
-        }
-        .Pong(bytes) => {
-            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData {
-                opcode: .Pong, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
-            })
-            false
-        }
-        .Closed(.Clean(.Status { code, reason })) => {
-            q.open = false
-            q.close_received = true
+pub fn WsPayload.to_frame(p: WsPayload) -> Option<vixen.net_ipc.WsFrameData> {
+    match p {
+        .Text(text) => .Some(vixen.net_ipc.WsFrameData { opcode: .Text, text: text.clone() }),
+        .Binary(bytes) => .Some(vixen.net_ipc.WsFrameData {
+            opcode: .Binary, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
+        }),
+        .Ping(bytes) => .Some(vixen.net_ipc.WsFrameData {
+            opcode: .Ping, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
+        }),
+        .Pong(bytes) => .Some(vixen.net_ipc.WsFrameData {
+            opcode: .Pong, payload_b64: browser_ipc.encode_base64(bytes.view_of()), is_binary: true,
+        }),
+        .Close { code, reason } => .Some(vixen.net_ipc.WsFrameData { opcode: .Close, close_code: code, close_reason: reason.clone() }),
+        .AbnormalClose => .None,
+    }
+}
+
+priv fn ws_queue_push_payload(mut q: WsFrameQueue, move payload: WsPayload) -> bool {
+    match move payload {
+        .Close { code, reason } => {
+            q.phase = .Closed
             q.close_code = code
             q.close_reason = reason.clone()
             ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData { opcode: .Close, close_code: code, close_reason: reason })
             true
         }
-        .Closed(.Clean(.NoStatus)) => {
-            q.open = false
-            q.close_received = true
-            q.close_code = 1005u16
-            ws_queue_enqueue(mut q, vixen.net_ipc.WsFrameData { opcode: .Close, close_code: 1005u16 })
-            true
-        }
-        .Closed(.Abnormal) => {
-            q.open = false
+        .AbnormalClose => {
+            q.phase = .AbnormalClosed
             if q.close_code == 0u16 { q.close_code = 1006u16 }
             true
         }
+        other => {
+            if WsPayload.to_frame(other) is .Some(frame) { ws_queue_enqueue(mut q, frame) }
+            false
+        }
+    }
+}
+
+priv fn ws_queue_push_event(mut q: WsFrameQueue, move ev: http.WsEvent) -> bool {
+    match move ev {
+        .Opened { .. } => false
+        .Message(.Text(text)) => ws_queue_push_payload(mut q, .Text(move text)),
+        .Message(.Binary(bytes)) => ws_queue_push_payload(mut q, .Binary(move bytes)),
+        .Ping(bytes) => ws_queue_push_payload(mut q, .Ping(move bytes)),
+        .Pong(bytes) => ws_queue_push_payload(mut q, .Pong(move bytes)),
+        .Closed(.Clean(.Status { code, reason })) => ws_queue_push_payload(mut q, .Close { code, reason }),
+        .Closed(.Clean(.NoStatus)) => ws_queue_push_payload(mut q, .Close { code: 1005u16, reason: "" }),
+        .Closed(.Abnormal) => ws_queue_push_payload(mut q, .AbnormalClose),
     }
 }
 
@@ -245,9 +331,6 @@ priv fn ws_queue_drain(mut q: WsFrameQueue, max_frames: u32) -> Vec<vixen.net_ip
     q.queue_bytes = rem_bytes
     out
 }
-
-
-
 // ============================================================================
 // Pure WHATWG Server-Sent Events (SSE) State Machine & Minimal HTTP Head Parser
 // ============================================================================
@@ -281,19 +364,25 @@ pub fn build_sse_http_request(
     out.to_str() ?? ""
 }
 
-pub fn parse_sse_response_head(raw_head: str) -> (u16, str, bool) fails { web_cap.Error } {
+pub fn SseResponseHead.parse(raw_head: str) -> SseResponseHead fails { BrokerError } {
+    let (status, ct, is_chunked) = parse_sse_response_head(raw_head)?
+    if is_chunked { .Chunked { status, content_type: ct } }
+    else { .Identity { status, content_type: ct } }
+}
+
+priv fn parse_sse_response_head(raw_head: str) -> (u16, str, bool) fails { BrokerError } {
     let lines = raw_head.split("\r\n")
-    if lines.is_empty() { fail web_cap.Error.Network("empty HTTP response head") }
+    if lines.is_empty() { fail .BadResponseHead("empty HTTP response head") }
     let sl = lines[0].trim()
-    let sp = try { sl.find(" ")? } catch { _ => fail web_cap.Error.Network("malformed status line: $sl") }
+    let sp = try { sl.find(" ")? } catch { _ => fail .BadResponseHead("malformed status line: $sl") }
     let rest_v: view str = sl[(sp + 1u64)..]
     let rest = rest_v.to_owned().trim()
-    if rest.len() < 3u64 { fail web_cap.Error.Network("short status line: $sl") }
+    if rest.len() < 3u64 { fail .BadResponseHead("short status line: $sl") }
     let code_v: view str = rest[0u64..3u64]
     let status = (try { std.num.parse_u64(code_v.to_owned())? } catch {
-        _ => fail web_cap.Error.Network("invalid status code: $sl")
+        _ => fail .BadResponseHead("invalid status code: $sl")
     }).to_u16()
-    if status != 200u16 { fail web_cap.Error.Network("SSE endpoint returned HTTP $status") }
+    if status != 200u16 { fail .BadResponseHead("SSE endpoint returned HTTP ${status}") }
     let hdrs: Vec<(str, str)> = []
     for i in 1..lines.len() {
         let line = lines[i]
@@ -306,7 +395,7 @@ pub fn parse_sse_response_head(raw_head: str) -> (u16, str, bool) fails { web_ca
     }
     let ct = vixen.net_ipc.header_get(hdrs, "content-type") ?? ""
     if !web_cap.to_ascii_lower(ct.trim()).starts_with("text/event-stream") {
-        fail web_cap.Error.Network("SSE endpoint returned invalid Content-Type: $ct")
+        fail .BadResponseHead("SSE endpoint returned invalid Content-Type: ${ct}")
     }
     let te = vixen.net_ipc.header_get(hdrs, "transfer-encoding") ?? ""
     let is_chunked = for tok in te.split(",") {
@@ -314,13 +403,10 @@ pub fn parse_sse_response_head(raw_head: str) -> (u16, str, bool) fails { web_ca
     } else { false }
     (status, ct, is_chunked)
 }
-
 pub struct SseSessionState {
     pub stream_id: u64
-    pub status: u16 = 200u16
-    pub content_type: str = "text/event-stream"
+    pub head: SseResponseHead = SseResponseHead.Identity { status: 200u16, content_type: "text/event-stream" }
     pub closed: bool = false
-    pub is_chunked: bool = false
     pub queue_overflow: bool = false
     priv chunked: http.ChunkedDecoder
     priv parser: http.SseParser
@@ -333,14 +419,28 @@ pub struct SseSessionState {
 pub fn SseSessionState.new(
     stream_id: u64, status: u16, content_type: str, is_chunked: bool, policy: BrokerPolicy,
 ) -> SseSessionState {
+    let head = if is_chunked { SseResponseHead.Chunked { status, content_type: content_type.clone() } }
+        else { SseResponseHead.Identity { status, content_type: content_type.clone() } }
     SseSessionState {
-        stream_id, status, content_type: content_type.clone(), is_chunked,
+        stream_id, head,
         chunked: http.ChunkedDecoder.new(), parser: http.SseParser.new(), queue: [],
         max_queue_events: if policy.max_sse_queue_events == 0u64 { MAX_SSE_QUEUE_EVENTS } else { policy.max_sse_queue_events },
         max_queue_bytes: if policy.max_sse_queue_bytes == 0u64 { MAX_SSE_QUEUE_BYTES } else { policy.max_sse_queue_bytes },
     }
 }
 
+pub fn SseSessionState.from_head(
+    stream_id: u64, head: SseResponseHead, policy: BrokerPolicy,
+) -> SseSessionState {
+    let state = SseSessionState.new(
+        stream_id, SseResponseHead.status(head.clone()), SseResponseHead.content_type(head.clone()),
+        SseResponseHead.is_chunked(head.clone()), policy,
+    )
+    state.head = head.clone()
+    state
+}
+
+pub fn SseSessionState.is_chunked(st: SseSessionState) -> bool { SseResponseHead.is_chunked(st.head) }
 priv fn sse_event_data_bytes(ev: vixen.net_ipc.SseEventData) -> u64 {
     ev.event.len() + ev.data.len() + ev.id.len() + 16u64
 }
@@ -365,7 +465,7 @@ priv fn sse_feed_decoded(mut st: SseSessionState, decoded: [u8]) fails { web_cap
 
 pub fn SseSessionState.feed_bytes(mut st: SseSessionState, raw: [u8]) fails { web_cap.Error } {
     if raw.is_empty() || st.closed { return }
-    if !st.is_chunked {
+    if !SseSessionState.is_chunked(st) {
         sse_feed_decoded(mut st, raw)?
         return
     }
@@ -525,15 +625,25 @@ pub fn NetBroker.handle_ws_open(
     if b.ws_slots.len() >= b.policy.max_ws_sessions {
         return .WsOpened { id, ok: false, conn_id: 0u64, error: "WebSocket session cap reached (${b.policy.max_ws_sessions})" }
     }
-    let parsed = match try validate_ws_open(url, protocols, headers, origin, b.policy) {
+    let validated_url = match try validate_ws_open(url, protocols, headers, origin, b.policy) {
         .Ok(u) => move u
         .Err(e) => return .WsOpened { id, ok: false, conn_id: 0u64, error: e.message() }
     }
-    let extra: Vec<(str, str)> = Vec.with_capacity(headers.len() + 1u64)
-    if !origin.trim().is_empty() { extra.push(("Origin", origin.trim())) }
-    for h in headers { extra.push((h.key.clone(), h.value.clone())) }
-    let proto_opt: Option<str> = if protocols.is_empty() { .None } else { .Some(protocols[0].clone()) }
-    let is_wss = web_cap.eq_ignore_ascii_case(parsed.scheme, "wss")
+    let open = WsOpen.from_validated(validated_url, url, protocols, headers, origin)
+    if !b.policy.allow_private_ips {
+        let addrs = match try http.HostLookup.resolve(open.url.host) {
+            .Ok(a) if !a.is_empty() => a
+            _ => return .WsOpened { id, ok: false, conn_id: 0u64, error: "failed to resolve host ${open.url.host}" }
+        }
+        if vixen.net_ipc.first_ssrf_blocked_addr(addrs) is .Some(blocked) {
+            return .WsOpened { id, ok: false, conn_id: 0u64, error: "SSRF blocked resolved IP $blocked" }
+        }
+    }
+    let extra: Vec<(str, str)> = Vec.with_capacity(open.headers.len() + 1u64)
+    if !open.origin.trim().is_empty() { extra.push(("Origin", open.origin.trim())) }
+    for h in open.headers { extra.push((h.key.clone(), h.value.clone())) }
+    let proto_opt: Option<str> = if open.protocols.is_empty() { .None } else { .Some(open.protocols[0].clone()) }
+    let is_wss = web_cap.eq_ignore_ascii_case(open.url.scheme, "wss")
     let dial_cfg = http.WsDialConfig {
         allow_insecure: !is_wss,
         allow_private_ips: b.policy.allow_private_ips,
@@ -543,7 +653,7 @@ pub fn NetBroker.handle_ws_open(
             max_message_bytes: b.policy.max_ws_queue_bytes,
         },
     }
-    let conn = match try http.WsConn.connect(url, extra.view_of(), proto_opt, dial_cfg) {
+    let conn = match try http.WsConn.connect(open.url.to_string(), extra.view_of(), proto_opt, dial_cfg) {
         .Ok(c) => move c
         .Err(e) => return .WsOpened { id, ok: false, conn_id: 0u64, error: "WS connect failed: ${std.text.show(e)}" }
     }
@@ -553,7 +663,6 @@ pub fn NetBroker.handle_ws_open(
     b.ws_slots.push(WsLiveSlot { conn_id, conn: .Some(move conn), q: ws_frame_queue_from_policy(b.policy) })
     .WsOpened { id, ok: true, conn_id, protocol: negotiated }
 }
-
 pub fn NetBroker.handle_ws_send(
     mut b: NetBroker, id: u64, conn_id: u64, opcode: vixen.net_ipc.WsOpcode,
     text: str, payload_b64: str, is_binary: bool,
@@ -598,7 +707,7 @@ pub fn NetBroker.handle_ws_poll(
                 .Ok(.Some(ev)) => {
                     if ws_queue_push_event(mut b.ws_slots[idx].q, move ev) { break }
                 }
-                .Ok(.None) => { b.ws_slots[idx].q.open = false; break }
+                .Ok(.None) => { b.ws_slots[idx].q.phase = .AbnormalClosed; if b.ws_slots[idx].q.close_code == 0u16 { b.ws_slots[idx].q.close_code = 1006u16 }; break }
                 .Err(_) => break
             }
         }
@@ -606,7 +715,7 @@ pub fn NetBroker.handle_ws_poll(
     }
     let frames = ws_queue_drain(mut b.ws_slots[idx].q, max_frames)
     .WsFrames {
-        id, ok: true, conn_id, frames, closed: !b.ws_slots[idx].q.open,
+        id, ok: true, conn_id, frames, closed: b.ws_slots[idx].q.is_closed(),
         close_code: b.ws_slots[idx].q.close_code, close_reason: b.ws_slots[idx].q.close_reason.clone(),
     }
 }
@@ -642,20 +751,23 @@ pub fn NetBroker.handle_sse_open(
     if b.sse_slots.len() >= b.policy.max_sse_sessions {
         return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSE session cap reached (${b.policy.max_sse_sessions})" }
     }
-    let parsed = match try validate_sse_open(url, last_event_id, headers, origin, b.policy) {
+    let validated_url = match try validate_sse_open(url, last_event_id, headers, origin, b.policy) {
         .Ok(u) => move u
         .Err(e) => return .SseOpened { id, ok: false, stream_id: 0u64, error: e.message() }
     }
-    if web_cap.eq_ignore_ascii_case(parsed.scheme, "https") {
+    let open = SseOpen.from_validated(validated_url, url, last_event_id, headers, origin)
+    if web_cap.eq_ignore_ascii_case(open.url.scheme, "https") {
         return .SseOpened { id, ok: false, stream_id: 0u64, error: "live TLS SSE streaming requires cleartext http:// loopback or bridge" }
     }
-    let port = parsed.port ?? 80u16
-    let addrs = match try http.HostLookup.resolve(parsed.host) {
+    let port = open.url.port ?? 80u16
+    let addrs = match try http.HostLookup.resolve(open.url.host) {
         .Ok(a) if !a.is_empty() => a
-        _ => return .SseOpened { id, ok: false, stream_id: 0u64, error: "failed to resolve host ${parsed.host}" }
+        _ => return .SseOpened { id, ok: false, stream_id: 0u64, error: "failed to resolve host ${open.url.host}" }
     }
-    if !b.policy.allow_private_ips && is_ssrf_blocked_host(addrs[0]) {
-        return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSRF blocked resolved IP ${addrs[0]}" }
+    if !b.policy.allow_private_ips {
+        if vixen.net_ipc.first_ssrf_blocked_addr(addrs) is .Some(blocked) {
+            return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSRF blocked resolved IP $blocked" }
+        }
     }
     let addr_s = if addrs[0].contains(":") { "[${addrs[0]}]:$port" } else { "${addrs[0]}:$port" }
     let sa = match try std.sys.SocketAddr.parse(addr_s) {
@@ -667,7 +779,7 @@ pub fn NetBroker.handle_sse_open(
         .Ok((f, _)) => move f
         .Err(e) => return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSE connect failed: ${e.kind.message()}" }
     }
-    let req_raw = std.bytes.of_str(build_sse_http_request(parsed, last_event_id, headers, origin))
+    let req_raw = std.bytes.of_str(build_sse_http_request(open.url, open.last_event_id, open.headers, open.origin))
     if (try std.sys.Net.send(fd, req_raw.view_of())).is_err() {
         std.sys.Net.close_quiet(move fd)
         return .SseOpened { id, ok: false, stream_id: 0u64, error: "SSE request send failed" }
@@ -676,20 +788,22 @@ pub fn NetBroker.handle_sse_open(
         .Ok(pair) => move pair
         .Err(e) => { std.sys.Net.close_quiet(move fd); return .SseOpened { id, ok: false, stream_id: 0u64, error: e.message() } }
     }
-    let (status, ct, is_chunked) = match try parse_sse_response_head(head_str) {
-        .Ok(t) => move t
-        .Err(e) => { std.sys.Net.close_quiet(move fd); return .SseOpened { id, ok: false, stream_id: 0u64, error: e.message() } }
+    let head = match try SseResponseHead.parse(head_str) {
+        .Ok(h) => h
+        .Err(e) => { std.sys.Net.close_quiet(move fd); return .SseOpened { id, ok: false, stream_id: 0u64, error: BrokerError.message(e) } }
     }
     let stream_id = b.next_id
     b.next_id += 1u64
-    let state = SseSessionState.new(stream_id, status, ct, is_chunked, b.policy)
+    let state = SseSessionState.from_head(stream_id, head, b.policy)
     if !trailing.is_empty() {
         if (try state.feed_bytes(trailing.view_of())) is .Err(_) { state.closed = true }
     }
     b.sse_slots.push(SseLiveSlot { stream_id, state: move state, fd: .Some(move fd) })
-    .SseOpened { id, ok: true, stream_id, status, content_type: ct }
+    .SseOpened {
+        id, ok: true, stream_id, status: SseResponseHead.status(head),
+        content_type: SseResponseHead.content_type(head),
+    }
 }
-
 pub fn NetBroker.handle_sse_poll(
     mut b: NetBroker, id: u64, stream_id: u64, max_events: u32,
 ) -> vixen.net_ipc.Response needs { std.sys.Net } {
