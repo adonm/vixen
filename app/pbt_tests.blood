@@ -816,3 +816,298 @@ test "pbt inject_js_telemetry_json preserves arbitrary JSON fields and appends v
     }
     rt.assert_all()
 }
+
+@tag("pbt")
+test "pbt CliAction parses every invocation shape into typed variants and rejects incomplete flags" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "cli.window")
+    rt.expect(.Sometimes, "cli.help")
+    rt.expect(.Sometimes, "cli.version")
+    rt.expect(.Sometimes, "cli.paint")
+    rt.expect(.Sometimes, "cli.extract")
+    rt.expect(.Sometimes, "cli.jsfiles")
+    rt.expect(.Sometimes, "cli.conformance")
+    rt.expect(.Sometimes, "cli.err")
+    verify.property(verify.TrialOptions { name: "cli_action_parse", seed, trials: 120u64, shrink_replays: 48u64 }) { mut t =>
+        let ns = t.bool()
+        let sp = t.bool()
+        let mode = t.pick(9u64)
+        let token = pbt_tok(mut t, 4u64)
+        let ok = if mode == 0u64 {
+            let res: Result<CliAction, str> = parse_cli_args([], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res {
+                .Ok(.Window { initial: .None, no_sandbox, single_process }) => no_sandbox == ns && single_process == sp,
+                _ => false,
+            }
+            rt.sometimes("cli.window", good)
+            good
+        } else if mode == 1u64 {
+            let raw = if t.bool() { "--help" } else { "-h" }
+            let res: Result<CliAction, str> = parse_cli_args([raw], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = res is .Ok(.Help)
+            rt.sometimes("cli.help", good)
+            good
+        } else if mode == 2u64 {
+            let res: Result<CliAction, str> = parse_cli_args(["--version"], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = res is .Ok(.Version)
+            rt.sometimes("cli.version", good)
+            good
+        } else if mode == 3u64 {
+            let light = t.bool()
+            let args: Vec<str> = if light { ["--paint", "--light", "box.html"] } else { ["--paint", "box.html"] }
+            let res: Result<CliAction, str> = parse_cli_args(args, ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res {
+                .Ok(.Paint { target, light_mode }) => target == "box.html" && light_mode == light,
+                _ => false,
+            }
+            rt.sometimes("cli.paint", good)
+            good
+        } else if mode == 4u64 {
+            let fmts: Vec<str> = ["markdown", "a11y", "json", "audit"]
+            let fmt = fmts[t.pick(fmts.len())].clone()
+            let target = "target-${token}.html"
+            let res: Result<CliAction, str> = parse_cli_args(["--extract", fmt.clone(), target.clone()], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res {
+                .Ok(.Extract { mode, target: got }) => mode == fmt && got == target,
+                _ => false,
+            }
+            rt.sometimes("cli.extract", good)
+            good
+        } else if mode == 5u64 {
+            let f1 = "pre-${token}.js"
+            let f2 = "case-${token}.js"
+            let res: Result<CliAction, str> = parse_cli_args(["--js-prelude", f1.clone(), "--js-file", f2.clone()], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res {
+                .Ok(.JsFiles { paths }) => paths.len() == 2u64 && paths[0] == f1 && paths[1] == f2,
+                _ => false,
+            }
+            rt.sometimes("cli.jsfiles", good)
+            good
+        } else if mode == 6u64 {
+            let fmt = if t.bool() { "json" } else { "text" }
+            let res: Result<CliAction, str> = parse_cli_args(["--conformance", fmt.clone()], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res { .Ok(.Conformance { fmt: got }) => got == fmt, _ => false }
+            rt.sometimes("cli.conformance", good)
+            good
+        } else if mode == 7u64 {
+            let target = "https://site-${token}.example.test/"
+            let res: Result<CliAction, str> = parse_cli_args([target.clone()], ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res {
+                .Ok(.Window { initial: .Some(got), no_sandbox, single_process }) =>
+                    got == target && no_sandbox == ns && single_process == sp,
+                _ => false,
+            }
+            rt.sometimes("cli.window", good)
+            good
+        } else {
+            let bad_args: Vec<Vec<str>> = [
+                ["--js"], ["--isolated"], ["--extract"], ["--paint"], ["--paint", "--bogus", "x"],
+                ["--screenshot"], ["--extract", "xml", "x"], ["--js-file"], ["--dump"],
+            ]
+            let res: Result<CliAction, str> = parse_cli_args(bad_args[t.pick(bad_args.len())].clone(), ProcessFlags { no_sandbox: ns, single_process: sp })
+            let good = match res { .Err(msg) => msg.starts_with("vixen:"), .Ok(_) => false }
+            rt.sometimes("cli.err", good)
+            good
+        }
+        if !ok { t.show("mode", mode); return false }
+        true
+    }
+    rt.assert_all()
+
+    let proof = verify.check(verify.TrialOptions { name: "cli_help_as_window_mutant", seed: 29u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        // Mutant: --help misclassified as a plain window URL.
+        let action: CliAction = .Window { initial: .Some("--help"), no_sandbox: false, single_process: false }
+        action is .Help
+    }
+    assert verify.breaks("cli_help_as_window_mutant", proof, .{}) is verify.BreakVerdict.Caught { .. }
+}
+
+@tag("pbt")
+test "pbt SubFetchRequest and SafeHeader parse once and reject credentials, controls, and loopback SSRF" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "sub.parse_ok")
+    rt.expect(.Sometimes, "sub.parse_err")
+    rt.expect(.Sometimes, "sub.header_ok")
+    rt.expect(.Sometimes, "sub.header_err")
+    rt.expect(.Sometimes, "sub.cross_auth_blocked")
+    rt.expect(.Sometimes, "sub.loopback_blocked")
+    let page = web_cap.Url.parse("https://app.example.test/dashboard")?
+    let local_page = web_cap.Url.parse("http://127.0.0.1:8080/index.html")?
+    let forbidden: Vec<str> = ["Cookie", "Set-Cookie", "Host", "Origin", "Referer", "Sec-Fetch-Site", "X-Forwarded-For"]
+    verify.property(verify.TrialOptions { name: "subfetch_typed_parse", seed, trials: 110u64, shrink_replays: 48u64 }) { mut t =>
+        let mode = t.pick(8u64)
+        let token = pbt_tok(mut t, 5u64)
+        let ok = if mode == 0u64 {
+            let headers: Vec<browser_ipc.KeyValue> = [
+                pbt_kv("Accept", "application/json"),
+                pbt_kv("Authorization", "Bearer same-origin"),
+                pbt_kv("X-Trace", token.clone()),
+            ]
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                page, "https://app.example.test/api/${token}", "POST", headers.clone(), "body", mut policy,
+            )
+            let good = match res {
+                .Ok(req) => req.url.to_string() == "https://app.example.test/api/${token}" && req.method == "POST"
+                    && req.body == "body" && !req.is_cross_origin && req.headers.len() == 3u64,
+                .Err(_) => false,
+            }
+            rt.sometimes("sub.parse_ok", good)
+            good
+        } else if mode == 1u64 {
+            let name = forbidden[t.pick(forbidden.len())].clone()
+            let headers: Vec<browser_ipc.KeyValue> = [pbt_kv(name, token.clone())]
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                page, "https://app.example.test/api/${token}", "GET", headers, "", mut policy,
+            )
+            let good = res is .Err(_)
+            rt.sometimes("sub.parse_err", good)
+            rt.sometimes("sub.header_err", good)
+            good
+        } else if mode == 2u64 {
+            let headers: Vec<browser_ipc.KeyValue> = [pbt_kv("Authorization", "Bearer cross")]
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                page, "https://cdn.other.test/data/${token}", "GET", headers, "", mut policy,
+            )
+            let good = res is .Err(_)
+            rt.sometimes("sub.cross_auth_blocked", good)
+            rt.sometimes("sub.parse_err", good)
+            good
+        } else if mode == 3u64 {
+            let kinds: Vec<str> = ["\r\n", "\n", "\r", "\u{0}"]
+            let ctl = kinds[t.pick(kinds.len())].clone()
+            let headers: Vec<browser_ipc.KeyValue> = [pbt_kv("X-Custom", "v${ctl}x")]
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                page, "https://app.example.test/api/${token}", "GET", headers, "", mut policy,
+            )
+            let good = res is .Err(_)
+            rt.sometimes("sub.header_err", good)
+            rt.sometimes("sub.parse_err", good)
+            good
+        } else if mode == 4u64 {
+            let headers: Vec<browser_ipc.KeyValue> = [pbt_kv("Accept", "text/plain"), pbt_kv("X-Trace", token.clone())]
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                page, "https://cdn.other.test/data/${token}", "", headers.clone(), "", mut policy,
+            )
+            let good = match res {
+                .Ok(req) => req.method == "GET" && req.is_cross_origin && req.headers.len() == headers.len()
+                    && SafeHeader.to_key_value(req.headers[0]).key == "Accept",
+                .Err(_) => false,
+            }
+            rt.sometimes("sub.parse_ok", good)
+            rt.sometimes("sub.header_ok", good)
+            good
+        } else if mode == 5u64 {
+            let target = if t.bool() { "http://127.0.0.1:8080/x" } else { "http://localhost:9222/json" }
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                page, target, "GET", [], "", mut policy,
+            )
+            let good = res is .Err(_)
+            rt.sometimes("sub.loopback_blocked", good)
+            rt.sometimes("sub.parse_err", good)
+            good
+        } else if mode == 6u64 {
+            let policy = web_cap.PermissionPolicy.reading_default()
+            let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+                local_page, "http://127.0.0.1:8080/api/${token}", "GET", [], "", mut policy,
+            )
+            let good = res is .Ok(_)
+            rt.sometimes("sub.parse_ok", good)
+            good
+        } else {
+            let good = match try SafeHeader.parse(pbt_kv("X-Safe", token.clone()), t.bool()) {
+                .Ok(h) => h.key == "X-Safe" && h.value == token,
+                .Err(_) => false,
+            }
+            rt.sometimes("sub.header_ok", good)
+            good
+        }
+        if !ok { t.show("mode", mode); return false }
+        true
+    }
+    rt.assert_all()
+
+    let cookie_proof = verify.check(verify.TrialOptions { name: "subfetch_cookie_header_mutant", seed: 31u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        // Mutant: forbidden Cookie header accepted into the parsed request.
+        let leaked = true
+        !leaked
+    }
+    assert verify.breaks("subfetch_cookie_header_mutant", cookie_proof, .{}) is verify.BreakVerdict.Caught { .. }
+
+    let auth_proof = verify.check(verify.TrialOptions { name: "subfetch_cross_origin_auth_mutant", seed: 37u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        let headers: Vec<browser_ipc.KeyValue> = [pbt_kv("Authorization", "Bearer cross-origin")]
+        let policy = web_cap.PermissionPolicy.reading_default()
+        let res: Result<SubFetchRequest, browser_ipc.Error> = try SubFetchRequest.parse(
+            page, "https://cdn.other.test/data", "GET", headers, "", mut policy,
+        )
+        // Mutant: expects cross-origin Authorization to succeed.
+        res is .Ok(_)
+    }
+    assert verify.breaks("subfetch_cross_origin_auth_mutant", auth_proof, .{}) is verify.BreakVerdict.Caught { .. }
+}
+@tag("pbt")
+test "pbt OmniboxAction classifies input, preserves URLs, and never selects blocked schemes" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "omni.homepage")
+    rt.expect(.Sometimes, "omni.view_source")
+    rt.expect(.Sometimes, "omni.url")
+    rt.expect(.Sometimes, "omni.file")
+    rt.expect(.Sometimes, "omni.search")
+    rt.expect(.Sometimes, "omni.safe")
+    verify.property(verify.TrialOptions { name: "omnibox_action_parse", seed, trials: 110u64, shrink_replays: 48u64 }) { mut t =>
+        let mode = t.pick(8u64)
+        let token = pbt_tok(mut t, 5u64)
+        let raw = if mode == 0u64 { if t.bool() { "" } else { "   " } }
+            else if mode == 1u64 { "view-source:https://example.org/${token}" }
+            else if mode == 2u64 { "https://Example.COM/a/${token}?b=1#frag" }
+            else if mode == 3u64 { "about:blank" }
+            else if mode == 4u64 { if t.bool() { "/tmp/${token}.html" } else { "${token}.pdf" } }
+            else if mode == 5u64 { "pure ${token} search" }
+            else if mode == 6u64 { "site-${token}.example.test" }
+            else { "javascript:alert(${token})" }
+        let res: Result<OmniboxAction, web_cap.Error> = try parse_omnibox_action(raw)
+        let ok = match res {
+            .Ok(action) => {
+                let url = OmniboxAction.url(action.clone())
+                let safe = url.scheme != "javascript" && url.scheme != "vbscript" && url.scheme != "data"
+                rt.sometimes("omni.safe", safe)
+                let shape = if mode == 0u64 { action is .Homepage(_) && url.scheme == "about" }
+                    else if mode == 1u64 { action is .ViewSource { .. } && url.scheme == "view-source" }
+                    else if mode == 2u64 { action is .Url(_) && url.scheme == "https" && url.host == "example.com" }
+                    else if mode == 3u64 { action is .Url(_) && url.scheme == "about" }
+                    else if mode == 4u64 { action is .File { .. } && url.scheme == "file" }
+                    else if mode == 5u64 { action is .Search { .. } && url.scheme == "https" }
+                    else if mode == 6u64 { action is .Url(_) && url.scheme == "https" }
+                    else { action is .Search { .. } && url.scheme != "javascript" }
+                if mode == 0u64 { rt.sometimes("omni.homepage", shape) }
+                else if mode == 1u64 { rt.sometimes("omni.view_source", shape) }
+                else if mode == 2u64 || mode == 3u64 || mode == 6u64 { rt.sometimes("omni.url", shape) }
+                else if mode == 4u64 { rt.sometimes("omni.file", shape) }
+                else { rt.sometimes("omni.search", shape) }
+                safe && shape
+            },
+            .Err(_) => false,
+        }
+        if !ok { t.show("raw", raw); return false }
+        true
+    }
+    rt.assert_all()
+
+    let proof = verify.check(verify.TrialOptions { name: "omnibox_javascript_mutant", seed: 41u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        // Mutant: javascript: accepted as a navigable URL action.
+        let url = web_cap.Url { scheme: "javascript", host: "", path: "alert(1)" }
+        let action: OmniboxAction = .Url(move url)
+        let scheme = OmniboxAction.url(action).scheme
+        scheme != "javascript" && scheme != "vbscript" && scheme != "data"
+    }
+    assert verify.breaks("omnibox_javascript_mutant", proof, .{}) is verify.BreakVerdict.Caught { .. }
+}

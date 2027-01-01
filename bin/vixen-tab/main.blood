@@ -2,6 +2,70 @@ namespace vixen_tab
 
 pub const TAB_CAPS: str = "[.Stdio]"
 
+/// Typed failure for empty site keys and cross-origin lock attempts.
+@derive(Eq, Show)
+pub enum SiteLockError {
+    EmptySiteKey
+    SiteMismatch { locked: str, rejected: str }
+}
+
+pub fn SiteLockError.message(e: SiteLockError) -> str {
+    match e {
+        .EmptySiteKey => "invalid site key: empty site key",
+        .SiteMismatch { locked, rejected } => "site-isolation violation: worker locked to $locked, rejected $rejected",
+    }
+}
+
+/// Non-empty validated origin site key; only construction enforces the invariant.
+@sealed
+@derive(Eq, Show)
+pub struct SiteKey {
+    priv raw: str,
+}
+
+pub fn SiteKey.parse(raw: str) -> SiteKey fails { SiteLockError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail .EmptySiteKey }
+    SiteKey { raw: trimmed.clone() }
+}
+
+pub fn SiteKey.as_str(key: SiteKey) -> str { key.raw.clone() }
+
+/// Worker site-isolation lock: unlocked until a valid site key is bound, then immutable.
+@derive(Eq, Show)
+pub enum SiteLock {
+    Unlocked
+    Locked(SiteKey)
+}
+
+pub fn SiteLock.from_key(raw: str) -> SiteLock fails { SiteLockError } {
+    .Locked(SiteKey.parse(raw)?)
+}
+
+pub fn SiteLock.locked_key(lock: SiteLock) -> str {
+    match lock {
+        .Locked(key) => key.raw.clone(),
+        .Unlocked => "",
+    }
+}
+
+pub fn SiteLock.is_locked(lock: SiteLock) -> bool {
+    lock is .Locked(_)
+}
+
+pub fn SiteLock.enforce(lock: SiteLock, raw_key: str) -> SiteLock fails { SiteLockError } {
+    if !SiteLock.is_locked(lock) { return SiteLock.from_key(raw_key)? }
+    let key = SiteKey.parse(raw_key)?
+    match lock {
+        .Locked(existing) => {
+            let existing_key = existing.clone()
+            if existing_key == key { .Locked(move existing_key) }
+            else { fail .SiteMismatch { locked: existing_key.raw.clone(), rejected: raw_key.clone() } }
+        }
+        .Unlocked => .Locked(move key),
+    }
+}
+
 pub struct IpcPipeState {
     pub fb: browser_ipc.FrameBuffer = browser_ipc.FrameBuffer.new()
     pub next_sub_req_id: u64 = 1
@@ -104,7 +168,7 @@ priv fn empty_tab_dl(viewport_width: f32, dark_mode: bool) -> paint.DisplayList 
 }
 
 pub struct LiveTabSession {
-    pub assigned_site: str = ""
+    pub site_lock: SiteLock = .Unlocked
     pub next_sub_req_id: u64 = 1
     pub binary_framing: bool = false
     pub active_url: Option<web_cap.Url> = .None
@@ -520,7 +584,7 @@ priv fn snapshot_storage(rt: web_runtime.WebRuntime, allow_storage: bool) -> Vec
 
 priv fn idle_frame_update(id: u64, session: LiveTabSession) -> browser_ipc.TabResp {
     browser_ipc.TabResp.FrameUpdate {
-        id, site_key: session.assigned_site.clone(), dirty: false, default_prevented: false,
+        id, site_key: SiteLock.locked_key(session.site_lock), dirty: false, default_prevented: false,
         listeners_invoked: 0, fired_timers: 0, fired_raf: 0, pending_work: false, next_delay_ms: 0,
         title: "", display_list_bin: [], display_list_json: "", layout_text: "", layout_json: "",
         canvas_cmd_count: 0, storage_updates: [], js_logs: [], js_errors: [],
@@ -555,7 +619,7 @@ priv fn build_frame_update(
         }
     }
     browser_ipc.TabResp.FrameUpdate {
-        id, site_key: session.assigned_site.clone(), dirty, default_prevented, listeners_invoked,
+        id, site_key: SiteLock.locked_key(session.site_lock), dirty, default_prevented, listeners_invoked,
         fired_timers, fired_raf, pending_work, next_delay_ms,
         title: if dirty { session.doc.title.clone() } else { "" },
         display_list_bin: if dirty { session.display_list.to_binary() } else { [] },
@@ -699,11 +763,13 @@ priv fn handle_tab_render_page(
         .Ok(u) => u
         .Err(e) => return .Error { id, message: "invalid URL `$url`: ${e.message()}" }
     }
-    let site_key = browser_ipc.site_key_for_url(parsed_url)
-    if session.assigned_site.is_empty() { session.assigned_site = site_key.clone() }
-    else if session.assigned_site != site_key {
-        return .Error { id, message: "site-isolation violation: worker locked to ${session.assigned_site}, rejected $site_key" }
+    let raw_site_key = browser_ipc.site_key_for_url(parsed_url)
+    let next_lock = match try SiteLock.enforce(session.site_lock, raw_site_key) {
+        .Ok(lock) => lock
+        .Err(e) => return .Error { id, message: SiteLockError.message(e) }
     }
+    session.site_lock = next_lock
+    let site_key = SiteLock.locked_key(session.site_lock)
     let vp_width: f32 = if std.f64.is_finite(viewport_width) && viewport_width > 0.0 { viewport_width.to_f32() } else { 1024.0 }
     let palette = tab_palette(dark_mode)
     let js_out = if allow_js {
@@ -771,7 +837,7 @@ priv fn handle_tab_tick(id: u64, now_ms: u64, include_debug_dumps: bool, mut ses
 pub fn handle_tab_req_session(req: browser_ipc.TabReq, mut session: LiveTabSession) -> browser_ipc.TabResp needs { web_runtime.Fetch } {
     if session.next_sub_req_id == 0 { session.next_sub_req_id = 1 }
     match req {
-        .Ping { id } => .Pong { id, site_key: session.assigned_site.clone(), caps: TAB_CAPS }
+        .Ping { id } => .Pong { id, site_key: SiteLock.locked_key(session.site_lock), caps: TAB_CAPS }
         .NegotiateBinary { id } => {
             session.binary_framing = true
             .BinaryReady { id, protocol_version: browser_ipc.TAB_BINARY_PROTOCOL_VERSION, caps: TAB_CAPS }

@@ -165,28 +165,65 @@ pub fn probe_proc_sandbox_status(pid: u32) -> KernelSandboxStatus needs { std.sy
     parse_proc_status_sandbox(text)
 }
 
-pub fn build_sandbox_preload_env(site_key: str, epoch: u64, arch: sandbox_ipc.SandboxArch, so_path: str) -> Vec<str> fails { browser_ipc.Error } {
-    let plan = sandbox_ipc.SandboxPlan.for_tab(site_key, epoch, arch)
+/// Sealed sandbox preload environment derived once from a verified `SandboxPlan`.
+@sealed
+@derive(Eq, Show)
+pub struct SandboxPreloadEnv {
+    priv preload_so: str,
+    priv bpf_hex: str,
+    priv ll_fs: u64,
+    priv ll_net: u64,
+    priv ll_scoped: u64,
+    priv nofile: u64,
+    priv site_hash: str,
+}
+
+pub fn SandboxPreloadEnv.build(
+    site_key: str, epoch: u64, arch: sandbox_ipc.SandboxArch, so_path: str,
+) -> SandboxPreloadEnv fails { browser_ipc.Error } {
+    let clean_site = site_key.trim()
+    if clean_site.is_empty() { fail browser_ipc.Error.InvalidJson("sandbox preload requires non-empty site key") }
+    let clean_so = so_path.trim()
+    if clean_so.is_empty() { fail browser_ipc.Error.InvalidJson("sandbox preload requires non-empty shared object path") }
+    let plan = sandbox_ipc.SandboxPlan.for_tab(clean_site, epoch, arch)
     let guard = try { sandbox_ipc.SandboxGuard.seal(plan)? } catch { e => fail browser_ipc.Error.InvalidJson("SandboxGuard.seal failed: ${e.message()}") }
-    let _att = try { sandbox_ipc.SandboxGuard.verify_and_consume(move guard, site_key, epoch)? } catch { e => fail browser_ipc.Error.InvalidJson("SandboxGuard.verify_and_consume failed: ${e.message()}") }
+    let _att = try { sandbox_ipc.SandboxGuard.verify_and_consume(move guard, clean_site, epoch)? } catch { e => fail browser_ipc.Error.InvalidJson("SandboxGuard.verify_and_consume failed: ${e.message()}") }
     let prog = try { plan.build_seccomp_bpf()? } catch { e => fail browser_ipc.Error.InvalidJson("build_seccomp_bpf failed: ${e.message()}") }
     let bpf_bytes = std.bytes.Bytes.with_capacity(prog.len() * 8u64)
     sandbox_ipc.encode_seccomp_bpf_into(prog.view_of(), mut bpf_bytes)
     let ll = plan.landlock_ruleset
-    let digest = std.hash.blake3(std.bytes.of_str(site_key).view_of())
+    let digest = std.hash.blake3(std.bytes.of_str(clean_site).view_of())
     let raw_digest: [u8] = digest
-    [
-        "LD_PRELOAD=$so_path", "LD_BIND_NOW=1",
-        "VIXEN_SANDBOX_BPF=${std.enc.hex_str(bpf_bytes.view_of())}",
-        "VIXEN_SANDBOX_LL_FS=${ll.handled_access_fs}",
-        "VIXEN_SANDBOX_LL_NET=${ll.handled_access_net}",
-        "VIXEN_SANDBOX_LL_SCOPED=${ll.scoped}",
-        "VIXEN_SANDBOX_NOFILE=${plan.max_fds}",
-        "VIXEN_SANDBOX_REQUIRED=1",
-        "VIXEN_SITE_HASH=${std.enc.hex_str(raw_digest)}",
-    ]
+    SandboxPreloadEnv {
+        preload_so: clean_so.clone(),
+        bpf_hex: std.enc.hex_str(bpf_bytes.view_of()),
+        ll_fs: ll.handled_access_fs,
+        ll_net: ll.handled_access_net,
+        ll_scoped: ll.scoped,
+        nofile: plan.max_fds.to_u64(),
+        site_hash: std.enc.hex_str(raw_digest),
+    }
 }
 
+pub fn SandboxPreloadEnv.preload_so(env: SandboxPreloadEnv) -> str { env.preload_so.clone() }
+pub fn SandboxPreloadEnv.site_hash(env: SandboxPreloadEnv) -> str { env.site_hash.clone() }
+pub fn SandboxPreloadEnv.entries(env: SandboxPreloadEnv) -> Vec<str> {
+    let out: Vec<str> = [
+        "LD_PRELOAD=${SandboxPreloadEnv.preload_so(env)}", "LD_BIND_NOW=1",
+        "VIXEN_SANDBOX_BPF=${env.bpf_hex}",
+        "VIXEN_SANDBOX_LL_FS=${env.ll_fs}",
+        "VIXEN_SANDBOX_LL_NET=${env.ll_net}",
+        "VIXEN_SANDBOX_LL_SCOPED=${env.ll_scoped}",
+        "VIXEN_SANDBOX_NOFILE=${env.nofile}",
+        "VIXEN_SANDBOX_REQUIRED=1",
+        "VIXEN_SITE_HASH=${SandboxPreloadEnv.site_hash(env)}",
+    ]
+    out
+}
+
+pub fn build_sandbox_preload_env(site_key: str, epoch: u64, arch: sandbox_ipc.SandboxArch, so_path: str) -> Vec<str> fails { browser_ipc.Error } {
+    SandboxPreloadEnv.build(site_key, epoch, arch, so_path)?.entries()
+}
 pub fn inject_js_telemetry_json(base_json: str, js_instructions: u64, js_logs: Vec<str>, js_errors: Vec<str>) -> str {
     let trimmed = base_json.trim()
     if !trimmed.ends_with("}") { return base_json.clone() }
@@ -273,28 +310,103 @@ priv fn is_forbidden_subfetch_header(name: str, is_cross_origin: bool) -> bool {
     }
 }
 
-pub fn validate_subfetch_headers(headers: Vec<browser_ipc.KeyValue>, is_cross_origin: bool) -> Result<(), str> {
-    for kv in headers {
-        if has_header_ctl(kv.value) { return .Err("blocked sub-fetch header `${kv.key}` containing control bytes") }
-        if is_forbidden_subfetch_header(kv.key, is_cross_origin) { return .Err("blocked forbidden sub-fetch request header `${kv.key}`") }
-    }
-    .Ok(())
+/// Sealed validated sub-fetch request header (no CR/LF/NUL, no forbidden or cross-origin credentials).
+@sealed
+@derive(Eq, Show)
+pub struct SafeHeader {
+    priv key: str,
+    priv value: str,
 }
 
-pub fn validate_subfetch_request(page_url: web_cap.Url, raw_sub_url: str, headers: Vec<browser_ipc.KeyValue>, mut policy: web_cap.PermissionPolicy) -> Result<web_cap.Url, str> {
-    let parsed_sub = match is_allowed_subfetch_url(raw_sub_url) { .Ok(u) => u, .Err(msg) => return .Err(msg) }
+pub fn SafeHeader.parse(kv: browser_ipc.KeyValue, is_cross_origin: bool) -> SafeHeader fails { browser_ipc.Error } {
+    if has_header_ctl(kv.key) || has_header_ctl(kv.value) {
+        fail browser_ipc.Error.InvalidJson("blocked sub-fetch header `${kv.key}` containing control bytes")
+    }
+    if is_forbidden_subfetch_header(kv.key, is_cross_origin) {
+        fail browser_ipc.Error.InvalidJson("blocked forbidden sub-fetch request header `${kv.key}`")
+    }
+    SafeHeader { key: kv.key.trim().clone(), value: kv.value.clone() }
+}
+
+pub fn SafeHeader.key(h: SafeHeader) -> str { h.key.clone() }
+pub fn SafeHeader.value(h: SafeHeader) -> str { h.value.clone() }
+pub fn SafeHeader.to_key_value(h: SafeHeader) -> browser_ipc.KeyValue {
+    browser_ipc.KeyValue { key: SafeHeader.key(h), value: SafeHeader.value(h) }
+}
+
+/// Sealed parsed sub-fetch request: URL, method, headers, and body validated once before dialing.
+@sealed
+@derive(Eq, Show)
+pub struct SubFetchRequest {
+    priv url: web_cap.Url,
+    priv method: str,
+    priv headers: Vec<SafeHeader>,
+    priv body: str,
+    priv is_cross_origin: bool,
+}
+
+priv fn validate_subfetch_headers(headers: Vec<browser_ipc.KeyValue>, is_cross_origin: bool) -> Result<Vec<SafeHeader>, str> {
+    let safe_headers: Vec<SafeHeader> = Vec.with_capacity(headers.len())
+    for kv in headers {
+        match try SafeHeader.parse(kv, is_cross_origin) {
+            .Ok(h) => safe_headers.push(move h)
+            .Err(e) => return .Err(e.message())
+        }
+    }
+    .Ok(move safe_headers)
+}
+
+priv fn validate_subfetch_request(
+    page_url: web_cap.Url, raw_sub_url: str, headers: Vec<browser_ipc.KeyValue>, mut policy: web_cap.PermissionPolicy,
+    method: str = "GET", body: str = "",
+) -> Result<SubFetchRequest, str> {
+    let parsed_sub = match is_allowed_subfetch_url(raw_sub_url) {
+        .Ok(u) => move u
+        .Err(msg) => return .Err(msg)
+    }
     let page_origin = page_url.origin()
-    if policy.check(page_origin, web_cap.SiteCapability.Network, 0u64) == .Deny { return .Err("sub-fetch blocked by PermissionPolicy for page origin `$page_origin`") }
+    if policy.check(page_origin.clone(), web_cap.SiteCapability.Network, 0u64) == .Deny {
+        return .Err("sub-fetch blocked by PermissionPolicy for page origin `$page_origin`")
+    }
     let target_origin = parsed_sub.origin()
-    if policy.check(target_origin, web_cap.SiteCapability.Network, 0u64) == .Deny { return .Err("sub-fetch blocked by PermissionPolicy for target origin `$target_origin`") }
+    if policy.check(target_origin.clone(), web_cap.SiteCapability.Network, 0u64) == .Deny {
+        return .Err("sub-fetch blocked by PermissionPolicy for target origin `$target_origin`")
+    }
     let is_cross_origin = !browser_ipc.is_same_site(page_url, parsed_sub)
     if is_cross_origin && is_loopback_host(parsed_sub.host) && !is_loopback_host(page_url.host) {
         return .Err("blocked cross-origin sub-fetch to loopback host `${parsed_sub.host}`")
     }
-    if validate_subfetch_headers(headers, is_cross_origin) is .Err(hdr_err) { return .Err(hdr_err) }
-    .Ok(move parsed_sub)
+    let safe_headers = match validate_subfetch_headers(headers, is_cross_origin) {
+        .Ok(h) => move h
+        .Err(msg) => return .Err(msg)
+    }
+    let trimmed_method = method.trim()
+    let eff_method = if trimmed_method.is_empty() { "GET" } else { trimmed_method }
+    .Ok(SubFetchRequest {
+        url: parsed_sub, method: eff_method.clone(), headers: safe_headers,
+        body: body.clone(), is_cross_origin,
+    })
 }
 
+pub fn SubFetchRequest.parse(
+    page_url: web_cap.Url, raw_sub_url: str, method: str,
+    headers: Vec<browser_ipc.KeyValue>, body: str, mut policy: web_cap.PermissionPolicy,
+) -> SubFetchRequest fails { browser_ipc.Error } {
+    match validate_subfetch_request(page_url, raw_sub_url, headers, mut policy, method, body) {
+        .Ok(req) => req
+        .Err(msg) => fail browser_ipc.Error.InvalidJson(msg)
+    }
+}
+
+pub fn SubFetchRequest.url(req: SubFetchRequest) -> web_cap.Url { req.url.clone() }
+pub fn SubFetchRequest.method(req: SubFetchRequest) -> str { req.method.clone() }
+pub fn SubFetchRequest.body(req: SubFetchRequest) -> str { req.body.clone() }
+pub fn SubFetchRequest.is_cross_origin(req: SubFetchRequest) -> bool { req.is_cross_origin }
+pub fn SubFetchRequest.to_key_values(req: SubFetchRequest) -> Vec<browser_ipc.KeyValue> {
+    let out: Vec<browser_ipc.KeyValue> = Vec.with_capacity(req.headers.len())
+    for h in req.headers { out.push(SafeHeader.to_key_value(h)) }
+    out
+}
 priv fn seed_coordinator_table(mut table: browser_ipc.ProcessTable) needs { std.sys.Process } {
     let pid = std.sys.Process.pid()
     for r in table.records { if r.role == "vixen-ui" && r.pid == pid && r.alive { return } }
@@ -707,10 +819,12 @@ priv fn subfetch_err_reply(req_id: u64, error: str) -> browser_ipc.TabReq {
 
 priv fn ProcessSupervisor.broker_subfetch_req(mut sup: ProcessSupervisor, page_url: web_cap.Url, sub_id: u64, sub_url: str, method: str, headers: Vec<browser_ipc.KeyValue>, body: str, sub_fetches: u64) -> browser_ipc.TabReq needs { std.sys.Process } {
     if sub_fetches > MAX_SUB_FETCHES_PER_RENDER { return subfetch_err_reply(sub_id, "sub-fetch limit ($MAX_SUB_FETCHES_PER_RENDER) exceeded") }
-    let parsed_sub = match validate_subfetch_request(page_url, sub_url, headers, mut sup.policy) {
-        .Ok(u) => u, .Err(deny_msg) => return subfetch_err_reply(sub_id, deny_msg)
+    let req = match try SubFetchRequest.parse(page_url, sub_url, method, headers, body, mut sup.policy) {
+        .Ok(r) => move r
+        .Err(e) => return subfetch_err_reply(sub_id, e.message())
     }
-    match try sup.fetch_text(parsed_sub.to_string(), method, headers, body, page_url.origin()) {
+    let safe_headers = SubFetchRequest.to_key_values(req)
+    match try sup.fetch_text(SubFetchRequest.url(req).to_string(), SubFetchRequest.method(req), safe_headers, SubFetchRequest.body(req), page_url.origin()) {
         .Ok(.TextResult { ok, status, content_type, body: net_body, error, .. }) => browser_ipc.TabReq.SubFetchResp { req_id: sub_id, ok, status, content_type, body: net_body, error }
         .Ok(.Error { message, .. }) => subfetch_err_reply(sub_id, message)
         .Ok(other) => subfetch_err_reply(sub_id, "unexpected vixen-net reply: ${std.text.show(other)}")
