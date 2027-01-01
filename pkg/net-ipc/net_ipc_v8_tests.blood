@@ -161,3 +161,77 @@ test "v8 SecureMap header indexing normalizes case, preserves first value, and s
     m2.for_each { k, _ => k2.push(k.clone()) }
     assert k1 == k2
 }
+test "v9 redirect decision enforces scheme, SSRF, cross-origin headers, method rewrite, and permission policy" {
+    let cur = web_cap.Url.parse("https://a.test/dir/page?x=1#frag")?
+    let policy = RedirectPolicy {}
+    let decision = parse_redirect_decision(cur, 302u16, .Some("https://b.test/next"), 0u32, policy)?
+    let target = match decision {
+        .Follow(t) => t.clone()
+        .NotRedirect | .MissingLocation => { assert false; RedirectTarget { url: cur.clone(), cross_origin: false, from_origin: "", to_origin: "" } }
+    }
+    assert target.url.to_string() == "https://b.test/next#frag" && target.cross_origin
+    assert target.from_origin == "https://a.test" && target.to_origin == "https://b.test"
+
+    let headers: Vec<Header> = [
+        Header { key: "Authorization", value: "Bearer secret" },
+        Header { key: "Cookie", value: "sid=1" },
+        Header { key: "Origin", value: "https://a.test" },
+        Header { key: "Accept", value: "application/json" },
+        Header { key: "X-Trace", value: "t1" },
+    ]
+    let cross = strip_redirect_headers(headers.clone(), true)
+    assert cross.len() == 2u64
+    assert header_get(ipc_headers_to_pairs(cross), "authorization").is_none()
+    assert header_get(ipc_headers_to_pairs(cross), "cookie").is_none()
+    assert header_get(ipc_headers_to_pairs(cross), "origin").is_none()
+    assert header_get(ipc_headers_to_pairs(cross), "accept") == .Some("application/json")
+    assert header_get(ipc_headers_to_pairs(cross), "x-trace") == .Some("t1")
+    let same = strip_redirect_headers(headers.clone(), false)
+    assert same.len() == 5u64
+    assert header_get(ipc_headers_to_pairs(same), "authorization") == .Some("Bearer secret")
+    assert header_get(ipc_headers_to_pairs(same), "cookie") == .Some("sid=1")
+    let pairs: Vec<(str, str)> = [("Authorization", "Bearer x"), ("Cookie", "a=1"), ("X-Keep", "ok")]
+    let pair_kept = strip_redirect_header_pairs(pairs, true)
+    assert pair_kept.len() == 1u64 && pair_kept[0].0 == "X-Keep"
+
+    let cur_http = web_cap.Url.parse("http://public.test/start")?
+    let blocked: Result<RedirectDecision, web_cap.Error> = try parse_redirect_decision(cur_http, 302u16, .Some("http://127.0.0.1:8080/admin"), 0u32, policy)
+    assert blocked is .Err(_)
+    let allowed: Result<RedirectDecision, web_cap.Error> = try parse_redirect_decision(cur_http, 302u16, .Some("http://127.0.0.1:8080/admin"), 0u32, RedirectPolicy { allow_private_ips: true })
+    assert allowed is .Ok(.Follow { .. })
+    let bad_scheme: Result<RedirectDecision, web_cap.Error> = try parse_redirect_decision(cur, 302u16, .Some("file:///etc/passwd"), 0u32, policy)
+    assert bad_scheme is .Err(_)
+    let downgrade: Result<RedirectDecision, web_cap.Error> = try parse_redirect_decision(cur, 302u16, .Some("http://b.test/down"), 0u32, policy)
+    assert downgrade is .Err(_)
+    let hop_limit: Result<RedirectDecision, web_cap.Error> = try parse_redirect_decision(cur, 302u16, .Some("/loop"), 10u32, RedirectPolicy { max_redirects: 10u32 })
+    assert hop_limit is .Err(_)
+
+    let perms = web_cap.PermissionPolicy.reading_default()
+    perms.set("https://b.test", web_cap.SiteCapability.Network, .Deny)
+    let denied: Result<RedirectDecision, web_cap.Error> = try decide_redirect(
+        cur, 302u16, .Some("https://b.test/next"), 0u32, RedirectPolicy { enforce_permissions: true }, mut perms, 0u64,
+    )
+    assert denied is .Err(_)
+    let perms_ok = web_cap.PermissionPolicy.reading_default()
+    let allowed_pol: Result<RedirectDecision, web_cap.Error> = try decide_redirect(
+        cur, 302u16, .Some("https://allowed.test/next"), 0u32, RedirectPolicy { enforce_permissions: true }, mut perms_ok, 0u64,
+    )
+    assert allowed_pol is .Ok(.Follow { .. })
+
+    let post_headers: Vec<Header> = [
+        Header { key: "Authorization", value: "Bearer secret" },
+        Header { key: "Cookie", value: "sid=1" },
+        Header { key: "Content-Type", value: "application/json" },
+        Header { key: "X-Trace", value: "t1" },
+    ]
+    let hop = plan_redirect_hop(
+        cur, 303u16, .Some("https://b.test/next"), 0u32, policy, .Post, post_headers,
+        http.ClientBody.Text { data: "body" }, "https://a.test",
+    )?
+    assert hop.next_method == .Get && hop.next_body == http.ClientBody.Empty && hop.next_origin.is_empty()
+    assert header_get(ipc_headers_to_pairs(hop.next_headers), "authorization").is_none()
+    assert header_get(ipc_headers_to_pairs(hop.next_headers), "content-type").is_none()
+    assert header_get(ipc_headers_to_pairs(hop.next_headers), "x-trace") == .Some("t1")
+    assert parse_redirect_decision(cur, 200u16, .Some("https://b.test"), 0u32, policy)? is .NotRedirect
+    assert parse_redirect_decision(cur, 302u16, .None, 0u32, policy)? is .MissingLocation
+}

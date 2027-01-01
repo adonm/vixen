@@ -316,14 +316,12 @@ priv fn cache_store_response(
 }
 
 priv fn resolve_live_net_redirect(cur_url: web_cap.Url, r: http.ClientResponse, hop: u32) -> Option<web_cap.Url> fails { web_cap.Error } {
-    if !vixen.net_ipc.is_redirect(r.status) || hop >= vixen.net_ipc.MAX_REDIRECTS { return .None }
-    let .Some(loc) = r.headers.get("location") else { return .None }
-    if loc.is_empty() { return .None }
-    let .Some(next_url) = (try cur_url.resolve(loc)).ok() else { return .None }
-    if cur_url.scheme == "https" && next_url.scheme == "http" {
-        fail web_cap.Error.Network("blocked https->http redirect to ${next_url.to_string()}")
-    }
-    .Some(next_url)
+    let decision = vixen.net_ipc.parse_redirect_decision(
+        cur_url, r.status, r.headers.get("location"), hop, vixen.net_ipc.RedirectPolicy {},
+    )?
+    if !decision.is_follow() { return .None }
+    let .Some(target) = decision.target() else { return .None }
+    .Some(target.url.clone())
 }
 
 priv fn should_cache_live_response(result: web_cap.HttpResponse, saw_set_cookie: bool, had_cookie: bool) -> bool {
@@ -395,11 +393,18 @@ pub layer LiveNet: web_cap.Net needs { http.Client, std.sys.Clock } {
 
 pub layer LiveAssetNet: web_cap.AssetNet needs { http.Client } {
     fn get_bytes(url: web_cap.Url) -> web_cap.RawResponse fails { web_cap.Error } {
-        let req = build_http_get_request(url.to_string(), false, .None)
-        let redirects = http.RedirectConfig { max_redirects: vixen.net_ipc.MAX_REDIRECTS, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
-        let resp = try { http.execute_with_redirects(req, redirects)? } catch { e => fail web_cap.Error.Network(vixen.net_ipc.format_http_error(e)) }
+        let cur_url = url.clone()
+        let hop: u32 = 0u32
+        let resp: http.ClientResponse = loop {
+            let req = build_http_get_request(cur_url.to_string(), false, .None)
+            let r = try { http.Client.execute(req)? } catch { e => fail web_cap.Error.Network(vixen.net_ipc.format_http_error(e)) }
+            match resolve_live_net_redirect(cur_url, r, hop)? {
+                .Some(next_url) => { cur_url = next_url; hop += 1u32; continue }
+                .None => break r
+            }
+        }
         web_cap.RawResponse {
-            final_url: final_url_or(resp.url, url), status: resp.status,
+            final_url: final_url_or(resp.url, cur_url), status: resp.status,
             content_type: resp.headers.get("content-type") ?? "application/octet-stream",
             body: move resp.body, cache_control: resp.headers.get("cache-control") ?? "",
         }
@@ -658,20 +663,13 @@ pub fn fetch_page_concurrent(input: str, mut policy: web_cap.PermissionPolicy) -
 }
 
 priv fn resolve_post_redirect(cur_url: web_cap.Url, r: http.ClientResponse, hop: u32, now_ms: u64, mut policy: web_cap.PermissionPolicy) -> Option<web_cap.Url> fails { web_cap.Error } {
-    if !vixen.net_ipc.is_redirect(r.status) { return .None }
-    let .Some(raw_loc) = r.headers.get("location") else { return .None }
-    let loc = raw_loc.trim()
-    if loc.is_empty() { return .None }
-    if hop >= vixen.net_ipc.MAX_REDIRECTS { fail web_cap.Error.Network("too many redirects (>${vixen.net_ipc.MAX_REDIRECTS}) from ${cur_url.to_string()}") }
-    let next_url = try { cur_url.resolve(loc)? } catch { e => fail web_cap.Error.InvalidUrl(e.message()) }
-    if next_url.scheme != "http" && next_url.scheme != "https" { fail web_cap.Error.UnsupportedScheme(next_url.scheme) }
-    if web_cap.eq_ignore_ascii_case(cur_url.scheme, "https") && web_cap.eq_ignore_ascii_case(next_url.scheme, "http") {
-        fail web_cap.Error.Network("blocked https->http redirect to ${next_url.to_string()}")
-    }
-    if policy.check(next_url.origin(), .Network, now_ms) == .Deny {
-        fail web_cap.Error.Denied { capability: "Net", origin: next_url.origin() }
-    }
-    .Some(move next_url)
+    let decision = vixen.net_ipc.decide_redirect(
+        cur_url, r.status, r.headers.get("location"), hop,
+        vixen.net_ipc.RedirectPolicy { enforce_permissions: true }, mut policy, now_ms,
+    )?
+    if !decision.is_follow() { return .None }
+    let .Some(target) = decision.target() else { return .None }
+    .Some(target.url.clone())
 }
 
 pub fn submit_http_post_with_cookies(sub: web_storage.FormSubmission, mut policy: web_cap.PermissionPolicy, mut cookies: web_storage.CookieJar) -> browser.FetchedPage needs { http.Client, web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {

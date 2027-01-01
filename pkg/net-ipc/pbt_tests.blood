@@ -225,3 +225,108 @@ test "pbt decode_body round-trips and bounds identity, gzip, deflate, zstd, and 
     }
     rt.assert_all()
 }
+
+@tag("pbt")
+test "pbt redirect decisions never leak cross-origin credentials and reject private/downgrade targets" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "redir.follow")
+    rt.expect(.Sometimes, "redir.same")
+    rt.expect(.Sometimes, "redir.cross")
+    rt.expect(.Sometimes, "redir.strip")
+    rt.expect(.Sometimes, "redir.preserve")
+    rt.expect(.Sometimes, "redir.private_blocked")
+    rt.expect(.Sometimes, "redir.downgrade_blocked")
+    rt.expect(.Sometimes, "redir.hop_blocked")
+    let cur_urls: Vec<web_cap.Url> = [
+        web_cap.Url.parse("https://a.test/dir/page#frag")?,
+        web_cap.Url.parse("http://a.test/dir/page")?,
+    ]
+    let locs: Vec<str> = [
+        "/same-path", "https://b.test/other", "http://127.0.0.1:8080/admin",
+        "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd",
+        "http://b.test/down", "https://[::1]/secret",
+    ]
+    verify.property(verify.TrialOptions { name: "redirect_decision_security", seed, trials: 100u64, shrink_replays: 48u64 }) { mut t =>
+        let cur = cur_urls[t.pick(cur_urls.len())].clone()
+        let loc = locs[t.pick(locs.len())].clone()
+        let hop = if t.pick(4u64) == 0u64 { 3u32 } else { t.uint_span(0u64, 2u64).to_u32() }
+        let policy = RedirectPolicy { max_redirects: 3u32 }
+        let headers: Vec<Header> = [
+            Header { key: "Authorization", value: "Bearer secret" },
+            Header { key: "Cookie", value: "sid=1" },
+            Header { key: "Origin", value: "https://a.test" },
+            Header { key: "X-Keep", value: "yes" },
+        ]
+        let res: Result<RedirectDecision, web_cap.Error> = try parse_redirect_decision(cur, 302u16, .Some(loc.clone()), hop, policy)
+        match res {
+            .Err(_) => {
+                let expect_hop = hop >= 3u32
+                let cur_s = web_cap.to_ascii_lower(cur.scheme)
+                let is_downgrade = cur_s == "https" && loc.starts_with("http://")
+                let is_bad_scheme = loc.starts_with("file://")
+                let is_private_target = loc.contains("127.0.0.1") || loc.contains("169.254.") || loc.contains("[::1]")
+                let ok = expect_hop || is_downgrade || is_bad_scheme || is_private_target
+                rt.sometimes("redir.private_blocked", is_private_target)
+                rt.sometimes("redir.downgrade_blocked", is_downgrade)
+                rt.sometimes("redir.hop_blocked", expect_hop)
+                if !ok { t.show("cur", cur.to_string()); t.show("loc", loc); return false }
+                true
+            },
+            .Ok(dec) => {
+                let target = match dec {
+                    .Follow(tg) => tg
+                    .NotRedirect | .MissingLocation => { t.show("why", "unexpected stop"); return false }
+                }
+                rt.sometimes("redir.follow", true)
+                if hop >= 3u32 || loc.starts_with("file://") || (web_cap.to_ascii_lower(cur.scheme) == "https" && loc.starts_with("http://")) {
+                    t.show("why", "should_err");
+                    return false
+                }
+                if target.cross_origin {
+                    rt.sometimes("redir.cross", true)
+                    let kept = strip_redirect_headers(headers.clone(), true)
+                    let leak = kept.contains(Header { key: "Authorization", value: "Bearer secret" })
+                        || kept.contains(Header { key: "Cookie", value: "sid=1" })
+                        || kept.contains(Header { key: "Origin", value: "https://a.test" })
+                    let keep = kept.contains(Header { key: "X-Keep", value: "yes" })
+                    let strip_ok = !leak && keep
+                    rt.sometimes("redir.strip", strip_ok)
+                    if !strip_ok { t.show("loc", loc); return false }
+                } else {
+                    rt.sometimes("redir.same", true)
+                    let kept = strip_redirect_headers(headers.clone(), false)
+                    let same_ok = kept.contains(Header { key: "Authorization", value: "Bearer secret" }) && kept.contains(Header { key: "X-Keep", value: "yes" })
+                    rt.sometimes("redir.preserve", same_ok)
+                    if !same_ok { t.show("loc", loc); return false }
+                }
+                true
+            },
+        }
+    }
+    rt.assert_all()
+}
+
+@tag("pbt")
+test "verify.breaks catches cross-origin redirect header leakage and SSRF redirect bypass" {
+    let leak_proof = verify.check(verify.TrialOptions { name: "redirect_dup_header_leak", seed: 11u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        let headers: Vec<Header> = [
+            Header { key: "Authorization", value: "Bearer secret" },
+            Header { key: "Cookie", value: "sid=1" },
+        ]
+        // Mutant: cross-origin stripping omitted.
+        let kept = headers
+        let leaked = kept.contains(Header { key: "Authorization", value: "Bearer secret" }) || kept.contains(Header { key: "Cookie", value: "sid=1" })
+        !leaked
+    }
+    assert verify.breaks("redirect_dup_header_leak", leak_proof, .{}) is verify.BreakVerdict.Caught { .. }
+
+    let ssrf_proof = verify.check(verify.TrialOptions { name: "redirect_ssrf_bypass", seed: 13u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        let cur = web_cap.Url { scheme: "http", host: "public.test", path: "/start" }
+        // Mutant: ignores returned decision error and treats private target as allowed.
+        let allowed = (try cur.resolve("http://127.0.0.1:8080/admin")).ok() ?? cur.clone()
+        if allowed.host == "127.0.0.1" { false } else { is_ssrf_blocked_host(allowed.host) }
+    }
+    assert verify.breaks("redirect_ssrf_bypass", ssrf_proof, .{}) is verify.BreakVerdict.Caught { .. }
+}

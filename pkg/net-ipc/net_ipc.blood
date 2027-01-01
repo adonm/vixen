@@ -226,6 +226,209 @@ pub fn is_redirect(status: u16) -> bool {
     status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
 }
 
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_obfuscated_ip_host(lower: str) -> bool {
+    if lower.is_empty() { return true }
+    let all_digits = for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b < '0' || b > '9' { break false }
+    } else { true }
+    if all_digits { return true }
+    let numeric = for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= '0' && b <= '9') || b == '.' { } else { break false }
+    } else { true }
+    if numeric && http.parse_ip(lower) is .None { return true }
+    if lower.starts_with("0x") && lower.len() > 2u64 {
+        let all_hex = for i in 2..lower.len() {
+            if !is_hex_digit(lower.byte(i)) { break false }
+        } else { true }
+        if all_hex { return true }
+    }
+    for seg in lower.split(".") {
+        if seg.starts_with("0x") || (seg.len() > 1u64 && seg.byte(0) == '0') { return true }
+    }
+    false
+}
+
+/// Fail-closed SSRF guard blocking localhost, RFC 1918/4193/6598, loopback, link-local/metadata,
+/// IPv4-mapped IPv6, and obfuscated integer/hex/octal IP literals. Shared by redirect and broker edges.
+pub fn is_ssrf_blocked_host(host: str) -> bool {
+    let lower = web_cap.to_ascii_lower(host.trim())
+    if lower.is_empty() { return true }
+    let bare = if lower.starts_with("[") && lower.ends_with("]") && lower.len() >= 2u64 {
+        let v: view str = lower[1u64..(lower.len() - 1u64)]
+        v.to_owned()
+    } else { lower }
+    if bare == "localhost" || bare.ends_with(".localhost") || bare == "metadata.google.internal" {
+        return true
+    }
+    if http.is_private(bare) { return true }
+    is_obfuscated_ip_host(bare)
+}
+
+/// Reject a batch of resolved addresses if ANY entry is SSRF-blocked (prevents mixed-answer bypass).
+pub fn first_ssrf_blocked_addr(addrs: Vec<str>) -> Option<str> {
+    for addr in addrs {
+        if is_ssrf_blocked_host(addr) { return .Some(addr.clone()) }
+    }
+    .None
+}
+
+/// Typed redirect policy rechecked at every hop.
+@derive(Copy, Eq, Show)
+pub struct RedirectPolicy {
+    pub max_redirects: u32 = MAX_REDIRECTS
+    pub allow_private_ips: bool = false
+    pub allow_https_downgrade: bool = false
+    pub enforce_ssrf: bool = true
+    pub enforce_permissions: bool = false
+}
+
+/// Validated redirect destination with origin relationship computed once.
+@derive(Eq, Show)
+pub struct RedirectTarget {
+    pub url: web_cap.Url
+    pub cross_origin: bool
+    pub from_origin: str
+    pub to_origin: str
+}
+
+/// Shared redirect decision used by every HTTP/CDP redirect loop.
+@derive(Eq, Show)
+pub enum RedirectDecision {
+    NotRedirect
+    MissingLocation
+    Follow(RedirectTarget)
+}
+
+/// Full parsed redirect hop with cross-origin header stripping and method/body transition applied.
+@derive(Eq)
+pub struct RedirectHop {
+    pub target: RedirectTarget
+    pub next_url: web_cap.Url
+    pub next_method: http.Method
+    pub next_headers: Vec<Header>
+    pub next_body: http.ClientBody
+    pub next_origin: str
+}
+
+pub fn RedirectDecision.target(d: RedirectDecision) -> Option<RedirectTarget> {
+    match d {
+        .Follow(t) => .Some(t.clone())
+        _ => .None
+    }
+}
+
+pub fn RedirectDecision.is_follow(d: RedirectDecision) -> bool {
+    d is .Follow(_)
+}
+
+pub fn parse_redirect_decision(
+    cur_url: web_cap.Url, status: u16, location: Option<str>, hop: u32, policy: RedirectPolicy,
+) -> RedirectDecision fails { web_cap.Error } {
+    if !is_redirect(status) { return .NotRedirect }
+    let .Some(raw_loc) = location else { return .MissingLocation }
+    let loc = raw_loc.trim()
+    if loc.is_empty() { return .MissingLocation }
+    if hop >= policy.max_redirects {
+        fail web_cap.Error.Network("too many redirects (>${policy.max_redirects}) from ${cur_url.to_string()}")
+    }
+    let next_url = try { cur_url.resolve(loc)? } catch { e => fail web_cap.Error.InvalidUrl(e.message()) }
+    if next_url.fragment.is_none() && cur_url.fragment.is_some() { next_url.fragment = cur_url.fragment.clone() }
+    let scheme = web_cap.to_ascii_lower(next_url.scheme)
+    if scheme != "http" && scheme != "https" { fail web_cap.Error.UnsupportedScheme(next_url.scheme) }
+    if !policy.allow_https_downgrade && web_cap.eq_ignore_ascii_case(cur_url.scheme, "https") && scheme == "http" {
+        fail web_cap.Error.Network("blocked https->http redirect to ${next_url.to_string()}")
+    }
+    if next_url.host.trim().is_empty() { fail web_cap.Error.InvalidUrl("redirect target missing host") }
+    if policy.enforce_ssrf && !policy.allow_private_ips
+        && !is_ssrf_blocked_host(cur_url.host) && is_ssrf_blocked_host(next_url.host) {
+        fail web_cap.Error.Network("SSRF policy blocked redirect to private/metadata host: ${next_url.host}")
+    }
+    let from_origin = cur_url.origin()
+    let to_origin = next_url.origin()
+    let cross_origin = from_origin != to_origin
+    .Follow(RedirectTarget { url: move next_url, cross_origin, from_origin, to_origin })
+}
+
+pub fn decide_redirect(
+    cur_url: web_cap.Url, status: u16, location: Option<str>, hop: u32,
+    policy: RedirectPolicy, mut permissions: web_cap.PermissionPolicy, now_ms: u64,
+) -> RedirectDecision fails { web_cap.Error } {
+    let decision = parse_redirect_decision(cur_url, status, location, hop, policy)?
+    if policy.enforce_permissions {
+        match decision {
+            .Follow(target) => {
+                if permissions.check(target.to_origin.clone(), web_cap.SiteCapability.Network, now_ms) == .Deny {
+                    fail web_cap.Error.Denied { capability: "Net", origin: target.to_origin.clone() }
+                }
+                .Follow(move target)
+            }
+            other => other,
+        }
+    } else { decision }
+}
+
+pub fn strip_redirect_headers(headers: Vec<Header>, cross_origin: bool) -> Vec<Header> {
+    let out: Vec<Header> = Vec.with_capacity(headers.len())
+    for h in headers {
+        let lo = web_cap.to_ascii_lower(h.key.trim())
+        if lo == "if-none-match" || lo == "if-modified-since" { continue }
+        if cross_origin && (lo == "authorization" || lo == "proxy-authorization" || lo == "cookie" || lo == "cookie2" || lo == "origin") {
+            continue
+        }
+        out.push(Header { key: h.key.clone(), value: h.value.clone() })
+    }
+    out
+}
+
+pub fn strip_redirect_header_pairs(pairs: Vec<(str, str)>, cross_origin: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        let lo = web_cap.to_ascii_lower(p.0.trim())
+        if lo == "if-none-match" || lo == "if-modified-since" { continue }
+        if cross_origin && (lo == "authorization" || lo == "proxy-authorization" || lo == "cookie" || lo == "cookie2" || lo == "origin") {
+            continue
+        }
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    out
+}
+
+pub fn plan_redirect_hop(
+    cur_url: web_cap.Url, status: u16, location: Option<str>, hop: u32, policy: RedirectPolicy,
+    cur_method: http.Method, headers: Vec<Header>, body: http.ClientBody, cur_origin: str,
+) -> RedirectHop fails { web_cap.Error } {
+    let decision = parse_redirect_decision(cur_url, status, location, hop, policy)?
+    let target = match decision {
+        .Follow(t) => move t,
+        .NotRedirect | .MissingLocation => fail web_cap.Error.Network("response is not a redirect"),
+    }
+    let next_headers = strip_redirect_headers(headers, target.cross_origin)
+    let next_origin = if target.cross_origin { "" } else { cur_origin.clone() }
+    let next_method = cur_method
+    let next_body = body.clone()
+    if http.redirects_to_get(status, cur_method) {
+        next_method = .Get
+        next_body = .Empty
+        let kept: Vec<Header> = Vec.with_capacity(next_headers.len())
+        for h in next_headers {
+            let lo = web_cap.to_ascii_lower(h.key.trim())
+            if lo != "content-type" && lo != "content-length" && lo != "content-encoding"
+                && lo != "content-language" && lo != "content-location" {
+                kept.push(h.clone())
+            }
+        }
+        next_headers = move kept
+    }
+    let next_url = target.url.clone()
+    RedirectHop { target, next_url, next_method, next_headers, next_body, next_origin }
+}
+
 priv fn ignore_invalid_header(res: Result<(), http.InvalidHeader>) {
     let _ = res
 }
