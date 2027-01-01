@@ -11,7 +11,7 @@
   Thin 3-binary multi-process browser shell (<code>39.5k</code> LOC across <code>5</code> workspace packages) powered by standalone <a href="https://github.com/adonm/blood-web"><code>adonm/blood-web</code></a> (<code>298.6k</code> LOC, <code>12</code> engine packages) and <a href="https://github.com/adonm/blood-js"><code>adonm/blood-js</code></a> · Links solely against <code>libc</code> and <code>libm</code> on Linux.
 </p>
 
-> **Pre-alpha (`v0.14.0` + Wave 4 / engine split on `main`, Blood `0.0.28`):** `0.x` tracks active web-conformance, performance, and Blood-alignment waves (`1.0.0` is reserved for daily-driver parity). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
+> **Pre-alpha (`v0.14.0` + Wave 4 / engine split on `main`, Blood `0.0.30`):** `0.x` tracks active web-conformance, performance, and Blood-alignment waves (`1.0.0` is reserved for daily-driver parity). Blood's `pkg/tls` and `pkg/http` are unaudited — treat Vixen as an experimental reading-web browser, not for sensitive accounts.
 
 ---
 
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/vixen/main/scripts/install.sh
 
 ## Quick Start (Build from Source)
 
-`workspace.blood` pins Blood **`0.0.28`** natively via `toolchain` (install via the [Blood installer](https://github.com/anomalyco/blood/releases) or `blood toolchain install 0.0.28`). `./scripts/dev.sh` drives local verification, builds, and packaging:
+`workspace.blood` pins Blood **`0.0.30`** natively via `toolchain` (install via the [Blood installer](https://github.com/anomalyco/blood/releases) or `blood toolchain install 0.0.30`). `./scripts/dev.sh` drives local verification, builds, and packaging:
 
 ```sh
 ./scripts/dev.sh setup-os-deps                                # Linux (apt) or macOS (brew)

@@ -1,6 +1,6 @@
 # Vixen Architecture
 
-Vixen is a **100% Blood, capability-gated, multi-process web browser** shell (`39.5k` LOC across `42` `.blood` files and `5` workspace packages) built on **Blood `0.0.28`** and powered by the standalone pure-Blood web engine [`adonm/blood-web`](https://github.com/adonm/blood-web) (`298.6k` LOC across `12` engine packages + `4` tools):
+Vixen is a **100% Blood, capability-gated, multi-process web browser** shell (`39.5k` LOC across `42` `.blood` files and `5` workspace packages) built on **Blood `0.0.30`** and powered by the standalone pure-Blood web engine [`adonm/blood-web`](https://github.com/adonm/blood-web) (`298.6k` LOC across `12` engine packages + `4` tools):
 
 - **5 in-repo shell & runtime packages** (`app/` `vixen`, `bin/vixen-net`, `bin/vixen-tab`, `pkg/conformance`, `pkg/net-ipc`)
 - **Standalone [`adonm/blood-web`](https://github.com/adonm/blood-web)** (`12` pure-Blood engine & automation packages: `web_cap`, `web_html`, `css`, `layout`, `paint`, `browser_ipc`, `tab_plan`, `web_runtime`, `web_storage`, `browser`, `automation`, `vixen_driver` — plus `tools/dev`, `tools/wpt-runner`, `tools/js-bench`, `tools/blood-headless`)
@@ -29,7 +29,7 @@ Vixen is a **100% Blood, capability-gated, multi-process web browser** shell (`3
 
 | Tier | Source / Packages | Role | Trust / Capability Profile |
 |---|---|---|---|
-| **Tier 0** | Blood `0.0.28` `std` + official `.Blood` packages (`html`, `http`, `tls`, `brotli`, `cache`, `color`, `gpu`, `shader`, `motion`, `svg`, `image`, `pdf`, `syntax`, `fuzzy`, `regex`, `xml`, `toml`, `config`, `log`, `metrics`, `time`, `bsqlite`, `jsonrpc`, `mcp`, `mcp.stdio`, `ui`, `ui.tokens`, `verify`) | Standard library, `std.tasks`, `std.simd`, `std.bytes`, `std.hash` (BLAKE3), codecs, storage, networking, MCP, desktop UI, and PBT/verification | Explicit `Dep { caps }` + root `workspace.blood` `Grant` chains; FFI restricted to `ui` |
+| **Tier 0** | Blood `0.0.30` `std` + official `.Blood` packages (`html`, `http`, `tls`, `brotli`, `cache`, `color`, `gpu`, `shader`, `motion`, `svg`, `image`, `pdf`, `syntax`, `fuzzy`, `regex`, `xml`, `toml`, `config`, `log`, `metrics`, `time`, `bsqlite`, `jsonrpc`, `mcp`, `mcp.stdio`, `ui`, `ui.tokens`, `verify`) | Standard library, `std.tasks`, `std.simd`, `std.bytes`, `std.hash` (BLAKE3), codecs, storage, networking, MCP, desktop UI, and PBT/verification | Explicit `Dep { caps }` + root `workspace.blood` `Grant` chains; FFI restricted to `ui` |
 | **Tier 1** | `adonm/blood-woff`, `adonm/blood-font-raster`, `adonm/blood-wayland-shm`, [`adonm/blood-http-cache`](https://github.com/adonm/blood-http-cache) | WOFF1/2 decoding; TrueType/CFF/CFF2/COLR v0+v1/CBDT shaping & rasterization + UAX#9 BiDi + `GlyphCache`; HiDPI `wl_shm` + SIMD compositor; WHATWG Encoding, RFC 6265bis cookies, RFC 9111 `DiskHttpCache`, and `web_storage` | Leaf parsers/rasterizers/codecs are pure `caps: []`; `dlopen` isolated to `wayland_shm` (`allow_ffi: true`) |
 | **Tier 2** | [`adonm/blood-web`](https://github.com/adonm/blood-web) (`12` engine packages + `4` tools) + [`adonm/blood-js`](https://github.com/adonm/blood-js) (`web_js`, `wasm_js`) | Standalone pure-Blood web engine (`web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `tab_plan`, `web_runtime`, `browser`, `automation`, `vixen_driver`) + standalone ES2025/Wasm engine + WPT/bench/headless CLIs | `9/12` `blood-web` engine packages pure `caps: []` (`0` unsafe, `0` extern); `browser` & `automation` `[.Clock, .Fs, .Random, .Stdio, .Scheduler]`; `vixen_driver` adds `.Net`; `web_js`/`wasm_js` pure `caps: []` |
 | **Tier 3** | **This repo (`adonm/vixen`)**: `app/` (`vixen`), `bin/vixen-net`, `bin/vixen-tab`, `pkg/conformance`, `pkg/net-ipc` | Thin 3-binary multi-process browser shell, tiled compositor, `vixen://` UI, network IPC daemon, and 433-case conformance gate | Strict separation across `vixen`, `vixen-net`, and `caps: [.Stdio]`-only `vixen-tab` |
@@ -93,7 +93,7 @@ Every engine stage (hosted in `adonm/blood-web`, `adonm/blood-http-cache`, and `
 | `bin/vixen-tab` | `vixen_tab` | **`[.Stdio]`** | Compile-time sandboxed per-origin renderer (`VTB\x01` binary `DisplayList`) |
 | `pkg/conformance` | `vixen.conformance` | `caps: []` | 433-case 6-suite built-in conformance gate |
 | `pkg/net-ipc` | `vixen.net_ipc` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Network IPC framing + `http`/`brotli` helpers |
-| `workspace.blood` + `scripts/dev.sh` + `.github/workflows/` | — | — | Pins Blood `0.0.28` + transitive `Grant`s; CI runs Linux/macOS `verify`, Bloodwright smoke, `bandage`, and `bloody` docs checks |
+| `workspace.blood` + `scripts/dev.sh` + `.github/workflows/` | — | — | Pins Blood `0.0.30` + transitive `Grant`s; CI runs Linux/macOS `verify`, Bloodwright smoke, `bandage`, and `bloody` docs checks |
 
 Engine packages (`web_cap`, `web_html`, `css`, `layout`, `paint`, `browser_ipc`, `tab_plan`, `web_runtime`, `web_storage`, `browser`, `automation`, `vixen_driver`) and engine tools (`tools/dev`, `tools/wpt-runner`, `tools/js-bench`, `tools/blood-headless`) live in standalone [`adonm/blood-web`](https://github.com/adonm/blood-web), with leaf protocol/spec crates in `adonm/blood-js`, `adonm/blood-webidl`, `adonm/blood-http-cache`, `adonm/blood-sandbox-ipc`, `adonm/blood-crypto`, `adonm/blood-font`, and `adonm/blood-wayland-shm`.
 
@@ -101,9 +101,9 @@ Engine packages (`web_cap`, `web_html`, `css`, `layout`, `paint`, `browser_ipc`,
 
 ## 7. Blood Alignment Matrix (Adopted vs. Planned)
 
-Vixen and `blood-web` lean heavily on Blood's type and capability system; this matrix reflects Wave 4 adoption on Blood `0.0.28` alongside remaining [`ROADMAP.md`](ROADMAP.md) alignment targets:
+Vixen and `blood-web` lean heavily on Blood's type and capability system; this matrix reflects Wave 4 adoption on Blood `0.0.30` alongside remaining [`ROADMAP.md`](ROADMAP.md) alignment targets:
 
-| Blood `0.0.28` Capability | Current State across Vixen + `blood-web` | Remaining Alignment |
+| Blood `0.0.30` Capability | Current State across Vixen + `blood-web` | Remaining Alignment |
 |---|---|---|
 | `caps` / `test_caps` / `Grant` | Explicit `caps` sealed on all packages (`bin/vixen-tab` `[.Stdio]` only; `pkg/conformance` `caps: []`; `8/12` `blood-web` packages pure `caps: []`); `workspace.blood` grants | Narrow `vixen_net_ipc` pure wire types vs. HTTP I/O |
 | `linear` types + `defer`/`errdefer` | **`27` linear types** (`TabProc`, `NetProc`, `TabProcEntry`, `ProcessSupervisor`, `NetBroker`, `IdbStore`, `GpuTileAtlas`, `AtlasTileRes`, `AtlasSlot`, `CompiledAtlasPipe`, `WaylandSurface`, `GpuSurface`, `GpuTextureLease`, `UringRetiringFd`, `BrowserMetrics`, `ShmRing`, `BlobLease`, `SandboxGuard`, `BrowserDb`, `DiskHttpCache`, `ActiveDiskCache`, `ClientConn`, `CdpSession`, `BidiSession`, `IpcTabMsg`, `IpcNetMsg`, `IpcWsSseMsg`) | Keep all new OS/IPC/GPU handles linear |

@@ -1,12 +1,12 @@
 ---
 title: Blood Alignment Matrix
-description: How Vixen uses Blood 0.0.28 features today (Wave 4) and remaining alignment targets.
+description: How Vixen uses Blood 0.0.30 features today (Wave 4) and remaining alignment targets.
 icon: code
 ---
 
-Vixen is built specifically to showcase Blood's capability safety, ownership checker, linear types, and verification tooling. This matrix tracks current Wave 4 adoption on **Blood `0.0.28`** alongside remaining targets.
+Vixen is built specifically to showcase Blood's capability safety, ownership checker, linear types, and verification tooling. This matrix tracks current Wave 4 adoption on **Blood `0.0.30`** alongside remaining targets.
 
-| Blood `0.0.28` Capability / Idiom | Current Adoption in Vixen | Remaining Target |
+| Blood `0.0.30` Capability / Idiom | Current Adoption in Vixen | Remaining Target |
 |---|---|---|
 | `service` / `layer` / `provide` | `web_cap.Net`, `AssetNet`, `web_runtime.Fetch`, `H2Transport` (`Live`/`Disabled`), `automation.PageNavigator`/`PageCapture`, `tls.Tls` (`tls.Unaudited`), `http.Client`, `std.sys.*` | Expand typed services for `FontLoader`, `StorageBackend`, and `TabTransport` |
 | Manifest `caps` & `Grant` | **All `18/18` audited packages sealed** (`10/18` pure `caps: []`; `bin/vixen-tab` `[.Stdio]` only; explicit `caps` on `conformance`, `net-ipc`, `app`); `workspace.blood` `Grant { source: .Blood }` | Narrow `vixen_net_ipc` pure wire types vs. HTTP I/O |

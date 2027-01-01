@@ -1,25 +1,25 @@
 ---
 title: Getting Started
-description: Provision Blood 0.0.28, build Vixen's three binaries, and run smoke checks.
+description: Provision Blood 0.0.30, build Vixen's three binaries, and run smoke checks.
 icon: rocket
 ---
 
-Vixen pins Blood `0.0.28` in `workspace.blood` and builds natively with `blood` and Clang `16+` (`lld` recommended for thin LTO).
+Vixen pins Blood `0.0.30` in `workspace.blood` and builds natively with `blood` and Clang `16+` (`lld` recommended for thin LTO).
 
 ## Prerequisites
 
 :::steps
-### Install Blood 0.0.28
+### Install Blood 0.0.30
 
-Download a verified release from [anomalyco/blood/releases](https://github.com/anomalyco/blood/releases) (or run `blood toolchain install 0.0.28` if `blood` is already installed).
+Download a verified release from [anomalyco/blood/releases](https://github.com/anomalyco/blood/releases) (or run `blood toolchain install 0.0.30` if `blood` is already installed).
 
 ```sh
 blood --version
-# blood 0.0.28 (...)
+# blood 0.0.30 (...)
 ```
 
 :::tip[Native toolchain pinning]
-`workspace.blood` pins `toolchain: "0.0.28"` natively via `blood toolchain` — no external toolchain wrapper is needed.
+`workspace.blood` pins `toolchain: "0.0.30"` natively via `blood toolchain` — no external toolchain wrapper is needed.
 :::
 
 ### Install OS libraries & fetch locked packages
