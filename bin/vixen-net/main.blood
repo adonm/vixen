@@ -132,6 +132,93 @@ priv fn probe_stdin_ipc_ready() -> ReadinessState needs { std.sys.Poll } {
     }
 }
 
+@derive(Eq, Show)
+pub enum NetServiceConfigError {
+    InvalidPath { what: str, detail: str }
+    ZeroRedirectLimit
+    ZeroResponseLimit
+    DecodedLimitTooSmall
+}
+
+pub fn NetServiceConfigError.message(e: NetServiceConfigError) -> str {
+    match e {
+        .InvalidPath { what, detail } => "invalid NetService $what: $detail",
+        .ZeroRedirectLimit => "NetService max_redirects must be greater than zero",
+        .ZeroResponseLimit => "NetService max_response_bytes must be greater than zero",
+        .DecodedLimitTooSmall => "NetService max_decoded_bytes must be at least max_response_bytes",
+    }
+}
+
+priv fn config_path_has_ctl(raw: str) -> bool {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+/// Sealed normalized runtime configuration for the network service.
+@sealed
+@derive(Eq, Show)
+pub struct NetServiceConfig {
+    priv max_cache_entries: u64 = DEFAULT_CACHE_ENTRIES
+    priv db_path: Option<str> = .None
+    priv http_cache_dir: Option<str> = .None
+    priv http_cache_max_bytes: u64 = http_cache_disk.DEFAULT_DISK_CACHE_MAX_BYTES
+    priv max_redirects: u32 = vixen.net_ipc.MAX_REDIRECTS
+    priv max_response_bytes: u64 = vixen.net_ipc.MAX_RESPONSE_BYTES
+    priv max_decoded_bytes: u64 = vixen.net_ipc.MAX_DECODED_BYTES
+}
+
+pub fn NetServiceConfig.default() -> NetServiceConfig { NetServiceConfig {} }
+
+pub fn NetServiceConfig.parse(
+    db_path: str, http_cache_dir: Option<str>, max_cache_bytes: u64, max_cache_entries: u64,
+) -> NetServiceConfig fails { NetServiceConfigError } {
+    let clean_db = normalize_db_path(db_path)
+    if !clean_db.is_empty() && config_path_has_ctl(clean_db) {
+        fail .InvalidPath { what: "database path", detail: "contains control bytes" }
+    }
+    let db_opt: Option<str> = if clean_db.is_empty() { .None } else { .Some(clean_db) }
+    let cache_opt: Option<str> = match http_cache_dir {
+        .Some(raw) => {
+            let clean = normalize_http_cache_dir(raw)
+            if clean is .Some(c) && config_path_has_ctl(c) {
+                fail .InvalidPath { what: "HTTP cache directory", detail: "contains control bytes" }
+            }
+            clean
+        }
+        .None => .None,
+    }
+    NetServiceConfig {
+        max_cache_entries: if max_cache_entries == 0u64 { DEFAULT_CACHE_ENTRIES } else { max_cache_entries },
+        db_path: db_opt,
+        http_cache_dir: cache_opt,
+        http_cache_max_bytes: if max_cache_bytes == 0u64 { http_cache_disk.DEFAULT_DISK_CACHE_MAX_BYTES } else { max_cache_bytes },
+    }
+}
+
+pub fn NetServiceConfig.with_limits(
+    cfg: NetServiceConfig, max_redirects: u32, max_response_bytes: u64, max_decoded_bytes: u64,
+) -> NetServiceConfig fails { NetServiceConfigError } {
+    if max_redirects == 0u32 { fail .ZeroRedirectLimit }
+    if max_response_bytes == 0u64 { fail .ZeroResponseLimit }
+    if max_decoded_bytes < max_response_bytes { fail .DecodedLimitTooSmall }
+    NetServiceConfig {
+        max_cache_entries: cfg.max_cache_entries, db_path: cfg.db_path.clone(),
+        http_cache_dir: cfg.http_cache_dir.clone(), http_cache_max_bytes: cfg.http_cache_max_bytes,
+        max_redirects, max_response_bytes, max_decoded_bytes,
+    }
+}
+
+pub fn NetServiceConfig.max_cache_entries(cfg: NetServiceConfig) -> u64 { cfg.max_cache_entries }
+pub fn NetServiceConfig.db_path(cfg: NetServiceConfig) -> Option<str> { cfg.db_path.clone() }
+pub fn NetServiceConfig.http_cache_dir(cfg: NetServiceConfig) -> Option<str> { cfg.http_cache_dir.clone() }
+pub fn NetServiceConfig.http_cache_max_bytes(cfg: NetServiceConfig) -> u64 { cfg.http_cache_max_bytes }
+pub fn NetServiceConfig.max_redirects(cfg: NetServiceConfig) -> u32 { cfg.max_redirects }
+pub fn NetServiceConfig.max_response_bytes(cfg: NetServiceConfig) -> u64 { cfg.max_response_bytes }
+pub fn NetServiceConfig.max_decoded_bytes(cfg: NetServiceConfig) -> u64 { cfg.max_decoded_bytes }
+
 pub struct NetService {
     pub cookies: web_storage.CookieJar
     pub response_cache: http_cache.HttpCache
@@ -160,21 +247,26 @@ pub fn NetService.reseed_sip_key(mut svc: NetService) needs { std.sys.Random } {
 }
 
 pub fn NetService.with_http_cache(mut svc: NetService, cache_dir: Option<str>, max_bytes: u64) {
-    svc.http_cache_dir = cache_dir.clone()
+    svc.http_cache_dir = match cache_dir {
+        .Some(raw) => normalize_http_cache_dir(raw)
+        .None => .None
+    }
     svc.http_cache_max_bytes = if max_bytes == 0u64 { http_cache_disk.DEFAULT_DISK_CACHE_MAX_BYTES } else { max_bytes }
 }
 
 pub fn NetService.new(max_cache_entries: u64) -> NetService {
     let cache = http_cache.HttpCache.new()
-    cache.max_entries = if max_cache_entries == 0 { DEFAULT_CACHE_ENTRIES } else { max_cache_entries }
+    let defaults = NetServiceConfig.default()
+    cache.max_entries = if max_cache_entries == 0u64 { NetServiceConfig.max_cache_entries(defaults) } else { max_cache_entries }
     NetService { cookies: web_storage.CookieJar.new(), response_cache: cache, db_path: .None }
 }
 
 pub fn NetService.with_cache_and_db(
     max_cache_entries: u64, db_path: str,
 ) -> NetService needs { std.sys.Fs } fails { web_storage.Error } {
-    let clean = db_path.trim()
-    if clean.is_empty() { return NetService.new(max_cache_entries) }
+    let svc = NetService.new(max_cache_entries)
+    let clean = normalize_db_path(db_path)
+    if clean.is_empty() { return svc }
     if (try std.path.parent(clean)).ok() is .Some(parent) && !parent.is_empty() {
         try { std.sys.Fs.make_dir_all(parent)? } catch {
             e => fail web_storage.Error.InvalidData("cannot create cookie db dir $parent: ${e.kind.message()}")
@@ -182,7 +274,6 @@ pub fn NetService.with_cache_and_db(
     }
     let db = web_storage.BrowserDb.open_file(clean)?
     defer web_storage.BrowserDb.close(move db)
-    let svc = NetService.new(max_cache_entries)
     svc.cookies = db.load_cookie_jar()?
     svc.db_path = .Some(clean)
     svc
@@ -190,6 +281,17 @@ pub fn NetService.with_cache_and_db(
 
 pub fn NetService.with_db_path(db_path: str) -> NetService needs { std.sys.Fs } fails { web_storage.Error } {
     NetService.with_cache_and_db(DEFAULT_CACHE_ENTRIES, db_path)?
+}
+
+pub fn NetService.from_config(cfg: NetServiceConfig) -> NetService needs { std.sys.Fs } fails { web_storage.Error } {
+    let db_path = NetServiceConfig.db_path(cfg) ?? ""
+    let svc = NetService.with_db_path(db_path)?
+    svc.response_cache.max_entries = NetServiceConfig.max_cache_entries(cfg)
+    svc.with_http_cache(NetServiceConfig.http_cache_dir(cfg), NetServiceConfig.http_cache_max_bytes(cfg))
+    svc.max_redirects = NetServiceConfig.max_redirects(cfg)
+    svc.max_response_bytes = NetServiceConfig.max_response_bytes(cfg)
+    svc.max_decoded_bytes = NetServiceConfig.max_decoded_bytes(cfg)
+    svc
 }
 
 priv fn cli_flag_value(args: [str], flag: str, disable_flags: [str]) -> Option<str> {
@@ -791,12 +893,10 @@ priv fn plan_fetch_spec(
         .Ok(m) => m
         .Err(e) => return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
     }
-    let req_body: http.ClientBody = if spec.body_binary {
-        match try browser_ipc.decode_base64(spec.body_b64) {
-            .Ok(bytes) => .Bytes { data: bytes }
-            .Err(e) => return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
-        }
-    } else if spec.body.is_empty() { .Empty } else { .Text { data: spec.body.clone() } }
+    let req_body: http.ClientBody = match try vixen.net_ipc.FetchSpec.request_body(spec) {
+        .Ok(body) => vixen.net_ipc.RequestBody.into_client_body(move body)
+        .Err(e) => return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
+    }
 
     let req_pair_headers = effective_cache_request_headers(spec.headers, !spec.binary_response)
     let can_cache = parsed_method == .Get && req_body.is_empty() && !has_cache_sensitive_request_header(req_pair_headers)
@@ -1207,14 +1307,21 @@ pub fn main() -> u8 {
                 .TimedOut | .Refused | .Failed => 1u8
             }
         }
-        let svc = try { NetService.with_db_path(resolve_db_path(args.view_of()))? } catch {
+        let svc_config = try { NetServiceConfig.parse(resolve_db_path(args.view_of()), resolve_http_cache_dir(args.view_of()), resolve_http_cache_max_bytes(), DEFAULT_CACHE_ENTRIES)? } catch {
+            e => { log_ipc_error("invalid NetService config: ${e.message()}"); return 2u8 }
+        }
+        let svc_config = try {
+            svc_config.with_limits(vixen.net_ipc.MAX_REDIRECTS, vixen.net_ipc.MAX_RESPONSE_BYTES, vixen.net_ipc.MAX_DECODED_BYTES)?
+        } catch {
+            e => { log_ipc_error("invalid NetService limits: ${e.message()}"); return 2u8 }
+        }
+        let svc = try { NetService.from_config(svc_config)? } catch {
             web_storage.Error.Sql(_) | web_storage.Error.InvalidData(_) => {
                 log_ipc_error("cookie db init failed")
                 return 2u8
             }
         }
         svc.reseed_sip_key()
-        svc.with_http_cache(resolve_http_cache_dir(args.view_of()), resolve_http_cache_max_bytes())
         if probe_stdin_ipc_ready() == .Error {
             log_ipc_error("stdin IPC descriptor reported poll error")
             return 1u8

@@ -101,6 +101,97 @@ pub struct FetchSpec {
     pub priority: FetchPriority = .Other
 }
 
+/// Transport kind for a wire-compatible request body.
+@derive(Copy, Eq, Show)
+pub enum RequestBodyKind { Empty, Text, Binary }
+
+/// Typed byte-bearing request body for in-process callers and handlers.
+/// The legacy wire triple (`body`, `body_b64`, `body_binary`) is produced only at the wire edge.
+@sealed
+@derive(Eq, Show)
+pub struct RequestBody {
+    priv kind: RequestBodyKind = .Empty
+    priv bytes: Vec<u8> = []
+}
+
+pub fn RequestBody.empty() -> RequestBody { RequestBody {} }
+
+pub fn RequestBody.text(data: str) -> RequestBody {
+    if data.is_empty() { RequestBody.empty() }
+    else { RequestBody { kind: .Text, bytes: std.bytes.of_str(data) } }
+}
+
+pub fn RequestBody.bytes(move data: Vec<u8>) -> RequestBody {
+    RequestBody { kind: .Binary, bytes: move data }
+}
+
+pub fn RequestBody.from_client_body(body: http.ClientBody) -> RequestBody {
+    match body {
+        .Empty => RequestBody.empty(),
+        .Text { data } | .Json { data } => RequestBody.text(data),
+        .Bytes { data } => RequestBody.bytes(data.clone()),
+    }
+}
+
+pub fn RequestBody.from_wire(body: str, body_b64: str, body_binary: bool) -> RequestBody fails { browser_ipc.Error } {
+    if body_binary {
+        let bytes = browser_ipc.decode_base64(body_b64)?
+        RequestBody { kind: .Binary, bytes: move bytes }
+    } else if body.is_empty() { RequestBody.empty() }
+    else { RequestBody { kind: .Text, bytes: std.bytes.of_str(body) } }
+}
+
+pub fn RequestBody.is_empty(b: RequestBody) -> bool { b.bytes.is_empty() }
+pub fn RequestBody.is_binary(b: RequestBody) -> bool { b.kind == .Binary }
+pub fn RequestBody.is_text(b: RequestBody) -> bool { b.kind == .Text }
+pub fn RequestBody.byte_len(b: RequestBody) -> u64 { b.bytes.len() }
+pub fn RequestBody.to_bytes(b: RequestBody) -> Vec<u8> { b.bytes.clone() }
+
+/// Produce the legacy wire fields, encoding base64 only for binary bodies.
+pub fn RequestBody.wire_fields(b: RequestBody) -> (str, str, bool) {
+    match b.kind {
+        .Empty => ("", "", false),
+        .Text => (std.text.from_utf8_lossy(b.bytes.view_of()), "", false),
+        .Binary => ("", browser_ipc.encode_base64(b.bytes.view_of()), true),
+    }
+}
+
+pub fn RequestBody.into_client_body(move b: RequestBody) -> http.ClientBody {
+    if b.kind == .Binary {
+        if b.bytes.is_empty() { return .Empty }
+        return .Bytes { data: move b.bytes }
+    }
+    if b.bytes.is_empty() { return .Empty }
+    .Text { data: std.text.from_utf8_lossy(b.bytes.view_of()) }
+}
+
+/// Typed byte-bearing reply body for in-process IPC consumers.
+@sealed
+@derive(Eq, Show)
+pub struct ReplyBody {
+    priv bytes: Vec<u8> = []
+}
+
+pub fn ReplyBody.empty() -> ReplyBody { ReplyBody {} }
+pub fn ReplyBody.from_bytes(move data: Vec<u8>) -> ReplyBody { ReplyBody { bytes: move data } }
+pub fn ReplyBody.from_text(data: str) -> ReplyBody { ReplyBody { bytes: std.bytes.of_str(data) } }
+
+pub fn ReplyBody.from_wire_b64(encoded: str) -> ReplyBody fails { browser_ipc.Error } {
+    let raw = browser_ipc.decode_base64(encoded)?
+    ReplyBody { bytes: move raw }
+}
+
+pub fn ReplyBody.is_empty(b: ReplyBody) -> bool { b.bytes.is_empty() }
+pub fn ReplyBody.byte_len(b: ReplyBody) -> u64 { b.bytes.len() }
+pub fn ReplyBody.to_bytes(b: ReplyBody) -> Vec<u8> { b.bytes.clone() }
+pub fn ReplyBody.into_bytes(move b: ReplyBody) -> Vec<u8> { b.bytes }
+pub fn ReplyBody.to_wire_b64(b: ReplyBody) -> str { browser_ipc.encode_base64(b.bytes.view_of()) }
+
+/// Decode a `FetchSpec` request body once at the wire boundary.
+pub fn FetchSpec.request_body(spec: FetchSpec) -> RequestBody fails { browser_ipc.Error } {
+    RequestBody.from_wire(spec.body, spec.body_b64, spec.body_binary)?
+}
+
 /// Request frame sent from the UI coordinator to the isolated `vixen-net` worker.
 @derive(Eq, Show, std.Json)
 pub enum Request {
@@ -278,6 +369,28 @@ pub fn first_ssrf_blocked_addr(addrs: Vec<str>) -> Option<str> {
     .None
 }
 
+/// Canonical origin string delegated to `web_cap.Origin`, preserving URL opaque origins as fallback.
+pub fn origin_for_url(url: web_cap.Url) -> str {
+    let raw = url.origin()
+    match try { web_cap.Origin.parse(raw)? } {
+        .Ok(parsed) => web_cap.Origin.as_str(parsed),
+        .Err(_) => raw,
+    }
+}
+
+/// Schemeful site key delegated to `web_cap.SiteKey`, falling back to `web_cap.Origin` for opaque schemes.
+pub fn site_key_for_url(url: web_cap.Url) -> str {
+    let raw_url = url.to_string()
+    let raw_origin = url.origin()
+    match try { web_cap.SiteKey.parse(raw_url)? } {
+        .Ok(site) => web_cap.SiteKey.as_str(site),
+        .Err(_) => match try { web_cap.Origin.parse(raw_origin)? } {
+            .Ok(origin) => web_cap.Origin.as_str(origin),
+            .Err(_) => raw_origin,
+        },
+    }
+}
+
 /// Typed redirect policy rechecked at every hop.
 @derive(Copy, Eq, Show)
 pub struct RedirectPolicy {
@@ -349,8 +462,8 @@ pub fn parse_redirect_decision(
         && !is_ssrf_blocked_host(cur_url.host) && is_ssrf_blocked_host(next_url.host) {
         fail web_cap.Error.Network("SSRF policy blocked redirect to private/metadata host: ${next_url.host}")
     }
-    let from_origin = cur_url.origin()
-    let to_origin = next_url.origin()
+    let from_origin = origin_for_url(cur_url)
+    let to_origin = origin_for_url(next_url)
     let cross_origin = from_origin != to_origin
     .Follow(RedirectTarget { url: move next_url, cross_origin, from_origin, to_origin })
 }
@@ -363,7 +476,7 @@ pub fn decide_redirect(
     if policy.enforce_permissions {
         match decision {
             .Follow(target) => {
-                if permissions.check(target.to_origin.clone(), web_cap.SiteCapability.Network, now_ms) == .Deny {
+                if permissions.check(target.to_origin, web_cap.SiteCapability.Network, now_ms) == .Deny {
                     fail web_cap.Error.Denied { capability: "Net", origin: target.to_origin.clone() }
                 }
                 .Follow(move target)

@@ -1,0 +1,133 @@
+namespace vixen.net_ipc
+
+priv fn w2_large_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i % 251u64).to_u8()) }
+    out
+}
+
+test "W2 RequestBody and ReplyBody bytes round-trip binary, empty, and large exactly through legacy wire fields" {
+    let binary: Vec<u8> = [0x00u8, 0xffu8, 0x80u8, 0xfeu8, 0x41u8, 0x7fu8]
+    let large = w2_large_bytes(65_536u64)
+    let samples: Vec<Vec<u8>> = [[], binary.clone(), large.clone()]
+    for sample in samples {
+        let body = RequestBody.bytes(sample.clone())
+        let (wire_body, wire_b64, wire_binary) = RequestBody.wire_fields(body)
+        let legacy_b64 = browser_ipc.encode_base64(sample.view_of())
+        assert wire_binary && wire_body.is_empty() && wire_b64 == legacy_b64
+        let decoded = RequestBody.from_wire(wire_body, wire_b64, wire_binary)?
+        assert RequestBody.is_binary(decoded) && RequestBody.to_bytes(decoded) == sample
+        let spec = FetchSpec {
+            id: 7u64, url: "https://upload.test/blob", method: "POST",
+            body: wire_body, body_b64: wire_b64, body_binary: wire_binary,
+        }
+        let spec_body = FetchSpec.request_body(spec)?
+        assert RequestBody.to_bytes(spec_body) == sample
+
+        let reply = ReplyBody.from_bytes(sample.clone())
+        let reply_b64 = ReplyBody.to_wire_b64(reply)
+        assert reply_b64 == legacy_b64
+        let reply_decoded = ReplyBody.from_wire_b64(reply_b64)?
+        assert ReplyBody.to_bytes(reply_decoded) == sample
+    }
+
+    let text = RequestBody.text("hello \u{1F600} braille")
+    let (tb, tb64, tbin) = RequestBody.wire_fields(text)
+    assert !tbin && tb64.is_empty() && tb == "hello \u{1F600} braille"
+    let text_decoded = RequestBody.from_wire(tb, tb64, tbin)?
+    assert RequestBody.is_text(text_decoded) && RequestBody.to_bytes(text_decoded) == std.bytes.of_str("hello \u{1F600} braille")
+
+    let empty = RequestBody.empty()
+    let (eb, eb64, ebin) = RequestBody.wire_fields(empty)
+    assert !ebin && eb.is_empty() && eb64.is_empty()
+    let empty_decoded = RequestBody.from_wire(eb, eb64, ebin)?
+    assert RequestBody.is_empty(empty_decoded) && !RequestBody.is_binary(empty_decoded)
+
+    let (wb, wb64, wbin) = RequestBody.wire_fields(RequestBody.bytes(binary.clone()))
+    let req = Request.Fetch {
+        id: 9u64, url: "https://upload.test/blob", method: "POST", headers: [],
+        body: wb, body_b64: wb64, body_binary: wbin, origin: "https://upload.test", binary_response: true,
+    }
+    let req_bytes = std.bytes.of_str(std.json.encode(req))
+    let decoded_req = browser_ipc.decode_json_payload<Request>(req_bytes.view_of())?
+    match decoded_req {
+        .Fetch { body: db, body_b64: db64, body_binary: dbin, .. } => {
+            let parsed = RequestBody.from_wire(db, db64, dbin)?
+            assert RequestBody.to_bytes(parsed) == binary
+        }
+        _ => assert false,
+    }
+}
+
+@tag("pbt")
+test "pbt IPC body bytes match legacy base64 wire round-trip exactly" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "body.binary")
+    rt.expect(.Sometimes, "body.text")
+    rt.expect(.Sometimes, "body.empty")
+    rt.expect(.Sometimes, "body.large")
+    rt.expect(.Sometimes, "reply.wire")
+    rt.expect(.Sometimes, "body.wire_ok")
+    let non_utf8: Vec<u8> = [0x00u8, 0x01u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+    verify.property(verify.TrialOptions { name: "ipc_body_wire_roundtrip", seed, trials: 72u64, shrink_replays: 48u64 }) { mut t =>
+        let mode = t.pick(5u64)
+        let text = if mode == 1u64 { std.draw.ascii_str(mut t, 24u64) } else { "" }
+        let bytes: Vec<u8> = if mode == 0u64 {
+            let out: Vec<u8> = Vec.with_capacity(18u64)
+            let n = t.uint_span(0u64, 18u64)
+            for _ in 0..n { out.push(non_utf8[t.pick(non_utf8.len())]) }
+            move out
+        } else if mode == 1u64 {
+            std.bytes.of_str(text)
+        } else if mode == 3u64 {
+            w2_large_bytes(2048u64 + t.uint_span(0u64, 1024u64))
+        } else if mode == 4u64 {
+            std.draw.bytes(mut t, 48u64)
+        } else {
+            []
+        }
+        let body = if mode == 1u64 { RequestBody.text(text) }
+            else if mode == 2u64 { RequestBody.empty() }
+            else { RequestBody.bytes(bytes.clone()) }
+        let expected = RequestBody.to_bytes(body)
+        let (ws, wb64, wbin) = RequestBody.wire_fields(body)
+        let legacy_b64 = browser_ipc.encode_base64(expected.view_of())
+        let wire_ok = if mode == 1u64 || mode == 2u64 {
+            !wbin && wb64.is_empty() && ws == std.text.from_utf8_lossy(expected.view_of())
+        } else {
+            wbin && ws.is_empty() && wb64 == legacy_b64
+        }
+        rt.sometimes("body.binary", mode == 0u64 || mode == 3u64 || mode == 4u64)
+        rt.sometimes("body.text", mode == 1u64)
+        rt.sometimes("body.empty", mode == 2u64)
+        rt.sometimes("body.large", mode == 3u64)
+        rt.sometimes("body.wire_ok", wire_ok)
+        if !wire_ok { t.show("mode", mode); return false }
+        let dec_res: Result<RequestBody, browser_ipc.Error> = try RequestBody.from_wire(ws, wb64, wbin)
+        let .Ok(dec) = dec_res else { return false }
+        let roundtrip = RequestBody.to_bytes(dec) == expected
+        let reply = ReplyBody.from_bytes(bytes.clone())
+        let rb64 = ReplyBody.to_wire_b64(reply)
+        let rdec_res: Result<ReplyBody, browser_ipc.Error> = try ReplyBody.from_wire_b64(rb64)
+        let .Ok(rdec) = rdec_res else { return false }
+        let reply_ok = ReplyBody.to_bytes(rdec) == expected && rb64 == legacy_b64
+        rt.sometimes("reply.wire", reply_ok)
+        if !roundtrip || !reply_ok { t.show("mode", mode); return false }
+        true
+    }
+    rt.assert_all()
+
+    let mutant_proof = verify.check(verify.TrialOptions { name: "ipc_body_truncated_base64_mutant", seed: 47u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let _ = t.bool()
+        let sample: Vec<u8> = [0x00u8, 0xffu8, 0x80u8, 0x41u8]
+        let body = RequestBody.bytes(sample.clone())
+        let (_, wb64, _) = RequestBody.wire_fields(body)
+        // Mutant: truncates decoded binary bytes to one byte instead of preserving the payload.
+        let decoded_res: Result<Vec<u8>, browser_ipc.Error> = try browser_ipc.decode_base64(wb64)
+        let decoded = match decoded_res { .Ok(b) => b, .Err(_) => [] }
+        if decoded.is_empty() { return false }
+        let truncated: Vec<u8> = [decoded[0]]
+        truncated == sample
+    }
+    assert verify.breaks("ipc_body_truncated_base64_mutant", mutant_proof, .{}) is verify.BreakVerdict.Caught { .. }
+}

@@ -376,7 +376,7 @@ priv fn update_omnibox_text(mut s: AppModel, move next: str) {
 
 priv fn other_tab_shares_site(tabs: Vec<browser.TabState>, skip_idx: u64, site_key: str) -> bool {
     for ti in 0..tabs.len() {
-        if ti != skip_idx && is_isolatable_tab_url(tabs[ti].url) && browser_ipc.site_key_for_url(tabs[ti].url) == site_key { return true }
+        if ti != skip_idx && is_isolatable_tab_url(tabs[ti].url) && vixen.net_ipc.site_key_for_url(tabs[ti].url) == site_key { return true }
     }
     false
 }
@@ -389,7 +389,7 @@ priv fn close_tab_in_model(mut s: AppModel, idx: u64, sync_assets: bool) {
         let _ = s.tab_pids.remove(closing_id)
         let _ = s.tab_crashes.remove(closing_id)
         if s.isolated_tabs_enabled && is_isolatable_tab_url(closing_url) {
-            let closing_site = browser_ipc.site_key_for_url(closing_url)
+            let closing_site = vixen.net_ipc.site_key_for_url(closing_url)
             if !other_tab_shares_site(s.browser.tabs, idx, closing_site) { s.closed_site_keys.push(move closing_site) }
         }
     }
@@ -529,7 +529,7 @@ pub fn apply_isolated_tab_frame(mut s: AppModel, tab_id: browser.TabId, url: web
         match try paint.DisplayList.from_binary(frame.display_list_bin.view_of()) {
             .Ok(dl) => { s.browser.tabs[idx].doc.content_height = dl.content_height; s.browser.tabs[idx].display_list = move dl; s.compositor.mark_display_dirty() }
             .Err(e) => {
-                let _ = record_isolated_tab_crash(mut s, tab_id, url, GuiTabCrashInfo { origin: browser_ipc.site_key_for_url(url), pid: frame.pid, reason: "invalid frame display list from vixen-tab: ${std.text.show(e)}" })
+                let _ = record_isolated_tab_crash(mut s, tab_id, url, GuiTabCrashInfo { origin: vixen.net_ipc.site_key_for_url(url), pid: frame.pid, reason: "invalid frame display list from vixen-tab: ${std.text.show(e)}" })
                 return false
             }
         }
@@ -635,7 +635,7 @@ pub fn handle_deferred_msg_with_tabs(mut s: AppModel, move msg: Msg, mut cmds: u
     match move msg {
         .RespawnCrashedTab => {
             let _ = s.tab_crashes.remove(tab_id); let _ = s.tab_pids.remove(tab_id)
-            ipc_tab_respawn_site_async(tab_ch, browser_ipc.site_key_for_url(tab_url))
+            ipc_tab_respawn_site_async(tab_ch, vixen.net_ipc.site_key_for_url(tab_url))
             if !dispatch_async_nav(mut s, tab_url.to_string(), false, req_ch) { s.status_notice = "Respawn reload unavailable" }
         }
         .ReplEval => {
@@ -2073,8 +2073,8 @@ pub struct ProcessFlags {
     pub single_process: bool = false,
 }
 pub struct IpcNetWorkItem {
-    pub method: http.Method, pub url: str, pub headers: Vec<vixen.net_ipc.Header>, pub body: str,
-    pub body_b64: str, pub body_binary: bool, pub origin: str, pub binary_response: bool,
+    pub method: http.Method, pub url: str, pub headers: Vec<vixen.net_ipc.Header>,
+    pub body: vixen.net_ipc.RequestBody, pub origin: str, pub binary_response: bool,
 }
 
 pub linear enum IpcNetMsg { Single { index: u64, item: IpcNetWorkItem, reply: std.sync.Sink<(u64, Result<http.ClientResponse, http.ClientError>)> } }
@@ -2109,13 +2109,12 @@ pub fn build_ipc_work_item(req: http.ClientRequest) -> IpcNetWorkItem {
         if web_cap.to_ascii_lower(entry.name) == "accept-encoding" { has_accept_encoding = true }
         headers.push(vixen.net_ipc.Header { key: entry.name.clone(), value: std.text.from_utf8_lossy(entry.value.view_of()) })
     }
-    let (body_text, body_b64, body_binary) = match req.body {
-        .Empty => ("", "", false)
-        .Text { data } | .Json { data } => (data.clone(), "", false)
-        .Bytes { data } => ("", browser_ipc.encode_base64(data.view_of()), true)
-    }
-    let origin = match (try web_cap.Url.parse(req.url)).ok() { .Some(u) => u.origin(), .None => "" }
-    IpcNetWorkItem { method: req.method, url: req.url.clone(), headers, body: body_text, body_b64, body_binary, origin, binary_response: req.method == .Get && !has_accept_encoding }
+    let origin = match (try web_cap.Url.parse(req.url)).ok() { .Some(u) => vixen.net_ipc.origin_for_url(u), .None => "" }
+    let method = req.method
+    let url = req.url.clone()
+    let binary_response = method == .Get && !has_accept_encoding
+    let body = vixen.net_ipc.RequestBody.from_client_body(req.body)
+    IpcNetWorkItem { method, url, headers, body, origin, binary_response }
 }
 
 priv fn client_response_headers(headers: Vec<vixen.net_ipc.Header>, content_type: str) -> http.ClientHeaders {
@@ -2140,8 +2139,9 @@ pub fn ipc_response_to_client_response(item: IpcNetWorkItem, resp: vixen.net_ipc
         }
         .BytesResult { ok, status, content_type, headers, body_b64, error, .. } => {
             if !ok { return .Err(ipc_transport_error(item.method, item.url, error)) }
-            let raw_bytes = match try browser_ipc.decode_base64(body_b64) {
-                .Ok(b) => b, .Err(e) => return .Err(http.ClientError.Request { method: item.method, url: item.url.clone(), kind: .BodyRead { detail: e.message() } })
+            let raw_bytes = match try vixen.net_ipc.ReplyBody.from_wire_b64(body_b64) {
+                .Ok(rb) => vixen.net_ipc.ReplyBody.into_bytes(rb)
+                .Err(e) => return .Err(http.ClientError.Request { method: item.method, url: item.url.clone(), kind: .BodyRead { detail: e.message() } })
             }
             .Ok(http.ClientResponse { status, url: item.url.clone(), headers: client_response_headers(headers, content_type), body: move raw_bytes })
         }
@@ -2150,13 +2150,29 @@ pub fn ipc_response_to_client_response(item: IpcNetWorkItem, resp: vixen.net_ipc
     }
 }
 
+/// Consume raw wire replies without base64 re-encoding between worker and UI processes.
+pub fn ipc_wire_response_to_client_response(item: IpcNetWorkItem, move wire: vixen.net_ipc.WireResponse) -> Result<http.ClientResponse, http.ClientError> {
+    match move wire {
+        .RawBytes(raw) => {
+            if !raw.ok { return .Err(ipc_transport_error(item.method, item.url, raw.error)) }
+            .Ok(http.ClientResponse {
+                status: raw.status, url: item.url.clone(),
+                headers: client_response_headers(raw.headers, raw.content_type), body: raw.body,
+            })
+        }
+        .Json(resp) => ipc_response_to_client_response(item, resp),
+        .RawBatch { .. } => .Err(ipc_transport_error(item.method, item.url, "unexpected vixen-net batch reply")),
+    }
+}
+
 priv fn execute_ipc_work_item(mut sup: ProcessSupervisor, item: IpcNetWorkItem) -> Result<http.ClientResponse, http.ClientError> needs { std.sys.Process } {
+    let (body, body_b64, body_binary) = vixen.net_ipc.RequestBody.wire_fields(item.body)
     let req = vixen.net_ipc.Request.Fetch {
         id: 0u64, url: item.url.clone(), method: http_method_wire(item.method), headers: item.headers.clone(),
-        body: item.body.clone(), body_b64: item.body_b64.clone(), body_binary: item.body_binary, origin: item.origin.clone(), binary_response: item.binary_response,
+        body, body_b64, body_binary, origin: item.origin.clone(), binary_response: item.binary_response,
     }
-    match try sup.fetch_ipc(req) {
-        .Ok(r) => ipc_response_to_client_response(item, r)
+    match try sup.fetch_wire(req) {
+        .Ok(wire) => ipc_wire_response_to_client_response(item, move wire),
         .Err(e) => .Err(ipc_transport_error(item.method, item.url, e.message()))
     }
 }
@@ -2410,7 +2426,7 @@ priv fn dispatch_automation_cli(args: Vec<str>) -> Option<AutomationCliOutcome> 
 priv enum CliParseOutcome { Exit(u8), Run(CliAction) }
 
 priv fn parse_cli_action(args: Vec<str>, flags: ProcessFlags) -> CliParseOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    if dispatch_automation_cli(args.clone()) is .Some(outcome) {
+    if dispatch_automation_cli(args) is .Some(outcome) {
         return match move outcome { .Done(rc) => .Exit(rc), .RunLive(act) => .Run(move act) }
     }
     let action = match parse_cli_args(args, flags) {

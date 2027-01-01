@@ -116,7 +116,7 @@ test "ProcessSupervisor spawns real OS vixen-net and origin-isolated vixen-tab w
         assert sup.render_isolated(url_a1, html_a1, [], [], dbg)? is .RenderResult { layout_text, display_list_bin, display_list_json, js_instructions, .. }
             && layout_text.contains("val=42") && (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
             && display_list_json.contains("\"ops\"") && js_instructions > 0
-        let site_a = browser_ipc.site_key_for_url(url_a1)
+        let site_a = vixen.net_ipc.site_key_for_url(url_a1)
         let .Some(pid_a1) = sup.tab_pid_for_site(site_a) else { assert false; return }
         assert sup.tab_caps_for_site(site_a) == .Some("[.Stdio]")
 
@@ -128,7 +128,7 @@ test "ProcessSupervisor spawns real OS vixen-net and origin-isolated vixen-tab w
         let url_b = web_cap.Url.parse("https://news.ycombinator.com/b")?
         let html_b = "<!doctype html><html><head><title>Origin B</title></head><body><p id=\"out\">init</p><script>document.getElementById(\"out\").textContent = \"cross-origin-ok\";</script></body></html>"
         assert sup.render_isolated(url_b, html_b, [], [], dbg)? is .RenderResult { layout_text, .. } && layout_text.contains("cross-origin-ok")
-        let site_b = browser_ipc.site_key_for_url(url_b)
+        let site_b = vixen.net_ipc.site_key_for_url(url_b)
         let .Some(pid_b) = sup.tab_pid_for_site(site_b) else { assert false; return }
         assert pid_a1 != pid_b && sup.tab_caps_for_site(site_b) == .Some("[.Stdio]") && sup.table.alive_count() >= 4
     }
@@ -153,7 +153,7 @@ test "ProcessSupervisor drives live click, input, and tick/rAF canvas on one san
             && layout_text.contains("clicks=0") && layout_text.contains("echo=none") && layout_text.contains("ticks=0")
             && (try paint.DisplayList.from_binary(display_list_bin.view_of())).is_ok()
             && display_list_json.contains("\"ops\"") && js_errors.is_empty()
-        let site_key = browser_ipc.site_key_for_url(url)
+        let site_key = vixen.net_ipc.site_key_for_url(url)
         let .Some(tab_pid) = sup.tab_pid_for_site(site_key) else { assert false; return }
         assert tab_pid > 0u32 && sup.tab_caps_for_site(site_key) == .Some("[.Stdio]")
 
@@ -194,8 +194,8 @@ test "IpcHttpClient preserves binary request/response bytes, full headers, and f
     let req = http.ClientRequest.post("https://upload.test/binary")
         .with_header("Content-Type", "application/octet-stream")?.with_bytes_body(payload.clone())
     let item = build_ipc_work_item(req)
-    assert item.body_binary && item.body.is_empty()
-    let roundtrip = (try browser_ipc.decode_base64(item.body_b64)).ok() ?? []
+    assert item.body.is_binary() && !item.body.is_empty() && item.body.byte_len() == payload.len()
+    let roundtrip = vixen.net_ipc.RequestBody.to_bytes(item.body)
     assert roundtrip.len() == payload.len() && roundtrip[0u64] == 0xffu8 && roundtrip[2u64] == 0x80u8 && roundtrip[4u64] == 0x41u8
 
     let hdrs: Vec<vixen.net_ipc.Header> = [
@@ -270,4 +270,35 @@ test "render_processes_page renders capability matrix and live process telemetry
     for _ in 0..5 { pt.record_request(4101u32) }
     pt.mark_crashed(4102u32)
     mp_assert_proc_page(pt, ["4101", "4102", "https://alpha.test:443", "https://beta.test:443", "[.Stdio]", "Alive", "Crashed", "5"])
+}
+
+test "W2 RenderPageReq validates page requests and raw wire replies avoid base64" {
+    let opts = IsolatedRenderOptions { viewport_width: 640.0, dark_mode: false }
+    let req = RenderPageReq.parse(77u64, " https://render.test/page?q=1 ", "<p>hi</p>", ["body{}"], [], opts)?
+    assert RenderPageReq.id(req) == 77u64 && RenderPageReq.html(req) == "<p>hi</p>"
+    assert RenderPageReq.url(req).to_string() == "https://render.test/page?q=1"
+    assert RenderPageReq.external_sheets(req) == ["body{}"] && RenderPageReq.opts(req).viewport_width == 640.0
+
+    let bad_url: Result<RenderPageReq, RenderPageReqError> = try RenderPageReq.parse(1u64, "not a url", "", [], [], opts)
+    assert bad_url is .Err(.InvalidUrl(_))
+    let bad_scheme: Result<RenderPageReq, RenderPageReqError> = try RenderPageReq.parse(2u64, "javascript:alert(1)", "", [], [], opts)
+    assert bad_scheme is .Err(.UnsupportedScheme("javascript"))
+    let zero_vp: Result<RenderPageReq, RenderPageReqError> = try RenderPageReq.parse(3u64, "https://render.test/", "", [], [], IsolatedRenderOptions { viewport_width: 0.0 })
+    assert zero_vp is .Err(.InvalidViewport)
+    let nan_vp: Result<RenderPageReq, RenderPageReqError> = try RenderPageReq.parse(4u64, "https://render.test/", "", [], [], IsolatedRenderOptions { viewport_width: std.f64.NAN })
+    assert nan_vp is .Err(.InvalidViewport)
+
+    let payload: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8]
+    let item = IpcNetWorkItem {
+        method: .Get, url: "https://cdn.test/image.png", headers: [],
+        body: vixen.net_ipc.RequestBody.empty(), origin: "https://cdn.test", binary_response: true,
+    }
+    let wire = vixen.net_ipc.WireResponse.RawBytes(vixen.net_ipc.RawBytesResult {
+        id: 5u64, ok: true, status: 200u16, content_type: "image/png", headers: [],
+        body: payload.clone(), error: "", protocol: vixen.net_ipc.PROTOCOL_H2,
+    })
+    let resp_res = ipc_wire_response_to_client_response(item, move wire)
+    let .Ok(resp) = resp_res else { assert false; return }
+    assert resp.status == 200u16 && resp.body == payload && resp.url == "https://cdn.test/image.png"
+    assert resp.headers.get("content-type") == .Some("image/png")
 }

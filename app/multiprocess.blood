@@ -227,13 +227,23 @@ pub fn build_sandbox_preload_env(site_key: str, epoch: u64, arch: sandbox_ipc.Sa
 pub fn inject_js_telemetry_json(base_json: str, js_instructions: u64, js_logs: Vec<str>, js_errors: Vec<str>) -> str {
     let trimmed = base_json.trim()
     if !trimmed.ends_with("}") { return base_json.clone() }
-    let prefix_v: view str = trimmed[0..(trimmed.len() - 1)]
-    let prefix = std.text.trim_end(prefix_v.to_owned())
-    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 128)
-    out.push_str(prefix)
-    if prefix != "{" { out.push_byte(',') }
-    out.push_str("\n  \"js_instructions\": $js_instructions,\n  \"js_logs\": ${std.json.encode(js_logs)},\n  \"js_errors\": ${std.json.encode(js_errors)}\n}")
-    out.to_str() ?? base_json.clone()
+    let w = std.json.Writer.with_capacity(trimmed.len() + 160)
+    w.begin_object()
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let copied = try {
+        while cur.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            let raw = f.value.raw()?
+            w.field_raw(key, std.text.from_utf8_lossy(raw))?
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !copied { return base_json.clone() }
+    w.field_u64("js_instructions", js_instructions)
+    w.field("js_logs", js_logs)
+    w.field("js_errors", js_errors)
+    w.end_object()
+    w.finish()
 }
 
 pub fn write_frame<T: std.Json>(mut child: std.sys.PipeChild, msg: T) needs { std.sys.Process } fails { browser_ipc.Error } {
@@ -364,15 +374,15 @@ priv fn validate_subfetch_request(
         .Ok(u) => move u
         .Err(msg) => return .Err(msg)
     }
-    let page_origin = page_url.origin()
-    if policy.check(page_origin.clone(), web_cap.SiteCapability.Network, 0u64) == .Deny {
+    let page_origin = vixen.net_ipc.origin_for_url(page_url)
+    if policy.check(page_origin, web_cap.SiteCapability.Network, 0u64) == .Deny {
         return .Err("sub-fetch blocked by PermissionPolicy for page origin `$page_origin`")
     }
-    let target_origin = parsed_sub.origin()
-    if policy.check(target_origin.clone(), web_cap.SiteCapability.Network, 0u64) == .Deny {
+    let target_origin = vixen.net_ipc.origin_for_url(parsed_sub)
+    if policy.check(target_origin, web_cap.SiteCapability.Network, 0u64) == .Deny {
         return .Err("sub-fetch blocked by PermissionPolicy for target origin `$target_origin`")
     }
-    let is_cross_origin = !browser_ipc.is_same_site(page_url, parsed_sub)
+    let is_cross_origin = page_origin != target_origin
     if is_cross_origin && is_loopback_host(parsed_sub.host) && !is_loopback_host(page_url.host) {
         return .Err("blocked cross-origin sub-fetch to loopback host `${parsed_sub.host}`")
     }
@@ -424,6 +434,67 @@ pub struct IsolatedRenderOptions {
     pub allow_js: bool = true
     pub allow_storage: bool = true
     pub include_debug_dumps: bool = false
+}
+
+@derive(Eq, Show)
+pub enum RenderPageReqError {
+    InvalidUrl(str)
+    UnsupportedScheme(str)
+    InvalidViewport
+}
+
+pub fn RenderPageReqError.message(e: RenderPageReqError) -> str {
+    match e {
+        .InvalidUrl(detail) => "invalid page URL: $detail",
+        .UnsupportedScheme(scheme) => "unsupported page URL scheme: $scheme",
+        .InvalidViewport => "page viewport width must be finite and positive",
+    }
+}
+
+/// Sealed validated page request shared by isolated render callers.
+@sealed
+@derive(Eq, Show)
+pub struct RenderPageReq {
+    priv id: u64,
+    priv url: web_cap.Url,
+    priv html: str,
+    priv external_sheets: Vec<str>,
+    priv external_scripts: Vec<browser_ipc.KeyValue>,
+    priv opts: IsolatedRenderOptions,
+}
+
+pub fn RenderPageReq.parse(
+    id: u64, raw_url: str, html: str, external_sheets: Vec<str>,
+    external_scripts: Vec<browser_ipc.KeyValue>, opts: IsolatedRenderOptions,
+) -> RenderPageReq fails { RenderPageReqError } {
+    let parsed = try { web_cap.Url.parse(raw_url.trim())? } catch {
+        e => fail .InvalidUrl(e.message())
+    }
+    let scheme = web_cap.to_ascii_lower(parsed.scheme)
+    if scheme != "http" && scheme != "https" && scheme != "file" && scheme != "data" && scheme != "vixen" {
+        fail .UnsupportedScheme(parsed.scheme.clone())
+    }
+    if !std.f64.is_finite(opts.viewport_width) || opts.viewport_width <= 0.0 {
+        fail .InvalidViewport
+    }
+    RenderPageReq {
+        id, url: parsed, html: html.clone(), external_sheets: external_sheets.clone(),
+        external_scripts: external_scripts.clone(), opts: opts.clone(),
+    }
+}
+
+pub fn RenderPageReq.id(req: RenderPageReq) -> u64 { req.id }
+pub fn RenderPageReq.url(req: RenderPageReq) -> web_cap.Url { req.url.clone() }
+pub fn RenderPageReq.html(req: RenderPageReq) -> str { req.html.clone() }
+pub fn RenderPageReq.external_sheets(req: RenderPageReq) -> Vec<str> { req.external_sheets.clone() }
+pub fn RenderPageReq.external_scripts(req: RenderPageReq) -> Vec<browser_ipc.KeyValue> { req.external_scripts.clone() }
+pub fn RenderPageReq.opts(req: RenderPageReq) -> IsolatedRenderOptions {
+    IsolatedRenderOptions {
+        viewport_width: req.opts.viewport_width, dark_mode: req.opts.dark_mode,
+        font_metrics: req.opts.font_metrics, origin_storage: req.opts.origin_storage.clone(),
+        allow_js: req.opts.allow_js, allow_storage: req.opts.allow_storage,
+        include_debug_dumps: req.opts.include_debug_dumps,
+    }
 }
 
 pub linear struct NetProc {
@@ -824,7 +895,7 @@ priv fn ProcessSupervisor.broker_subfetch_req(mut sup: ProcessSupervisor, page_u
         .Err(e) => return subfetch_err_reply(sub_id, e.message())
     }
     let safe_headers = SubFetchRequest.to_key_values(req)
-    match try sup.fetch_text(SubFetchRequest.url(req).to_string(), SubFetchRequest.method(req), safe_headers, SubFetchRequest.body(req), page_url.origin()) {
+    match try sup.fetch_text(SubFetchRequest.url(req).to_string(), SubFetchRequest.method(req), safe_headers, SubFetchRequest.body(req), vixen.net_ipc.origin_for_url(page_url)) {
         .Ok(.TextResult { ok, status, content_type, body: net_body, error, .. }) => browser_ipc.TabReq.SubFetchResp { req_id: sub_id, ok, status, content_type, body: net_body, error }
         .Ok(.Error { message, .. }) => subfetch_err_reply(sub_id, message)
         .Ok(other) => subfetch_err_reply(sub_id, "unexpected vixen-net reply: ${std.text.show(other)}")
@@ -833,7 +904,7 @@ priv fn ProcessSupervisor.broker_subfetch_req(mut sup: ProcessSupervisor, page_u
 }
 
 priv fn ProcessSupervisor.exchange_tab_req_once(mut sup: ProcessSupervisor, url: web_cap.Url, req: browser_ipc.TabReq, op_name: str) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
-    let site_key = browser_ipc.site_key_for_url(url)
+    let site_key = vixen.net_ipc.site_key_for_url(url)
     let idx = sup.ensure_tab_for_site(site_key)?
     let .Some(entry) = Vec.try_remove<TabProcEntry>(mut sup.tab_procs, idx) else { fail browser_ipc.Error.Disconnected("vixen-tab worker missing for site $site_key") }
     let pid = entry.proc.pid
@@ -864,21 +935,31 @@ priv fn ProcessSupervisor.exchange_tab_req_once(mut sup: ProcessSupervisor, url:
 }
 
 priv fn ProcessSupervisor.exchange_tab_req(mut sup: ProcessSupervisor, url: web_cap.Url, req: browser_ipc.TabReq, op_name: str, allow_respawn_retry: bool) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
-    let had_existing = sup.tab_pid_for_site(browser_ipc.site_key_for_url(url)).is_some()
+    let had_existing = sup.tab_pid_for_site(vixen.net_ipc.site_key_for_url(url)).is_some()
     match try sup.exchange_tab_req_once(url, req, op_name) {
         .Ok(resp) => resp
         .Err(e) => if allow_respawn_retry && had_existing { sup.exchange_tab_req_once(url, req, op_name)? } else { fail e }
     }
 }
 
-pub fn ProcessSupervisor.render_isolated(mut sup: ProcessSupervisor, url: web_cap.Url, html: str, external_sheets: Vec<str>, external_scripts: Vec<browser_ipc.KeyValue>, opts: IsolatedRenderOptions) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
-    let req = browser_ipc.TabReq.RenderPage {
-        id: sup.alloc_req_id(), url: url.to_string(), html: html.clone(), external_sheets: external_sheets.clone(),
-        external_scripts: external_scripts.clone(), viewport_width: opts.viewport_width, dark_mode: opts.dark_mode,
-        font_metrics: opts.font_metrics, origin_storage: opts.origin_storage.clone(), allow_js: opts.allow_js,
-        allow_storage: opts.allow_storage, include_debug_dumps: opts.include_debug_dumps,
+pub fn ProcessSupervisor.render_isolated_req(mut sup: ProcessSupervisor, req: RenderPageReq) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
+    let opts = RenderPageReq.opts(req)
+    let url = RenderPageReq.url(req)
+    let tab_req = browser_ipc.TabReq.RenderPage {
+        id: RenderPageReq.id(req), url: url.to_string(), html: RenderPageReq.html(req),
+        external_sheets: RenderPageReq.external_sheets(req),
+        external_scripts: RenderPageReq.external_scripts(req), viewport_width: opts.viewport_width,
+        dark_mode: opts.dark_mode, font_metrics: opts.font_metrics, origin_storage: opts.origin_storage,
+        allow_js: opts.allow_js, allow_storage: opts.allow_storage, include_debug_dumps: opts.include_debug_dumps,
     }
-    sup.exchange_tab_req(url, req, "RenderPage", true)?
+    sup.exchange_tab_req(url, tab_req, "RenderPage", true)?
+}
+
+pub fn ProcessSupervisor.render_isolated(mut sup: ProcessSupervisor, url: web_cap.Url, html: str, external_sheets: Vec<str>, external_scripts: Vec<browser_ipc.KeyValue>, opts: IsolatedRenderOptions) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
+    let req = try { RenderPageReq.parse(sup.alloc_req_id(), url.to_string(), html, external_sheets, external_scripts, opts)? } catch {
+        e => fail browser_ipc.Error.InvalidJson(e.message())
+    }
+    sup.render_isolated_req(req)?
 }
 
 pub fn ProcessSupervisor.eval_js_isolated(mut sup: ProcessSupervisor, url: web_cap.Url, source: str) -> browser_ipc.TabResp needs { std.sys.Fs, std.sys.Process } fails { browser_ipc.Error } {
@@ -1008,7 +1089,7 @@ pub fn fetch_and_render_isolated(mut sup: ProcessSupervisor, target: str, viewpo
             other => fail browser_ipc.Error.InvalidJson("unexpected vixen-net reply: ${std.text.show(other)}")
         }
     } else { fail browser_ipc.Error.InvalidJson("unsupported scheme `${url.scheme}` for --isolated") }
-    let (external_sheets, external_scripts) = fetch_subresources_batched(mut sup, final_url, web_html.parse_html(markup), final_url.origin())
+    let (external_sheets, external_scripts) = fetch_subresources_batched(mut sup, final_url, web_html.parse_html(markup), vixen.net_ipc.origin_for_url(final_url))
     sup.render_isolated(final_url, markup, external_sheets, external_scripts, IsolatedRenderOptions { viewport_width, dark_mode, include_debug_dumps: true })?
 }
 
@@ -1102,7 +1183,7 @@ priv fn verify_isolated_render_sample(mut sup: ProcessSupervisor, raw_url: str, 
         }
         other => fail browser_ipc.Error.InvalidJson("$label failed: ${std.text.show(other)}")
     }
-    let site = browser_ipc.site_key_for_url(url)
+    let site = vixen.net_ipc.site_key_for_url(url)
     (site.clone(), verify_tab_worker_contract(sup, site, label)?, dl)
 }
 
@@ -1275,7 +1356,7 @@ pub fn drop_ipc_tab_msg(move msg: IpcTabMsg) {
 }
 
 priv fn handle_gui_tab_render(mut sup: ProcessSupervisor, req: GuiTabRenderReq) -> Result<GuiTabRenderOk, GuiTabCrashInfo> needs { std.sys.Fs, std.sys.Process } {
-    let site_key = browser_ipc.site_key_for_url(req.url)
+    let site_key = vixen.net_ipc.site_key_for_url(req.url)
     let prev_pid = sup.tab_pid_for_site(site_key) ?? 0u32
     let resp = match try sup.render_isolated(req.url, req.html, req.external_sheets, req.external_scripts, req.opts) {
         .Ok(r) => r, .Err(e) => return .Err(GuiTabCrashInfo { origin: site_key, pid: prev_pid, reason: e.message() })
@@ -1293,7 +1374,7 @@ priv fn handle_gui_tab_render(mut sup: ProcessSupervisor, req: GuiTabRenderReq) 
 }
 
 priv fn handle_gui_tab_eval(mut sup: ProcessSupervisor, url: web_cap.Url, source: str) -> Result<GuiTabEvalOk, GuiTabCrashInfo> needs { std.sys.Fs, std.sys.Process } {
-    let site_key = browser_ipc.site_key_for_url(url)
+    let site_key = vixen.net_ipc.site_key_for_url(url)
     let prev_pid = sup.tab_pid_for_site(site_key) ?? 0u32
     let resp = match try sup.eval_js_isolated(url, source) {
         .Ok(r) => r, .Err(e) => return .Err(GuiTabCrashInfo { origin: site_key, pid: prev_pid, reason: e.message() })
@@ -1307,7 +1388,7 @@ priv fn handle_gui_tab_eval(mut sup: ProcessSupervisor, url: web_cap.Url, source
 }
 
 priv fn handle_gui_tab_event(mut sup: ProcessSupervisor, url: web_cap.Url, dom_id: u32, event_type: str, key: str, value: str) -> Result<GuiTabFrameOk, GuiTabCrashInfo> needs { std.sys.Fs, std.sys.Process } {
-    let site_key = browser_ipc.site_key_for_url(url)
+    let site_key = vixen.net_ipc.site_key_for_url(url)
     let prev_pid = sup.tab_pid_for_site(site_key) ?? 0u32
     let resp = match try sup.dispatch_event(url, dom_id, event_type, key, value, false) {
         .Ok(r) => r, .Err(e) => return .Err(GuiTabCrashInfo { origin: site_key, pid: prev_pid, reason: e.message() })
@@ -1359,7 +1440,7 @@ priv fn try_send_ipc_tab(tx: std.sync.Channel<IpcTabMsg>, move msg: IpcTabMsg) {
 }
 
 pub fn ipc_tab_render_sync(tx: std.sync.Channel<IpcTabMsg>, req: GuiTabRenderReq) -> Result<GuiTabRenderOk, GuiTabCrashInfo> {
-    let origin = browser_ipc.site_key_for_url(req.url)
+    let origin = vixen.net_ipc.site_key_for_url(req.url)
     let reply_ch = std.sync.Channel.unbounded<Result<GuiTabRenderOk, GuiTabCrashInfo>>()
     defer std.sync.Channel.release(move reply_ch)
     if !send_ipc_tab(tx, IpcTabMsg.Render { req: req.clone(), reply: reply_ch.sink() }) {
@@ -1369,7 +1450,7 @@ pub fn ipc_tab_render_sync(tx: std.sync.Channel<IpcTabMsg>, req: GuiTabRenderReq
 }
 
 pub fn ipc_tab_eval_js_sync(tx: std.sync.Channel<IpcTabMsg>, url: web_cap.Url, source: str) -> Result<GuiTabEvalOk, GuiTabCrashInfo> {
-    let origin = browser_ipc.site_key_for_url(url)
+    let origin = vixen.net_ipc.site_key_for_url(url)
     let reply_ch = std.sync.Channel.unbounded<Result<GuiTabEvalOk, GuiTabCrashInfo>>()
     defer std.sync.Channel.release(move reply_ch)
     if !send_ipc_tab(tx, IpcTabMsg.EvalJs { url: url.clone(), source: source.clone(), reply: reply_ch.sink() }) {
@@ -1379,7 +1460,7 @@ pub fn ipc_tab_eval_js_sync(tx: std.sync.Channel<IpcTabMsg>, url: web_cap.Url, s
 }
 
 pub fn ipc_tab_dispatch_event_sync(tx: std.sync.Channel<IpcTabMsg>, url: web_cap.Url, dom_id: u32, event_type: str, key: str, value: str) -> Result<GuiTabFrameOk, GuiTabCrashInfo> {
-    let origin = browser_ipc.site_key_for_url(url)
+    let origin = vixen.net_ipc.site_key_for_url(url)
     let reply_ch = std.sync.Channel.unbounded<Result<GuiTabFrameOk, GuiTabCrashInfo>>()
     defer std.sync.Channel.release(move reply_ch)
     if !send_ipc_tab(tx, IpcTabMsg.DispatchEvent { url: url.clone(), dom_id, event_type: event_type.clone(), key: key.clone(), value: value.clone(), reply: reply_ch.sink() }) {
