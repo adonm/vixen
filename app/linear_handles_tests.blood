@@ -1,207 +1,118 @@
 namespace vixen
 
-test "linear GpuTextureLease validates PendingTexture, replaces slots without leaking, and closes on WaylandSurface" {
-    provide {
-        http.Client.Stub(http.ClientStubConfig.empty()),
-        LiveNet,
-        LiveAssetNet,
-        std.sys.SystemEnv,
-        std.sys.SystemFs,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-    } {
-        let bad_zero = PendingTexture { key: "bad:zero", width: 0u32, height: 2u32, rgba: [] }
-        assert !bad_zero.is_valid_rgba()
-        let bad_len = PendingTexture { key: "bad:len", width: 2u32, height: 2u32, rgba: [255u8, 0u8, 0u8] }
-        assert !bad_len.is_valid_rgba()
+priv fn lh_tex(key: str, width: u32, height: u32, fill: u8) -> PendingTexture {
+    PendingTexture { key: key.clone(), width, height, rgba: Vec.filled(width.to_u64() * height.to_u64() * 4u64, fill) }
+}
 
+priv fn lh_assert_reject_wayland(mut win: wayland_shm.WaylandWindow, tex: PendingTexture) {
+    assert !tex.is_valid_rgba()
+    if GpuTextureLease.upload_wayland(mut win, tex) is .Some(leaked) {
+        GpuTextureLease.release_wayland(move leaked, mut win)
+        assert false
+    }
+}
+
+priv fn lh_net_proc(binary_framing: bool) -> NetProc needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(std.sys.command("cat"))?
+    let pid = child.pid()
+    NetProc { child: move child, fb: browser_ipc.FrameBuffer.new(), pid, caps: "[.Net]", binary_framing }
+}
+
+priv fn lh_tab_entry(site_key: str, binary_framing: bool) -> TabProcEntry needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(std.sys.command("cat"))?
+    let pid = child.pid()
+    TabProcEntry {
+        site_key: site_key.clone(),
+        proc: TabProc { child: move child, fb: browser_ipc.FrameBuffer.new(), pid, site_key: site_key.clone(), caps: "[.Stdio]", binary_framing, kernel_sandbox: KernelSandboxStatus {} },
+    }
+}
+
+test "linear GpuTextureLease validates PendingTexture, replaces slots without leaking, and closes on WaylandSurface" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), LiveNet, LiveAssetNet, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
         let surf = WaylandSurface.open_headless(64u32, 64u32, .Dark)
         assert surf.win.is_open()
-        if GpuTextureLease.upload_wayland(mut surf.win, bad_zero) is .Some(leaked) {
-            GpuTextureLease.release_wayland(move leaked, mut surf.win)
-            WaylandSurface.dispose_headless(move surf)
-            assert false
-            return
-        }
-        if GpuTextureLease.upload_wayland(mut surf.win, bad_len) is .Some(leaked) {
-            GpuTextureLease.release_wayland(move leaked, mut surf.win)
-            WaylandSurface.dispose_headless(move surf)
-            assert false
-            return
-        }
+        let bad_texs: Vec<PendingTexture> = [
+            PendingTexture { key: "bad:zero", width: 0u32, height: 2u32, rgba: [] },
+            PendingTexture { key: "bad:len", width: 2u32, height: 2u32, rgba: [255u8, 0u8, 0u8] },
+        ]
+        for bad in bad_texs { lh_assert_reject_wayland(mut surf.win, bad) }
         assert surf.win.images.is_empty()
 
         let model = AppModel.new(.None, true)
-
-        // Upload + commit first texture under key "asset:a".
-        let tex1 = PendingTexture {
-            key: "asset:a"
-            width: 2u32
-            height: 2u32
-            rgba: Vec.filled(16u64, 200u8)
-        }
+        let tex1 = lh_tex("asset:a", 2u32, 2u32, 200u8)
         assert tex1.is_valid_rgba()
-        let .Some(lease1) = GpuTextureLease.upload_wayland(mut surf.win, tex1) else {
-            WaylandSurface.close_headless(move surf, mut model)
-            assert false
-            return
-        }
+        let .Some(lease1) = GpuTextureLease.upload_wayland(mut surf.win, tex1) else { WaylandSurface.close_headless(move surf, mut model); assert false; return }
         let id1 = lease1.id
         assert !id1.is_none()
         GpuTextureLease.commit_wayland(move lease1, mut model.gpu_images, mut surf.win)
-        assert surf.win.images.len() == 1u64
-        assert model.gpu_images.lookup("asset:a").is_some()
+        assert surf.win.images.len() == 1u64 && model.gpu_images.lookup("asset:a").is_some()
 
-        // Replace same key: previous texture slot must be released automatically.
-        let tex2 = PendingTexture {
-            key: "asset:a"
-            width: 4u32
-            height: 4u32
-            rgba: Vec.filled(64u64, 128u8)
-        }
-        let .Some(lease2) = GpuTextureLease.upload_wayland(mut surf.win, tex2) else {
-            WaylandSurface.close_headless(move surf, mut model)
-            assert false
-            return
-        }
+        let .Some(lease2) = GpuTextureLease.upload_wayland(mut surf.win, lh_tex("asset:a", 4u32, 4u32, 128u8)) else { WaylandSurface.close_headless(move surf, mut model); assert false; return }
         let id2 = lease2.id
         assert id2 != id1
         GpuTextureLease.commit_wayland(move lease2, mut model.gpu_images, mut surf.win)
-        assert surf.win.images.len() == 1u64
-        assert surf.win.images.lookup(id1.raw.to_u64()).is_none()
-        assert surf.win.images.lookup(id2.raw.to_u64()).is_some()
+        assert surf.win.images.len() == 1u64 && surf.win.images.lookup(id1.raw.to_u64()).is_none() && surf.win.images.lookup(id2.raw.to_u64()).is_some()
 
-        // Standalone lease upload + explicit release frees the slot without touching model.gpu_images.
-        let tex3 = PendingTexture {
-            key: "asset:scratch"
-            width: 1u32
-            height: 1u32
-            rgba: [10u8, 20u8, 30u8, 255u8]
-        }
-        let .Some(lease3) = GpuTextureLease.upload_wayland(mut surf.win, tex3) else {
-            WaylandSurface.close_headless(move surf, mut model)
-            assert false
-            return
-        }
+        let tex3 = PendingTexture { key: "asset:scratch", width: 1u32, height: 1u32, rgba: [10u8, 20u8, 30u8, 255u8] }
+        let .Some(lease3) = GpuTextureLease.upload_wayland(mut surf.win, tex3) else { WaylandSurface.close_headless(move surf, mut model); assert false; return }
         assert surf.win.images.len() == 2u64
         GpuTextureLease.release_wayland(move lease3, mut surf.win)
         assert surf.win.images.len() == 1u64
 
-        // Compositor surface lease: upload, commit, replace (releases old slot), take, and release.
         let fb1 = Vec.filled(4u64 * 4u64 * 4u64, 64u8)
-        let .Some(s_lease1) = GpuTextureLease.upload_wayland_surface(mut surf.win, fb1.view_of(), 4u32, 4u32) else {
-            WaylandSurface.close_headless(move surf, mut model)
-            assert false
-            return
-        }
+        let .Some(s_lease1) = GpuTextureLease.upload_wayland_surface(mut surf.win, fb1.view_of(), 4u32, 4u32) else { WaylandSurface.close_headless(move surf, mut model); assert false; return }
         let sid1 = s_lease1.id
         GpuTextureLease.commit_wayland_surface(move s_lease1, mut model.compositor, mut surf.win)
-        assert model.compositor.surface_image.id == sid1
-        assert surf.win.images.len() == 2u64
+        assert model.compositor.surface_image.id == sid1 && surf.win.images.len() == 2u64
 
         let fb2 = Vec.filled(8u64 * 8u64 * 4u64, 96u8)
-        let .Some(s_lease2) = GpuTextureLease.upload_wayland_surface(mut surf.win, fb2.view_of(), 8u32, 8u32) else {
-            WaylandSurface.close_headless(move surf, mut model)
-            assert false
-            return
-        }
+        let .Some(s_lease2) = GpuTextureLease.upload_wayland_surface(mut surf.win, fb2.view_of(), 8u32, 8u32) else { WaylandSurface.close_headless(move surf, mut model); assert false; return }
         let sid2 = s_lease2.id
         assert sid2 != sid1
         GpuTextureLease.commit_wayland_surface(move s_lease2, mut model.compositor, mut surf.win)
-        assert model.compositor.surface_image.id == sid2
-        assert surf.win.images.lookup(sid1.raw.to_u64()).is_none()
-        assert surf.win.images.len() == 2u64
+        assert model.compositor.surface_image.id == sid2 && surf.win.images.lookup(sid1.raw.to_u64()).is_none() && surf.win.images.len() == 2u64
 
-        let .Some(taken) = GpuTextureLease.take_compositor_surface(mut model.compositor) else {
-            WaylandSurface.close_headless(move surf, mut model)
-            assert false
-            return
-        }
-        assert taken.id == sid2
-        assert model.compositor.surface_image.id.is_none()
+        let .Some(taken) = GpuTextureLease.take_compositor_surface(mut model.compositor) else { WaylandSurface.close_headless(move surf, mut model); assert false; return }
+        assert taken.id == sid2 && model.compositor.surface_image.id.is_none()
         GpuTextureLease.release_wayland(move taken, mut surf.win)
         assert surf.win.images.len() == 1u64
 
         WaylandSurface.close_headless(move surf, mut model)
-        assert model.gpu_images.is_empty()
-        assert model.compositor.surface_image.id.is_none()
+        assert model.gpu_images.is_empty() && model.compositor.surface_image.id.is_none()
     }
 }
 
 test "linear WaylandSurface dispose_headless cleans up standalone surface" {
     provide { std.sys.SystemFs } {
         let surf = WaylandSurface.open_headless(128u32, 96u32, .Dark)
-        assert surf.win.is_open()
-        assert surf.win.width == 128u32 && surf.win.height == 96u32
-        let tex = PendingTexture {
-            key: "standalone:icon"
-            width: 2u32
-            height: 2u32
-            rgba: Vec.filled(16u64, 255u8)
-        }
-        if GpuTextureLease.upload_wayland(mut surf.win, tex) is .Some(lease) {
+        assert surf.win.is_open() && surf.win.width == 128u32 && surf.win.height == 96u32
+        if GpuTextureLease.upload_wayland(mut surf.win, lh_tex("standalone:icon", 2u32, 2u32, 255u8)) is .Some(lease) {
             GpuTextureLease.release_wayland(move lease, mut surf.win)
-        } else {
-            WaylandSurface.dispose_headless(move surf)
-            assert false
-            return
-        }
+        } else { WaylandSurface.dispose_headless(move surf); assert false; return }
         assert surf.win.images.is_empty()
         WaylandSurface.dispose_headless(move surf)
     }
 }
 
 test "linear GpuSurface and GpuTextureLease manage native ui.WindowHost lifecycle" {
-    provide {
-        http.Client.Stub(http.ClientStubConfig.empty()),
-        LiveNet,
-        LiveAssetNet,
-        std.sys.SystemEnv,
-        std.sys.SystemFs,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        ui.WindowHost,
-    } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), LiveNet, LiveAssetNet, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, ui.WindowHost } {
         let surf = GpuSurface { win: ui.Window.headless(.Dark) }
         let model = AppModel.new(.None, true)
-        model.compositor.surface_image = UploadedImage {
-            id: ui.ImageId.external(ui.ExternalSlot { raw: 11u32 })
-            w: 320.0
-            h: 240.0
-        }
+        model.compositor.surface_image = UploadedImage { id: ui.ImageId.external(ui.ExternalSlot { raw: 11u32 }), w: 320.0, h: 240.0 }
 
         let bad = PendingTexture { key: "bad", width: 0u32, height: 1u32, rgba: [] }
         if GpuTextureLease.upload_gpu(mut surf.win, bad) is .Some(leaked) {
-            GpuTextureLease.release_gpu(move leaked, mut surf.win)
-            GpuSurface.close_with_model(move surf, mut model)
-            assert false
-            return
+            GpuTextureLease.release_gpu(move leaked, mut surf.win); GpuSurface.close_with_model(move surf, mut model); assert false; return
         }
-
-        let tex = PendingTexture {
-            key: "gpu:hero"
-            width: 2u32
-            height: 2u32
-            rgba: Vec.filled(16u64, 180u8)
-        }
-        if GpuTextureLease.upload_gpu(mut surf.win, tex) is .Some(lease) {
+        if GpuTextureLease.upload_gpu(mut surf.win, lh_tex("gpu:hero", 2u32, 2u32, 180u8)) is .Some(lease) {
             GpuTextureLease.commit_gpu(move lease, mut model.gpu_images, mut surf.win)
             assert model.gpu_images.lookup("gpu:hero").is_some()
         }
-
-        let scratch = PendingTexture {
-            key: "gpu:scratch"
-            width: 1u32
-            height: 1u32
-            rgba: [1u8, 2u8, 3u8, 255u8]
-        }
-        if GpuTextureLease.upload_gpu(mut surf.win, scratch) is .Some(lease2) {
-            GpuTextureLease.release_gpu(move lease2, mut surf.win)
-        }
+        let scratch = PendingTexture { key: "gpu:scratch", width: 1u32, height: 1u32, rgba: [1u8, 2u8, 3u8, 255u8] }
+        if GpuTextureLease.upload_gpu(mut surf.win, scratch) is .Some(lease2) { GpuTextureLease.release_gpu(move lease2, mut surf.win) }
 
         GpuSurface.close_with_model(move surf, mut model)
-        assert model.gpu_images.is_empty()
-        assert model.compositor.surface_image.id.is_none()
+        assert model.gpu_images.is_empty() && model.compositor.surface_image.id.is_none()
 
         let standalone = GpuSurface.open(160.0, 120.0, "linear-gpu-standalone", .Light, .Headless)
         GpuSurface.close(move standalone)
@@ -210,89 +121,27 @@ test "linear GpuSurface and GpuTextureLease manage native ui.WindowHost lifecycl
 
 test "linear NetProc, TabProc, TabProcEntry, and ProcessSupervisor close and abort cleanly" {
     provide { std.sys.SystemProcess } {
-        // 1. NetProc.close (writes Shutdown frame then closes stdin so `cat` exits cleanly)
-        let c_net_close = std.sys.spawn_stdin(std.sys.command("cat"))?
-        let pid_net_close = c_net_close.pid()
-        let np_close = NetProc {
-            child: move c_net_close
-            fb: browser_ipc.FrameBuffer.new()
-            pid: pid_net_close
-            caps: "[.Net]"
-            binary_framing: true
-        }
+        let np_close = lh_net_proc(true)?
         assert np_close.pid > 0u32
-        let closed_ok = NetProc.close(move np_close)
-        assert closed_ok
+        assert NetProc.close(move np_close)
 
-        // 2. NetProc.abort
-        let c_net_abort = std.sys.spawn_stdin(std.sys.command("cat"))?
-        let pid_net_abort = c_net_abort.pid()
-        let np_abort = NetProc {
-            child: move c_net_abort
-            fb: browser_ipc.FrameBuffer.new()
-            pid: pid_net_abort
-            caps: "[.Net]"
-            binary_framing: false
-        }
+        let np_abort = lh_net_proc(false)?
         assert np_abort.pid > 0u32
         NetProc.abort(move np_abort)
 
-        // 3. TabProcEntry.into_proc -> TabProc.close
-        let c_tab_close = std.sys.spawn_stdin(std.sys.command("cat"))?
-        let pid_tab_close = c_tab_close.pid()
-        let entry1 = TabProcEntry {
-            site_key: "https://alpha.test"
-            proc: TabProc {
-                child: move c_tab_close
-                fb: browser_ipc.FrameBuffer.new()
-                pid: pid_tab_close
-                site_key: "https://alpha.test"
-                caps: "[.Stdio]"
-                binary_framing: true
-                kernel_sandbox: KernelSandboxStatus {}
-            }
-        }
+        let entry1 = lh_tab_entry("https://alpha.test", true)?
         let tp1 = TabProcEntry.into_proc(move entry1)
         assert tp1.site_key == "https://alpha.test"
         assert TabProc.close(move tp1)
 
-        // 4. TabProcEntry.abort
-        let c_tab_abort = std.sys.spawn_stdin(std.sys.command("cat"))?
-        let pid_tab_abort = c_tab_abort.pid()
-        let entry2 = TabProcEntry {
-            site_key: "https://beta.test"
-            proc: TabProc {
-                child: move c_tab_abort
-                fb: browser_ipc.FrameBuffer.new()
-                pid: pid_tab_abort
-                site_key: "https://beta.test"
-                caps: "[.Stdio]"
-                binary_framing: false
-                kernel_sandbox: KernelSandboxStatus {}
-            }
-        }
+        let entry2 = lh_tab_entry("https://beta.test", false)?
         TabProcEntry.abort(move entry2)
 
-        // 5. ProcessSupervisor holding linear NetProc + TabProcEntry shut down via defer
         let sup = ProcessSupervisor.new("cat", "cat")
         defer ProcessSupervisor.shutdown(move sup)
-        let c_sup_tab = std.sys.spawn_stdin(std.sys.command("cat"))?
-        let pid_sup_tab = c_sup_tab.pid()
-        Vec.push_linear<TabProcEntry>(
-            mut sup.tab_procs,
-            TabProcEntry {
-                site_key: "https://gamma.test"
-                proc: TabProc {
-                    child: move c_sup_tab
-                    fb: browser_ipc.FrameBuffer.new()
-                    pid: pid_sup_tab
-                    site_key: "https://gamma.test"
-                    caps: "[.Stdio]"
-                    binary_framing: true
-                    kernel_sandbox: KernelSandboxStatus {}
-                }
-            },
-        )
+        let entry3 = lh_tab_entry("https://gamma.test", true)?
+        let pid_sup_tab = entry3.proc.pid
+        Vec.push_linear<TabProcEntry>(mut sup.tab_procs, move entry3)
         assert sup.tab_pid_for_site("https://gamma.test") == .Some(pid_sup_tab)
         assert sup.tab_caps_for_site("https://gamma.test") == .Some("[.Stdio]")
         assert sup.tab_binary_framing_for_site("https://gamma.test")
