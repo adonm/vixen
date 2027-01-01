@@ -1,0 +1,227 @@
+namespace vixen.net_ipc
+
+priv fn pbt_headers(mut t: std.Tape, max: u64) -> Vec<Header> {
+    let n: u64 = t.uint_span(0u64, max)
+    let out: Vec<Header> = []
+    for _ in 0..n {
+        let key = std.draw.ascii_str(mut t, 12u64)
+        let value = std.draw.ascii_str(mut t, 20u64)
+        out.push(Header { key, value })
+    }
+    out
+}
+
+priv fn pbt_gen_response(mut t: std.Tape) -> Response {
+    match t.pick(4u64) {
+        0u64 => Response.Pong { id: t.draw<u64>(), role: std.draw.ascii_str(mut t, 12u64), caps: std.draw.ascii_str(mut t, 16u64) },
+        1u64 => Response.TextResult {
+            id: t.draw<u64>(),
+            ok: t.bool(),
+            status: t.uint_span(100u64, 599u64).to_u16(),
+            final_url: std.draw.ascii_str(mut t, 32u64),
+            content_type: std.draw.ascii_str(mut t, 20u64),
+            headers: pbt_headers(mut t, 2u64),
+            body: std.draw.ascii_str(mut t, 40u64),
+            error: std.draw.ascii_str(mut t, 16u64),
+            protocol: if t.bool() { "h2" } else { "http/1.1" },
+        },
+        2u64 => Response.Ack { id: t.draw<u64>(), ok: t.bool() },
+        _ => Response.Error { id: t.draw<u64>(), message: std.draw.ascii_str(mut t, 32u64) },
+    }
+}
+
+priv fn pbt_gen_raw_bytes(mut t: std.Tape) -> RawBytesResult {
+    RawBytesResult {
+        id: t.draw<u64>(),
+        ok: t.bool(),
+        status: t.uint_span(100u64, 599u64).to_u16(),
+        content_type: std.draw.ascii_str(mut t, 20u64),
+        headers: pbt_headers(mut t, 2u64),
+        body: std.draw.bytes(mut t, 48u64),
+        error: std.draw.ascii_str(mut t, 16u64),
+        protocol: if t.bool() { "h2" } else { "http/1.1" },
+    }
+}
+
+priv fn pbt_gen_raw_batch(mut t: std.Tape) -> WireResponse {
+    let id = t.draw<u64>()
+    let n = t.uint_span(0u64, 3u64)
+    let items: Vec<WireResponse> = Vec.with_capacity(n)
+    for _ in 0..n {
+        if t.bool() { items.push(.RawBytes(pbt_gen_raw_bytes(mut t))) }
+        else { items.push(.Json(pbt_gen_response(mut t))) }
+    }
+    .RawBatch { id, items }
+}
+
+priv fn pbt_gen_wire(mut t: std.Tape) -> WireResponse {
+    match t.pick(3u64) {
+        0u64 => .Json(pbt_gen_response(mut t)),
+        1u64 => .RawBytes(pbt_gen_raw_bytes(mut t)),
+        _ => pbt_gen_raw_batch(mut t),
+    }
+}
+
+@tag("pbt")
+test "pbt wire responses round-trip payload, frame, and FrameBuffer paths" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "wire.json")
+    rt.expect(.Sometimes, "wire.raw_bytes")
+    rt.expect(.Sometimes, "wire.raw_batch")
+    rt.expect(.Sometimes, "wire.payload_roundtrip")
+    rt.expect(.Sometimes, "wire.frame_roundtrip")
+    verify.property(verify.TrialOptions { name: "wire_response_roundtrip", seed, trials: 50u64, shrink_replays: 64u64 }) { mut t =>
+        let wire = pbt_gen_wire(mut t)
+        rt.sometimes("wire.json", wire is .Json(_))
+        rt.sometimes("wire.raw_bytes", wire is .RawBytes(_))
+        rt.sometimes("wire.raw_batch", wire is .RawBatch { .. })
+        let payload_res: Result<Vec<u8>, browser_ipc.Error> = try encode_wire_payload(wire)
+        let .Ok(payload) = payload_res else { return false }
+        let decoded_res: Result<WireResponse, browser_ipc.Error> = try decode_wire_response(payload.view_of())
+        let .Ok(decoded) = decoded_res else { return false }
+        rt.sometimes("wire.payload_roundtrip", decoded == wire)
+        if decoded != wire { return false }
+        let frame_res: Result<Vec<u8>, browser_ipc.Error> = try encode_wire_frame(wire)
+        let .Ok(frame) = frame_res else { return false }
+        let fb = browser_ipc.FrameBuffer.new()
+        fb.push_bytes(frame.view_of())
+        let next_res: Result<Option<Vec<u8>>, browser_ipc.Error> = try fb.next_frame()
+        let .Ok(.Some(fpayload)) = next_res else { return false }
+        if fpayload != payload { return false }
+        let fdecoded_res: Result<WireResponse, browser_ipc.Error> = try decode_wire_response(fpayload.view_of())
+        let .Ok(fdecoded) = fdecoded_res else { return false }
+        rt.sometimes("wire.frame_roundtrip", fdecoded == wire)
+        fdecoded == wire
+    }
+    rt.assert_all()
+}
+
+@tag("pbt")
+test "pbt arbitrary bytes never trap wire decode and valid mutations stay safe" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "decode.ok")
+    rt.expect(.Sometimes, "decode.err")
+    rt.expect(.Sometimes, "decode.arbitrary")
+    rt.expect(.Sometimes, "decode.mutated")
+    verify.property(verify.TrialOptions { name: "wire_decode_fuzz", seed, trials: 90u64, shrink_replays: 48u64 }) { mut t =>
+        let mode = t.pick(3u64)
+        let bytes: Vec<u8> = []
+        if mode == 0u64 {
+            rt.sometimes("decode.arbitrary", true)
+            let n = t.uint_span(0u64, 80u64)
+            for _ in 0..n { bytes.push(t.pick(256u64).to_u8()) }
+            if bytes.len() >= 5u64 && t.bool() {
+                bytes[0] = BINARY_FRAME_MAGIC_0
+                bytes[1] = BINARY_FRAME_MAGIC_1
+                bytes[2] = BINARY_FRAME_MAGIC_2
+                bytes[3] = BINARY_FRAME_VERSION
+                bytes[4] = t.pick(4u64).to_u8()
+            }
+        } else {
+            rt.sometimes("decode.mutated", true)
+            let wire = pbt_gen_wire(mut t)
+            let payload_res: Result<Vec<u8>, browser_ipc.Error> = try encode_wire_payload(wire)
+            let .Ok(payload) = payload_res else { return false }
+            if mode == 1u64 && !payload.is_empty() {
+                for b in payload { bytes.push(b) }
+                let edits = t.uint_span(0u64, 3u64)
+                for _ in 0..edits {
+                    let at = t.pick(bytes.len())
+                    bytes[at] = t.pick(256u64).to_u8()
+                }
+                if t.bool() && !bytes.is_empty() {
+                    let keep = t.uint_span(0u64, bytes.len())
+                    bytes.truncate(keep)
+                }
+            } else {
+                for b in payload { bytes.push(b) }
+                if t.bool() {
+                    let extra = t.uint_span(1u64, 8u64)
+                    for _ in 0..extra { bytes.push(t.pick(256u64).to_u8()) }
+                }
+            }
+        }
+        let res: Result<WireResponse, browser_ipc.Error> = try decode_wire_response(bytes.view_of())
+        let ok = match res {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        rt.sometimes("decode.ok", ok)
+        rt.sometimes("decode.err", !ok)
+        true
+    }
+    rt.assert_all()
+}
+
+@tag("pbt")
+test "pbt decode_body round-trips and bounds identity, gzip, deflate, zstd, and brotli" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "codec.identity")
+    rt.expect(.Sometimes, "codec.gzip")
+    rt.expect(.Sometimes, "codec.deflate")
+    rt.expect(.Sometimes, "codec.zstd")
+    rt.expect(.Sometimes, "codec.br")
+    rt.expect(.Sometimes, "codec.bounded")
+    verify.property(verify.TrialOptions { name: "decode_body_roundtrip", seed, trials: 72u64, shrink_replays: 48u64 }) { mut t =>
+        let data = std.draw.bytes(mut t, 32u64)
+        let max_out = data.len()
+        match t.pick(6u64) {
+            0u64 => {
+                let enc = if t.bool() { "identity" } else { "" }
+                let got: Option<Vec<u8>> = try decode_body(data.view_of(), enc, max_out)
+                let ok = match got { .Some(v) => v == data, .None => false }
+                rt.sometimes("codec.identity", true)
+                ok
+            },
+            1u64 => {
+                let gz = std.compress.gzip.compress(data.view_of())
+                let enc = if t.bool() { "gzip" } else { "X-GZIP" }
+                let got: Option<Vec<u8>> = try decode_body(gz.view_of(), enc, max_out)
+                let oracle: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(gz.view_of(), max_out)
+                let oct = match oracle { .Ok(v) => v, .Err(_) => [] }
+                let ok = match got { .Some(v) => v == data && oct == data, .None => false }
+                rt.sometimes("codec.gzip", true)
+                ok
+            },
+            2u64 => {
+                let zl = std.compress.deflate.deflate_zlib(data.view_of())
+                let got: Option<Vec<u8>> = try decode_body(zl.view_of(), "deflate", max_out)
+                let oracle: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(zl.view_of(), std.compress.deflate.Options { max_out })
+                let oct = match oracle { .Ok(v) => v, .Err(_) => [] }
+                let ok = match got { .Some(v) => v == data && oct == data, .None => false }
+                rt.sometimes("codec.deflate", true)
+                ok
+            },
+            3u64 => {
+                let zs = std.compress.zstd.compress(data.view_of())
+                let got: Option<Vec<u8>> = try decode_body(zs.view_of(), "zstd", max_out)
+                let oracle: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zs.view_of(), max_out)
+                let oct = match oracle { .Ok(v) => v, .Err(_) => [] }
+                let ok = match got { .Some(v) => v == data && oct == data, .None => false }
+                rt.sometimes("codec.zstd", true)
+                ok
+            },
+            4u64 => {
+                let br = brotli.compress(data.view_of())
+                let got: Option<Vec<u8>> = try decode_body(br.view_of(), "br", max_out)
+                let oracle: Result<Vec<u8>, brotli.Error> = try brotli.decompress(br.view_of(), max_out)
+                let oct = match oracle { .Ok(v) => v, .Err(_) => [] }
+                let ok = match got { .Some(v) => v == data && oct == data, .None => false }
+                rt.sometimes("codec.br", true)
+                ok
+            },
+            _ => {
+                let probe = if data.is_empty() { std.bytes.of_str("bounded") } else { data.clone() }
+                let use_gzip = t.bool()
+                let raw = if use_gzip { std.compress.gzip.compress(probe.view_of()) } else { std.bytes.of_str("bounded") }
+                let enc = if use_gzip { "gzip" } else { "identity" }
+                let limit = if use_gzip { probe.len() - 1u64 } else { 0u64 }
+                let got: Option<Vec<u8>> = try decode_body(raw.view_of(), enc, limit)
+                let ok = got is .None
+                rt.sometimes("codec.bounded", ok)
+                ok
+            },
+        }
+    }
+    rt.assert_all()
+}
